@@ -1,0 +1,187 @@
+---
+title: "共享基礎設施"
+description: "每個 Raydium 程式共用的基本元素——authority PDA、AmmConfig 帳戶、協議/基金/創作者費用分配、觀測帳戶以及公開 REST API 介面——在此統一定義，供各產品章節參照。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/protocol-overview/shared-infrastructure)
+</Info>
+
+<Info>
+  Raydium 的四個產品程式（AMM v4、CPMM、CLMM、Farm + LaunchLab）各自獨立，但設計上遵循一套共同慣例。本頁是這些慣例的權威參考。各產品章節說明這些慣例如何在其帳戶中*具體實現*；本頁則說明慣例本身。
+</Info>
+
+## 「共享」在這裡的含義
+
+程式碼庫中有三種共享形式：
+
+- **慣例共享。** 每個程式使用相同的 PDA 衍生模式、相同的費用分配結構，以及相同的觀測帳戶概念——但各自在自己的程式中以各自的 seed 實現。
+- **帳戶共享。** 少數帳戶在許多池中*字面上*是同一筆記錄（CPMM 的全域 authority PDA、AmmConfig 帳戶）。
+- **鏈下共享。** 一個 REST API 和一個 TypeScript SDK 服務所有四個程式。無論最終呼叫哪個程式，整合者只需面對一個 HTTP 主機和一個 NPM 套件。
+
+以下五個基本元素涵蓋所有跨程式邊界的內容。
+
+## 1. Authority PDA
+
+每個 Raydium 程式都只有一個 PDA 擁有其 token vault。使用者永遠不直接持有 vault authority——authority PDA 是唯一能將資金移出的簽署者，且只有在有效的程式指令告知時才進行簽署。
+
+此模式在各產品中完全相同；seed 則有所不同：
+
+| 程式 | Authority PDA seeds | 備註 |
+|---------|---------------------|-------|
+| **AMM v4** | `[poolId]` | 每池獨立 authority。與 v4 的每池設計形式相同。 |
+| **CPMM** | `[b"vault_and_lp_mint_auth_seed"]` | **所有 CPMM 池共用的單一 PDA。** 無池特定 seed。 |
+| **CLMM** | `[b"pool_vault_and_lp_mint_auth_seed"]` | 所有 CLMM 池共用的單一 PDA。 |
+| **Farm v3 / v5 / v6** | `[farmId]` | 每農場獨立。PDA 擁有該農場的質押 + 獎勵 vault。 |
+| **LaunchLab** | `[b"vault_auth", launchId]` | 每次發行獨立。在畢業前擁有 base + quote vault。 |
+
+由此衍生幾點說明：
+
+- 對於 CPMM 和 CLMM，authority PDA 是**全域帳戶**——同類型的每個池都使用它。如果你要 CPI 進入 CPMM，只需要它一次，而非每個池各一次。
+- 對於每池/每農場的 authority，你從池/農場 ID 衍生 PDA。SDK 在 `getPoolKeys` / `getFarmKeys` 中執行此操作；如果你直接整合，請使用 `findProgramAddressSync` 衍生。
+- **Vault 所有權不可更改。** 一旦 token 帳戶以 authority PDA 為擁有者建立，只有該 PDA——由程式調用——才能轉出資金。沒有管理員覆蓋機制。
+
+各程式的精確 seed 和 ATA 配置，請參見 [`products/cpmm/accounts`](/zh-Hant/products/cpmm/accounts)、[`products/clmm/accounts`](/zh-Hant/products/clmm/accounts)、[`products/amm-v4/accounts`](/zh-Hant/products/amm-v4/accounts)、[`products/farm-staking/accounts`](/zh-Hant/products/farm-staking/accounts)、[`products/launchlab/accounts`](/zh-Hant/products/launchlab/accounts)。
+
+## 2. 管理員與配置帳戶
+
+CPMM 和 CLMM 共用一種稱為 **`AmmConfig`** 的配置帳戶模式：一個以 `u16` 為索引的小型全域帳戶，儲存適用於整個*費用等級*的費率和管理員目標地址。池在建立時綁定一個配置，之後不再重新綁定。
+
+```rust
+// CPMM AmmConfig (簡化版 — CLMM 版本結構相似)
+pub struct AmmConfig {
+    pub bump: u8,
+    pub disable_create_pool: bool,        // 管控此等級的新池建立
+    pub index: u16,                       // 等級索引
+    pub trade_fee_rate: u64,              // 交易費用佔比
+    pub protocol_fee_rate: u64,           // 交易費用中歸屬協議的佔比
+    pub fund_fee_rate: u64,               // 交易費用中歸屬基金的佔比
+    pub create_pool_fee: u64,             // 每池一次性建立費用
+    pub protocol_owner: Pubkey,           // CollectProtocolFee 的簽署者
+    pub fund_owner: Pubkey,               // CollectFundFee 的簽署者
+    pub padding: [u64; 16],
+}
+```
+
+**使用規則：**
+
+- **費用等級是全域的。** 當一個池表示「這是 0.25% 的池」，意即它在建立時綁定的 AmmConfig 其 `trade_fee_rate` 為 0.25%。沒有每池費率覆蓋機制。
+- **配置可以更改，但現有池會跟隨更新。** 若治理機制修改了 AmmConfig——例如將 `protocol_fee_rate` 從 15% 降至 12%——所有綁定至該配置的現有池將立即採用新費率。這是設計特性，而非缺陷；這是協議層級經濟變更無需逐池遷移即可傳播的方式。
+- **`disable_create_pool` 是棄用開關。** 當費用等級被淘汰時，協議多簽設置此標誌——現有池繼續運作，但新池無法選擇該等級。
+- **`protocol_owner` / `fund_owner`** 是費用收取呼叫的*簽署者*。將其設為多簽是管控費用提取的方式。它們不是費用本身的目標地址；目標地址是同一帳戶上的 `protocol_fee_destination` / `fund_fee_destination`。
+
+AMM v4 沒有 `AmmConfig`——其費用參數是每池獨立的，在建立時寫死。Farm 和 LaunchLab 有各自的等效項（`FarmConfig`、`LaunchConfig`），在各自章節中說明。
+
+關於誰可以更改什麼的完整表格，請參見 [`security/admin-and-multisig`](/zh-Hant/security/admin-and-multisig)。費用等級歷史（費率的變動情況）請參見 [`operations/fee-parameters`](/zh-Hant/operations/fee-parameters)。
+
+## 3. 協議 / 基金 / 創作者費用分配
+
+每筆 CPMM 和 CLMM 的 swap 費用在流出時最多分配至四個目標：
+
+```
+                         總 swap 費用
+                              │
+              ┌───────────────┼───────────────┬──────────────┐
+              ▼               ▼               ▼              ▼
+        LP 池端          協議             基金          創作者
+        (提升 k)         金庫             多簽          (LaunchLab 池)
+```
+
+機制說明：
+
+1. **交易費用累積進入池中。** 費用從 swap 輸入端扣除，*扣費後*的金額才是恆定乘積數學所處理的部分。這就是「LP 賺取費用」的含義——`k` 上升，每個 LP token 的隱含價值也隨之增加。
+2. **協議/基金/創作者的份額從 LP 端累積中扣除，存入每池的計數帳戶。** 這些金額存放在池狀態（`protocol_fees_token{0,1}`、`fund_fees_token{0,1}` 等）中，直到有人呼叫 `CollectProtocolFee` / `CollectFundFee` / `CollectCreatorFee`。在此之前，它們不會離開池的 vault；從 swap 的角度來看，它們仍然「在池中」。
+3. **收取時才將其移出。** 各自的簽署者（AmmConfig 上的 `protocol_owner` / `fund_owner` 金鑰，或 LaunchLab 池的發行創作者）呼叫收取指令，程式從池 vault 轉帳至目標 ATA。
+
+幾個重要說明：
+
+- **分配百分比是基於交易費用，而非交易金額本身。** 0.25% 的交易費用加上 12% 的協議份額，意味著協議獲得 `0.25% × 12% = 0.03%` 的交易金額——而非交易金額的 12%。
+- **創作者費用僅存在於 LaunchLab 畢業池。** 標準 CPMM/CLMM 池採用三方分配（LP / 協議 / 基金）。LaunchLab 新增第四個槽位，路由至發行 token 的人，在 `Initialize` 時設定且不可更改。
+- **AMM v4 僅採用兩方分配**，每池寫死：LP 和協議。無基金槽位，無創作者槽位。
+- **基金 vs 協議**——兩者都是協議金庫目標，但有不同的簽署者和不同的預期用途。`protocol` 歷史上用於資助運營；`fund` 是較長期的金庫。兩者之間的分配比例本身也是可調整的。
+
+具體費率請參見 [`reference/fee-comparison`](/zh-Hant/reference/fee-comparison)，動態歷史請參見 [`operations/fee-parameters`](/zh-Hant/operations/fee-parameters)。
+
+## 4. 觀測帳戶（TWAP 環形緩衝區）
+
+CPMM 和 CLMM 各自為每個池維護一個**觀測帳戶**——一個固定大小的 `(timestamp, cumulative_price)` 樣本環形緩衝區，其他合約可用其推導出抗操縱的 TWAP。
+
+```rust
+// CPMM ObservationState (簡化版)
+pub struct ObservationState {
+    pub initialized: bool,
+    pub observation_index: u16,            // 下一個要覆寫的槽位
+    pub pool_id: Pubkey,
+    pub observations: [Observation; OBSERVATION_NUM],
+    pub padding: [u64; 4],
+}
+
+pub struct Observation {
+    pub block_timestamp: u64,
+    pub cumulative_token_0_price_x32: u128,  // 自初始化以來的 (price × dt) 之和
+    pub cumulative_token_1_price_x32: u128,
+}
+```
+
+運作方式：
+
+- **每次 swap 都會呼叫 `update_observation`。** 程式讀取當前價格，乘以自上次觀測以來的秒數，並將其加入累積計數器。新條目以環形緩衝區方式覆寫最舊的槽位。
+- **某時間窗口的 TWAP** = `(cumul[end] − cumul[start]) / (timestamp[end] − timestamp[start])`。消費者選取兩個括住所需窗口的觀測值並相除。
+- **Raydium 本身不使用 TWAP 進行定價。** AMM 數學直接讀取當前儲備。觀測是外部效益——Raydium 承擔寫入成本，以便其他合約可以讀取。
+- **AMM v4 沒有觀測帳戶。** 它早於 ObservationState 設計；需要 v4 TWAP 的整合者必須從歷史日誌在鏈下計算。
+
+配置細節和索引數學請參見 [`products/cpmm/accounts`](/zh-Hant/products/cpmm/accounts) 和 [`products/clmm/accounts`](/zh-Hant/products/clmm/accounts)。
+
+## 5. REST API + SDK + IDL
+
+鏈下介面是每個產品共用的一個三件組：
+
+- **REST API** — `https://api-v3.raydium.io`。所有鏈上狀態的唯讀索引視圖加上報價引擎。單一主機，單一 schema。
+- **TypeScript SDK** — NPM 上的 `@raydium-io/raydium-sdk-v2`。為每個程式建構並簽署交易。與 API 溝通取得報價/元數據，與 Solana RPC 溝通進行預簽署狀態刷新。
+- **IDL 登錄** — 每個已發布程式的 Anchor IDL，打包在 `raydium-sdk-V2` 的 `src/raydium/*/idl/` 下，另有獨立的 `raydium-idl` 倉庫作為可發現性索引。
+
+三者之間的邊界清晰：
+
+| 元件 | 讀取來源 | 寫入目標 | 過時容忍度 |
+|-------|-----------|-----------|-----------------|
+| REST API | 索引器（解析鏈日誌） | —（對整合者唯讀） | 數秒 |
+| SDK | API + RPC | 建構交易；不廣播 | 無——簽署前必須重新獲取狀態 |
+| IDL | 程式源碼 | — | 隨程式升級版本化 |
+
+一個常見錯誤是將 REST API 輸出直接送入交易。請勿這樣做——在你簽署的 slot 中從 Solana RPC 重新獲取相關池/倉位狀態。SDK 在第一方流程中自動執行此操作；如果你繞過 SDK，則必須自行處理。
+
+完整參考請參見 [`sdk-api/`](/zh-Hant/sdk-api)，IDL 介面部分請參見 [`sdk-api/anchor-idl`](/zh-Hant/sdk-api/anchor-idl)。
+
+## 6. 索引器與價格饋送
+
+REST API 由 Raydium 自己的索引器提供資料，該索引器訂閱來自一群 Solana RPC 的程式日誌，並將反正規化記錄寫入 SQL 儲存。對整合者的兩個影響：
+
+- **索引器是唯一「了解」跨程式狀態的元件。** 將 CPMM 池對應至其 CLMM 對應池、計算跨程式版本的 24 小時成交量、找出與 LP mint 相關聯的農場——這些都是索引器的工作。程式本身不處理這些。
+- **索引器停機即 API 停機。** 若 API 返回過時或空白數據，索引器是嫌疑所在。鏈上狀態不受影響；擁有自己 RPC 和 SDK 的整合者可以繼續交易。這就是為什麼 [`operations/emergency-procedures`](/zh-Hant/operations/emergency-procedures) 應急手冊明確區分「API 停機」與「程式停機」。
+
+價格饋送是另一個問題。API 在大多數池回應中發布 `priceUsd` 欄位；這是從索引器對池儲備的快照視圖和參考報價價格（以 USDC 池作為通用基準）在鏈下計算得出的。對 UI 而言足夠好用；但作為鏈上預言機使用則不安全。如需鏈上使用，請使用觀測 TWAP。
+
+## 不共享的內容
+
+值得明確列出，因為新讀者常常假設有比實際更多的共享：
+
+- **程式之間不相互呼叫。** CPMM swap 永遠不會 CPI 進入 CLMM 或 AMM v4。唯一組合多個 AMM 的程式是 AMM Routing 程式——而那個程式本身很精簡，只是依序向每個 AMM 發送 CPI。
+- **程式之間沒有共用的升級 authority。** 每個鏈上程式都有自己的程式升級金鑰（3/4 多簽加上 24 小時時間鎖）。它們互不相連。
+- **農場與 AMM 之間沒有共用狀態。** 農場不知道它所質押的 LP 是來自 CPMM 池、CLMM 倉位 NFT mint，還是無關的 SPL token。農場程式將質押 mint 視為不透明。
+- **無預言機依賴。** 定價基於鏈上儲備。沒有 Pyth/Switchboard 備援；AMM 在結算前不查詢預言機。
+
+## 參考連結
+
+- [`protocol-overview/architecture`](/zh-Hant/protocol-overview/architecture) — 顯示這些元件如何組合的權威圖表。
+- [`protocol-overview/versions-and-migration`](/zh-Hant/protocol-overview/versions-and-migration) — 慣例如何在程式版本之間演進。
+- [`security/admin-and-multisig`](/zh-Hant/security/admin-and-multisig) — 誰控制 AmmConfig 背後的金鑰。
+- [`reference/fee-comparison`](/zh-Hant/reference/fee-comparison) — 各產品費率矩陣。
+- [`reference/program-addresses`](/zh-Hant/reference/program-addresses) — 權威程式 ID。
+
+來源：
+
+- [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2) — PDA seed、帳戶配置和 IDL 定義的真實來源。
+- [Raydium IDL 登錄](https://github.com/raydium-io/raydium-idl) — Anchor IDL。
+- 上文內聯引用的各產品帳戶頁面。

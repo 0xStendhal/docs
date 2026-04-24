@@ -1,0 +1,349 @@
+---
+title: "LaunchLab-Anweisungen"
+description: "Initialize, Buy, Sell, Graduate, CollectFees, SetParams — Argumentstrukturen, Kontolisten und Vor-/Nachbedingungen für jede LaunchLab-Anweisung."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/products/launchlab/instructions)
+</Info>
+
+<Info>
+  LaunchLab stellt einen kompakten Anweisungssatz bereit: sechs benutzerorientierte Aufrufe sowie einige Admin-Primitive. Das SDK kapselt alle davon; diese Seite dokumentiert die rohe Schnittstelle für Aggregatoren, Monitoring-Tools und Programme, die CPI benötigen.
+</Info>
+
+## Anweisungsübersicht
+
+| Gruppe | Anweisung | Aufrufbar von |
+|-------|-------------|-------------|
+| Globale Konfiguration | `CreateConfig` / `UpdateConfig` | Admin |
+| Launch-Lebenszyklus | `Initialize` / `InitializeV2` | Jeder (Ersteller) — SPL-Token-Launches; V2 speichert `amm_creator_fee_on` für den späteren CPMM-Abschluss |
+| Launch-Lebenszyklus | `InitializeWithToken2022` | Jeder (Ersteller) — Token-2022-Launch, optionale `TransferFeeConfig` |
+| Handel | `BuyExactIn` / `BuyExactOut` | Jeder — Kauf mit exakter Eingabe / exakter Ausgabe auf der Bonding Curve |
+| Handel | `SellExactIn` / `SellExactOut` | Jeder — Verkauf mit exakter Eingabe / exakter Ausgabe auf der Bonding Curve |
+| Abschluss | `MigrateToAmm` | Migrations-Wallet (in `GlobalConfig` festgelegt) — Abschluss zu AMM v4. Wird verwendet, wenn `amm_creator_fee_on = BothToken`, sodass die Erstellergebühr von beiden Seiten erhoben werden kann. |
+| Abschluss | `MigrateToCpswap` | Migrations-Wallet — Abschluss zu CPMM. Wird verwendet, wenn `amm_creator_fee_on = QuoteToken` und ist für Token-2022-Launches erforderlich. Kapselt `InitializeWithPermission` auf CPMM. |
+| Gebühren | `CollectFee` | Admin — Protokollgebühren eines Launches einsammeln |
+| Gebühren | `CollectMigrateFee` | Admin — aufgelaufene Migrationsgebühren einsammeln |
+| Gebühren | `ClaimCreatorFee` | Ersteller — aufgelaufene Erstellergebühren während der Curve-Phase beanspruchen |
+| Vesting | `CreateVestingAccount` | Ersteller — gesperrte Token einem Begünstigten zuweisen, nach dem Abschluss freigegeben |
+| Vesting | `CreatePlatformVestingAccount` | Plattform-Admin — gesperrte Token plattformseitigen Begünstigten zuweisen |
+| Vesting | `ClaimVestedToken` | Begünstigter — freigegebene Token nach dem Cliff beanspruchen |
+| Plattformkonfiguration | `CreatePlatformConfig` / `UpdatePlatformConfig` | Plattform-Admin |
+| Plattformkonfiguration | `UpdatePlatformCurveParam` / `RemovePlatformCurveParam` | Plattform-Admin — die plattformspezifische Liste erlaubter Kurvenformen verwalten |
+| Plattformgebühren | `ClaimPlatformFee` / `ClaimPlatformFeeFromVault` | Plattform-Admin |
+| Plattformzugang | `CreatePlatformGlobalAccess` / `ClosePlatformGlobalAccess` | Admin — steuert, welche Plattformen eine bestimmte `GlobalConfig` verwenden dürfen |
+
+Die Aufteilung „ExactIn/ExactOut" spiegelt CPMMs `SwapBaseInput` / `SwapBaseOutput` wider — on-chain sind es separate Anweisungs-Discriminatoren mit leicht unterschiedlichem Rundungsverhalten.
+
+**Auswahl des Abschlusspfads.** `migrate_type` wird bei `Initialize{V2,WithToken2022}` im `PoolState` gespeichert und bestimmt, welche der beiden Abschluss-Anweisungen ausgeführt werden kann. Token-2022-Launches migrieren immer zu CPMM. SPL-Token-Launches migrieren je nach `amm_creator_fee_on`-Einstellung entweder zu AMM v4 oder CPMM:
+
+- `BothToken` → `MigrateToAmm` → AMM-v4-Pool (Erstellergebühr kann von beiden Seiten erhoben werden; AMM v4 hat kein natives Erstellergebühren-Feld, daher werden Erstellergebühren stattdessen über den LP-Lock-NFT-Mechanismus erhoben).
+- `QuoteToken` → `MigrateToCpswap` → CPMM-Pool mit `creator_fee_on = OnlyQuoteToken` (der Ersteller verdient weiterhin Gebühren aus dem CPMM-Pool über den LaunchLab Fee Key NFT — siehe [`products/launchlab/creator-fees`](/de/products/launchlab/creator-fees)).
+
+<Tip>
+  **Hinweis zum Namen des `AmmCreatorFeeOn`-Enums.** Der Rust-Quellcode bezeichnet dieses Enum als `AmmCreatorFeeOn` mit den Varianten `QuoteToken` und `BothToken`. Der Name ist irreführend: In der aktuellen Praxis steuert die Variante nicht nur, von welcher Seite die Erstellergebühr im post-Abschluss-CPMM-Pool erhoben wird — sie bestimmt auch das Abschluss-**Zielprogramm** (AMM v4 vs. CPMM) und korreliert mit `migrate_type` im `PoolState` des Launches. Das Feld sollte als „Migrationsziel + post-Abschluss-Erstellergebühren-Seite" in einem betrachtet werden. Der On-Chain-Enum-Name wurde nicht refaktoriert, aber eine Betrachtung als `MigrationTarget` entspricht der Realität besser.
+</Tip>
+
+## `Initialize`
+
+Einen neuen Launch erstellen.
+
+**Argumente**
+
+```
+launch_params: {
+    curve_type:                 u8,
+    base_supply_max:            u64,
+    base_supply_graduation:     u64,
+    k:                          u128,              // or initial_virtual_quote_reserve for curve_type=1
+    open_time:                  u64,
+    quote_mint:                 Pubkey,
+    base_token_metadata: {                         // inline name/symbol/uri; program CPIs to Metaplex
+        name:   String,
+        symbol: String,
+        uri:    String,
+    },
+    fees: {
+        buy_numerator:   u64,
+        buy_denominator: u64,
+        sell_numerator:  u64,
+        sell_denominator: u64,
+        lp_share:        u64,
+        creator_share:   u64,
+        protocol_share:  u64,
+        total_share:     u64,
+    },
+    post_graduation_lp_policy:  u8,                // 0 = Burn, 1 = Lock, 2 = ToCreator
+}
+```
+
+**Konten** (vereinfacht)
+
+| # | Name | W | S | Hinweise |
+|---|------|---|---|-------|
+| 1 | `creator` | W | S | Bezahlt Rent + Base-Mint-Erstellung. |
+| 2 | `launch_config` |   |   | Protokollkonfigurationsbindung. |
+| 3 | `launch_state` | W |   | Neues Konto. |
+| 4 | `launch_authority` |   |   | PDA. |
+| 5 | `base_mint` | W | S | Frisches Keypair (oder PDA) — diese Anweisung initialisiert es. |
+| 6 | `base_vault` | W |   | ATA von `launch_authority` auf `base_mint`. |
+| 7 | `quote_mint` |   |   | |
+| 8 | `quote_vault` | W |   | ATA von `launch_authority` auf `quote_mint`. |
+| 9 | `metadata` | W |   | Metaplex-Metadaten-PDA. |
+| 10 | `metaplex_program` |   |   | |
+| 11 | `token_program` |   |   | Nur SPL Token. |
+| 12 | `system_program` |   |   | |
+| 13 | `rent` |   |   | |
+
+**Vorbedingungen**
+
+- `quote_mint ∈ launch_config.allowed_quote_mints`.
+- `base_supply_graduation ≤ base_supply_max`.
+- Gebührenparameter bestehen die `launch_config.max_*_fee_rate`-Prüfungen.
+- `open_time ≥ now − slop` (SDK erzwingt `≥ now`; das Programm toleriert leichtes Rückdatieren).
+- `curve_type` wird erkannt.
+
+**Nachbedingungen**
+
+- `base_mint` hat `supply = base_supply_max`, alles in `base_vault`.
+- `base_mint.mint_authority = launch_authority`, `freeze_authority = None`.
+- `LaunchState` initialisiert mit `status = Active`, `base_sold = 0`, `quote_reserve_real = 0`.
+- `quote_reserve_target` berechnet aus Kurvenparametern + `base_supply_graduation` + `buy_numerator` (näherungsweise).
+
+**Häufige Fehler** — `InvalidQuoteMint`, `FeeRateTooHigh`, `InvalidCurveParams`, `MathOverflow`.
+
+## `Buy` (kanonische Variante: `BuyExactIn`)
+
+Der Benutzer gibt ein festes `quote_in` an; die Kurve berechnet `base_out`.
+
+**Argumente**
+
+```
+quote_in:          u64
+minimum_base_out:  u64
+```
+
+**Konten**
+
+| # | Name | W | S |
+|---|------|---|---|
+| 1 | `user` | W | S |
+| 2 | `launch_state` | W |   |
+| 3 | `launch_authority` |   |   |
+| 4 | `base_vault` | W |   |
+| 5 | `quote_vault` | W |   |
+| 6 | `user_base_ata` | W |   |
+| 7 | `user_quote_ata` | W |   |
+| 8 | `base_mint` |   |   |
+| 9 | `quote_mint` |   |   |
+| 10 | `token_program` |   |   |
+| 11 | `associated_token_program` |   |   |
+| 12 | `system_program` |   |   |
+
+**Vorbedingungen**
+
+- `launch_state.status == Active`.
+- `now ≥ open_time`.
+- `user_quote_ata.balance ≥ quote_in`.
+- `quote_in > 0`.
+
+**Wirkung**
+
+1. `quote_in` aufteilen in `quote_in_after_fee` und die Gebührenanteile.
+2. Newton-Iteration der Kurve für `base_out` anhand des Quotes nach Abzug der Gebühren.
+3. `require(base_out ≥ minimum_base_out)`, sonst Revert mit `ExceededSlippage`.
+4. `quote_in` von Benutzer → Vault übertragen. `base_out` von Vault → Benutzer übertragen.
+5. `base_sold += base_out`, `quote_reserve_real += quote_in_after_fee × (lp_share / total_share)` aktualisieren.
+6. Gebührenzähler aktualisieren (`protocol_fees_quote`, `creator_fees_quote`).
+7. `state_data.num_buys += 1`.
+8. Wenn `quote_reserve_real ≥ quote_reserve_target` nach der Aktualisierung, verknüpft das SDK typischerweise eine `Graduate`-Anweisung in derselben Transaktion. Das Programm führt innerhalb von `Buy` keinen automatischen Abschluss durch — eine nachfolgende `Graduate`-Anweisung ist erforderlich.
+
+## `BuyExactOut`
+
+Der Benutzer gibt das genaue `base_out` an; das Programm berechnet `quote_in`.
+
+**Argumente**
+
+```
+base_out:      u64
+maximum_quote_in: u64
+```
+
+Gleiche Konten wie bei `BuyExactIn`. Verwendet das geschlossene quadratische Integral (oder die CPMM-Inverse für curve_type 1) anstelle der Newton-Iteration.
+
+## `Sell` / `SellExactIn` / `SellExactOut`
+
+Spiegelbild von `Buy`. Der Benutzer gibt `base_in` an die Kurve zurück und erhält `quote_out`. Die Gebühr wird von `quote_out` abgezogen, sodass der Benutzer weniger als den rohen integrierten Erlös erhält.
+
+**Vorbedingungen** —
+
+- `user_base_ata.balance ≥ base_in`.
+- Ein Verkauf kann `base_sold` nicht unter 0 drücken (redundant mit dem Obigen, sofern die Buchführung konsistent ist).
+- Launch ist `Active`.
+
+**Wirkung** — symmetrisch zu `Buy`. `base_sold` nimmt ab, `quote_reserve_real` nimmt ab. Gebühren laufen weiterhin auf.
+
+## `MigrateToAmm` / `MigrateToCpswap`
+
+Einen Launch in einen handelbaren AMM-Pool überführen, sobald die Kurve `total_quote_fund_raising` erreicht hat. Die beiden Anweisungen entsprechen den zwei Abschlusszielen — AMM v4 und CPMM — und **nur eine davon ist für einen gegebenen Launch gültig**, bestimmt durch `pool_state.migrate_type` (bei `Initialize` gesetzt).
+
+**Wer unterzeichnet**
+
+- `MigrateToAmm` — das `migrate_to_amm_wallet`, das in der bindenden `GlobalConfig` gespeichert ist.
+- `MigrateToCpswap` — das `migrate_to_cpswap_wallet`, das in der bindenden `GlobalConfig` gespeichert ist.
+
+Diese Wallets werden typischerweise von der Raydium-betriebenen Graduation-Crank gehalten; in der Praxis findet der Abschluss Sekunden nach dem Überschreiten des Schwellenwerts statt, unabhängig davon, wer den letzten Kauf ausgelöst hat.
+
+**Argumente**
+
+`MigrateToAmm` nimmt drei (hauptsächlich OpenBook-Marktparameter, die das Programm an AMM v4 weiterleitet):
+
+```
+base_lot_size:               u64
+quote_lot_size:              u64
+market_vault_signer_nonce:   u8
+```
+
+`MigrateToCpswap` nimmt keine.
+
+**Wirkung (gemeinsam für beide)**
+
+1. Überprüfen, ob `pool_state.status == Migrate` (d. h. `quote_reserve_target` wurde erreicht). Andernfalls Revert mit `PoolMigrated` (Status war bereits `Migrated`) oder `PoolFunding` (noch in der Finanzierungsphase).
+2. Überprüfen, ob `pool_state.migrate_type` zur Anweisung passt (`0` für AMM, `1` für CPMM). Andernfalls Revert mit `MigrateTypeNotMatch`.
+3. Die post-Abschluss-Reserven berechnen:
+   - `base_amount_out = base_vault.amount − vesting_schedule.total_locked_amount`
+   - `quote_amount_out = quote_vault.amount − quote_protocol_fee − migrate_fee − platform_fee`
+4. CPI in das Zielprogramm (`AMM v4 Initialize2` oder `CPMM InitializeWithPermission`) mit diesen Reserven, um den post-Abschluss-Pool zu erstellen.
+5. Die resultierenden LP-Token gemäß `PlatformConfig.{platform_scale, creator_scale, burn_scale}` aufteilen (nur CPMM) — ein Teil wird an `platform_nft_wallet` geminted, einer an ein Creator-NFT, das vom LP-Lock-Programm verwaltet wird, einer über Burn & Earn verbrannt. Bei AMM-v4-Abschluss wird die LP-Disposition durch die eigenen Initialisierungsparameter von AMM v4 geregelt.
+6. `base_mint.mint_authority` widerrufen (auf `None` setzen).
+7. `pool_state.status = Migrated` setzen, `vesting_schedule.start_time = block_time + cliff_period` setzen.
+
+**Nachbedingungen** — `BuyExactIn`, `BuyExactOut`, `SellExactIn`, `SellExactOut` werden ab diesem Zeitpunkt mit `PoolMigrated` abgewiesen. Der resultierende AMM-Pool ist kanonisch und handelt wie jeder andere AMM-v4-/CPMM-Pool.
+
+**Häufige Fehler** — `PoolFunding`, `PoolMigrated`, `MigrateTypeNotMatch`, `InvalidCpSwapConfig`, `MathOverflow`.
+
+## `CollectFee`
+
+Admin-Sweep der aufgelaufenen Handelsgebühren des Protokolls für einen einzelnen Launch.
+
+**Argumente** — keine.
+
+**Konten**
+
+| # | Name | W | S | Hinweise |
+|---|------|---|---|-------|
+| 1 | `protocol_fee_owner` |   | S | Muss `global_config.protocol_fee_owner` entsprechen. |
+| 2 | `authority` |   |   | PDA `[b"vault_auth_seed"]`; unterzeichnet die Vault-Übertragung. |
+| 3 | `pool_state` | W |   | Wird mutiert, um `quote_protocol_fee` auf null zu setzen. |
+| 4 | `global_config` |   |   | Wahrheitsquelle für den Unterzeichner. |
+| 5 | `quote_vault` | W |   | Wird um `quote_protocol_fee` geleert. |
+| 6 | `recipient_token_account` | W |   | ATA von `protocol_fee_owner` auf `quote_mint`. |
+| 7 | `quote_mint` |   |   | |
+| 8 | `token_program` |   |   | SPL Token (das Quote-Mint ist immer SPL Token). |
+
+**Wirkung** — `pool_state.quote_protocol_fee` von `quote_vault` auf `recipient_token_account` übertragen, dann den Zähler auf null setzen. Jederzeit nach dem ersten Kauf aufrufbar.
+
+## `CollectMigrateFee`
+
+Admin-Sweep der beim Abschluss aufgelaufenen Migrationsgebühr. Gleiche Kontenstruktur wie `CollectFee` mit `migrate_fee_owner` als Unterzeichner (statt `protocol_fee_owner`) und `pool_state.migrate_fee` als geleerten Zähler.
+
+## `ClaimCreatorFee`
+
+Ersteller-Sweep der aufgelaufenen Erstellergebühren über **alle Launches des Erstellers**, die dasselbe Quote-Mint verwenden. Leert das pro-Ersteller-Gebühren-Vault, nicht das pro-Pool-Vault.
+
+**Argumente** — keine.
+
+**Konten**
+
+| # | Name | W | S | Hinweise |
+|---|------|---|---|-------|
+| 1 | `creator` | W | S | Der Pool-Ersteller. |
+| 2 | `fee_vault_authority` |   |   | PDA `[b"creator_fee_vault_auth_seed"]`. |
+| 3 | `creator_fee_vault` | W |   | PDA mit Seeds `[creator, quote_mint]`; das aggregierte Ersteller-Vault. |
+| 4 | `recipient_token_account` | W |   | `init_if_needed`; ATA von `creator` auf `quote_mint`. |
+| 5 | `quote_mint` |   |   | |
+| 6 | `token_program` |   |   | |
+| 7 | `system_program` |   |   | Für ATA-Erstellung bei Bedarf. |
+| 8 | `associated_token_program` |   |   | |
+
+**Wirkung** — den gesamten Saldo von `creator_fee_vault` auf `recipient_token_account` übertragen. Revert mit einer require-greater-than-zero-Prüfung, wenn das Vault leer ist.
+
+## `ClaimPlatformFee`
+
+Plattform-Sweep, der das Quote-Vault eines Launches direkt leert. Verwende dies, wenn eine Plattform ihren Anteil für einen bestimmten Launch beanspruchen möchte, ohne das aggregierte Plattform-Vault zu nutzen.
+
+**Argumente** — keine.
+
+**Konten**
+
+| # | Name | W | S | Hinweise |
+|---|------|---|---|-------|
+| 1 | `platform_fee_wallet` | W | S | Muss `platform_config.platform_fee_wallet` entsprechen. |
+| 2 | `authority` |   |   | PDA `[b"vault_auth_seed"]`. |
+| 3 | `pool_state` | W |   | Wird um `pool_state.platform_fee` geleert. |
+| 4 | `platform_config` |   |   | Wahrheitsquelle für den Unterzeichner. |
+| 5 | `quote_vault` | W |   | Wird geleert. |
+| 6 | `recipient_token_account` | W |   | `init_if_needed`; ATA von `platform_fee_wallet`. |
+| 7 | `quote_mint` |   |   | |
+| 8 | `token_program` |   |   | |
+| 9 | `system_program` |   |   | |
+| 10 | `associated_token_program` |   |   | |
+
+**Wirkung** — `pool_state.platform_fee` von `quote_vault` auf `recipient_token_account` übertragen, Zähler auf null setzen.
+
+## `ClaimPlatformFeeFromVault`
+
+Aggregierter Plattform-Sweep. Leert das plattformspezifische, pro-Quote-Mint-Gebühren-Vault, das Gebühren aus allen über die Plattform gerouteten Launches ansammelt.
+
+**Argumente** — keine.
+
+**Konten**
+
+| # | Name | W | S | Hinweise |
+|---|------|---|---|-------|
+| 1 | `platform_fee_wallet` | W | S | Muss `platform_config.platform_fee_wallet` entsprechen. |
+| 2 | `fee_vault_authority` |   |   | PDA `[b"platform_fee_vault_auth_seed"]`. |
+| 3 | `platform_config` |   |   | |
+| 4 | `platform_fee_vault` | W |   | PDA mit Seeds `[platform_config, quote_mint]`. |
+| 5 | `recipient_token_account` | W |   | `init_if_needed`; ATA von `platform_fee_wallet`. |
+| 6 | `quote_mint` |   |   | |
+| 7 | `token_program` |   |   | |
+| 8 | `system_program` |   |   | |
+| 9 | `associated_token_program` |   |   | |
+
+**Wirkung** — den vollständigen Saldo von `platform_fee_vault` auf `recipient_token_account` übertragen. Revert, wenn das Vault leer ist.
+
+## Vesting- und Plattformkonfigurations-Anweisungen
+
+Diese sind auf eigenen Seiten dokumentiert, da jede ihr eigenes Zustandsmodell hat:
+
+- [`CreateVestingAccount`, `CreatePlatformVestingAccount`, `ClaimVestedToken`](/de/products/launchlab/vesting)
+- [`CreatePlatformConfig`, `UpdatePlatformConfig`, `UpdatePlatformCurveParam`, `RemovePlatformCurveParam`, `CreatePlatformGlobalAccess`, `ClosePlatformGlobalAccess`](/de/products/launchlab/platform-config)
+- [`CreateConfig`, `UpdateConfig`](/de/products/launchlab/global-config)
+
+## Zustandsänderungsmatrix
+
+| Anweisung | `status` | `real_base` | `real_quote` | Gebührenzähler | Post-State-Pool |
+|-------------|----------|-------------|--------------|--------------|------------------|
+| `Initialize{V2,WithToken2022}` | Funding | 0 | 0 | 0 | — |
+| `BuyExactIn(q_in)` | Funding | +∆ | +∆q_after_fee | `quote_protocol_fee += ∆`, `platform_fee += ∆` | — |
+| `SellExactIn(b_in)` | Funding | −∆ | −∆q_before_fee | (gleich) | — |
+| Schwellenwert erreicht | → Migrate | — | — | — | — |
+| `MigrateToAmm` / `MigrateToCpswap` | → Migrated | (eingefroren) | (eingefroren) | `migrate_fee` gesetzt | erstellt, LP gemäß `PlatformConfig` aufgeteilt |
+| `CollectFee` / `CollectMigrateFee` | beliebig | — | — | Zähler auf null gesetzt | — |
+| `ClaimCreatorFee` / `ClaimPlatformFee*` | beliebig | — | — | Vault geleert | — |
+| `CreateVestingAccount` | Funding | — | — | — | erhöht `allocated_share_amount` |
+| `ClaimVestedToken` | Migrated | — | — | — | leert `base_vault` |
+
+## Weiterführende Informationen
+
+- [`products/launchlab/code-demos`](/de/products/launchlab/code-demos) — TypeScript-Beispiele für jede Anweisung.
+- [`products/launchlab/accounts`](/de/products/launchlab/accounts) — vollständige Zustandsstruktur.
+- [`reference/error-codes`](/de/reference/error-codes) — LaunchLab-Fehler-Enum.
+
+Quellen:
+
+- [Raydium SDK v2 `LaunchLab`-Modul](https://github.com/raydium-io/raydium-sdk-V2)
+- Raydium LaunchLab Programmquellcode

@@ -1,0 +1,99 @@
+---
+title: "LaunchLab 创作者费用"
+description: "迁移前的费用累积、迁移后的 Fee Key NFT、Raydium 默认的 90/10 销毁/创作者分配、0.1% 代币分享推荐，以及平台如何配置自定义分配。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/launchlab/creator-fees)
+</Info>
+
+<Info>
+  **两种独立机制。** 创作者费用分为**迁移前**阶段（代币仍在联合曲线上时累积费用）和**迁移后**阶段（毕业至 CPMM/AMM v4 池后累积费用）。两者的资金来源和领取方式均不同。本页同时介绍这两种机制。
+</Info>
+
+## 迁移前：直接费用累积
+
+当代币仍在联合曲线上时，每次买入和卖出都会产生一个创作者费用组成部分，并累积在每个代币专属的资金库中。**创作者**（发行代币的钱包）可随时从资金库中领取费用。
+
+特点：
+
+- 以**报价代币**计价（通常为 SOL）。
+- 由**平台**配置（平台配置控制是否启用创作者费用及其 bps 数值）。
+- 可随时通过 LaunchLab UI 的 Portfolio 页面领取；也可通过 LaunchLab 的 `claim_creator_fees` 指令（IDL 中的确切名称）以编程方式领取。
+- 持续至毕业；毕业时，剩余的迁移前费用仍可领取，但不再产生新的迁移前费用。
+
+## 迁移后：通过 Burn & Earn 获得 Fee Key NFT
+
+当代币的联合曲线达到目标值，流动性迁移至 CPMM（或 AMM v4）池时，LP 代币将被铸造并**按照平台配置进行分配**。分配比例始终合计为 100%，且始终涉及以下某种组合：
+
+- **销毁** — 转入 [Burn & Earn](/zh/user-flows/burn-and-earn) 进行永久锁定。该部分的 Fee Key 由平台控制账户或指定销毁账户持有。
+- **创作者** — 直接铸造到代币创作者钱包的 Fee Key NFT。该 Fee Key 代表从创作者所占 LP 代币份额中收取 LP 交易费用的权利。
+- **平台** — 可选；以另一个 Fee Key NFT 形式流向平台国库的份额。
+
+### Raydium 自有 LaunchLab 的默认设置
+
+| 份额 | raydium.io/launchlab 的默认值 |
+|---|---|
+| 销毁（Burn & Earn，永久锁定） | 90% |
+| 创作者（Fee Key NFT） | 10% |
+| 平台 | 0%（Raydium 平台不收取平台 LP 份额） |
+
+在此默认设置下，**只有创作者从其份额中领取交易费用**；另外 90% 被锁定，其费用流向 Burn & Earn（回流至信任信号机制，而非任何个人账户）。
+
+### 其他平台
+
+在 LaunchLab 上构建的第三方平台可以配置自己的分配比例。希望通过迁移后 LP 费用为自身提供资金的平台可以设置（例如）70 / 10 / 20（销毁 / 创作者 / 平台）。请参阅 [`products/launchlab/platforms`](/zh/products/launchlab/platforms) 了解驱动此机制的 Platform PDA 字段。
+
+无论分配比例如何，**机制都是相同的**：每个未销毁的份额均以 Fee Key NFT 表示，可进行交易、转让或收取费用。
+
+### 迁移后创作者费用被禁用时的情况
+
+如果平台设置 `creator_fee_enabled = false`，已毕业的代币将**不会**通过 Burn & Earn。相反，它将通过传统 LaunchLab 迁移路径迁移至 **AMM v4** 池。在该模式下，创作者不会收到 Fee Key NFT，也不存在程序级别的迁移后创作者费用。在此模式下，部分创作者会使用链下 CLI 工具通过 `creatorFeeOn` 领取可选的迁移后费用——请参阅 [`products/launchlab/instructions`](/zh/products/launchlab/instructions) 了解链上接口。
+
+## 0.1% 代币分享推荐
+
+除 LP 费用分享外，LaunchLab 创作者（实际上任何用户都可以）可以将**代币页面链接**与自己的钱包作为推荐人一同分享。当任何人通过该分享链接交易该代币（或同一会话中的其他 LaunchLab 代币）时：
+
+- **每笔交易的 0.1%** 将以空投形式发放到推荐人钱包。
+- 以 SOL 或池的报价代币支付。
+- 每笔交易自动支付，无需领取步骤。
+
+这是一个与 [`user-flows/referrals-and-blinks`](/zh/user-flows/referrals-and-blinks) 中介绍的 1% swap 推荐不同的独立产品。1% 推荐适用于 Raydium 的现货 swap UI；0.1% 代币分享推荐专门适用于 LaunchLab 代币页面。
+
+## 领取费用
+
+### 创作者资金库（迁移前）
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+const raydium = await Raydium.load({ owner, connection });
+const { execute } = await raydium.launchlab.claimCreatorFees({
+  mint,           // launched token mint
+  txVersion: TxVersion.V0,
+});
+await execute({ sendAndConfirm: true });
+```
+
+### Fee Key NFT（迁移后）
+
+只需在钱包中持有 Fee Key 即可——从 Portfolio 页面领取，或通过相关池程序的费用领取指令以编程方式领取。请参阅 [`products/cpmm/instructions`](/zh/products/cpmm/instructions) 或 AMM v4 等效文档了解链上接口。
+
+## 集成商检查清单
+
+- **展示两种费用流。** 只显示"迁移前资金库"或"迁移后 Fee Key"之一的创作者仪表板，会让不知道另一种存在的用户损失收益。
+- **尊重 Fee Key 所有权转让。** 如果创作者出售或转让其 Fee Key NFT，前持有者将失去对未来费用领取的访问权限。你的 UI 应每次读取当前 NFT 持有者，而非缓存原始创作者地址。
+- **平台配置漂移。** Raydium 的默认值可能会更改。对于非 Raydium 自有的任何平台，请始终实时读取 Platform PDA，以查看该特定发行的实际销毁 / 创作者 / 平台分配比例。
+- **Token-2022 抵押品和费用代币。** 创作者费用可以以带有转账费用的 Token-2022 代币计价；在显示"可领取费用"数字时，请将转账费用扣除部分纳入考虑。
+
+## 下一步
+
+- [`products/launchlab/platforms`](/zh/products/launchlab/platforms) — 驱动创作者费用行为的平台级配置。
+- [`user-flows/burn-and-earn`](/zh/user-flows/burn-and-earn) — 支持迁移后 LP 分享的锁定机制。
+- [`user-flows/launch-token-launchlab`](/zh/user-flows/launch-token-launchlab) — 完整的创作者流程。
+
+资料来源：
+
+- LaunchLab 程序 IDL 及 `claim_creator_fees` 指令。
+- 在 raydium.io/launchlab 观察到的 Raydium LaunchLab UI 默认值（2026-04）。

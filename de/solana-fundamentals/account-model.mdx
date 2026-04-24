@@ -1,0 +1,216 @@
+---
+title: "Account-Modell"
+description: "Solanas kontozentrierte Architektur — Konten speichern Zustand, Programme sind zustandsloser Code, der auf Konten operiert. Rent, Ownership, Programm-Konten vs. Daten-Konten und was das alles bedeutet, wenn du Raydiums Pool-Zustand liest."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/solana-fundamentals/account-model)
+</Info>
+
+<Info>
+  Solanas Account-Modell ist das Wichtigste, was du verstehen musst, bevor du Raydiums Code liest. Anders als bei Ethereum, wo der Zustand neben dem Contract-Code liegt, sind Solana-Programme vollständig zustandslos: Aller Zustand lebt in separaten „Accounts", auf denen Programme operieren. Jeder Raydium-Pool, jede Position und jeder Vault ist ein Account — wer versteht, wie diese Accounts funktionieren, dem erschließt sich der Rest der Dokumentation.
+</Info>
+
+## Die grundlegende Trennung: Programme vs. Accounts
+
+### Programme
+
+Ein **Programm** auf Solana ist ausführbarer Code — ein kompiliertes Binary, das aus einer Datei geladen, unter einem `Pubkey` deployed und über Transaktionen aufrufbar ist. Programme haben keinen eigenen Zustand; sie enthalten nur Logik.
+
+Raydiums Programme:
+
+- CPMM: `CPMMoo8L3F4NbTegBCKVNunggL7H1Zpdmwpwh8KMoZ0F`
+- CLMM: `CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK`
+- AMM v4: `675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8`
+
+Jedes ist ein festes Binary. Das Programm „erinnert" sich zwischen Aufrufen an nichts.
+
+### Accounts
+
+Ein **Account** ist eine Datenzeile on-chain. Jeder Account hat:
+
+- `pubkey` — seine Adresse.
+- `owner` — das Programm, dem er gehört (kontrolliert Schreibzugriffe).
+- `data` — die rohen Bytes.
+- `lamports` — SOL-Guthaben (1 SOL = 1.000.000.000 lamports).
+- `rent_epoch` — veraltetes Rent-Erhebungsfeld (ignoriert, seit Rent-Exemption Pflicht wurde).
+
+Wenn du einen Raydium-Pool abfragst, liest du einen oder mehrere Accounts. Wenn ein Swap ausgeführt wird, liest/schreibt das CPMM-Programm mehrere Accounts — den Pool-Zustand, die Vaults, den Observation-State und die Token-Accounts des Nutzers.
+
+## Ownership
+
+Jeder Account gehört genau einem Programm. Nur der Code dieses Programms kann das `data`-Feld des Accounts ändern. Ein Nutzer kann `lamports` (SOL senden/empfangen) auf einem Account ändern, für den er signieren kann, aber das Ändern von `data` erfordert, dass das Owner-Programm dies in seinem Namen tut.
+
+Beispiele:
+
+- Dein User-Wallet: gehört dem System Program. Lamports liegen hier; du signierst zum Transfer.
+- Dein USDC-Token-Account: gehört dem SPL Token Program. Die `transfer`-Instruktion des Token-Programms aktualisiert das Guthaben.
+- Ein Raydium-Pool-State-Account: gehört dem CPMM-Programm. Nur CPMMs Instruktionen können Reserves, Fees usw. ändern.
+- Der `PersonalPositionState` eines Raydium-Position-NFTs: gehört dem CLMM-Programm.
+
+„Gehört" ist strikt: Wenn Programm A auf einen Account schreibt, der Programm B gehört, lehnt die Solana-Runtime die Transaktion ab.
+
+## Rent und Rent-Exemption
+
+Das Erstellen eines Accounts verbraucht Speicherplatz. Solana berechnet dafür Rent, aber seit 2020 müssen alle neuen Accounts **rent-exempt** sein — das bedeutet, sie halten genug Lamports, um die über 2 Jahre anfallende Rent vorab zu bezahlen. In der Praxis:
+
+- Ein rent-exempt Account lebt ewig.
+- Das Schließen des Accounts gibt die Lamports an den schließenden Signer zurück.
+
+Für einen 165-Byte-Account (z. B. SPL-Token-Account) beträgt die Rent-Exemption ~0,00204 SOL. Für einen 1.440-Byte-Raydium-CPMM-Pool-State sind es ~0,011 SOL.
+
+### Raydium-Rent-Kosten
+
+| Account | Größe | Rent |
+|---------|-------|------|
+| CPMM PoolState | ~1.440 B | ~0,011 SOL |
+| CLMM PoolState | ~1.500 B | ~0,012 SOL |
+| CLMM TickArray | ~9.000 B | ~0,063 SOL |
+| CLMM PersonalPositionState | ~280 B | ~0,003 SOL |
+| ATA | 165 B | ~0,002 SOL |
+| Vault (Token Account) | 165 B | ~0,002 SOL |
+
+Die Pool-Erstellung erfordert Rent für mehrere Accounts auf einmal — deshalb kostet die CPMM-Pool-Erstellung insgesamt ~0,15 SOL.
+
+## Daten-Accounts vs. ausführbare Accounts
+
+Accounts gibt es in zwei Varianten:
+
+### Daten-Accounts
+
+Speichern Zustand (Pool-Reserves, Token-Guthaben, Nutzer-Positionen). `executable = false`. Dies ist die große Mehrheit.
+
+### Ausführbare Accounts
+
+Enthalten Programm-Bytecode. `executable = true`. Das sind Programme (CPMM, CLMM usw.). Programme haben keine Daten jenseits ihres Bytecodes.
+
+### Program-Derived Accounts (PDAs)
+
+Ein PDA ist ein Daten-Account, dessen Adresse *deterministisch abgeleitet* wird — aus einem Programm und einigen Seeds. Für diese Adresse existiert kein privater Schlüssel. Nur das ableitende Programm kann über `invoke_signed` im Namen eines PDA signieren.
+
+Raydium nutzt PDAs ausgiebig:
+
+- Pool-State-PDAs: abgeleitet aus `[poolTypeDiscriminator, mintA, mintB, ammConfig]`.
+- Vault-PDAs: abgeleitet aus `[pool, mint]`.
+- Observation-State-PDA: abgeleitet aus `[observationSeed, pool]`.
+
+PDAs ermöglichen es Raydium, Accounts unter vorhersagbaren Adressen zu erstellen, ohne Schlüssel zu verwalten. Jeder kann die PDA-Adresse für einen bekannten Pool berechnen, sofern er die Seeds kennt.
+
+Siehe [`solana-fundamentals/pdas-and-cpis`](/de/solana-fundamentals/pdas-and-cpis).
+
+## Transaktionen und Account-Referenzen
+
+Jede Solana-Transaktion enthält eine explizite Liste der Accounts, die sie lesen/schreiben wird. Die Runtime erzwingt:
+
+- Aufgeführte Accounts können gelesen oder geschrieben werden (gemäß ihrem `is_writable`-Flag).
+- Nicht aufgeführte Accounts können nicht berührt werden.
+
+Für einen Raydium-Swap enthält die Account-Liste der Transaktion:
+
+```
+[readonly] CPMM program
+[writable] pool state
+[readonly] amm config
+[readonly] pool authority (PDA)
+[writable] input vault
+[writable] output vault
+[writable] user input ATA
+[writable] user output ATA
+[readonly] input mint
+[readonly] output mint
+[readonly] input token program
+[readonly] output token program
+[writable] observation state
+[signer,writable] user
+```
+
+Diese explizite Aufzählung ist der Grund, warum Solana-Transaktionen schnell und parallelisierbar sind — die Runtime kann nicht-konfliktende Transaktionen im Voraus erkennen.
+
+## Account-Größe und Datenlayout
+
+Jeder Raydium-Account hat eine feste oder begrenzte Größe. Das Layout ist im Code definiert (Rust-Structs mit `#[repr(C)]`) und in [`sdk-api/anchor-idl`](/de/sdk-api/anchor-idl) dokumentiert.
+
+Anchor-Programme stellen jedem erstellten Account einen 8-Byte-**Discriminator** voran, abgeleitet aus `hash("account:<StructName>")[0..8]`. Dadurch können Clients den Typ eines Accounts durch Lesen der ersten 8 Bytes identifizieren — entscheidend für `getProgramAccounts`-Scans, die alle Accounts eines Typs aufzählen.
+
+### Einen Raydium-Pool-State lesen
+
+Über das SDK:
+
+```ts
+const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId });
+console.log(pool.poolInfo);
+```
+
+Über rohen RPC + Layout:
+
+```ts
+const accountInfo = await connection.getAccountInfo(poolId);
+const data = accountInfo.data;
+// Skip first 8 bytes (discriminator), then parse according to struct layout.
+const poolState = CpmmPoolStateLayout.decode(data.slice(8));
+```
+
+Das Layout befindet sich in `src/raydium/cpmm/layout.ts` im SDK-Quellcode.
+
+## Praktisches Beispiel: einen Token-Account lesen
+
+Lass uns das USDC-Guthaben eines Nutzers lesen.
+
+```ts
+import { Connection, PublicKey } from "@solana/web3.js";
+import { getAssociatedTokenAddressSync, AccountLayout } from "@solana/spl-token";
+
+const connection = new Connection("https://api.mainnet-beta.solana.com");
+const user       = new PublicKey("YourUserWallet...");
+const usdcMint   = new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+// 1. Compute the ATA address (PDA-style derivation).
+const ata = getAssociatedTokenAddressSync(usdcMint, user);
+
+// 2. Read the account.
+const accountInfo = await connection.getAccountInfo(ata);
+if (!accountInfo) {
+  console.log("ATA doesn't exist yet (user has never held USDC).");
+  return;
+}
+
+// 3. Verify owner is SPL Token program.
+console.assert(accountInfo.owner.toBase58() === "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+
+// 4. Decode the data.
+const parsed = AccountLayout.decode(accountInfo.data);
+console.log("Balance (smallest units):", parsed.amount.toString());
+console.log("Mint:",                     new PublicKey(parsed.mint).toBase58());
+console.log("Owner:",                    new PublicKey(parsed.owner).toBase58());
+```
+
+Dieses Muster — Adresse ableiten, Account abrufen, Owner prüfen, dekodieren — gilt für jeden On-Chain-Lesevorgang, einschließlich Raydium-Pools.
+
+## Warum das für Raydium wichtig ist
+
+Das Account-Modell prägt Raydiums Design:
+
+- **Pool-Zustand ist ein einzelner Account** — alles über einen Pool (Mints, Reserves, Fees, Admin) lebt in einem Account, der dem Pool-Programm gehört.
+- **LP-Token sind Standard-SPL-Token-Accounts** — Raydium delegiert die Tokenisierung an das SPL-Token-Programm.
+- **Tick-Arrays sind in Chunks aufgeteilt** — CLMM kann kein einzelnes, wachsendes Array von Ticks haben, weil Accounts eine feste zugewiesene Größe haben; stattdessen verwendet es `TickArray`-PDAs in Chunks.
+- **Position-NFTs sind Metaplex-NFTs** — CLMM-Positionen sind Standard-NFTs gemäß Metaplex; der Positions-Zustand ist ein separates PDA.
+
+Das zu verstehen ermöglicht es dir, „Wo lebt X?"-Fragen korrekt zu beantworten:
+
+- „Wo sind die Pool-Reserves?" → zwei Vault-Accounts (Token-Accounts), die dem SPL-Token-Programm gehören, mit Autorität, die an ein PDA des Pool-Programms delegiert wurde.
+- „Wo sind die Tick-Daten für CLMM?" → eine Reihe von TickArray-PDAs, die jeweils 60 aufeinanderfolgende Ticks abdecken.
+- „Wo ist mein Farm-Stake?" → ein `UserLedger`-PDA, abgeleitet aus `[user, farmId]`, der dem Farm-Programm gehört.
+
+## Weiterführende Links
+
+- [`solana-fundamentals/programs-and-anchor`](/de/solana-fundamentals/programs-and-anchor) — wie Programme Accounts verarbeiten.
+- [`solana-fundamentals/pdas-and-cpis`](/de/solana-fundamentals/pdas-and-cpis) — PDA-Ableitung und CPI.
+- [`solana-fundamentals/transactions-and-fees`](/de/solana-fundamentals/transactions-and-fees) — wie Accounts in Transaktionen referenziert werden.
+- [`sdk-api/anchor-idl`](/de/sdk-api/anchor-idl) — Account-Layouts für Raydiums Programme.
+
+Quellen:
+
+- [Solana Account-Dokumentation](https://docs.solana.com/developing/programming-model/accounts).
+- [SPL-Token-Programm](https://spl.solana.com/token) — wo Token-Accounts leben.

@@ -1,0 +1,168 @@
+---
+title: "AI 集成"
+description: "将 Raydium 文档接入你的编程 Agent 或 LLM 工作流 —— MCP 服务器、llms.txt 索引、单页复制，以及预构建上下文文件。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/sdk-api/ai-integration)
+</Info>
+
+<Info>
+  这些文档既面向人类读者，也面向 AI 工具。如果你正在使用编程 Agent（Claude Code、Cursor、Windsurf、Continue 等）进行开发，或在文档上运行 RAG，以下这些接入方式无需任何自定义爬取即可将 Raydium 文档接入你的工作流。
+</Info>
+
+## 可用的接入方式
+
+| 接入方式 | URL 格式 | 适用场景 |
+|---|---|---|
+| **MCP 服务器** | `https://docs.raydium.io/mcp` | 希望 AI 编辑器（Claude Code、Cursor、Windsurf 等）原生查询并引用 Raydium 文档。 |
+| **`llms.txt` 索引** | `https://docs.raydium.io/llms.txt` | 正在构建 RAG 管道，需要所有页面的扁平索引。 |
+| **`llms-full.txt` 全文** | `https://docs.raydium.io/llms-full.txt` | 需要将完整语料库作为单个拼接文件用于离线索引。 |
+| **单页复制菜单** | 每个文档页面顶部的 `Copy page` 按钮 | 需要将某一页粘贴到与 LLM 的对话中。 |
+| **单页深度链接** | `View as Markdown`、`Open in ChatGPT`、`Open in Claude`、`Open in Cursor`、`Open in VS Code` | 一键从文档页面跳转到你选择的工具。 |
+
+`Copy page` 按钮和深度链接菜单位于每个页面右上角（标题旁边），均由文档平台的上下文菜单提供支持。
+
+## MCP 服务器
+
+MCP（Model Context Protocol）服务器让 AI 客户端能够将 Raydium 文档作为工具进行查询。配置完成后，你的 Agent 可以询问"在 Raydium 文档中搜索 `addLiquidity` 参数"，并获得权威的引用回答。
+
+### Claude Code
+
+```bash
+claude mcp add --transport http raydium-docs https://docs.raydium.io/mcp
+```
+
+添加后，让 Claude Code "搜索 Raydium 文档中的 X"，它将使用该工具。
+
+### Cursor
+
+将以下内容添加到你的 Cursor 设置中（`Cmd/Ctrl + ,` → MCP）：
+
+```json
+{
+  "mcpServers": {
+    "raydium-docs": {
+      "url": "https://docs.raydium.io/mcp"
+    }
+  }
+}
+```
+
+### Windsurf、Continue 及通用客户端
+
+任何兼容 MCP 的客户端均可指向 `https://docs.raydium.io/mcp`。如果你的客户端需要 manifest，可在 `https://docs.raydium.io/mcp/.well-known/mcp.json` 获取。
+
+### 服务器暴露的内容
+
+Raydium 文档 MCP 服务器暴露一个主要工具 `search_docs(query: string)`，该工具返回查询排名最高的段落及其规范 URL。Agent 负责引用所使用的 URL；我们不跟踪也不限制每个 Agent 的请求频率。
+
+## `llms.txt` 用于 RAG
+
+`llms.txt` 是一种新兴的"机器可读文档索引"标准。Raydium 发布了：
+
+- `https://docs.raydium.io/llms.txt` —— 按章节组织的每个页面扁平列表，包含标题和单行摘要。
+- `https://docs.raydium.io/llms-full.txt` —— 每个页面的完整 Markdown 正文，拼接在一起，以标题保留页面边界。
+
+`full` 版本在每次文档部署时重新生成。按计划拉取（每天一次足够）或按需获取。
+
+```bash
+# 将完整语料库导入你的 RAG 摄取管道。
+curl -sSL https://docs.raydium.io/llms-full.txt -o raydium-docs.md
+```
+
+## 单页切换菜单
+
+每个文档页面都有一个上下文菜单（右上角，标题旁边），提供以下一键操作：
+
+- **Copy** —— 以纯 Markdown 格式复制页面内容。
+- **View as Markdown** —— 在新标签页中打开源 `.md` 文件以便保存。
+- **Open in ChatGPT / Claude / Perplexity** —— 将页面内容预加载到指定工具的聊天提示中。
+- **Open in Cursor / VS Code** —— 在指定编辑器中打开包含页面内容的缓冲区。
+
+当你想就单个页面向模型提问而不想配置 MCP 时，这是正确的使用方式。
+
+## 编程 Agent 的预构建上下文文件
+
+如果你正在集成 Raydium 并希望 Agent 从一开始就具备正确的基础知识，请将以下文件放入你的项目中：
+
+### `.cursorrules` / `.windsurfrules` / Agent 系统提示
+
+```text
+You are integrating with Raydium, a Solana DeFi protocol with five product
+surfaces: AMM v4, CPMM, CLMM, Farm, and LaunchLab. Authoritative docs live
+at docs.raydium.io. The official SDK is `@raydium-io/raydium-sdk-v2` (pin
+the version you've verified against). For server-built swaps, prefer the
+Trade API at transaction-v1.raydium.io. Always:
+
+- Pass a `Connection` and `cluster` that match.
+- Keep all amounts as `BN` instances; never call `.toNumber()` on amounts.
+- Pre-fund the user's wallet for ATA creation rent.
+- Pass an explicit `computeBudgetConfig` for any tx that may compete in
+  high-volume windows.
+- Re-fetch `poolInfo` immediately before high-value transactions; cached
+  state goes stale.
+
+When uncertain about an instruction's accounts list, defer to
+`docs.raydium.io/products/<product>/accounts` and the on-chain IDL.
+```
+
+保存为 `.cursorrules`（Cursor）、`.windsurfrules`（Windsurf）或 `CLAUDE.md`（Claude Code）—— 或粘贴到 Agent 的系统提示中。确切的文件名和位置因工具版本而异，如果文件未被自动识别，请查看你工具的设置文档。
+
+### 固定上下文列表
+
+对于接受"始终包含"页面列表的编程 Agent，以下列表是大多数 Raydium 集成所需的最小有效上下文：
+
+```text
+https://docs.raydium.io/sdk-api/typescript-sdk
+https://docs.raydium.io/sdk-api/trade-api
+https://docs.raydium.io/products/cpmm/instructions
+https://docs.raydium.io/products/clmm/instructions
+https://docs.raydium.io/integration-guides/priority-fee-tuning
+https://docs.raydium.io/reference/program-addresses
+https://docs.raydium.io/reference/error-codes
+```
+
+根据你集成的产品进行调整。
+
+## 索引方法
+
+如果你正在构建自己的 RAG 且不想使用 `llms-full.txt`，以下是标准方法：
+
+```ts
+import { fetch } from "undici";
+
+const INDEX_URL = "https://docs.raydium.io/llms.txt";
+const BASE      = "https://docs.raydium.io";
+
+const index    = await (await fetch(INDEX_URL)).text();
+const pageUrls = [...index.matchAll(/^- \[(.+?)\]\((.+?)\)/gm)].map(m => m[2]);
+
+for (const path of pageUrls) {
+  const md = await (await fetch(`${BASE}${path}.md`)).text();
+  // ingest md into your vector store, keyed by path
+}
+```
+
+每个页面都通过其规范路径加 `.md` 后缀提供（例如 `/sdk-api/typescript-sdk` → `/sdk-api/typescript-sdk.md`）。
+
+## 注意事项
+
+- **不要将私有状态粘贴到提示中。** MCP 服务器只了解公开文档中的内容。钱包密钥、RPC 凭证和类似的密钥绝不应进入 Agent 上下文。
+- **AI 输出不具有权威性。** 模型在生成程序地址、指令名称和账户列表时会产生令人担忧的幻觉。在信任 Agent 生成的交易之前，始终需要对照文档和 IDL 进行验证。
+- **版本漂移。** SDK v2 尚未达到 1.0；基于旧版本训练的 Agent 可能会生成无法针对你固定版本编译的代码。在 Agent 的系统提示中包含固定的 SDK 版本。
+
+## 相关链接
+
+- [`sdk-api/typescript-sdk`](/zh/sdk-api/typescript-sdk) —— 主要 SDK 参考文档。
+- [`sdk-api/trade-api`](/zh/sdk-api/trade-api) —— 服务器构建的 swap 交易，适合 Agent 友好的集成。
+- [`reference/program-addresses`](/zh/reference/program-addresses) —— 已验证的程序 ID。
+- [Model Context Protocol](https://modelcontextprotocol.io) —— 上游 MCP 规范。
+- [`llms.txt` 提案](https://llmstxt.org) —— 索引标准的背景说明。
+
+来源：
+
+- [Mintlify MCP 和 llms.txt 支持](https://mintlify.com/docs/ai/llms)。
+- Raydium 文档部署。

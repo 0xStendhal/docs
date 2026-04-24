@@ -1,0 +1,183 @@
+---
+title: "Matemáticas del AMM v4"
+description: "Invariante de producto constante con la convención de comisiones del AMM v4, conversión de precio de reservas a libro de órdenes, construcción de la cuadrícula de órdenes objetivo y el paso de liquidación de PnL."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/amm-v4/math)
+</Info>
+
+## El invariante
+
+El pool mantiene `coin_reserve × pc_reserve = k`, donde:
+
+```
+coin_reserve = coin_vault_balance
+             + orders_posted_on_openbook.base
+             + pending_coin_fill_not_yet_settled
+pc_reserve   = pc_vault_balance
+             + orders_posted_on_openbook.quote
+             + pending_pc_fill_not_yet_settled
+             - accrued_pnl_pc
+```
+
+Dos cosas a tener en cuenta:
+
+1. Las reservas incluyen los montos **comprometidos en OpenBook**. Las órdenes limitadas del AMM siguen siendo parte de su liquidez — no se "pierden" en el libro de órdenes, sino que se depositan allí como garantía. Calcular `k` usando solo los saldos del vault en cadena subestima las reservas.
+2. La acumulación de PnL (`need_take_pnl_*`) se resta para que la curva se conserve cuando el administrador retira las comisiones. Mismo principio que la exclusión `protocol_fees_*` del CPMM.
+
+Cada operación `Swap*` aplica `k' ≥ k` tras volver a añadir la parte de comisión del LP a las reservas.
+
+## Convención de comisiones
+
+AMM v4 utiliza **comisiones por ratio** (pares numerador/denominador) en lugar de la convención `1/1_000_000` del CPMM / CLMM. La estructura `Fees` en cadena (ver [`Fees::initialize`](https://github.com/raydium-io/raydium-amm/blob/master/program/src/state.rs) en el código fuente del programa) tiene por defecto:
+
+```
+Fees {
+  min_separate_numerator:    5,
+  min_separate_denominator:  10_000,   //  5/10_000 = 0.05%
+
+  trade_fee_numerator:      25,
+  trade_fee_denominator:    10_000,    // 25/10_000 = 0.25% — usado para el precio de órdenes limitadas en OpenBook
+
+  pnl_numerator:            12,
+  pnl_denominator:          100,       // 12/100   = 12%   — parte del protocolo SOBRE la comisión de swap
+
+  swap_fee_numerator:       25,
+  swap_fee_denominator:     10_000,    // 25/10_000 = 0.25% — comisión bruta en swaps por ruta AMM
+}
+```
+
+Interpretación (valores por defecto publicados en mainnet):
+
+- **Comisión total de swap:** `swap_fee = amount_in × 25 / 10_000 = 0.25%` del input bruto.
+- **Parte del protocolo:** `pnl_numerator / pnl_denominator = 12 / 100 = 12%` **de la comisión de swap**, lo que equivale a `0.25% × 12% = 0.03%` del volumen. Esta parte se acumula en los contadores de PnL y es retirada por `WithdrawPnl`.
+- **Parte del LP:** el `88%` restante de la comisión de swap, lo que equivale a `0.25% × 88% = 0.22%` del volumen. Permanece en el pool e incrementa `k`.
+- **Sin parte para el fondo.** AMM v4 no tiene la división de comisión fondo/protocolo del CPMM/CLMM.
+
+Nótese que `pnl_numerator / pnl_denominator` es una fracción **de la comisión**, no del volumen de operación — una lectura errónea frecuente de estos nombres de campo.
+
+`trade_fee_numerator / trade_fee_denominator` (también `25 / 10_000`) es un campo separado utilizado por la integración con OpenBook al calcular precios inclusivos de comisión para la cuadrícula de órdenes limitadas del AMM; por defecto es igual a `swap_fee`, pero se lee desde una ruta de código diferente.
+
+Las desviaciones de estos valores por defecto son raras, pero existen en algunos pools heredados; lee siempre las comisiones desde `AmmInfo.fees` antes de cotizar.
+
+## Matemáticas del swap directo (ruta AMM)
+
+El caso más sencillo: el usuario realiza un swap contra los vaults del pool sin interactuar con OpenBook. Las reservas internas del pool (incluidas las asignaciones en el libro) son el denominador.
+
+**SwapBaseIn (input exacto):**
+
+```
+amount_after_fee = amount_in − ceil(amount_in × swap_fee_numerator / swap_fee_denominator)
+amount_out = amount_after_fee × out_reserve
+           / (in_reserve + amount_after_fee)
+require(amount_out >= minimum_amount_out)
+```
+
+Las reservas utilizadas aquí son las reservas **efectivas**. Históricamente esto era `coin_vault_balance + coin_posted_on_openbook + ...` (el vault del AMM más los tokens que tenía bloqueados en órdenes de OpenBook). **Con la desactivación de OpenBook, el saldo en el libro es cero**, por lo que las reservas efectivas igualan los saldos brutos del vault. La ruta `MonitorStep` / liquidación implícita que antes actualizaba el lado de OpenBook ya no es necesaria en la práctica.
+
+**SwapBaseOut (output exacto):**
+
+```
+amount_in_after_fee = ceil(in_reserve × amount_out / (out_reserve − amount_out))
+amount_in_gross     = ceil(amount_in_after_fee × swap_fee_denominator
+                            / (swap_fee_denominator − swap_fee_numerator))
+require(amount_in_gross <= maximum_amount_in)
+```
+
+## Interacción con el libro de órdenes (histórico)
+
+<Note>
+  **Ya no está activo.** La construcción de la cuadrícula descrita en esta sección refleja cómo AMM v4 *originalmente* replicaba la curva en un mercado de OpenBook. La integración con OpenBook ha sido desactivada; los pools ya no publican ni mantienen órdenes en OpenBook. Las matemáticas a continuación se conservan como contexto — explican para qué fueron dimensionadas las cuentas `target_orders` / `amm_open_orders` en cadena y por qué el programa sigue validando parámetros relacionados con `MonitorStep` aunque el keeper ya no los procese.
+</Note>
+
+De forma independiente a los swaps de usuarios, AMM v4 históricamente colocaba una **cuadrícula** de órdenes limitadas en el mercado de OpenBook. La cuadrícula se calculaba a partir de los parámetros de `AmmInfo`:
+
+- **`depth`** — número de niveles de precio por lado.
+- **`amount_wave`** — unidad base de tamaño por nivel.
+- **`min_size`**, **`coin_lot_size`**, **`pc_lot_size`** — restricciones del mercado de OpenBook.
+- **`state_data.swap_acc_coin_fee`**, **`swap_acc_pc_fee`** — contadores acumulados de comisiones desde el último `TakePnl`.
+
+El programa deriva los precios por nivel avanzando desde el precio actual de la curva en pasos de ratio constante:
+
+```
+price_level(k) = curve_price × (1.0001 ^ k)       # conceptualmente
+size_level(k)  = amount_wave × f(depth, k)        # reducido según la profundidad
+```
+
+Los precios y tamaños exactos son determinados por `target_orders` calculado en `build_orders` y comparado con `amm_open_orders` en cada `MonitorStep`. Cualquier divergencia resulta en cancelaciones y nuevas publicaciones. Las órdenes recién ejecutadas en OpenBook se liquidan en los vaults del pool en la siguiente operación que actualiza el lado de OpenBook.
+
+Los integradores rara vez necesitan calcular la cuadrícula — el keeper de Raydium la mantiene — pero es útil saber que:
+
+- Un pool con liquidez significativa **en el libro** tiene esa liquidez contribuyendo a `k`, no inactiva.
+- Un mercado de OpenBook obsoleto (cola de eventos llena, cranks bloqueados) impide las actualizaciones de la cuadrícula; el AMM puede entonces cotizar precios que diverjan del libro de órdenes visible hasta el siguiente crank.
+
+## Paso de liquidación (PnL)
+
+La parte del protocolo del 0.03% se acumula en `state_data.need_take_pnl_coin` y `state_data.need_take_pnl_pc`. `TakePnl` mueve estos montos fuera de los vaults hacia el destino especificado por el administrador, y luego pone a cero los contadores.
+
+Propiedad fundamental: las reservas en el invariante siempre se calculan **restando** el PnL acumulado, por lo que `TakePnl` no desplaza la curva. Esto coincide con la convención del CPMM.
+
+## Ejemplo trabajado
+
+Estado del pool:
+
+- `coin_reserve = 1_000_000_000_000` (1,000,000 en el lado coin; 6 decimales)
+- `pc_reserve   = 2_000_000_000_000` (2,000,000 en el lado pc; 6 decimales)
+- Comisiones: por defecto `swap = 25/10_000`, `pnl = 3/10_000`.
+
+Usuario: `SwapBaseIn` input exacto de `1_000_000_000` coin (1,000 coin).
+
+```
+swap_fee        = ceil(1_000_000_000 * 25 / 10_000)    = 2_500_000
+amount_after_fee =                                      997_500_000
+
+amount_out = amount_after_fee * pc_reserve
+           / (coin_reserve + amount_after_fee)
+           = 997_500_000 * 2_000_000_000_000
+           / (1_000_000_000_000 + 997_500_000)
+           ≈ 1_995_015_009  (1,995.015 pc)
+
+// De la comisión de swap de 2_500_000:
+pnl_share = 2_500_000 * 3 / 25  = 300_000    (va al protocolo via need_take_pnl_coin)
+lp_share  = 2_500_000 * 22 / 25 = 2_200_000  (permanece en coin_reserve)
+
+new coin_reserve = 1_000_000_000_000 + 1_000_000_000                 = 1_001_000_000_000
+                   (of which 300_000 is accrued PnL)
+  curve coin_reserve = 1_001_000_000_000 − 300_000 = 1_000_999_700_000
+new pc_reserve   = 2_000_000_000_000 − 1_995_015_009                 ≈ 1_998_004_984_991
+
+k' = curve_coin_reserve * new_pc_reserve
+   ≈ 2.000_002_701E24
+k  = 1_000_000_000_000 * 2_000_000_000_000
+   = 2.0E24
+k' > k   ✓
+```
+
+La parte del LP (`2_200_000`) no se desglosa en ningún lugar — es simplemente el residual que eleva `k'`.
+
+## Reglas de precisión
+
+- Las multiplicaciones de reservas usan `u128`; las divisiones finales redondean hacia cero.
+- `swap_fee` redondea hacia arriba (para que el pool no cobre de menos).
+- `amount_in` para `SwapBaseOut` redondea hacia arriba (para que el usuario no pague de menos).
+- Los pools con ratios de reservas extremas pueden alcanzar `ZeroTradingTokens` con inputs muy pequeños; misma convención que el CPMM.
+
+## Limitaciones frente al CPMM
+
+- Las reservas del AMM v4 incluyen la porción depositada en OpenBook, por lo que un integrador no puede cotizar correctamente usando solo `getTokenAccountBalance`. Siempre obtén el estado completo (vaults + `open_orders.free` + `open_orders.locked`), o usa la cotización del SDK / API.
+- AMM v4 no expone un TWAP estructurado en cadena. Los consumidores externos que deseen un precio respaldado por AMM v4 deben calcularlo ellos mismos a partir de los registros de operaciones.
+- Token-2022 no está soportado.
+
+## Dónde ir a continuación
+
+- [`products/amm-v4/instructions`](/es/products/amm-v4/instructions) — donde se conectan `SwapBaseIn`, `Deposit`, etc.
+- [`products/amm-v4/fees`](/es/products/amm-v4/fees) — mecánica completa de comisiones, detalles de `TakePnl`.
+- [`algorithms/constant-product`](/es/algorithms/constant-product) — la derivación compartida.
+
+Fuentes:
+
+- [Código fuente del programa AMM de Raydium — `raydium-io/raydium-amm`](https://github.com/raydium-io/raydium-amm)
+- Módulo `Liquidity` del SDK v2 de Raydium

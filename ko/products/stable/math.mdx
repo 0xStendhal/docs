@@ -1,0 +1,143 @@
+---
+title: "Stable AMM 수학"
+description: "룩업 테이블에서 가격을 조회하기 위한 이진 탐색 및 선형 보간. 수수료 적용은 AMM v4와 동일. OpenBook 통합 및 MonitorStep."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/products/stable/math)
+</Info>
+
+## 룩업 테이블 곡선
+
+Stable AMM은 공식 x·y=k를 **(x, y, price) 튜플로 구성된 희소 룩업 테이블**로 대체합니다. 스왑 가격을 산정할 때 프로그램은:
+
+1. 준비금에서 풀의 현재 비율을 계산합니다.
+2. 테이블을 **이진 탐색**하여 해당 비율을 감싸는 두 항목을 찾습니다.
+3. 두 항목 사이를 **선형 보간**하여 중간 가격을 구합니다.
+4. 수수료를 적용하고 견적을 반환합니다.
+
+이 방식은 공식의 결정론적 특성을 **관리자의 가격 형성 유연성**과 맞바꾸며, Solana의 컴퓨팅 예산에 맞출 만큼 효율적입니다.
+
+## 테이블 레이아웃 및 이진 탐색
+
+`ModelDataInfo`는 관리자가 인덱싱한 최대 50,000개의 `DataElement` 항목을 보유합니다. `valid_data_count` 이전 항목만 활성화됩니다. 각 항목:
+
+```
+DataElement {
+  x: u64,      // X 좌표 (코인 측 금액, 스케일 적용)
+  y: u64,      // Y 좌표 (PC 측 금액, 스케일 적용)
+  price: u64,  // price = x/y, multiplier로 스케일 적용
+}
+```
+
+현재 풀 준비금 (x_real, y_real)에서 가격을 찾으려면:
+
+1. 비율 계산: `target_ratio = (x_real * multiplier) / y_real`.
+2. `(element.x * multiplier) / element.y`가 `target_ratio`를 감싸는 항목을 이진 탐색합니다.
+3. `[min_idx, max_idx]` 구간이 발견되면 보간합니다.
+
+프로그램의 이진 탐색 코드는 `state.rs::ModelDataInfo::get_mininum_range_by_xy_real`에 약 150줄에 걸쳐 있습니다. 핵심 불변 조건: 탐색이 작동하려면 **항목이 정렬되어야** 합니다 (x 오름차순, y 내림차순, price 오름차순).
+
+## 선형 보간
+
+두 테이블 포인트가 비율을 감싸면 보간을 통해 중간 가격 및 준비금 쌍을 계산합니다:
+
+```
+target = (x_real * multiplier) / y_real
+
+[x1, y1, p1] = table[min_idx]
+[x2, y2, p2] = table[max_idx]
+
+// 가격 보간
+p = p1 + (p2 - p1) * (target - ratio1) / (ratio2 - ratio1)
+
+// 준비금 보간
+x = x1 + (x2 - x1) * (target - ratio1) / (ratio2 - ratio1)
+y = y1 + (y2 - y1) * (target - ratio1) / (ratio2 - ratio1)
+```
+
+결과는 테이블 포인트를 부드럽게 연결하는 구간별 선형 곡선입니다.
+
+## 스케일링: multiplier
+
+풀 준비금과 가격은 서로 다른 스케일로 저장됩니다. `ModelDataInfo`의 `multiplier` 필드가 이를 처리합니다. 일반적인 패턴:
+
+- 코인은 소수점 6자리, PC는 소수점 18자리.
+- Multiplier = 10^6 (또는 유사한 값).
+- 테이블 항목은 u64 범위에 맞추기 위해 축소된 스케일로 저장됩니다.
+
+프로그램은 읽기/쓰기 시 다음을 통해 재스케일링합니다:
+
+```
+real_value = table_value * ratio / multiplier
+table_value = real_value * multiplier / ratio
+```
+
+## 스왑 가격 산정: `SwapBaseIn` 및 `SwapBaseOut`
+
+### SwapBaseIn (정확한 입력)
+
+입력 금액 `amount_in`이 주어졌을 때:
+
+1. `(coin_vault, pc_vault)`에서 현재 비율을 가져옵니다.
+2. 감싸는 테이블 항목을 찾아 보간하여 테이블 공간 비율을 구합니다.
+3. 입력을 테이블 공간으로 변환: `dx_table = amount_in * multiplier / ratio`.
+4. 새 X 좌표에서 테이블을 조회하여 새 Y를 찾습니다.
+5. `dy_table = y_old - y_new`.
+6. 다시 변환: `dy_real = dy_table * ratio / multiplier`.
+7. 거래 수수료 적용: `dy_output = dy_real - (dy_real * trade_fee_numerator / trade_fee_denominator)`.
+8. `dy_output` 반환.
+
+### SwapBaseOut (정확한 출력)
+
+대칭적: 원하는 `amount_out`이 주어졌을 때 필요한 `amount_in`을 계산합니다.
+
+두 경로 모두 내부 `MonitorStep`과 유사한 로직을 통해 먼저 완료된 OpenBook 주문을 정산하므로, 유효 준비금은 이전 블록의 체결 내역을 반영합니다.
+
+## 수수료 적용
+
+AMM v4와 동일합니다: 전체 유도 과정은 [`products/amm-v4/math`](/ko/products/amm-v4/math)를 참조하세요.
+
+```
+gross_fee = amount_in * (swap_fee_numerator / swap_fee_denominator)    // 예: 0.25%
+lp_portion = gross_fee - (gross_fee * pnl_numerator / pnl_denominator) // 예: 0.22%
+pnl_portion = gross_fee * (pnl_numerator / pnl_denominator)            // 예: 0.03%
+```
+
+`pnl_portion`은 `need_take_pnl_*`로 이동하며, 관리자가 `WithdrawPnl`을 통해 수거합니다. `lp_portion`은 볼트에 남아 `k`를 증가시키고 LP 토큰 보유자에게 이익을 줍니다.
+
+## MonitorStep 및 OpenBook
+
+AMM v4와 마찬가지로 `MonitorStep`은 다음을 수행하는 **크랭크 명령어**입니다:
+
+1. 대기 중인 OpenBook 주문 체결을 정산합니다 (볼트에서 풀로 토큰 이동).
+2. 새로운 지정가 주문 슬롯 그리드로 `AmmInfo.target_orders`를 업데이트합니다.
+3. 새 그리드를 OpenBook에 게시합니다.
+
+그리드는 테이블에서 계산됩니다: 프로그램은 룩업 테이블을 사용하여 가격 포인트를 찾고 OpenBook 주문으로 변환합니다.
+
+**`MonitorStep`의 컴퓨팅 비용**: ~150k–180k CU (AMM v4와 유사).
+
+## 요약: 이 방식이 작동하는 이유
+
+룩업 테이블 + 보간 설계는 **효율적이고 유연합니다**:
+
+- **효율성:** 이진 탐색은 O(log 50,000) ≈ 16회 반복이며, 각 반복은 ~ 300–500 CU입니다. 보간은 몇 번의 곱셈/나눗셈입니다. 총 가격 조회 비용은 ~5k–15k CU로, 매번 스왑 시 공식을 재계산하는 것보다 훨씬 저렴합니다.
+- **유연성:** 관리자는 임의의 구간별 선형 곡선을 인코딩할 수 있습니다. 스테이블코인 페어는 1:1 근처에 높은 밀도를 가지며, 담보 페어는 맞춤형 곡선을 가집니다.
+- **OpenBook 조합 가능성:** AMM v4의 동일한 `MonitorStep` / `TargetOrders` 로직이 적용됩니다. 테이블을 통한 가격 발견이 주문 그리드 생성으로 이어집니다.
+
+보간 로직에 대한 심층 분석은 `raydium-stable/program/src/state.rs`의 `get_data_by_x`, `get_data_by_y`, `get_dy_by_dx_base_in` 등의 메서드를 참조하세요.
+
+## 다음 단계
+
+- [계정](/ko/products/stable/accounts) — `ModelDataInfo` 및 `DataElement` 필드 참조.
+- [명령어](/ko/products/stable/instructions) — 테이블 채우기를 위한 `InitModelData`, `UpdateModelData`.
+- [수수료](/ko/products/stable/fees) — 수수료 적용 및 `WithdrawPnl`.
+- [`products/amm-v4/math`](/ko/products/amm-v4/math) — OpenBook 수수료 포함 주문 가격 산정 로직.
+
+참고 자료:
+
+- `raydium-stable/program/src/state.rs` (보간 및 이진 탐색 구현)
+- `raydium-stable/program/src/math.rs` (계산기 유틸리티)

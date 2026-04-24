@@ -1,0 +1,171 @@
+---
+title: "TypeScript SDK"
+description: "@raydium-io/raydium-sdk-v2 de bout en bout — installation, les quatre façades de module, construction de transactions, et les pièges qui guettent chaque nouvel intégrateur."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/sdk-api/typescript-sdk)
+</Info>
+
+<Info>
+  **Bannière de version.** Cette page documente `@raydium-io/raydium-sdk-v2@0.2.41-alpha`, la version vérifiée pour chaque démo de code sur ce site (2026-04). Le SDK est en pré-1.0 et la surface de types a évolué entre les versions — épinglez votre version.
+</Info>
+
+## Installation
+
+```bash
+npm install @raydium-io/raydium-sdk-v2 @solana/web3.js @solana/spl-token
+# or
+pnpm add @raydium-io/raydium-sdk-v2 @solana/web3.js @solana/spl-token
+```
+
+Le SDK est écrit en TypeScript et embarque des fichiers `.d.ts` aux côtés de son artefact JS. Outillage minimum : Node 18+, TypeScript 5.0+, `moduleResolution: "bundler"` ou `"node16"`.
+
+## Initialisation
+
+Le point d'entrée est `Raydium.load` :
+
+```ts
+import { Raydium } from "@raydium-io/raydium-sdk-v2";
+import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-beta"));
+const owner      = Keypair.fromSecretKey(/* ... */);
+
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",           // "mainnet" | "devnet"
+  disableFeatureCheck: false,   // toggles a startup API call; leave false in prod
+  blockhashCommitment: "confirmed",
+});
+```
+
+`Raydium.load` est asynchrone car il récupère une petite charge utile `/config` depuis `api-v3.raydium.io` au démarrage (listant les comptes `AmmConfig` actuels, les paliers de frais, etc.). Définissez `disableFeatureCheck: true` dans les environnements hors ligne ; vous devrez fournir ces valeurs manuellement à certains builders.
+
+## Les quatre façades de module
+
+Une fois chargé, l'objet `raydium` expose quatre façades de module, une par surface produit :
+
+```ts
+raydium.cpmm       // CPMM pools: createPool, addLiquidity, withdrawLiquidity, swap, ...
+raydium.clmm       // CLMM pools: createPool, openPositionFromBase, increasePositionFromBase,
+                   //             decreaseLiquidity, harvestAllRewards, swap, ...
+raydium.liquidity  // AMM v4 pools: computeAmountOut, swap, addLiquidity, removeLiquidity, ...
+raydium.farm       // Farm v3/v5/v6: deposit, withdraw, harvestAllRewards, create, setRewards
+raydium.launchpad  // LaunchLab: createLaunchpad, buyExactIn, sellExactIn, graduate, ...
+raydium.trade      // Multi-pool routing: quotes, route-execution (beta in 0.2.41)
+raydium.token      // Helpers: get token list, metadata, ATA creation
+```
+
+(Cinq façades au total — « quatre » est la façon dont Raydium les regroupe publiquement, avec `trade` et `token` comme utilitaires de support.)
+
+## Builders de transaction
+
+Chaque fonction de mutation retourne un builder plutôt que de s'exécuter immédiatement :
+
+```ts
+const { execute, builder, transaction, innerTransactions, extInfo } =
+  await raydium.cpmm.addLiquidity({
+    poolInfo,
+    amountInA,
+    amountInB,
+    slippage: 0.005,
+    txVersion: TxVersion.V0,
+  });
+```
+
+Champs retournés :
+
+- **`execute`** — une fonction de commodité qui signe et envoie. Équivalent à `builder.execute`.
+- **`builder`** — l'instance `TxBuilder` avec toutes les instructions et signataires accumulés. Appelez `.build()` pour obtenir un `VersionedTransaction[]` ; utile lorsque vous devez injecter vos propres instructions ou signer avec des signataires externes.
+- **`transaction` / `innerTransactions`** — les tableaux d'instructions brutes. À utiliser lors de la construction de transactions multi-programmes composées.
+- **`extInfo`** — extras spécifiques au produit. Par exemple, `createPool` retourne `extInfo.poolId` ; `createLaunchpad` retourne le nouveau PDA d'état de lancement.
+
+`txVersion` contrôle le format de transaction legacy ou V0. V0 (tables de recherche d'adresses) est la recommandation par défaut — il permet aux swaps plus importants de tenir dans une seule transaction.
+
+### Pourquoi des builders asynchrones ?
+
+Presque chaque builder récupère en interne l'état on-chain : les infos de pool (pour les cotations), la propriété du programme de token (pour le routage Token-2022 vs SPL), l'exemption de loyer du compte (pour la création d'ATA), etc. Le SDK met agressivement en cache, mais le premier appel pour un nouveau pool implique des allers-retours RPC. Conservez une instance `raydium` longue durée pour éviter les re-récupérations.
+
+## Pièges courants
+
+### 1. Incompatibilité de cluster
+
+La configuration de démarrage du SDK est spécifique au cluster. Mélanger `cluster: "mainnet"` avec une `Connection` devnet provoque un mauvais routage silencieux : le SDK effectue des cotations en utilisant les `AmmConfig` mainnet mais envoie vers devnet. Passez toujours les deux.
+
+### 2. Oublier de pré-créer les ATA
+
+Lors d'une première interaction avec un mint, l'Associated Token Account de l'utilisateur peut ne pas exister. Le SDK ajoute automatiquement en tête une instruction `AssociatedTokenAccount::create` lorsqu'il détecte un ATA manquant, ce qui coûte une petite somme de loyer. Si votre portefeuille manque de SOL, cela échouera silencieusement. Vérifiez et rechargez avant de réessayer.
+
+### 3. `poolInfo` périmé
+
+`poolInfo` est un snapshot mis en cache. Si l'état du pool a changé depuis que vous l'avez récupéré (un trade important a déplacé le prix, par exemple), le `minAmountOut` du swap peut être calculé sur l'ancien état et tomber en dessous du montant on-chain, provoquant un revert. Re-récupérez `poolInfo` immédiatement avant de construire des transactions de grande valeur, ou utilisez `computeAmountOut` du SDK qui ré-interroge les réserves.
+
+### 4. Frais de priorité
+
+Le SDK n'ajoute pas de prix d'unités de calcul par défaut. Lors de fenêtres à fort volume (lancements de nouveaux pools, événements meme-coin), cela signifie que votre transaction est en concurrence avec beaucoup d'autres et peut ne pas être incluse. Fournissez un `computeBudgetConfig` explicite :
+
+```ts
+const { execute } = await raydium.cpmm.swap({
+  poolInfo,
+  inputAmount: new BN(...),
+  swapResult: ...,
+  slippage: 0.005,
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: {
+    units: 250_000,          // CU limit
+    microLamports: 50_000,   // priority fee per CU
+  },
+});
+```
+
+Consultez [`integration-guides/priority-fee-tuning`](/fr/integration-guides/priority-fee-tuning) pour des conseils de dimensionnement.
+
+### 5. La tolérance de slippage doit correspondre au type de pool
+
+CPMM et AMM v4 utilisent les mathématiques CPMM (faible impact sur les trades normaux). CLMM est piecewise (l'impact augmente brusquement lors des croisements de ticks). Si vous copiez une tolérance de slippage de 0,5% depuis un exemple CPMM vers un swap CLMM qui croise plusieurs ticks, la transaction a de fortes chances de reverter. Le `computeAmountOut` du SDK retourne `priceImpact` ; dimensionnez votre tolérance au-dessus de cette valeur.
+
+### 6. `BN` vs `number`
+
+Tous les champs de montant dans le SDK sont des instances `BN` de `bn.js` — jamais des `number` JavaScript. Convertir des valeurs de montant via `.toNumber()` tronque silencieusement à `2^53` ; pour toute valeur supérieure à ~9 quadrillions (pas rare sur les mints à 9 décimales), cela produit un résultat incorrect. Gardez tout en `BN` jusqu'au rendu final de l'interface utilisateur.
+
+## Politique de versionnement
+
+- `@raydium-io/raydium-sdk-v2` est le seul SDK maintenu par Raydium. Toute la documentation, les démos et les guides d'intégration le ciblent.
+- Un ancien package v1 (`@raydium-io/raydium-sdk`) existe sur npm pour des raisons historiques. La maintenance a pris fin après l'expédition de CPMM et LaunchLab (v1 n'a jamais gagné le support pour l'un ou l'autre), et il n'y a pas eu de releases v1 depuis 2024. Considérez v1 comme en fin de vie : ne l'utilisez pas pour du nouveau code, et migrez les intégrations v1 restantes vers v2.
+- Le SDK v2 est en pré-1.0. Des changements cassants entre les releases mineures 0.x sont possibles ; épinglez la version que vous avez vérifiée et consultez les notes de release GitHub lors de la mise à niveau.
+
+## Mise à niveau
+
+Lors de la mise à niveau entre des versions mineures du SDK :
+
+1. Revérifiez le type de retour de chaque appel mutant — les changements de forme (ex. `extInfo`) arrivent fréquemment.
+2. Régénérez les signatures de récupération de `poolInfo` — un champ peut avoir été renommé.
+3. Revérifiez votre gestion du slippage ; le SDK a évolué entre des comportements de borne automatique et de borne opt-in selon les versions.
+4. Si vous utilisez `raydium.trade` (routage), revérifiez la forme de la route — c'est la partie la plus instable de la surface.
+
+## Obtenir de l'aide
+
+Pour les questions sur le SDK et l'API :
+
+- **Issues GitHub** — déposez sur [github.com/raydium-io/raydium-sdk-V2/issues](https://github.com/raydium-io/raydium-sdk-V2/issues) pour les bugs et les demandes de fonctionnalités. L'équipe Raydium surveille activement.
+- **Discord** — canal `#dev-support` sur [discord.gg/raydium](https://discord.gg/raydium) pour une aide synchrone.
+- **Telegram** — chat développeur lié depuis [raydium.io](https://raydium.io) (évitez les groupes Telegram non vérifiés).
+
+Pour les problèmes de sécurité, ne postez **pas** dans les canaux publics — voir [`security/disclosure`](/fr/security/disclosure).
+
+## Liens utiles
+
+- [`sdk-api/rest-api`](/fr/sdk-api/rest-api) — le complément HTTP au SDK.
+- [`sdk-api/trade-api`](/fr/sdk-api/trade-api) — transactions de swap construites côté serveur.
+- [`sdk-api/anchor-idl`](/fr/sdk-api/anchor-idl) — régénérer des clients directement depuis les IDL de programme.
+- [`sdk-api/python-integration`](/fr/sdk-api/python-integration) — équivalent Python via `solana-py`.
+- [`integration-guides/priority-fee-tuning`](/fr/integration-guides/priority-fee-tuning) — dimensionner `computeBudgetConfig`.
+
+Sources :
+
+- [Code source Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2)
+- Notes de release du SDK Raydium.

@@ -1,0 +1,349 @@
+---
+title: "LaunchLab 인스트럭션"
+description: "Initialize, Buy, Sell, Graduate, CollectFees, SetParams — 모든 LaunchLab 인스트럭션의 인자 형태, 계정 목록, 사전/사후 조건."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/products/launchlab/instructions)
+</Info>
+
+<Info>
+  LaunchLab은 간결한 인스트럭션 세트를 노출합니다: 사용자용 호출 6개와 소수의 관리자 프리미티브. SDK가 이 모두를 래핑합니다. 이 페이지는 애그리게이터, 모니터링 도구, CPI가 필요한 프로그램을 위한 원시 인터페이스를 문서화합니다.
+</Info>
+
+## 인스트럭션 목록
+
+| 그룹 | 인스트럭션 | 호출 가능 주체 |
+|-------|-------------|-------------|
+| 글로벌 설정 | `CreateConfig` / `UpdateConfig` | 관리자 |
+| 런치 라이프사이클 | `Initialize` / `InitializeV2` | 누구나 (크리에이터) — SPL Token 런치; V2는 CPMM 졸업 시 `amm_creator_fee_on`을 기록 |
+| 런치 라이프사이클 | `InitializeWithToken2022` | 누구나 (크리에이터) — Token-2022 런치, 선택적 `TransferFeeConfig` |
+| 트레이드 | `BuyExactIn` / `BuyExactOut` | 누구나 — 본딩 커브에서 exact-input / exact-output 구매 |
+| 트레이드 | `SellExactIn` / `SellExactOut` | 누구나 — 본딩 커브에서 exact-input / exact-output 판매 |
+| 졸업 | `MigrateToAmm` | Migration 지갑 (`GlobalConfig`에 설정됨) — AMM v4로 졸업. `amm_creator_fee_on = BothToken`일 때 사용하며 크리에이터 수수료를 양쪽에서 수집 가능. |
+| 졸업 | `MigrateToCpswap` | Migration 지갑 — CPMM으로 졸업. `amm_creator_fee_on = QuoteToken`일 때 사용하며 Token-2022 런치에 필수. CPMM의 `InitializeWithPermission`을 래핑. |
+| 수수료 | `CollectFee` | 관리자 — 런치의 프로토콜 수수료 수집 |
+| 수수료 | `CollectMigrateFee` | 관리자 — 누적된 마이그레이션 수수료 수집 |
+| 수수료 | `ClaimCreatorFee` | 크리에이터 — 커브 단계에서 누적된 크리에이터 수수료 청구 |
+| 베스팅 | `CreateVestingAccount` | 크리에이터 — 수혜자에게 잠긴 토큰 할당, 졸업 후 잠금 해제 |
+| 베스팅 | `CreatePlatformVestingAccount` | 플랫폼 관리자 — 플랫폼 측 수혜자에게 잠긴 토큰 할당 |
+| 베스팅 | `ClaimVestedToken` | 수혜자 — 클리프 이후 잠금 해제된 토큰 청구 |
+| 플랫폼 설정 | `CreatePlatformConfig` / `UpdatePlatformConfig` | 플랫폼 관리자 |
+| 플랫폼 설정 | `UpdatePlatformCurveParam` / `RemovePlatformCurveParam` | 플랫폼 관리자 — 플랫폼별 허용 커브 형태 목록 관리 |
+| 플랫폼 수수료 | `ClaimPlatformFee` / `ClaimPlatformFeeFromVault` | 플랫폼 관리자 |
+| 플랫폼 접근 | `CreatePlatformGlobalAccess` / `ClosePlatformGlobalAccess` | 관리자 — 특정 `GlobalConfig`를 사용할 수 있는 플랫폼 게이팅 |
+
+"ExactIn/ExactOut" 분리는 CPMM의 `SwapBaseInput` / `SwapBaseOutput`을 그대로 반영합니다 — 온체인에서는 반올림 방식이 약간 다른 별도의 인스트럭션 디스크리미네이터입니다.
+
+**졸업 경로 선택.** `migrate_type`은 `Initialize{V2,WithToken2022}` 시점에 `PoolState`에 기록되며 두 졸업 인스트럭션 중 어느 것이 실행될 수 있는지를 결정합니다. Token-2022 런치는 항상 CPMM으로 마이그레이션합니다. SPL Token 런치는 `amm_creator_fee_on` 설정에 따라 AMM v4 또는 CPMM으로 마이그레이션합니다:
+
+- `BothToken` → `MigrateToAmm` → AMM v4 풀 (크리에이터 수수료를 양쪽에서 수집 가능; AMM v4에는 기본 크리에이터 수수료 필드가 없으므로 LP-lock NFT 메커니즘을 통해 크리에이터 수수료를 수취함).
+- `QuoteToken` → `MigrateToCpswap` → `creator_fee_on = OnlyQuoteToken`이 설정된 CPMM 풀 (크리에이터는 LaunchLab Fee Key NFT를 통해 CPMM 풀에서 계속 수수료를 수취 — [`products/launchlab/creator-fees`](/ko/products/launchlab/creator-fees) 참조).
+
+<Tip>
+  **`AmmCreatorFeeOn` 열거형 이름에 대한 참고.** Rust 소스는 이 열거형을 `QuoteToken`과 `BothToken` 변형을 가진 `AmmCreatorFeeOn`으로 명명합니다. 이름이 다소 오해를 유발할 수 있습니다: 현재 운영 방식에서 이 변형은 졸업 후 CPMM 풀에서 크리에이터 수수료가 수집되는 측만 제어하는 것이 아니라 — 졸업 **대상 프로그램** (AMM v4 vs CPMM)도 선택하며 런치의 `PoolState`의 `migrate_type`과 연결됩니다. 이 필드를 "마이그레이션 대상 + 졸업 후 크리에이터 수수료 측"이 하나로 묶인 것으로 이해하세요. 온체인 열거형 이름은 리팩토링되지 않았지만 `MigrationTarget`으로 이해하는 것이 현실에 더 부합합니다.
+</Tip>
+
+## `Initialize`
+
+새 런치를 생성합니다.
+
+**인자**
+
+```
+launch_params: {
+    curve_type:                 u8,
+    base_supply_max:            u64,
+    base_supply_graduation:     u64,
+    k:                          u128,              // or initial_virtual_quote_reserve for curve_type=1
+    open_time:                  u64,
+    quote_mint:                 Pubkey,
+    base_token_metadata: {                         // inline name/symbol/uri; program CPIs to Metaplex
+        name:   String,
+        symbol: String,
+        uri:    String,
+    },
+    fees: {
+        buy_numerator:   u64,
+        buy_denominator: u64,
+        sell_numerator:  u64,
+        sell_denominator: u64,
+        lp_share:        u64,
+        creator_share:   u64,
+        protocol_share:  u64,
+        total_share:     u64,
+    },
+    post_graduation_lp_policy:  u8,                // 0 = Burn, 1 = Lock, 2 = ToCreator
+}
+```
+
+**계정** (요약)
+
+| # | 이름 | W | S | 설명 |
+|---|------|---|---|-------|
+| 1 | `creator` | W | S | 렌트 + 베이스 민트 생성 비용 지불. |
+| 2 | `launch_config` |   |   | 프로토콜 설정 바인딩. |
+| 3 | `launch_state` | W |   | 새 계정. |
+| 4 | `launch_authority` |   |   | PDA. |
+| 5 | `base_mint` | W | S | 새 Keypair (또는 PDA) — 이 인스트럭션이 초기화. |
+| 6 | `base_vault` | W |   | `launch_authority`의 `base_mint` ATA. |
+| 7 | `quote_mint` |   |   | |
+| 8 | `quote_vault` | W |   | `launch_authority`의 `quote_mint` ATA. |
+| 9 | `metadata` | W |   | Metaplex 메타데이터 PDA. |
+| 10 | `metaplex_program` |   |   | |
+| 11 | `token_program` |   |   | SPL Token만 해당. |
+| 12 | `system_program` |   |   | |
+| 13 | `rent` |   |   | |
+
+**사전 조건**
+
+- `quote_mint ∈ launch_config.allowed_quote_mints`.
+- `base_supply_graduation ≤ base_supply_max`.
+- 수수료 파라미터가 `launch_config.max_*_fee_rate` 검사를 통과해야 함.
+- `open_time ≥ now − slop` (SDK는 `≥ now`를 적용; 프로그램은 약간의 백데이팅 허용).
+- `curve_type`이 인식된 값이어야 함.
+
+**사후 조건**
+
+- `base_mint`의 `supply = base_supply_max`이며 전량 `base_vault`에 보관.
+- `base_mint.mint_authority = launch_authority`, `freeze_authority = None`.
+- `LaunchState`가 `status = Active`, `base_sold = 0`, `quote_reserve_real = 0`으로 초기화.
+- `quote_reserve_target`이 커브 파라미터 + `base_supply_graduation` + `buy_numerator`로 계산 (근사값).
+
+**일반 오류** — `InvalidQuoteMint`, `FeeRateTooHigh`, `InvalidCurveParams`, `MathOverflow`.
+
+## `Buy` (정식 변형: `BuyExactIn`)
+
+사용자가 고정된 `quote_in`을 제공하면 커브가 `base_out`을 계산합니다.
+
+**인자**
+
+```
+quote_in:          u64
+minimum_base_out:  u64
+```
+
+**계정**
+
+| # | 이름 | W | S |
+|---|------|---|---|
+| 1 | `user` | W | S |
+| 2 | `launch_state` | W |   |
+| 3 | `launch_authority` |   |   |
+| 4 | `base_vault` | W |   |
+| 5 | `quote_vault` | W |   |
+| 6 | `user_base_ata` | W |   |
+| 7 | `user_quote_ata` | W |   |
+| 8 | `base_mint` |   |   |
+| 9 | `quote_mint` |   |   |
+| 10 | `token_program` |   |   |
+| 11 | `associated_token_program` |   |   |
+| 12 | `system_program` |   |   |
+
+**사전 조건**
+
+- `launch_state.status == Active`.
+- `now ≥ open_time`.
+- `user_quote_ata.balance ≥ quote_in`.
+- `quote_in > 0`.
+
+**효과**
+
+1. `quote_in`을 `quote_in_after_fee`와 수수료 부분으로 분할.
+2. 수수료 차감 후 quote를 기준으로 Newton 방법으로 커브에서 `base_out` 계산.
+3. `require(base_out ≥ minimum_base_out)` 실패 시 `ExceededSlippage`로 되돌림.
+4. `quote_in`을 사용자 → 볼트로 이동. `base_out`을 볼트 → 사용자로 이동.
+5. `base_sold += base_out`, `quote_reserve_real += quote_in_after_fee × (lp_share / total_share)` 업데이트.
+6. 수수료 카운터 업데이트 (`protocol_fees_quote`, `creator_fees_quote`).
+7. `state_data.num_buys += 1`.
+8. 업데이트 후 `quote_reserve_real ≥ quote_reserve_target`이면 SDK는 일반적으로 동일 트랜잭션에 `Graduate` ix를 연결합니다. 프로그램은 `Buy` 내부에서 자동 졸업하지 않으며 — 이후에 별도의 `Graduate`가 필요합니다.
+
+## `BuyExactOut`
+
+사용자가 정확한 `base_out`을 지정하면 프로그램이 `quote_in`을 계산합니다.
+
+**인자**
+
+```
+base_out:      u64
+maximum_quote_in: u64
+```
+
+`BuyExactIn`과 동일한 계정. Newton 반복 대신 닫힌 형태의 이차 적분 (또는 curve_type 1의 경우 CPMM 역함수)을 사용합니다.
+
+## `Sell` / `SellExactIn` / `SellExactOut`
+
+`Buy`의 역 방향. 사용자가 커브에 `base_in`을 반환하고 `quote_out`을 수령합니다. 수수료는 `quote_out`에서 차감되므로 사용자는 원시 적분 수익보다 적게 받습니다.
+
+**사전 조건** —
+
+- `user_base_ata.balance ≥ base_in`.
+- 판매로 `base_sold`가 0 미만이 될 수 없음 (회계가 일관된 경우 위 조건으로 충분).
+- 런치가 `Active` 상태여야 함.
+
+**효과** — `Buy`와 대칭적. `base_sold` 감소, `quote_reserve_real` 감소. 수수료는 계속 누적.
+
+## `MigrateToAmm` / `MigrateToCpswap`
+
+커브가 `total_quote_fund_raising`에 도달하면 런치를 거래 가능한 AMM 풀로 졸업시킵니다. 두 인스트럭션은 두 가지 졸업 대상 — AMM v4와 CPMM — 에 각각 대응하며 **어느 런치에 대해서든 둘 중 하나만 유효**하고, 이는 `Initialize` 시점에 설정된 `pool_state.migrate_type`에 의해 결정됩니다.
+
+**서명자**
+
+- `MigrateToAmm` — 바인딩 `GlobalConfig`에 기록된 `migrate_to_amm_wallet`.
+- `MigrateToCpswap` — 바인딩 `GlobalConfig`에 기록된 `migrate_to_cpswap_wallet`.
+
+이 지갑들은 일반적으로 Raydium이 운영하는 졸업 크랭크가 보유합니다. 실제로는 임계값을 넘은 마지막 구매를 누가 트리거했든 관계없이 수초 내에 졸업이 이루어집니다.
+
+**인자**
+
+`MigrateToAmm`은 세 가지를 받습니다 (주로 프로그램이 AMM v4로 전달하는 OpenBook 마켓 파라미터):
+
+```
+base_lot_size:               u64
+quote_lot_size:              u64
+market_vault_signer_nonce:   u8
+```
+
+`MigrateToCpswap`은 인자가 없습니다.
+
+**효과 (공통)**
+
+1. `pool_state.status == Migrate` 확인 (즉, `quote_reserve_target`에 도달한 상태). 아니면 `PoolMigrated` (이미 `Migrated` 상태) 또는 `PoolFunding` (아직 펀딩 중)으로 되돌림.
+2. `pool_state.migrate_type`이 인스트럭션과 일치하는지 확인 (AMM은 `0`, CPMM은 `1`). 아니면 `MigrateTypeNotMatch`로 되돌림.
+3. 졸업 후 리저브 계산:
+   - `base_amount_out = base_vault.amount − vesting_schedule.total_locked_amount`
+   - `quote_amount_out = quote_vault.amount − quote_protocol_fee − migrate_fee − platform_fee`
+4. 해당 리저브로 대상 프로그램 (`AMM v4 Initialize2` 또는 `CPMM InitializeWithPermission`)에 CPI하여 졸업 후 풀 생성.
+5. 바인딩 `PlatformConfig.{platform_scale, creator_scale, burn_scale}`에 따라 결과 LP를 분할 (CPMM만 해당) — 일부는 `platform_nft_wallet`에 민팅, 일부는 LP-Lock 프로그램이 래핑한 크리에이터 NFT에, 일부는 Burn & Earn을 통해 소각. AMM v4 졸업의 경우 LP 처분은 AMM v4 자체 초기화 파라미터에 따름.
+6. `base_mint.mint_authority` 취소 (`None`으로 설정).
+7. `pool_state.status = Migrated`로 전환, `vesting_schedule.start_time = block_time + cliff_period` 설정.
+
+**사후 조건** — `BuyExactIn`, `BuyExactOut`, `SellExactIn`, `SellExactOut`는 이 시점부터 `PoolMigrated`로 거부됩니다. 생성된 AMM 풀은 정식이며 다른 AMM v4 / CPMM 풀과 동일하게 거래됩니다.
+
+**일반 오류** — `PoolFunding`, `PoolMigrated`, `MigrateTypeNotMatch`, `InvalidCpSwapConfig`, `MathOverflow`.
+
+## `CollectFee`
+
+단일 런치에 대한 프로토콜 누적 거래 수수료의 관리자 수집.
+
+**인자** — 없음.
+
+**계정**
+
+| # | 이름 | W | S | 설명 |
+|---|------|---|---|-------|
+| 1 | `protocol_fee_owner` |   | S | `global_config.protocol_fee_owner`와 일치해야 함. |
+| 2 | `authority` |   |   | PDA `[b"vault_auth_seed"]`; 볼트 이전에 서명. |
+| 3 | `pool_state` | W |   | `quote_protocol_fee`를 0으로 변경. |
+| 4 | `global_config` |   |   | 서명자의 출처. |
+| 5 | `quote_vault` | W |   | `quote_protocol_fee`만큼 차감. |
+| 6 | `recipient_token_account` | W |   | `protocol_fee_owner`의 `quote_mint` ATA. |
+| 7 | `quote_mint` |   |   | |
+| 8 | `token_program` |   |   | SPL Token (quote mint는 항상 SPL Token). |
+
+**효과** — `quote_vault`에서 `recipient_token_account`로 `pool_state.quote_protocol_fee`를 이전한 후 카운터를 0으로 초기화. 첫 번째 구매 이후 언제든지 호출 가능.
+
+## `CollectMigrateFee`
+
+졸업 시 누적된 마이그레이션 수수료의 관리자 수집. `CollectFee`와 동일한 계정 구조이나 서명자로 `protocol_fee_owner` 대신 `migrate_fee_owner`를 사용하고 차감 카운터로 `pool_state.migrate_fee`를 사용합니다.
+
+## `ClaimCreatorFee`
+
+동일한 quote mint를 사용하는 **크리에이터가 소유한 모든 런치**에 걸친 누적 크리에이터 수수료의 크리에이터별 수집. 풀별 볼트가 아닌 크리에이터별 수수료 볼트를 차감합니다.
+
+**인자** — 없음.
+
+**계정**
+
+| # | 이름 | W | S | 설명 |
+|---|------|---|---|-------|
+| 1 | `creator` | W | S | 풀 크리에이터. |
+| 2 | `fee_vault_authority` |   |   | PDA `[b"creator_fee_vault_auth_seed"]`. |
+| 3 | `creator_fee_vault` | W |   | `[creator, quote_mint]` 시드의 PDA; 집계된 크리에이터 볼트. |
+| 4 | `recipient_token_account` | W |   | `init_if_needed`; `creator`의 `quote_mint` ATA. |
+| 5 | `quote_mint` |   |   | |
+| 6 | `token_program` |   |   | |
+| 7 | `system_program` |   |   | ATA 생성이 필요한 경우. |
+| 8 | `associated_token_program` |   |   | |
+
+**효과** — `creator_fee_vault`의 전체 잔액을 `recipient_token_account`로 이전. 볼트가 비어 있으면 0 초과 요구 검사로 되돌림.
+
+## `ClaimPlatformFee`
+
+런치의 quote 볼트를 직접 차감하는 플랫폼별 수집. 집계된 플랫폼 볼트를 거치지 않고 특정 런치의 몫을 청구할 때 사용합니다.
+
+**인자** — 없음.
+
+**계정**
+
+| # | 이름 | W | S | 설명 |
+|---|------|---|---|-------|
+| 1 | `platform_fee_wallet` | W | S | `platform_config.platform_fee_wallet`과 일치해야 함. |
+| 2 | `authority` |   |   | PDA `[b"vault_auth_seed"]`. |
+| 3 | `pool_state` | W |   | `pool_state.platform_fee`만큼 차감. |
+| 4 | `platform_config` |   |   | 서명자의 출처. |
+| 5 | `quote_vault` | W |   | 차감됨. |
+| 6 | `recipient_token_account` | W |   | `init_if_needed`; `platform_fee_wallet`의 ATA. |
+| 7 | `quote_mint` |   |   | |
+| 8 | `token_program` |   |   | |
+| 9 | `system_program` |   |   | |
+| 10 | `associated_token_program` |   |   | |
+
+**효과** — `quote_vault`에서 `recipient_token_account`로 `pool_state.platform_fee`를 이전하고 카운터를 0으로 초기화.
+
+## `ClaimPlatformFeeFromVault`
+
+플랫폼별 집계 수집. 플랫폼을 통해 라우팅된 모든 런치의 수수료가 누적되는 플랫폼의 quote mint별 수수료 볼트를 차감합니다.
+
+**인자** — 없음.
+
+**계정**
+
+| # | 이름 | W | S | 설명 |
+|---|------|---|---|-------|
+| 1 | `platform_fee_wallet` | W | S | `platform_config.platform_fee_wallet`과 일치해야 함. |
+| 2 | `fee_vault_authority` |   |   | PDA `[b"platform_fee_vault_auth_seed"]`. |
+| 3 | `platform_config` |   |   | |
+| 4 | `platform_fee_vault` | W |   | `[platform_config, quote_mint]` 시드의 PDA. |
+| 5 | `recipient_token_account` | W |   | `init_if_needed`; `platform_fee_wallet`의 ATA. |
+| 6 | `quote_mint` |   |   | |
+| 7 | `token_program` |   |   | |
+| 8 | `system_program` |   |   | |
+| 9 | `associated_token_program` |   |   | |
+
+**효과** — `platform_fee_vault`의 전체 잔액을 `recipient_token_account`로 이전. 볼트가 비어 있으면 되돌림.
+
+## 베스팅 및 플랫폼 설정 인스트럭션
+
+각각 고유한 상태 모델을 가지고 있어 별도 페이지에 문서화되어 있습니다:
+
+- [`CreateVestingAccount`, `CreatePlatformVestingAccount`, `ClaimVestedToken`](/ko/products/launchlab/vesting)
+- [`CreatePlatformConfig`, `UpdatePlatformConfig`, `UpdatePlatformCurveParam`, `RemovePlatformCurveParam`, `CreatePlatformGlobalAccess`, `ClosePlatformGlobalAccess`](/ko/products/launchlab/platform-config)
+- [`CreateConfig`, `UpdateConfig`](/ko/products/launchlab/global-config)
+
+## 상태 변경 매트릭스
+
+| 인스트럭션 | `status` | `real_base` | `real_quote` | 수수료 카운터 | 사후 상태 풀 |
+|-------------|----------|-------------|--------------|--------------|------------------|
+| `Initialize{V2,WithToken2022}` | Funding | 0 | 0 | 0 | — |
+| `BuyExactIn(q_in)` | Funding | +∆ | +∆q_after_fee | `quote_protocol_fee += ∆`, `platform_fee += ∆` | — |
+| `SellExactIn(b_in)` | Funding | −∆ | −∆q_before_fee | (동일) | — |
+| 임계값 도달 | → Migrate | — | — | — | — |
+| `MigrateToAmm` / `MigrateToCpswap` | → Migrated | (고정) | (고정) | `migrate_fee` 설정 | 생성됨, `PlatformConfig`에 따라 LP 분할 |
+| `CollectFee` / `CollectMigrateFee` | 임의 | — | — | 카운터 0으로 초기화 | — |
+| `ClaimCreatorFee` / `ClaimPlatformFee*` | 임의 | — | — | 볼트 차감 | — |
+| `CreateVestingAccount` | Funding | — | — | — | `allocated_share_amount` 증가 |
+| `ClaimVestedToken` | Migrated | — | — | — | `base_vault` 차감 |
+
+## 다음 단계
+
+- [`products/launchlab/code-demos`](/ko/products/launchlab/code-demos) — 각 인스트럭션의 TypeScript 예제.
+- [`products/launchlab/accounts`](/ko/products/launchlab/accounts) — 전체 상태 구조.
+- [`reference/error-codes`](/ko/reference/error-codes) — LaunchLab 오류 열거형.
+
+출처:
+
+- [Raydium SDK v2 `LaunchLab` 모듈](https://github.com/raydium-io/raydium-sdk-V2)
+- Raydium LaunchLab 프로그램 소스

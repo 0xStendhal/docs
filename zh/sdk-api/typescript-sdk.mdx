@@ -1,0 +1,171 @@
+---
+title: "TypeScript SDK"
+description: "@raydium-io/raydium-sdk-v2 端到端指南——安装、四个模块门面、交易构建，以及每个新集成者都会遇到的常见问题。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/sdk-api/typescript-sdk)
+</Info>
+
+<Info>
+  **版本说明。** 本页文档基于 `@raydium-io/raydium-sdk-v2@0.2.41-alpha`，该版本已通过本站所有代码示例验证（2026-04）。SDK 尚未发布 1.0 版本，类型接口在各版本之间有所演变——请锁定您已验证的版本。
+</Info>
+
+## 安装
+
+```bash
+npm install @raydium-io/raydium-sdk-v2 @solana/web3.js @solana/spl-token
+# or
+pnpm add @raydium-io/raydium-sdk-v2 @solana/web3.js @solana/spl-token
+```
+
+SDK 使用 TypeScript 编写，随 JS 产物一并提供 `.d.ts` 文件。最低工具链要求：Node 18+、TypeScript 5.0+、`moduleResolution: "bundler"` 或 `"node16"`。
+
+## 初始化
+
+入口点为 `Raydium.load`：
+
+```ts
+import { Raydium } from "@raydium-io/raydium-sdk-v2";
+import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-beta"));
+const owner      = Keypair.fromSecretKey(/* ... */);
+
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",           // "mainnet" | "devnet"
+  disableFeatureCheck: false,   // toggles a startup API call; leave false in prod
+  blockhashCommitment: "confirmed",
+});
+```
+
+`Raydium.load` 是异步的，因为它在启动时会从 `api-v3.raydium.io` 获取一个小型 `/config` 数据（列出当前的 `AmmConfig` 账户、费用档位等）。在离线环境中设置 `disableFeatureCheck: true`；届时需要手动向某些构建器提供这些值。
+
+## 四个模块门面
+
+加载完成后，`raydium` 对象会暴露四个模块门面，每个对应一个产品接口：
+
+```ts
+raydium.cpmm       // CPMM pools: createPool, addLiquidity, withdrawLiquidity, swap, ...
+raydium.clmm       // CLMM pools: createPool, openPositionFromBase, increasePositionFromBase,
+                   //             decreaseLiquidity, harvestAllRewards, swap, ...
+raydium.liquidity  // AMM v4 pools: computeAmountOut, swap, addLiquidity, removeLiquidity, ...
+raydium.farm       // Farm v3/v5/v6: deposit, withdraw, harvestAllRewards, create, setRewards
+raydium.launchpad  // LaunchLab: createLaunchpad, buyExactIn, sellExactIn, graduate, ...
+raydium.trade      // Multi-pool routing: quotes, route-execution (beta in 0.2.41)
+raydium.token      // Helpers: get token list, metadata, ATA creation
+```
+
+（实际上共有五个门面——"四个"是 Raydium 对外的公开分组方式，其中 `trade` 和 `token` 作为辅助工具。）
+
+## 交易构建器
+
+每个变更函数返回的是一个构建器，而不是立即执行：
+
+```ts
+const { execute, builder, transaction, innerTransactions, extInfo } =
+  await raydium.cpmm.addLiquidity({
+    poolInfo,
+    amountInA,
+    amountInB,
+    slippage: 0.005,
+    txVersion: TxVersion.V0,
+  });
+```
+
+返回字段说明：
+
+- **`execute`** — 一个便捷函数，用于签名并发送。等同于 `builder.execute`。
+- **`builder`** — 已累积所有指令和签名者的 `TxBuilder` 实例。调用 `.build()` 可获得 `VersionedTransaction[]`；适用于需要注入自定义指令或使用外部签名者的场景。
+- **`transaction` / `innerTransactions`** — 原始指令数组。用于构建组合型多程序交易。
+- **`extInfo`** — 产品特定的附加信息。例如，`createPool` 返回 `extInfo.poolId`；`createLaunchpad` 返回新的启动状态 PDA。
+
+`txVersion` 控制使用旧版还是 V0 交易格式。V0（地址查找表）是默认推荐方式——它允许较大的 swap 在单笔交易中完成。
+
+### 为什么使用异步构建器？
+
+几乎每个构建器内部都需要获取链上状态：pool info（用于报价）、token program 归属（用于 Token-2022 与 SPL 路由）、账户租金豁免（用于 ATA 创建）等。SDK 会积极缓存，但对于新 pool 的首次调用会涉及 RPC 往返。保持长生命周期的 `raydium` 实例以避免重复获取。
+
+## 常见问题
+
+### 1. 集群不匹配
+
+SDK 的启动配置是集群特定的。将 `cluster: "mainnet"` 与 devnet 的 `Connection` 混用会导致静默路由错误：SDK 根据 mainnet 的 `AmmConfig` 报价，但交易发送到 devnet。请始终同时传入两者。
+
+### 2. 忘记预先创建 ATA
+
+首次与某个 mint 交互时，用户的 Associated Token Account 可能不存在。SDK 在检测到缺少 ATA 时会自动在前面添加 `AssociatedTokenAccount::create` 指令，这会消耗少量租金。如果您的钱包 SOL 余额不足，此操作将静默失败。请在重试前检查并补充余额。
+
+### 3. 过期的 `poolInfo`
+
+`poolInfo` 是一个缓存快照。如果自您获取后 pool 状态已发生变化（例如一笔大交易移动了价格），swap 的 `minAmountOut` 可能基于旧状态计算，低于链上实际产出，导致回滚。在构建高价值交易之前请立即重新获取 `poolInfo`，或使用 SDK 的 `computeAmountOut`（该方法会重新查询储备）。
+
+### 4. 优先费用
+
+SDK 默认不添加计算单元价格。在高流量时段（新 pool 上线、meme 币事件等），这意味着您的交易与大量其他交易竞争，可能无法成功上链。请明确提供 `computeBudgetConfig`：
+
+```ts
+const { execute } = await raydium.cpmm.swap({
+  poolInfo,
+  inputAmount: new BN(...),
+  swapResult: ...,
+  slippage: 0.005,
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: {
+    units: 250_000,          // CU limit
+    microLamports: 50_000,   // priority fee per CU
+  },
+});
+```
+
+参见 [`integration-guides/priority-fee-tuning`](/zh/integration-guides/priority-fee-tuning) 了解费用估算指南。
+
+### 5. 滑点容忍度必须匹配 pool 类型
+
+CPMM 和 AMM v4 使用 CPMM 数学（正常交易影响较低）。CLMM 是分段式的（价格影响在穿越 tick 时会跳变）。如果您将 CPMM 示例中的 0.5% 滑点容忍度复制到跨越多个 tick 的 CLMM swap 中，交易很可能会回滚。SDK 的 `computeAmountOut` 会返回 `priceImpact`；请将容忍度设置在其之上。
+
+### 6. `BN` 与 `number`
+
+SDK 中所有金额字段均为 `bn.js` 的 `BN` 实例——永远不要使用 JavaScript 的 `number`。通过 `.toNumber()` 转换金额会在 `2^53` 处静默截断；对于任何超过约 9 千万亿的值（在 9 位小数的 mint 上并不罕见），这会产生错误结果。在最终 UI 渲染之前，请始终使用 `BN`。
+
+## 版本策略
+
+- `@raydium-io/raydium-sdk-v2` 是 Raydium 维护的唯一 SDK。所有文档、演示和集成指南均以此为目标。
+- npm 上存在一个旧版 v1 包（`@raydium-io/raydium-sdk`），仅出于历史原因保留。在 CPMM 和 LaunchLab 发布后（v1 从未支持这两者），维护工作已结束，自 2024 年以来没有任何 v1 版本发布。请将 v1 视为已终止支持：不要用于新代码，并将现有的 v1 集成迁移至 v2。
+- SDK v2 尚未发布 1.0 版本。0.x 次要版本之间可能存在破坏性变更；请锁定您已验证的版本，并在升级时查阅 GitHub 发行说明。
+
+## 升级
+
+在 SDK 次要版本之间升级时：
+
+1. 重新检查每个变更调用的返回类型——结构变更（例如 `extInfo`）经常出现。
+2. 重新生成 `poolInfo` 获取签名——某些字段可能已被重命名。
+3. 重新验证您的滑点处理；SDK 在各版本之间已在自动绑定和可选绑定行为之间切换。
+4. 如果您使用 `raydium.trade`（路由），重新验证路由结构——这是接口中最不稳定的部分。
+
+## 获取帮助
+
+关于 SDK 和 API 问题：
+
+- **GitHub Issues** — 在 [github.com/raydium-io/raydium-sdk-V2/issues](https://github.com/raydium-io/raydium-sdk-V2/issues) 提交 bug 和功能请求。Raydium 团队会积极监控。
+- **Discord** — 在 [discord.gg/raydium](https://discord.gg/raydium) 的 `#dev-support` 频道获取同步帮助。
+- **Telegram** — 开发者聊天组链接见 [raydium.io](https://raydium.io)（请避免使用未经验证的 Telegram 群组）。
+
+对于安全问题，请**不要**在公开渠道发布——参见 [`security/disclosure`](/zh/security/disclosure)。
+
+## 相关链接
+
+- [`sdk-api/rest-api`](/zh/sdk-api/rest-api) — SDK 的 HTTP 补充接口。
+- [`sdk-api/trade-api`](/zh/sdk-api/trade-api) — 服务端构建的 swap 交易。
+- [`sdk-api/anchor-idl`](/zh/sdk-api/anchor-idl) — 直接从程序 IDL 重新生成客户端。
+- [`sdk-api/python-integration`](/zh/sdk-api/python-integration) — 通过 `solana-py` 实现的 Python 等效方案。
+- [`integration-guides/priority-fee-tuning`](/zh/integration-guides/priority-fee-tuning) — 估算 `computeBudgetConfig`。
+
+参考资料：
+
+- [Raydium SDK v2 源码](https://github.com/raydium-io/raydium-sdk-V2)
+- Raydium SDK 发行说明。

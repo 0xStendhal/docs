@@ -1,0 +1,158 @@
+---
+title: "滑點與價格影響"
+description: "精確定義滑點與價格影響的差異、Raydium SDK 如何計算 minAmountOut 與 maxAmountIn、各 AMM 類型的差異，以及生產環境路由的 MEV 考量。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/algorithms/slippage-and-price-impact)
+</Info>
+
+## 兩個不同的概念
+
+**價格影響**（Price impact）與**滑點**（Slippage）在 UI 上常被混用，但兩者指的是不同的事情。
+
+- **價格影響**是針對特定池狀態的一筆交易的確定性屬性。給定 `(Δin, reserves)`，價格影響在交易提交前即可完整計算。
+
+- **滑點**是你在報價時*預期*的價格與實際執行時*實際獲得*的價格之間的差異。它是延遲、並發交易和區塊打包順序的函數，而非池子數學的結果。
+
+一筆針對閒置池子的 1% 報價，若在下一個區塊落鏈，滑點為 0%；那 1% 是價格影響。若另一筆交易搶先進入池子，同一筆報價會差 0.2%——多出的 0.2% 才是滑點。
+
+## 正式定義
+
+### 價格影響
+
+```
+p_before = pool.spot_price()
+p_after  = pool.spot_price_if_trade(Δin) applied
+impact   = (p_before − p_after) / p_before       // can be signed
+```
+
+對於 CPMM：小額交易時 `impact ≈ 2 · Δin / reserve_in`。對於 CLMM：取決於交易跨越多少個 tick；通常在當前 tick 範圍內是平的，每次跨越 tick 時才會跳動。
+
+### 實際滑點
+
+```
+quoted_out = amount_out computed at quote time
+actual_out = amount_out observed on-chain
+slippage   = (quoted_out − actual_out) / quoted_out
+```
+
+假設報價誠實，滑點始終非負（或為零）。負值意味著你獲得的*多於*報價——這在報價與執行之間池子狀態朝有利方向移動時是有可能的。
+
+## 計算 `minAmountOut` 與 `maxAmountIn`
+
+每筆 Raydium swap 都有滑點保護邊界：
+
+- `SwapBaseInput(amount_in, min_amount_out)` — 精確輸入，設定輸出下限。
+- `SwapBaseOutput(max_amount_in, amount_out)` — 精確輸出，設定輸入上限。
+
+SDK 的計算方式如下：
+
+```ts
+const computed = raydium.<pool_type>.computeAmountOut({
+  poolInfo,
+  amountIn,
+  mintIn,
+  mintOut,
+  slippage: 0.005,     // 0.5% tolerance
+});
+
+// computed.amountOut         — the "expected" quote
+// computed.minAmountOut      — amountOut × (1 − slippage), used as the on-chain bound
+// computed.priceImpact       — deterministic, pool-state-only
+// computed.fee               — total fee charged (all components summed)
+```
+
+滑點容忍度是**圍繞價格影響的緩衝**，而非價格影響本身。0.5% 的容忍度意味著「接受比我的報價最多差 0.5%」——無論價格影響是 0.01%（小額交易）還是 2%（大額交易）都適用。對於價格影響 2%、容忍度 0.5% 的交易，`minAmountOut` 比交易前現貨低 `2.5%`——本質上是影響與容忍度的總和。
+
+## 建議的滑點容忍度
+
+沒有單一正確數值；合適的邊界取決於：
+
+1. **交易對的穩定性。** 穩定幣對穩定幣的池子可以安全使用 0.1%。波動性高的 meme 幣對通常需要 3–5% 才能穩定落鏈。
+2. **交易規模。** 較大的交易有較大的價格影響，因此容忍度需要隨之擴大以避免回滾。SDK 的自動滑點預設約為 `max(0.5%, 2 × price_impact)`，即為此原因。
+3. **區塊打包延遲。** 在 mempool 中停留多個區塊的交易會面臨更多並發交易。Jito bundles 和優先費用可減少這種情況。
+
+經驗法則（Raydium UI 預設值）：
+
+| 交易對類型 | 預設容忍度 |
+|-----------|-----------|
+| 穩定幣對穩定幣（USDC-USDT、USDC-USDS） | 0.1% |
+| 穩定幣對主流幣（USDC-SOL、USDC-BTC） | 0.5% |
+| 主流幣對主流幣（SOL-BTC、SOL-ETH） | 1% |
+| 波動性高的幣（meme 代幣、流動性低的長尾幣） | 3–5% |
+
+## 各 AMM 類型的差異
+
+### CPMM
+
+價格影響是平滑且連續的（封閉形式 `2 · Δin / reserve_in`）。滑點容忍度與交易規模線性擴展。
+
+### AMM v4
+
+曲線數學與 CPMM 相同，但「有效儲備」包含池子在 OpenBook 上掛出的限價單。實際上這意味著：
+
+- 僅用原始 vault 餘額報價會*低估*儲備，從而高估影響。
+- SDK 會獲取 `AmmInfo` 並加總 `vault + on_book.free + on_book.locked` 以得到正確數字。
+- 過時的 OpenBook 狀態（crank 被阻塞）可能導致報價影響與鏈上現實出現偏差。聚合器通常在大型 AMM-v4 交易前進行 pre-crank（無許可的 `MonitorStep`）。
+
+### CLMM
+
+價格影響是**分段式**的。在當前 tick 範圍內，影響近似於 `Δin / L` 的線性函數。跨越 tick 邊界可能會離散地改變 `L`，導致邊際價格突然跳動。跨越多個稀疏 tick 的交易，其影響可能遠高於 `2 · Δin / reserve` 的經驗法則所示。
+
+SDK 的 CLMM 報價會確定性地迭代 swap 步驟以返回精確的預期 `amountOut`，因此 `minAmountOut = amountOut · (1 − slippage)` 是正確的。但**priceImpact** 返回值應解讀為「交易前現貨與交易後現貨之間的價差」，對於只關心 `amount_out` 的用戶而言，CLMM 上的這個值可能遠大於 swap 的有效滑點。
+
+### LaunchLab 曲線
+
+與 CPMM 類似，但使用非對稱曲線（二次方或虛擬儲備）。隨著曲線朝畢業方向變陡，後期買家的影響增長更快。買入 UI 應在單筆交易預計將曲線推動超過 `quote_reserve_target` 約 ~5% 時發出警告。
+
+## MEV 考量
+
+在 Solana 上，針對 swap 的 MEV 提取主要以**三明治攻擊**的形式出現：機器人在同一個 slot 中，在你的交易之後放置一筆跟單交易，並在之前放置一筆搶跑交易。你的交易成交價格比沒有三明治攻擊時更差；跟單交易捕獲差額。
+
+緩解措施：
+
+1. **嚴格的 `minAmountOut`。** 積極的滑點邊界會在受到嚴重三明治攻擊時導致受害者交易回滾，保護資金（但浪費 gas）。在 Solana 上這是標準做法——拒絕的成本很低。
+2. **Jito bundles。** 透過 Jito 提交並附帶 bundled tip，可排除中間人對你的交易重新排序。Bundle 以原子區塊的形式落鏈。
+3. **優先費用。** 高優先費用增加你的交易在當前 leader 的區塊中比三明治攻擊者搶先落鏈的機率。不如 bundles 穩健，但更標準。
+4. **私有 RPC。** 透過私有 RPC（或驗證器的直接端點）提交，可縮短 mempool 三明治攻擊者觀察到你的交易的時間窗口。
+
+Raydium 的 SDK 不進行 bundle；整合者通常在上層疊加 Jito。模式請參見 [`integration-guides/routing-and-mev`](/zh-Hant/integration-guides/routing-and-mev)。
+
+## 多跳路由的滑點
+
+當 swap 透過多個池子路由時（例如 `USDC → SOL → RAY`），滑點容忍度應逐跳應用，而非僅在最終結果應用：
+
+```ts
+// Bad: 0.5% applied at the end only, so any intermediate hop sliding fails the second hop.
+const finalMin = finalAmount * (1 - 0.005);
+
+// Better: each hop enforces its own bound.
+const hop1Min  = hop1Amount * (1 - 0.005);
+const hop2Min  = hop2Amount * (1 - 0.005);
+// End-to-end this is tighter (compound), but atomic — if either hop degrades, the tx reverts early.
+```
+
+當你呼叫 `raydium.trade.swap` 時，SDK 的路由器會自動應用逐跳邊界。對於自訂路由器，請複製此模式。
+
+## 向用戶顯示資訊
+
+良好 swap UI 的經驗法則：
+
+- **分別**顯示預期價格影響和滑點容忍度。
+- 當價格影響超過約 2% 時，高亮顯示——「高影響」警告。
+- 當價格影響超過容忍度時，高亮顯示——交易幾乎確定會回滾。
+- 對於波動性高的交易對，提供「高滑點模式」以放寬邊界並顯示更強烈的警告。
+
+## 參考資源
+
+- [`products/cpmm/math`](/zh-Hant/products/cpmm/math)、[`products/amm-v4/math`](/zh-Hant/products/amm-v4/math)、[`products/clmm/math`](/zh-Hant/products/clmm/math) — 各池子類型的影響推導。
+- [`integration-guides/routing-and-mev`](/zh-Hant/integration-guides/routing-and-mev) — 多跳路由 + MEV 防禦。
+- [`integration-guides/priority-fee-tuning`](/zh-Hant/integration-guides/priority-fee-tuning) — 調整優先費用以減少滑點。
+
+來源：
+
+- Raydium SDK v2 滑點／影響實作。
+- Flashbots / Jito on Solana MEV。

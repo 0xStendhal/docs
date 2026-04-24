@@ -1,0 +1,242 @@
+---
+title: "ボンディングカーブ"
+description: "トークン発行カーブの数学的背景 — 二次・線形・仮想リザーブ CPMM バリアント — コスト・収益・スポット価格の導出、および LaunchLab で使用される卒業閾値の計算。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/algorithms/bonding-curves)
+</Info>
+
+<Info>
+  このページはボンディングカーブの一般的な数学を導出します。LaunchLab の具体的な実装については [`products/launchlab/bonding-curve`](/ja/products/launchlab/bonding-curve) を参照してください。導出は連続形式で示しています。オンチェーンのコードは固定小数点演算による離散版を実装しています。
+</Info>
+
+## ボンディングカーブとは
+
+**ボンディングカーブ**とは、トークンの価格と現在流通している量（`s` は "supply sold" の意）を対応付ける決定論的な価格関数 `p(s)` です。買い手はコントラクトに担保を送ることで購入し、コントラクトはカーブが規定する限界価格で新しいトークンを発行します。売り手はトークンを返却し、積分された払い戻しを受け取ります。
+
+CPMM プールとの主な違いが 2 つあります：
+
+- **カウンターパーティ不要。** 発行コントラクト自身がマーケットメーカーであり、流動性は制度的に存在します。
+- **単調な価格。** 価格は純買いごとに上昇し、純売りごとに下落します。
+
+ボンディングカーブは、発行エンティティが担保を事前に AMM プールへシードしたくない場合の標準的なローンチメカニズムです。
+
+## 汎用価格計算式
+
+任意の連続価格関数 `p(s)` に対して：
+
+**スポット価格**（供給量 `s` 時点）：
+
+```
+p(s) = カーブの計算式
+```
+
+**供給量を `s_0` から `s_1` まで購入するコスト**（`s_1 > s_0`）：
+
+```
+cost(s_0, s_1) = ∫_{s_0}^{s_1} p(s) ds = P(s_1) − P(s_0)
+```
+
+ここで `P(s) = ∫ p(s) ds` はカーブの原始関数です。幾何学的には `cost` は `s_0` から `s_1` の間の `p` 曲線下面積です。
+
+**`s_1` から `s_0` への売却による収益**：
+
+```
+proceeds(s_1, s_0) = cost(s_0, s_1)
+```
+
+（対称性：同一区間の買いと売りは同じ担保をやり取りします — 手数料を除く。）
+
+**購入の平均価格**：
+
+```
+avg = cost(s_0, s_1) / (s_1 − s_0)
+```
+
+## 代表的なカーブの種類
+
+### 線形
+
+```
+p(s) = a + b · s
+```
+
+```
+P(s)            = a·s + (b/2)·s²
+cost(s_0, s_1)  = a·(s_1 − s_0) + (b/2)·(s_1² − s_0²)
+```
+
+供給量に比例して価格が上昇します。発行者がライフタイム全体を通じて予測可能かつ適度なマークアップを望む「安定した」ローンチに使用されます。
+
+### 二次
+
+```
+p(s) = k · s²                      // または正規化形式として  k · (s / S_max)²
+```
+
+```
+P(s)            = (k / 3) · s³
+cost(s_0, s_1)  = (k / 3) · (s_1³ − s_0³)
+```
+
+価格が二次的に上昇します。早期購入者はほぼゼロの価格（フラットな始まり）を得られ、遅い購入者はより急なプレミアムを支払います。これは LaunchLab がデフォルトで使用するカーブタイプです（`curve_type = 0`）。
+
+### 仮想リザーブ CPMM（Pump スタイル）
+
+カーブは仮想的な初期クォートリザーブ `V_q` を持つ標準 CPMM です：
+
+```
+effective_y = V_q + collateral_received
+effective_x = S_max − s
+(effective_x) · (effective_y) = V_q · S_max      // 不変量
+```
+
+スポット価格：
+
+```
+p(s) = effective_y / effective_x
+     = V_q · S_max / (S_max − s)² · ... (陰関数微分で導出可能)
+```
+
+`s_0` から `s_1` への移動コスト：
+
+```
+cost(s_0, s_1) = V_q · S_max / (S_max − s_1) − V_q · S_max / (S_max − s_0)
+              = V_q · (s_1 − s_0) · S_max / ((S_max − s_0) · (S_max − s_1))
+```
+
+このバリアントは、卒業時（`s = S_graduate`）の限界価格が、リザーブ `(S_max − S_graduate, V_q + cost(0, S_graduate))` でシードされた下流 CPMM プールの開始価格と等しくなるというエレガントな性質を持ちます。引き渡しはシームレスです。LaunchLab ではこれを `curve_type = 1` として公開しています。
+
+## 離散実装
+
+オンチェーンでは、`s` と `cost` はどちらも整数（最小単位）です。連続積分 `cost(s_0, s_1)` は、閉じた形式が存在する場合（線形、二次）は直接計算されます。閉じた形式の逆関数がないカーブ（二次の場合、`cost` が与えられたときの `s_1` を求める）には Newton 反復法を使用します：
+
+```
+# Solve quadratic: (k/3)·s_1³ = (k/3)·s_0³ + cost
+# Initialize with s_guess ≈ cbrt(3·cost/k + s_0³)
+for i in 0..MAX_ITER:
+    f    = (k/3)·s_guess³ − (k/3)·s_0³ − cost
+    f'   = k·s_guess²
+    step = f / f'
+    s_guess -= step
+    if |step| < precision_floor: break
+```
+
+LaunchLab は反復回数を最大 10 回に制限し、残差が許容範囲を超えている場合は `NotConverged` でリバートします。実際にはドメインの端付近でのみ発生し、本番のスワップは 2〜3 回の反復で収束します。
+
+## 手数料の組み込み
+
+手数料はカーブコストの内部ではなく、上乗せで適用されます。買い時：
+
+```
+cost_curve  = cost(base_sold, base_sold + base_out)
+fee         = ceil(cost_curve · buy_numerator / buy_denominator)
+quote_in    = cost_curve + fee
+```
+
+売り時：
+
+```
+proceeds_curve = cost(base_sold − base_in, base_sold)
+fee            = ceil(proceeds_curve · sell_numerator / sell_denominator)
+quote_out      = proceeds_curve − fee
+```
+
+手数料の LP 部分は `quote_vault` に保持され、後の買い手に対してカーブを実質的に硬くします — 追加供給を発行せずにリザーブが増加します。プロトコルとクリエイターの部分は後で回収するために別のカウンターで追跡されます。
+
+## 卒業閾値
+
+カーブは、現在のカーブ価格に一致する価格で外部 AMM プールをシードするのに十分な担保を受け取ったときに「卒業」します。パラメータ `(k, S_max, S_graduate)` を持つ二次カーブの場合：
+
+```
+quote_to_graduate = cost(0, S_graduate) · (1 + buy_fee_rate)
+                  = (k / 3) · S_graduate³ · (1 + f_buy)
+```
+
+`quote_vault ≥ quote_to_graduate` になると、`Graduate` インストラクションが以下のリザーブで CPMM プールを作成します：
+
+```
+cpmm_base_reserve  = S_max − S_graduate        // 売れ残ったカーブ供給量
+cpmm_quote_reserve = quote_vault − accrued_fee_counters
+cpmm_initial_price = cpmm_quote_reserve / cpmm_base_reserve
+```
+
+仮想リザーブカーブの場合、構造上：
+
+```
+cpmm_initial_price == p(S_graduate)           // 完全一致
+```
+
+二次の場合、等式は近似的です。「誤差」は `S_graduate`（通常 `0.8 · S_max`）の丸めと、最終的な閾値越えの購入による余剰担保に吸収されます。
+
+## CPMM プールとのインパーマネントロスの比較
+
+純粋なボンディングカーブローンチには、Uniswap 的な意味での**インパーマネントロスはありません**。リバランスの対象となる「市場の反対側」が存在しないためです。カーブは需要に応じて供給を発行し、唯一の「LP」はコントラクト自身です。
+
+卒業後、生成された CPMM プールは他の CPMM プールと同様に動作します — LP がバーンされていない場合、通常のインパーマネントロスの影響を受けます。これが、公開ローンチでは卒業後の**バーン**ポリシーが主流である理由です：プールを恒久的に保ち、LP 引き出しによる価格ショックを防ぎます。
+
+## 計算例
+
+カーブ：二次、`k = 40`、`S_max = 1e9`、`S_graduate = 0.8 · S_max = 8e8`。買い手数料 1%。
+
+### `s = 5e8` 時点の価格
+
+```
+p(5e8) = 40 · (5e8 / 1e9)² = 40 · 0.25 = 10
+```
+
+ベースユニットあたりクォート 10 単位。
+
+### 最初の 1e6 ベース購入コスト
+
+```
+cost(0, 1e6) = (40/3) · (1e6)³
+             = (40/3) · 1e18
+             ≈ 1.333e19     (最小クォート単位)
+```
+
+1% 手数料込み：
+
+```
+quote_in = 1.333e19 · 1.01 ≈ 1.347e19
+```
+
+### 卒業閾値
+
+```
+cost(0, 8e8) = (40/3) · (8e8)³
+             = (40/3) · 5.12e26
+             ≈ 6.827e27
+quote_to_graduate ≈ 6.827e27 · 1.01 ≈ 6.895e27
+```
+
+### 卒業時の価格
+
+```
+p(8e8) = 40 · 0.64 = 25.6
+```
+
+### 卒業後の CPMM リザーブ
+
+```
+cpmm_base  = 1e9 − 8e8 = 2e8
+cpmm_quote ≈ 6.827e27  (手数料カウンター控除後)
+cpmm_price ≈ 3.41e19 per base — 単位を考慮すると p(8e8) と一致
+```
+
+（単位：小数点以下の桁数を慎重に追跡する必要があります。この例は説明目的です。）
+
+## 関連リンク
+
+- [`products/launchlab/bonding-curve`](/ja/products/launchlab/bonding-curve) — これらの計算式のオンチェーン LaunchLab 実装。
+- [`products/launchlab/instructions`](/ja/products/launchlab/instructions) — `Buy`、`Sell`、`Graduate` のアカウントレベル仕様。
+- [`algorithms/constant-product`](/ja/algorithms/constant-product) — 卒業後の CPMM がリザーブをどう扱うか。
+
+出典：
+
+- Raydium LaunchLab プログラムソース（二次 + 仮想リザーブカーブ実装）。
+- Bancor ホワイトペーパー（線形ボンディングカーブ、歴史的）。
+- Pump.fun 公開ポストモーテム（仮想リザーブバリアント）。

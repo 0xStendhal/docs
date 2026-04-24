@@ -1,0 +1,257 @@
+---
+title: "Matrice de support Token-2022"
+description: "Quels programmes Raydium supportent Token-2022, la liste blanche d'extensions que chaque programme applique à la création de pool, et les chemins de contournement (liste blanche statique de mints, registre par mint, détection Superstate) qui admettent des mints autrement rejetés."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/reference/token-2022-support)
+</Info>
+
+<Info>
+  Raydium n'accepte **pas** les mints Token-2022 arbitraires. CPMM et CLMM fonctionnent tous deux en **mode liste blanche stricte** : seul un petit ensemble d'extensions passe par défaut ; tout le reste est rejeté à la création du pool. Une poignée de mints de confiance sont admis par adresse codée en dur ; CLMM supporte en plus un registre par mint géré par un administrateur et une détection de token Superstate à l'exécution. Cette page est la référence unique pour ce qui est appliqué et où, avec des citations de fichiers et de lignes dans le code source du programme.
+</Info>
+
+## Support au niveau du programme
+
+| Programme | Mints Token-2022 base/quote ? | Mode |
+|---|---|---|
+| **CPMM** | Oui — contrôlé | Liste blanche d'extensions stricte + liste blanche statique de 4 mints. |
+| **CLMM** | Oui — contrôlé | Liste blanche d'extensions stricte + liste blanche statique de 6 mints + registre par mint géré par administrateur + détection Superstate. |
+| **AMM v4** | Non | Le programme est antérieur à Token-2022 ; les deux mints doivent être des SPL Token classiques. |
+| **Stable AMM** | Non | Mêmes contraintes qu'AMM v4. |
+| **Farm v6** | Oui, partiel | Le mint de récompense peut être Token-2022 (soumis à la même liste blanche lorsqu'une farm encapsule un LP CPMM/CLMM) ; les mints LP de stake utilisateur héritent du pool encapsulé. |
+| **LaunchLab** | Oui, géré par le programme | Le mint de base peut être Token-2022, mais uniquement via l'instruction dédiée `initialize_with_token_2022` ; le programme lui-même crée le mint avec `MetadataPointer` (toujours) et optionnellement `TransferFeeConfig` (taux ≤ 5 %). Les mints Token-2022 préexistants avec des extensions arbitraires ne peuvent pas être utilisés comme base. |
+| **Burn & Earn** | Hérite du programme de pool | Hérite du contrôle CPMM / CLMM. |
+
+Les vérifications de liste blanche se trouvent dans :
+
+- **CPMM** : `is_supported_mint` dans [`raydium-cp-swap/programs/cp-swap/src/utils/token.rs:178`](https://github.com/raydium-io/raydium-cp-swap), appelé depuis `Initialize`.
+- **CLMM** : `is_supported_mint` dans [`raydium-clmm/programs/amm/src/util/token.rs:280`](https://github.com/raydium-io/raydium-clmm), appelé depuis `CreatePool`.
+- **LaunchLab** : `initialize_with_token_2022` dans [`raydium-launchpad/programs/launchpad/src/instructions/initialize_with_token_2022.rs:148`](https://github.com/raydium-io/raydium-launchpad).
+
+Il n'y a **pas** de vérification de mint au moment du swap sur CPMM ou CLMM — le contrôle s'effectue uniquement à la création du pool. Une fois qu'un pool existe, les swaps font simplement confiance au fait que les mints n'ont pas changé, ce qui est correct pour les parties immuables de l'état des mints Token-2022.
+
+## Liste blanche d'extensions CPMM et CLMM
+
+Après le court-circuit de la liste blanche statique (décrit ci-dessous), le programme itère sur les extensions du mint et le rejette s'il porte **une** extension autre que ces cinq :
+
+| Extension | Raison pour laquelle elle est autorisée |
+|---|---|
+| `TransferFeeConfig` | Le calcul du pool soustrait les frais entrants ; le programme Token-2022 gère les frais sortants. Voir [`algorithms/token-2022-transfer-fees`](/fr/algorithms/token-2022-transfer-fees). |
+| `MetadataPointer` | Décoratif — pointe vers des métadonnées on-chain. |
+| `TokenMetadata` | Décoratif — métadonnées inline. |
+| `InterestBearingConfig` | Le pool voit le montant principal ; le multiplicateur UI est purement décoratif et le solde sous-jacent est préservé. |
+| `ScaledUiAmount` | Même forme que interest-bearing — le facteur d'échelle s'applique uniquement à l'affichage UI. |
+
+Tout ce qui ne figure pas dans cette liste — `TransferHook`, `NonTransferable`, `ConfidentialTransferMint`, `PermanentDelegate`, `MintCloseAuthority`, `DefaultAccountState`, `GroupPointer`, `GroupMemberPointer`, `MemberPointer`, `Pausable`, etc. — entraîne le retour de `false` par `is_supported_mint` et l'annulation de la création du pool.
+
+Les lignes concernées (CPMM, forme identique dans CLMM) :
+
+```rust
+for e in extensions {
+    if e != ExtensionType::TransferFeeConfig
+        && e != ExtensionType::MetadataPointer
+        && e != ExtensionType::TokenMetadata
+        && e != ExtensionType::InterestBearingConfig
+        && e != ExtensionType::ScaledUiAmount
+    {
+        return Ok(false);
+    }
+}
+Ok(true)
+```
+
+— [`cp-swap/src/utils/token.rs:190–200`](https://github.com/raydium-io/raydium-cp-swap)
+
+## Chemins de contournement
+
+Un mint Token-2022 qui ne correspond pas à la liste blanche peut quand même être admis via l'un des trois contournements explicites. Ils sont tentés dans l'ordre, avant que l'itération sur les extensions ne s'exécute.
+
+### 1. Liste blanche statique de mints
+
+Un tableau constant `MINT_WHITELIST` de chaînes base58 est codé en dur dans chaque programme. Si l'adresse du mint correspond, la fonction retourne `true` immédiatement et aucune vérification d'extension n'est effectuée.
+
+| Programme | Mints en liste blanche |
+|---|---|
+| CPMM | `HVbpJAQGNpkgBaYBZQBR1t7yFdvaYVp2vCQQfKKEN4tM`, `Crn4x1Y2HUKko7ox2EZMT6N2t2ZyH7eKtwkBGVnhEq1g`, `FrBfWJ4qE5sCzKm3k3JaAtqZcXUh4LvJygDeketsrsH4`, `2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo` |
+| CLMM | Les quatre mêmes, plus `DAUcJBg4jSpVoEzASxYzdqHMUN8vuTpQyG2TvDcCHfZg`, `AUSD1jCcCyPLybk1YnvPWsHQSrZ46dxwoMniN4N2UEB9` |
+
+Ces adresses sont intégrées dans le programme ; la mise à jour de la liste nécessite une mise à niveau du programme via le multisig d'upgrade 3/4.
+
+### 2. Registre par mint — CLMM uniquement
+
+CLMM consulte en plus un PDA `SupportMintAssociated` avec la seed `[b"support_mint", mint]`. Si ce PDA existe pour le mint, il est admis quel que soit son ensemble d'extensions.
+
+Le PDA est créé par `CreateSupportMintAssociated` ([`admin/create_support_mint_associated.rs`](https://github.com/raydium-io/raydium-clmm)). L'instruction est restreinte à deux signataires :
+
+- `crate::admin::ID` — l'autorité administrateur standard de Raydium.
+- `crate::create_support_mint_associated_owner::ID` — une autorité dédiée à cet usage : `RayVyjyJQz9vAi126A4sGexKnSU1XeZaHTRcM1mZMPY` (mainnet), `rayf3nEbb3bnfN6RDGFpqPbjc5uUa3tRUzu6UVYrRx5` (devnet).
+
+Effet : l'équipe CLMM peut autoriser un mint Token-2022 spécifique à la création de pool sans mise à niveau du programme. CPMM n'a pas d'équivalent — sa liste blanche est strictement codée dans les sources.
+
+### 3. Détection Superstate — CLMM uniquement
+
+CLMM dispose d'un troisième chemin spécifiquement pour les actifs tokenisés de Superstate, qui utilisent l'extension `ScaledUiConfig` que la version de `spl-token-2022` liée dans le programme CLMM ne peut pas décompresser. Plutôt que de mettre à jour la dépendance, CLMM détecte les tokens Superstate par la forme de leur autorité :
+
+```rust
+superstate_allowlist::ID == freeze_authority
+    && *mint_account_info.owner == spl_token_2022::ID
+    && default_account_state_freeze
+    && maybe_permanent_delegate
+```
+
+— [`raydium-clmm/programs/amm/src/util/token.rs:485`](https://github.com/raydium-io/raydium-clmm)
+
+Un mint passe cette branche si les **quatre conditions** sont remplies :
+
+- Son programme propriétaire est le programme Token-2022.
+- Son autorité de gel est égale à `superstate_allowlist::ID`. Mainnet : `2Yq4T3mPNfjtEyTxSbRjRKqLf1pwbTasuCQrWe6QpM7x`. Devnet : `3TRuL3MFvzHaUfQAb6EsSAbQhWdhmYrKxEiViVkdQfXu`.
+- Son extension `DefaultAccountState` est définie à `Frozen`.
+- Son délégué permanent est également `superstate_allowlist::ID`.
+
+Il s'agit d'une heuristique, pas d'un registre — tout futur mint que Superstate émet avec la même forme d'autorité sera admis automatiquement.
+
+## Ce que les contournements n'exemptent pas
+
+Les contournements ignorent la liste blanche d'extensions, mais le programme applique quand même :
+
+- Le mint appartient soit à `Token` soit à `Token-2022`. Un programme de token personnalisé est rejeté en amont.
+- Les vaults du pool sont créés avec les bonnes extensions ATA pour les pools Token-2022 (`ImmutableOwner`, etc.).
+- Tous les transferts passent par `transfer_checked` — les mints avec frais déposent le bon montant dans le vault.
+
+Un mint en liste blanche ou enregistré via PDA qui, par exemple, ajoute un `TransferHook` ultérieurement ne bénéficie pas d'une vérification au moment du swap ; le hook s'exécuterait simplement à chaque transfert et pourrait bloquer les swaps. La mise en liste blanche est donc une action à haute confiance.
+
+## Sémantique du « blocage »
+
+Lorsque `is_supported_mint` retourne `false`, la création du pool est annulée avec `ErrorCode::NotSupportMint` (CPMM) / `ErrorCode::NotSupportMint` (CLMM). Voir [`reference/error-codes`](/fr/reference/error-codes) pour les codes numériques.
+
+Les pools existants ne peuvent pas échouer rétroactivement à cette vérification — le contrôle ne s'exécute qu'à la création. Les extensions de mint sont immuables pour les catégories que Raydium rejette (transfer hook, non-transferable, confidential transfer ne peuvent pas être ajoutés après la création), donc la vérification statique est suffisante.
+
+## Pourquoi chaque extension exclue est exclue
+
+- **TransferHook** — invoque un programme personnalisé à chaque transfert, avec une consommation de CU arbitraire, des conditions d'échec arbitraires, et la capacité de réentrer dans le programme appelant. Aucun bac à sable sûr n'existe. Certains DEX maintiennent des listes blanches de hooks ; Raydium ne le fait pas.
+- **NonTransferable** — `Transfer` échoue toujours. Un pool ne peut pas prendre la garde.
+- **ConfidentialTransfer** — les montants de transfert sont chiffrés ; la courbe ne peut pas tarifer le swap.
+- **PermanentDelegate** — un détenteur du délégué peut vider n'importe quel compte de token, y compris le vault du pool. Autorisé uniquement via la liste blanche statique pour les émetteurs de confiance (ex. : stablecoins réglementés).
+- **MintCloseAuthority** — le mint peut être fermé ; les pools existants deviennent inutilisables. Interdit par défaut.
+- **DefaultAccountState (Frozen)** — les ATA du pool se retrouveraient à l'état `Frozen` et nécessiteraient un dégel par compte. Autorisé uniquement via la détection Superstate, qui suppose que l'émetteur dégèle les comptes institutionnels lors de l'enregistrement.
+- **Group/Member pointers** — pas activement nocifs, mais non examinés. Interdits par défaut pour garder la surface étroite.
+
+## Comptabilité des frais de transfert
+
+Pour les mints portant `TransferFeeConfig`, chaque swap, dépôt et retrait déplace moins que le montant nominal. Le SDK expose les deux moitiés du calcul :
+
+```ts
+const { amountIn, amountOut, feeAmount, token2022FeeIn, token2022FeeOut } =
+  await raydium.cpmm.computeSwapAmount({ ... });
+```
+
+Une UI correcte affiche :
+
+- `amountIn + token2022FeeIn` comme « vous envoyez »
+- `amountOut - token2022FeeOut` comme « vous recevez »
+- `feeAmount` comme les frais du pool (LP + protocole), distincts des frais de transfert Token-2022
+
+Une UI naïve qui n'affiche que `amountIn → amountOut` sous-estime les coûts.
+
+### Plafond `maximumFee`
+
+Les frais de transfert Token-2022 sont plafonnés par transfert. Pour un mint à 1 % avec un plafond de 10 000 tokens, un transfert de 100 000 000 tokens ne paie que 10 000 en frais. Le `computeSwapAmount` du SDK applique le plafond ; les appelants directs du programme doivent le reproduire.
+
+### Transition d'epoch
+
+Une autorité de mint peut planifier un changement de taux de frais qui s'active à la prochaine epoch. Pendant la fenêtre de transition, deux configs (`older`, `newer`) coexistent sur le mint et `TransferChecked` sélectionne en fonction de l'epoch actuelle. CPMM `SwapV2` et CLMM `SwapV2` passent tous deux le compte mint complet dans `accounts`, donc le programme lit la bonne config sans recherche supplémentaire.
+
+Si vous cotez plus d'une epoch à l'avance via l'API Trade ou le SDK, les frais exécutés peuvent différer des frais cotés — bornés par le `maximum_fee_basis_points` de l'ancienne config.
+
+## Interest-bearing et ScaledUiAmount
+
+Le pool détient le montant principal ; le « montant UI » est le principal multiplié par un facteur d'échelle dépendant du temps ou défini par l'administrateur. Le calcul du swap opère sur le principal :
+
+```
+principal_in = ui_amount_in / ui_multiplier(now)
+```
+
+Le SDK convertit automatiquement. Les lecteurs RPC directs doivent traiter `pool.token0Vault.amount` comme du principal.
+
+## Définition d'un « pool Token-2022 »
+
+Un pool est un pool Token-2022 si **l'un ou l'autre** des mints a `programId == TokenzQdB...`. L'API expose cela :
+
+```
+GET /pools/info/ids?ids=<POOL_ID>
+```
+
+```json
+{
+  "data": [{
+    "mintA": { "programId": "TokenzQdB...", "hasTransferFee": true, ... },
+    "mintB": { "programId": "Tokenkeg...", ... }
+  }]
+}
+```
+
+Utilisez `programId` pour le dispatch, et `hasTransferFee` pour afficher un avertissement dans l'UI.
+
+## Helpers SDK
+
+```ts
+import { Raydium, TOKEN_2022_PROGRAM_ID } from "@raydium-io/raydium-sdk-v2";
+import { ExtensionType, getExtensionTypes, unpackMint } from "@solana/spl-token";
+
+const raydium = await Raydium.load({ owner, connection });
+
+const acct = await connection.getAccountInfo(mintPubkey);
+if (!acct) throw new Error("mint not found");
+const mint = unpackMint(mintPubkey, acct, acct.owner);
+
+if (acct.owner.equals(TOKEN_2022_PROGRAM_ID)) {
+  const extensions = getExtensionTypes(mint.tlvData);
+  const accepted = new Set([
+    ExtensionType.TransferFeeConfig,
+    ExtensionType.MetadataPointer,
+    ExtensionType.TokenMetadata,
+    ExtensionType.InterestBearingConfig,
+    ExtensionType.ScaledUiAmount,
+  ]);
+  const rejecting = extensions.filter(e => !accepted.has(e));
+  if (rejecting.length) {
+    console.warn("Pool creation will revert unless this mint is whitelisted:", rejecting);
+  }
+}
+```
+
+## Erreurs d'intégration courantes
+
+- **Ne vérifier que le program ID.** Un mint peut être Token-2022 *et* non supporté. Parcourez la liste d'extensions par rapport à la liste blanche (et la liste blanche statique) avant d'autoriser la création de pool.
+- **Faire confiance au devis du SDK alors que le mint n'est pas accepté du tout.** L'API de devis ne refuse pas de coter — c'est la création du pool qui est annulée. Confirmez la sémantique de `is_supported_mint` hors chaîne avant d'exposer la création de pool dans votre UI.
+- **Coter sans la décote des frais de transfert.** Un mint avec 1 % de frais de transfert des deux côtés d'un pool CPMM à 0,25 % a des frais effectifs d'environ 2,25 %, pas 0,25 %. Utilisez le devis du SDK ou de l'API Trade — ne calculez jamais les frais manuellement à partir du seul palier de frais du pool.
+- **Appeler l'instruction `Swap` héritée sur un pool Token-2022.** `Swap` est antérieur à Token-2022. Utilisez `SwapV2` chaque fois que l'un ou l'autre mint est Token-2022.
+- **Lister automatiquement les nouveaux mints Token-2022.** Les wallets et agrégateurs doivent vérifier `TransferHook` et `NonTransferable` avant de présenter un mint aux utilisateurs ; les deux sont incompatibles avec Raydium.
+
+## Travaux futurs
+
+Éléments de la feuille de route de l'écosystème Solana et du protocole qui modifieraient cette matrice :
+
+- Programmes transfer-hook en liste blanche au niveau Solana (convention écosystème en évolution).
+- AMMs compatibles avec les transferts confidentiels (stade recherche).
+- Registre CPMM par mint plus large (parité avec CLMM).
+- Mise à niveau des dépendances pour que le décodage `ScaledUiConfig` de CLMM fonctionne sans l'heuristique Superstate.
+
+Cette page sera mise à jour lorsque l'un d'eux sera déployé.
+
+## Références
+
+- [`algorithms/token-2022-transfer-fees`](/fr/algorithms/token-2022-transfer-fees) — calcul des frais dans les swaps.
+- [`products/cpmm/instructions`](/fr/products/cpmm/instructions) — `SwapV2`, `Initialize`.
+- [`products/clmm/instructions`](/fr/products/clmm/instructions) — `SwapV2`, `CreatePool`, `CreateSupportMintAssociated`.
+- [`reference/error-codes`](/fr/reference/error-codes) — codes numériques `NotSupportMint` par programme.
+
+Sources :
+
+- `raydium-cp-swap/programs/cp-swap/src/utils/token.rs` — `MINT_WHITELIST`, `is_supported_mint`.
+- `raydium-clmm/programs/amm/src/util/token.rs` — `MINT_WHITELIST`, `superstate_allowlist`, `is_superstate_token`, `is_supported_mint`.
+- `raydium-clmm/programs/amm/src/instructions/admin/create_support_mint_associated.rs` — instruction de registre par mint.
+- `raydium-launchpad/programs/launchpad/src/instructions/initialize_with_token_2022.rs` — création du mint de base Token-2022 pour LaunchLab.

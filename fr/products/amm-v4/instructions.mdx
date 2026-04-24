@@ -1,0 +1,307 @@
+---
+title: "Instructions AMM v4"
+description: "Chaque instruction AMM v4 avec ses arguments, les comptes pool et OpenBook attendus, ainsi que les préconditions et postconditions associées."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/products/amm-v4/instructions)
+</Info>
+
+<Info>
+  Les instructions AMM v4 attendent uniformément un **côté pool** (comptes du programme AMM v4) et un **côté market** (comptes OpenBook pour le marché lié). L'omission ou la non-correspondance de l'un ou l'autre ensemble entraîne un revert. Les listes de comptes ci-dessous utilisent les noms de champs du SDK Raydium pour plus de clarté ; l'IDL sous-jacent utilise parfois des préfixes `serum_*`.
+</Info>
+
+## Inventaire des instructions
+
+| Groupe | Instruction | Notes |
+|-------|-------------|-------|
+| Cycle de vie du pool | `Initialize` | Legacy, remplacé par `Initialize2`. |
+| Cycle de vie du pool | `Initialize2` | Instruction courante de création de pool (toujours fonctionnelle ; l'interface utilise CPMM par défaut pour les nouveaux pools). |
+| Cycle de vie du pool | `PreInitialize` | Pré-alloue les comptes OpenBook `open-orders` / `target-orders` avant `Initialize2`. |
+| Liquidité | `Deposit` | Ajouter des liquidités, recevoir des LP. |
+| Liquidité | `Withdraw` | Brûler des LP, recevoir les deux côtés au prorata. |
+| Swap | `SwapBaseIn` | Swap à entrée exacte (chemin complet : vaults + OpenBook). |
+| Swap | `SwapBaseOut` | Swap à sortie exacte (chemin complet). |
+| Swap | `SwapBaseInV2` | Swap à entrée exacte qui contourne OpenBook — vaults uniquement, moins de comptes. |
+| Swap | `SwapBaseOutV2` | Swap à sortie exacte qui contourne OpenBook. |
+| Maintenance | `MonitorStep` | Crank : rafraîchit OpenBook, re-poste la grille. |
+| Maintenance | `SetParams` | Admin : modifier les paramètres du pool. |
+| Maintenance | `WithdrawPnl` | Récupère le PnL protocolaire accumulé vers les comptes du propriétaire du PnL. |
+| Maintenance | `WithdrawSrm` | Legacy : récupère les remises SRM accumulées par certains premiers marchés. |
+| Maintenance | `AdminCancelOrders` | Admin : annule toutes les ordres du pool sur OpenBook. |
+| Maintenance | `MigrateToOpenBook` | Relie un pool Serum-v3 à OpenBook. Historique. |
+| Maintenance | `CreateConfigAccount` | Admin : initialise le PDA `AmmConfig` au niveau du programme. |
+| Maintenance | `UpdateConfigAccount` | Admin : modifie les paramètres de configuration au niveau du programme. |
+| Diagnostics | `SimulateInfo` | Helper de cotation en lecture seule utilisé par le SDK / les clients. |
+
+Le SDK expose des constructeurs uniquement pour les instructions destinées aux utilisateurs. Les instructions de maintenance sont généralement invoquées par le keeper Raydium.
+
+## `Initialize2`
+
+Initialise un nouveau pool AMM v4 lié à un marché OpenBook existant.
+
+**Arguments**
+
+```
+nonce:        u8
+open_time:    u64
+init_pc_amount:   u64
+init_coin_amount: u64
+```
+
+**Comptes** (modifiable `W`, signataire `S`)
+
+| # | Nom | W | S | Notes |
+|---|------|---|---|-------|
+| 1 | `token_program` |   |   | SPL Token. |
+| 2 | `system_program` |   |   | |
+| 3 | `rent` |   |   | |
+| 4 | `amm` | W |   | Compte `AmmInfo` (clé seedée). |
+| 5 | `amm_authority` |   |   | PDA du programme. |
+| 6 | `amm_open_orders` | W |   | `OpenOrders` OpenBook (seedé). |
+| 7 | `lp_mint` | W |   | |
+| 8 | `coin_mint` |   |   | |
+| 9 | `pc_mint` |   |   | |
+| 10 | `pool_coin_token_account` | W |   | |
+| 11 | `pool_pc_token_account` | W |   | |
+| 12 | `pool_withdraw_queue` | W |   | |
+| 13 | `pool_target_orders_account` | W |   | |
+| 14 | `pool_lp_token_account` | W |   | ATA LP du créateur. |
+| 15 | `pool_temp_lp_token_account` | W |   | Compte temporaire. |
+| 16 | `market_program` |   |   | Programme OpenBook. |
+| 17 | `market` |   |   | Marché OpenBook. |
+| 18 | `user_wallet` | W | S | Créateur. Paie le rent et finance le dépôt initial. |
+| 19 | `user_token_coin` | W |   | |
+| 20 | `user_token_pc` | W |   | |
+
+**Postconditions**
+
+- `lp_supply = sqrt(init_coin_amount × init_pc_amount) − INIT_BURN`, où `INIT_BURN` ≈ 100 unités LP sont retirées de la circulation.
+- Les ordres OpenBook n'ont **pas** encore été postés ; le premier `MonitorStep` poste la grille initiale.
+
+**Erreurs courantes** — `InvalidInput` (décimales non correspondantes, non triées), `NotApproved`, `InvalidMarketState` côté OpenBook.
+
+## `Deposit`
+
+Ajouter des liquidités.
+
+**Arguments**
+
+```
+max_coin_amount: u64
+max_pc_amount:   u64
+base_side:       u64    // 0 = base sur coin, 1 = base sur pc
+// (certaines variantes du SDK acceptent également other_amount_min)
+```
+
+**Comptes** (abrégé)
+
+| # | Nom | W | S |
+|---|------|---|---|
+| 1 | `token_program` |   |   |
+| 2 | `amm` | W |   |
+| 3 | `amm_authority` |   |   |
+| 4 | `amm_open_orders` |   |   |
+| 5 | `amm_target_orders` | W |   |
+| 6 | `lp_mint` | W |   |
+| 7 | `pool_coin_token_account` | W |   |
+| 8 | `pool_pc_token_account` | W |   |
+| 9 | `market` |   |   |
+| 10 | `user_coin_token_account` | W |   |
+| 11 | `user_pc_token_account` | W |   |
+| 12 | `user_lp_token_account` | W |   |
+| 13 | `user_owner` |   | S |
+
+**Calcul** — prorata standard. En utilisant les réserves *effectives* du pool (vaults + ordres en carnet), le SDK calcule la paire coin/pc qui produit le montant LP donné et le compare aux valeurs `max_*`. Revert avec `ExceededSlippage` si l'un ou l'autre côté dépasse le plafond.
+
+## `Withdraw`
+
+Brûler des LP, recevoir les deux côtés.
+
+**Arguments**
+
+```
+amount: u64    // LP à brûler
+```
+
+**Comptes** — comme `Deposit` avec la direction inversée ; `lp_mint` est modifiable pour le burn, les ATA de l'utilisateur sont les destinataires. Une étape de règlement depuis OpenBook similaire à `MonitorStep` se produit en interne avant le calcul au prorata afin que le rachat utilise des réserves fraîches.
+
+## `SwapBaseIn`
+
+Swap à entrée exacte. Il s'agit toujours d'un swap via le **chemin AMM** (ne passe pas par le matching OpenBook).
+
+<Note>
+  **Utilisez les variantes V2 pour tout nouveau code.** Depuis qu'AMM v4 ne partage plus de liquidités avec OpenBook, les points d'entrée V1 (`SwapBaseIn`, `SwapBaseOut`) — qui exigent toujours l'ensemble complet des comptes OpenBook pour validation — sont fonctionnellement redondants. Les nouvelles intégrations doivent utiliser [`SwapBaseInV2` / `SwapBaseOutV2`](#swapbaseinv2-swapbaseoutv2), qui nécessitent une liste de comptes bien plus courte et représentent le chemin d'exécution canonique aujourd'hui. Les formes V1 sont documentées ici pour exhaustivité et pour la lecture des transactions on-chain existantes.
+</Note>
+
+**Arguments**
+
+```
+amount_in:            u64
+minimum_amount_out:   u64
+```
+
+**Comptes** (abrégé)
+
+| # | Nom | W | S |
+|---|------|---|---|
+| 1 | `token_program` |   |   |
+| 2 | `amm` | W |   |
+| 3 | `amm_authority` |   |   |
+| 4 | `amm_open_orders` | W |   |
+| 5 | `amm_target_orders` | W |   |
+| 6 | `pool_coin_token_account` | W |   |
+| 7 | `pool_pc_token_account` | W |   |
+| 8 | `market_program` |   |   |
+| 9 | `market` | W |   |
+| 10 | `market_bids` | W |   |
+| 11 | `market_asks` | W |   |
+| 12 | `market_event_queue` | W |   |
+| 13 | `market_coin_vault` | W |   |
+| 14 | `market_pc_vault` | W |   |
+| 15 | `market_vault_signer` |   |   |
+| 16 | `user_source_token_account` | W |   |
+| 17 | `user_dest_token_account` | W |   |
+| 18 | `user_owner` |   | S |
+
+**Calcul** — voir [`products/amm-v4/math`](/fr/products/amm-v4/math).
+
+**Préconditions**
+
+- `amm.status` autorise le swap (bit 0 du masque de bits de statut non activé).
+- `amm.state_data.pool_open_time <= now`.
+- `amount_in > 0`.
+- `user_source_token_account` contient au moins `amount_in`.
+
+**Postconditions**
+
+- L'utilisateur perd `amount_in` du token source, reçoit `amount_out ≥ minimum_amount_out` du token de destination.
+- `state_data.swap_*_in_amount` et `swap_*_out_amount` incrémentés (pour l'analytique).
+- `need_take_pnl_*` incrémenté de la part des frais protocolaires.
+
+**Erreurs courantes** — `ExceededSlippage`, `InvalidInput`, `InvalidStatus`, `InvalidMarket`.
+
+## `SwapBaseOut`
+
+Sortie exacte, inverse de `SwapBaseIn`. Mêmes comptes.
+
+**Arguments**
+
+```
+max_amount_in: u64
+amount_out:    u64
+```
+
+## `SwapBaseInV2` / `SwapBaseOutV2`
+
+Variantes de swap qui **ignorent entièrement les comptes OpenBook**. Le calcul est identique au chemin V1, mais la liste de comptes se réduit au seul côté AMM :
+
+| # | Nom | W | S |
+|---|------|---|---|
+| 1 | `token_program` |   |   |
+| 2 | `amm` | W |   |
+| 3 | `amm_authority` |   |   |
+| 4 | `amm_open_orders` |   |   |
+| 5 | `pool_coin_token_account` | W |   |
+| 6 | `pool_pc_token_account` | W |   |
+| 7 | `user_source_token_account` | W |   |
+| 8 | `user_dest_token_account` | W |   |
+| 9 | `user_owner` |   | S |
+
+Les réserves effectives du pool tiennent toujours compte des tokens postés sur OpenBook, donc le calcul de cotation est inchangé. Utilisez V2 pour économiser du compute et éviter de passer les comptes market quand vous n'avez pas besoin d'un crank OpenBook dans la même transaction. Le routeur Raydium utilise toujours la forme V2 lors du routage via AMM v4.
+
+Les arguments sont les mêmes que pour les formes V1 (`amount_in / minimum_amount_out` pour `SwapBaseInV2` ; `max_amount_in / amount_out` pour `SwapBaseOutV2`).
+
+## `MonitorStep` (legacy / inactif)
+
+<Note>
+  **N'est plus cranké.** AMM v4 ne partage plus de liquidités avec OpenBook, donc `MonitorStep` n'a rien à faire — le pool n'a plus d'ordres postés à régler, annuler ou remplacer. L'instruction reste dans le programme on-chain pour la rétrocompatibilité, mais le keeper Raydium ne l'appelle plus. L'appeler manuellement est effectivement un no-op (hormis le rafraîchissement d'un état mis à zéro) et ne devrait pas être nécessaire pour les intégrateurs.
+</Note>
+
+À l'origine, cette instruction cranquait l'interaction du pool avec OpenBook.
+
+**Arguments**
+
+```
+plan_order_limit:   u16
+place_order_limit:  u16
+cancel_order_limit: u16
+```
+
+**Comptes** — tout ce qui précède pour un swap, plus les comptes administratifs OpenBook.
+
+**Effet original** (plus pertinent en pratique) :
+
+- Réglait les ordres remplis (leurs produits étaient transférés de `market_coin_vault`/`market_pc_vault` vers les vaults du pool via CPI OpenBook).
+- Annulait les ordres obsolètes dont les prix ou tailles ne correspondaient plus aux `target_orders`.
+- Postait de nouveaux ordres pour combler l'écart entre `target_orders` et `amm_open_orders`.
+
+Sans permission. N'importe quel compte pouvait l'appeler ; historiquement, le keeper Raydium le faisait régulièrement.
+
+## `WithdrawPnl` / `TakePnl`
+
+Récupération administrative des frais protocolaires accumulés.
+
+**Arguments**
+
+- `WithdrawPnl` ne prend pas d'arguments ; il lit `need_take_pnl_*` et déplace ces montants exacts.
+
+**Comptes** (abrégé)
+
+| # | Nom | W | S |
+|---|------|---|---|
+| 1 | `token_program` |   |   |
+| 2 | `amm` | W |   |
+| 3 | `amm_authority` |   |   |
+| 4 | `amm_config` |   |   |
+| 5 | `amm_open_orders` | W |   |
+| 6 | `pool_coin_token_account` | W |   |
+| 7 | `pool_pc_token_account` | W |   |
+| 8 | `pnl_coin_token_account` | W |   | Destinataire, stocké sur `AmmConfig`. |
+| 9 | `pnl_pc_token_account` | W |   |
+| 10 | `pnl_owner` |   | S | Multisig admin. |
+| 11 | `market_program` |   |   |
+| 12 | `market` | W |   |
+| 13 | `market_event_queue` | W |   |
+| 14 | `market_coin_vault` | W |   |
+| 15 | `market_pc_vault` | W |   |
+| 16 | `market_vault_signer` |   |   |
+
+**Effet**
+
+- Transfère `need_take_pnl_coin` de `pool_coin_token_account` vers `pnl_coin_token_account`.
+- Idem pour pc.
+- Remet à zéro `need_take_pnl_coin` et `need_take_pnl_pc`.
+
+Aucun changement sur les réserves puisque le PnL accumulé était déjà exclu de l'invariant.
+
+## `SetParams`
+
+Modifications de paramètres administratifs : masque de bits de statut, profondeur de la grille d'ordres, vagues de montants, frais (rarement), etc. Appelé par le multisig Raydium. Les arguments sont un tag `param: u8` + une charge utile, analogue à `UpdateAmmConfig` de CPMM.
+
+## Matrice des changements d'état
+
+| Instruction | Offre `lp_mint` | Vaults | Compteurs PnL | OpenBook |
+|-------------|------------------|--------|--------------|----------|
+| `Initialize2` | Offre initiale mintée au créateur | `+ init_coin_amount`, `+ init_pc_amount` | 0 | OpenOrders créés |
+| `Deposit` | + | + les deux | — | règlement des fills |
+| `Withdraw` | − | − les deux | — | règlement des fills |
+| `SwapBaseIn` | — | + entrée, − sortie | + part PnL | re-post éventuel de la grille |
+| `SwapBaseOut` | — | + entrée, − sortie | + part PnL | re-post éventuel de la grille |
+| `MonitorStep` | — | règlement des fills | — | annulation / post |
+| `WithdrawPnl` | — | − (PnL récupéré) | 0 | — |
+| `SetParams` | — | — | — | — |
+
+## Pour aller plus loin
+
+- [`products/amm-v4/code-demos`](/fr/products/amm-v4/code-demos) — Exemples TypeScript pour les flux de swap et de LP.
+- [`products/amm-v4/fees`](/fr/products/amm-v4/fees) — Détails de `WithdrawPnl` et la répartition des frais.
+- [`reference/error-codes`](/fr/reference/error-codes) — Table de référence des codes d'erreur (les erreurs AMM v4 sont listées sur cette page).
+
+Sources :
+
+- [Programme AMM Raydium — `raydium-io/raydium-amm`](https://github.com/raydium-io/raydium-amm)
+- Module `Liquidity` du SDK Raydium v2
+- Programme OpenBook — validations de comptes côté marché

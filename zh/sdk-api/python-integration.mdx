@@ -1,0 +1,268 @@
+---
+title: "Python 集成"
+description: "通过 solders、solana-py 和 anchorpy 使用 Python 构建面向 Raydium 的机器人和后端——环境配置、读取池状态、发送 swap 以及典型的机器人架构。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/sdk-api/python-integration)
+</Info>
+
+<Info>
+  Raydium 没有发布官方 Python SDK。此处的模式由三个维护良好的社区库组合而成：**`solders`**（Rust 绑定的 Solana 原语）、**`solana-py`**（RPC 客户端）和 **`anchorpy`**（从 IDL 生成 Anchor 风格的指令构建器）。这种组合涵盖了 TS SDK 的全部功能，只是打磨程度略低。
+</Info>
+
+## 环境配置
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+
+pip install solders solana anchorpy construct base58
+```
+
+截至本文撰写时，可以协同工作的版本：
+
+```
+solders == 0.21.*
+solana  == 0.34.*
+anchorpy == 0.20.*
+```
+
+`anchorpy` 有时会落后于 `anchor-lang` 的版本；对于最近部署的 Raydium 程序，在提交之前请验证 IDL 能在你固定的 `anchorpy` 版本下正确编译。
+
+## 连接与密钥对
+
+```python
+from solana.rpc.async_api import AsyncClient
+from solders.keypair import Keypair
+
+client = AsyncClient("https://api.mainnet-beta.solana.com", commitment="confirmed")
+owner  = Keypair.from_bytes(bytes(open("keypair.json", "rb").read()))
+```
+
+`AsyncClient` 是 `async` 变体；同步 `Client` 可用于快速脚本，但凡发送多个请求的场景均建议使用 async。
+
+## 读取池状态
+
+大多数生产环境使用场景会从 Raydium 的 REST API（参见 [`sdk-api/rest-api`](/zh/sdk-api/rest-api)）读取已解码的池状态，而不是手动解码链上数据——这更简单，且对大多数用例而言延迟是可以接受的。
+
+```python
+import httpx
+
+async def get_pool(pool_id: str) -> dict:
+    async with httpx.AsyncClient() as http:
+        r = await http.get(
+            "https://api-v3.raydium.io/pools/info/ids",
+            params={"ids": pool_id},
+        )
+        r.raise_for_status()
+        data = r.json()
+        if not data["success"]:
+            raise RuntimeError(data["error"]["message"])
+        return data["data"][0]
+
+pool = await get_pool("58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2")
+print(pool["price"], pool["day"]["volume"])
+```
+
+对于需要尽可能低延迟的机器人，可以直接解码链上字节：
+
+```python
+from construct import Struct, Int64ul, Int128ul, Bytes, this
+
+# 部分 CPMM PoolState 布局（前几个字段）
+POOL_STATE_LAYOUT = Struct(
+    "discriminator"     / Bytes(8),
+    "amm_config"        / Bytes(32),
+    "pool_creator"      / Bytes(32),
+    "token_0_vault"     / Bytes(32),
+    "token_1_vault"     / Bytes(32),
+    "lp_mint"           / Bytes(32),
+    "token_0_mint"      / Bytes(32),
+    "token_1_mint"      / Bytes(32),
+    # ...
+)
+
+from solders.pubkey import Pubkey
+
+async def decode_pool(pool_id: Pubkey) -> dict:
+    resp = await client.get_account_info(pool_id)
+    data = resp.value.data
+    return POOL_STATE_LAYOUT.parse(data)
+```
+
+完整布局在 `src/raydium/cpmm/layout.ts`（TS 源码）中；按需将其移植到 `construct`。`anchorpy` 可以在给定 IDL 的情况下自动完成此操作——见下文。
+
+## 构建并发送 swap
+
+为简便起见，使用 Raydium 的**服务端构建交易**接口。服务器返回一个已准备好签名的交易；你只需添加自己的签名：
+
+```python
+import httpx
+import base64
+from solders.transaction import VersionedTransaction
+from solana.rpc.types import TxOpts
+
+async def swap(pool_id: str, amount_in: int, slippage_bps: int):
+    async with httpx.AsyncClient() as http:
+        r = await http.get(
+            "https://api-v3.raydium.io/transaction/swap-base-in",
+            params={
+                "poolId":       pool_id,
+                "amount":       amount_in,
+                "inputMint":    "So11111111111111111111111111111111111111112",  # WSOL
+                "outputMint":   "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",  # USDC
+                "slippageBps":  slippage_bps,
+                "wallet":       str(owner.pubkey()),
+                "txVersion":    "V0",
+                "computeUnitPriceMicroLamports": 50_000,
+            },
+        )
+        r.raise_for_status()
+        data = r.json()["data"]
+
+    # 解码预构建的 tx，用我们的密钥对签名，然后发送。
+    raw  = base64.b64decode(data["tx"]["transaction"])
+    tx   = VersionedTransaction.from_bytes(raw)
+    tx.sign([owner])
+
+    sig = await client.send_transaction(tx, opts=TxOpts(skip_preflight=False))
+    await client.confirm_transaction(sig.value, commitment="confirmed")
+    return sig.value, data["swapResponse"]
+```
+
+这是搭建可运行机器人的最快路径。服务器报价很快过期（≈30s）；请勿缓存。
+
+## 在客户端构建 swap（通过 `anchorpy`）
+
+适用于低延迟场景，或无法访问 Raydium API 时（受制裁地区、气隔离环境）：
+
+```python
+from anchorpy import Program, Provider, Wallet, Context
+from solana.rpc.async_api import AsyncClient
+from solders.pubkey import Pubkey
+import json
+
+idl = json.load(open("cpmm.json"))  # from raydium-sdk-v2
+provider = Provider(client, Wallet(owner))
+program  = Program(idl, Pubkey.from_string(CPMM_PROGRAM_ID), provider)
+
+# Invoke swap_base_input:
+tx_sig = await program.rpc["swap_base_input"](
+    amount_in,
+    minimum_amount_out,
+    ctx=Context(
+        accounts={
+            "payer":                owner.pubkey(),
+            "authority":            owner.pubkey(),
+            "amm_config":           amm_config_pk,
+            "pool_state":           pool_state_pk,
+            "input_token_account":  user_input_ata,
+            "output_token_account": user_output_ata,
+            "input_vault":          input_vault_pk,
+            "output_vault":         output_vault_pk,
+            "input_token_program":  TOKEN_PROGRAM_ID,
+            "output_token_program": TOKEN_PROGRAM_ID,
+            "input_token_mint":     input_mint,
+            "output_token_mint":    output_mint,
+            "observation_state":    observation_state_pk,
+        },
+    ),
+)
+```
+
+PDA 推导（observation state、池授权）遵循与 CPMM 章节中相同的公式。`anchorpy` 不会自动推导它们。
+
+## 典型的机器人架构
+
+常见的 Python Raydium 机器人结构：
+
+```
+┌──────────────────┐
+│ Scheduler        │  cron / asyncio / redis queue
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Price poller     │  httpx + Raydium REST API
+│  (per pool)      │  or WebSocket RPC sub
+└──────────┬───────┘
+           │ event
+           ▼
+┌──────────────────┐
+│ Strategy engine  │  compute signal, decide trade params
+└──────────┬───────┘
+           │ trade params
+           ▼
+┌──────────────────┐
+│ TX builder       │  Raydium REST server-built-tx or anchorpy
+│ + signer         │  solders.Keypair
+└──────────┬───────┘
+           │ VersionedTransaction
+           ▼
+┌──────────────────┐
+│ RPC sender       │  solana-py AsyncClient + Jito RPC
+│ (retry + monitor)│  priority-fee logic
+└──────────┬───────┘
+           │ sig
+           ▼
+┌──────────────────┐
+│ Ledger store     │  Postgres for positions, pending txs, PnL
+└──────────────────┘
+```
+
+生产环境的关键决策：
+
+- **RPC 提供商。** 公共主网 RPC 会严格限速。对于持续性流量，请使用专用提供商（Helius、QuickNode、Triton）。
+- **通过 WebSocket 获取池状态。** `client.account_subscribe(pool_id)` 在每次状态变更时推送更新，比轮询要及时得多。
+- **优先费提供商。** Helius 有 `getPriorityFeeEstimate` 接口；Triton 也有自己的实现。根据目标程序近期费用的第 75 百分位来设定费用大小。
+- **对 MEV 敏感的交易使用 Bundle。** 如果无法承受夹击风险，通过 Jito 的 block engine 路由。Python 库：`jito-sdk-python`（第三方，质量参差不齐）。
+
+## 读取 Farm 状态
+
+```python
+FARM_V6_ID = Pubkey.from_string("...")
+
+async def get_farm_v6(farm_id: Pubkey):
+    resp = await client.get_account_info(farm_id)
+    return farm_v6_idl_program.account["FarmState"].decode(resp.value.data)
+
+farm = await get_farm_v6(farm_id)
+print(farm.total_staked, farm.reward_info_count)
+for r in farm.reward_infos[:farm.reward_info_count]:
+    print(r.reward_mint, r.emission_per_second_x64)
+```
+
+`anchorpy` 的 `.account["X"].decode(bytes)` 返回一个与 IDL 结构体对应的原生 Python 对象。
+
+## 常见陷阱
+
+### 1. 小数处理
+
+Python 原生的 `float` 是 IEEE-754 双精度浮点数；9 位小数的 mint 中的金额（1 SOL = 1e9 units）保持精确，但比率和乘积会损失精度。对所有金额字段使用 `int`（`solders` 对所有金额字段返回 `int`），并对任何价格运算使用 `decimal.Decimal`。
+
+### 2. 基于 Slot 与基于时间戳的推理
+
+部分 farm 版本使用 slot 计数器；LaunchLab 使用时间戳。`solana-py` 在 RPC 响应中返回 `slot`，但将 slot 转换为时间戳是有损的（因出块者调度而异）。如果需要挂钟时间，请显式调用 `get_block_time(slot)`。
+
+### 3. 连接池耗尽
+
+`AsyncClient` 默认每个请求打开一个 HTTP 连接。在高负载下，请复用 `httpx.AsyncClient` 会话，并设置适当的 `limits=httpx.Limits(max_connections=100)`。
+
+### 4. 交易大小限制
+
+Python 构建的交易不比 TS 构建的小——1232 字节限制同样适用。对于经过超过约 2 个池路由的任何交易，请使用 V0 交易（地址查找表）。
+
+## 参考资料
+
+- [`sdk-api/rest-api`](/zh/sdk-api/rest-api) — 上文使用的 HTTP 接口。
+- [`sdk-api/anchor-idl`](/zh/sdk-api/anchor-idl) — 获取供 `anchorpy` 使用的 IDL。
+- [`integration-guides/routing-and-mev`](/zh/integration-guides/routing-and-mev) — Jito bundle 模式。
+
+来源：
+
+- [solders](https://github.com/kevinheavey/solders)
+- [solana-py](https://github.com/michaelhly/solana-py)
+- [anchorpy](https://github.com/kevinheavey/anchorpy)

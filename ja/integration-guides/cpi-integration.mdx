@@ -1,0 +1,415 @@
+---
+title: "カスタムプログラムからの CPI"
+description: "Raydium を呼び出すオンチェーンプログラムのコンポジションパターン — エスクロー、アグリゲータープロキシ、自動複利ボルト — アカウント構築、PDA 署名者、remaining accounts、コンピュートバジェットの割り当てを含む完全な実例付き。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/integration-guides/cpi-integration)
+</Info>
+
+<Info>
+  [`sdk-api/rust-cpi`](/ja/sdk-api/rust-cpi) では各 Raydium プログラムを呼び出す低レベルの仕組みを説明しています。このページはその上位の補足資料です: 自分のプログラムに Raydium を組み込む *理由*、ユースケースに合う *パターン*、そしてエンドツーエンドで必要なグルーコード全体を解説します。
+</Info>
+
+## CPI が適切な選択である場合
+
+カスタムプログラムが意味を持つのは、トレードが *あなたのプログラムだけが変更できる* 他のオンチェーン状態と原子的に発生する必要があるときです。よくあるケース:
+
+- **エスクロー / 指値注文プログラム** — ユーザーが mint をエスクローに預け、プログラムが価格条件を監視し、トリガーされると Raydium 経由でスワップしてユーザーのアカウントにクレジットします。
+- **アグリゲータープロキシ** — 1 つのインストラクションで Raydium と 1 つ以上の他の DEX を経由するスワップをルーティングし、すべてのホップをプログラムが所有する単一のスリッページチェックでカバーします。
+- **自動複利ボルト** — LP またはファームステークをボルトにデポジットし、ボルトが定期的にリワードを収穫して流動性を再供給し、シェアトークンを発行します。
+- **ストラテジーボルト** — CLMM 経由のスワップでリバランスするレバレッジド LP ポジション、1 トランザクションでポジションをクローズしてコラテラルをスワップするリクイデーター。
+- **カスタムベスティング付きトークンローンチプラットフォーム** — プログラムがベスティングトークンを保持し、スケジュールに従って Raydium プールへリリースします。
+
+オフチェーンコードからスワップを送信するだけなら CPI は過剰です — SDK を使ってください。CPI がその複雑さに見合うのは、自分の状態との原子性が要件である場合だけです。
+
+## コンポジションパターン
+
+### パターン 1: シンプルなプロキシ
+
+プログラムがある種のポリシー（例: ホワイトリストに登録された mint ペア、認証済みユーザーへの手数料割引）を検証してから Raydium に転送する単一のインストラクションを公開します。
+
+```
+┌──────────────┐   user tx    ┌────────────────┐  CPI  ┌──────────┐
+│ user         │─────────────▶│ your program   │──────▶│ Raydium  │
+└──────────────┘              │  (validate)    │       │  (CPMM)  │
+                              └────────────────┘       └──────────┘
+```
+
+状態はユーザーの ATA に存在します。プログラムはトークンを所有しません。トラストのフットプリントが最小です。
+
+### パターン 2: エスクロー
+
+プログラムがユーザーの入力 mint を保持する PDA を所有します。トリガー時に PDA が自身の残高をスワップするために Raydium への CPI に署名します。
+
+```
+           deposit                   trigger
+   user ───────────▶  PDA vault  ───────────────▶  Raydium swap
+                     (your prog)                    (signed by PDA)
+                                                            │
+                                                            ▼
+                                                    PDA vault (output mint)
+                                                            │
+                                                     withdraw ▼
+                                                         user
+```
+
+重要な詳細: PDA は `CpiContext::new_with_signer` 経由で署名します。[署名者シード](#pda-signer-seeds) を参照してください。
+
+### パターン 3: 複数ホップのコンポジション
+
+プログラムが 1 つのインストラクションで複数の CPI を発行し、すべてに単一のスリッページ境界を適用します。各 Raydium スワップインストラクションには独自の `minimum_amount_out` がありますが、それを 0（または非常に緩いフロア）に設定し、最後のホップの後に自分自身で厳格な最終ミニマムを適用します。
+
+```
+instruction:
+  CPI swap: tokenA → tokenB   (raydium, loose min)
+  CPI swap: tokenB → tokenC   (raydium / third-party, loose min)
+  CPI swap: tokenC → tokenD   (raydium, loose min)
+  require(user.tokenD_ata.amount - pre_balance >= user_min_out)
+```
+
+これによりルート全体に対する単一のリバートゲートが得られます。各ホップがスリッページセーフであると確信できる場合にのみこのパターンを使用してください。そうでなければ各ホップに独自の min を適用させてください。
+
+### パターン 4: ボルト / ストラテジー
+
+プログラムが PDA 内に LP トークンまたはファームステークを保持します。キーパー（またはユーザー）が `compound()` を呼び出すと:
+
+1. ファームからリワードを収穫します。
+2. リワードをプールトークンにスワップします（CPMM または CLMM への CPI）。
+3. 収益を LP に再デポジットします（別の CPI）。
+4. 新しい LP をステークします（別の CPI）。
+
+すべて 1 トランザクションで行われるため、ボルトの NAV が原子的に動きます。コンピュートバジェットは通常 600k〜1M CU で、アドレスルックアップテーブルは必須です。
+
+## アカウントリストの構築
+
+呼び出しプログラムの `Accounts` 構造体は Raydium プログラムのアカウント順序を反映しますが、Raydium 側のほとんどのアカウントは Raydium 自身が検証するため `UncheckedAccount` となります。制約を追加するのは *あなたが所有する* アカウントのみです:
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_spl::token::{Token, TokenAccount};
+
+#[derive(Accounts)]
+pub struct EscrowSwap<'info> {
+    /// The escrow PDA; holds input mint and signs the CPI.
+    #[account(
+        mut,
+        seeds = [b"escrow", user.key().as_ref()],
+        bump = escrow.bump,
+    )]
+    pub escrow: Account<'info, Escrow>,
+
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    // ----- Raydium-side accounts, mostly unchecked -----
+
+    /// CHECK: validated by CPMM
+    #[account(mut)] pub pool_state: UncheckedAccount<'info>,
+    /// CHECK: validated by CPMM
+    pub amm_config: UncheckedAccount<'info>,
+    /// CHECK: validated by CPMM
+    pub pool_authority: UncheckedAccount<'info>,
+    #[account(mut)] pub input_vault:  Account<'info, TokenAccount>,
+    #[account(mut)] pub output_vault: Account<'info, TokenAccount>,
+    /// CHECK: validated by CPMM
+    #[account(mut)] pub observation_state: UncheckedAccount<'info>,
+
+    /// Escrow's input ATA — owned by the escrow PDA.
+    #[account(
+        mut,
+        associated_token::mint = input_mint,
+        associated_token::authority = escrow,
+    )]
+    pub escrow_input_ata: Account<'info, TokenAccount>,
+
+    /// Escrow's output ATA.
+    #[account(
+        mut,
+        associated_token::mint = output_mint,
+        associated_token::authority = escrow,
+    )]
+    pub escrow_output_ata: Account<'info, TokenAccount>,
+
+    pub input_mint:  Account<'info, anchor_spl::token::Mint>,
+    pub output_mint: Account<'info, anchor_spl::token::Mint>,
+
+    pub cpmm_program:       Program<'info, raydium_cp_swap::program::RaydiumCpSwap>,
+    pub token_program:      Program<'info, Token>,
+    pub token_program_2022: Program<'info, anchor_spl::token_2022::Token2022>,
+}
+```
+
+この非対称性 — 自分のアカウントには厳格な検証、Raydium のアカウントには `UncheckedAccount` — は怠慢ではありません。受信者は自分のものを検証します。呼び出し側で二重検証してもただ CU を浪費するだけで、Raydium が新しい構造体レイアウトフィールドをリリースしたときに同期が取れなくなるリスクがあります。
+
+## CPI 呼び出し自体
+
+```rust
+use raydium_cp_swap::cpi::{self, accounts::Swap as CpmmSwap};
+
+pub fn escrow_swap(
+    ctx: Context<EscrowSwap>,
+    amount_in: u64,
+    minimum_amount_out: u64,
+) -> Result<()> {
+    let user_key = ctx.accounts.user.key();
+    let bump     = ctx.accounts.escrow.bump;
+    let seeds: &[&[u8]] = &[b"escrow", user_key.as_ref(), &[bump]];
+    let signer: &[&[&[u8]]] = &[seeds];
+
+    let cpi_accounts = CpmmSwap {
+        payer:                ctx.accounts.user.to_account_info(),
+        authority:            ctx.accounts.escrow.to_account_info(),
+        amm_config:           ctx.accounts.amm_config.to_account_info(),
+        pool_state:           ctx.accounts.pool_state.to_account_info(),
+        input_token_account:  ctx.accounts.escrow_input_ata.to_account_info(),
+        output_token_account: ctx.accounts.escrow_output_ata.to_account_info(),
+        input_vault:          ctx.accounts.input_vault.to_account_info(),
+        output_vault:         ctx.accounts.output_vault.to_account_info(),
+        input_token_program:  ctx.accounts.token_program.to_account_info(),
+        output_token_program: ctx.accounts.token_program.to_account_info(),
+        input_token_mint:     ctx.accounts.input_mint.to_account_info(),
+        output_token_mint:    ctx.accounts.output_mint.to_account_info(),
+        observation_state:    ctx.accounts.observation_state.to_account_info(),
+    };
+
+    let cpi_ctx = CpiContext::new_with_signer(
+        ctx.accounts.cpmm_program.to_account_info(),
+        cpi_accounts,
+        signer,
+    );
+
+    cpi::swap_base_input(cpi_ctx, amount_in, minimum_amount_out)?;
+    Ok(())
+}
+```
+
+### PDA 署名者シード
+
+CPI が成功するのは、`authority` として渡された PDA が呼び出し側が主張する導出と一致する場合のみです。両者は以下について合意している必要があります:
+
+1. シードバイト列（ここでは `[b"escrow", user.key().as_ref()]`）。
+2. バンプ。
+3. 呼び出しプログラム ID（Raydium のものではなく、あなたのプログラム）。
+
+Raydium は authority が誰であるかを気にしません — `authority` の署名がトランザクションをカバーしており、入力 ATA がその authority によって所有されていることだけを確認します。検証は `anchor_spl::token::transfer` で行われます: ATA の `authority` フィールドが署名者と一致していなければなりません。
+
+よくあるバグ: `user` を authority として渡す（そしてエスクロー PDA が所有する `escrow_input_ata` から転送する）。SPL Token プログラムは `owner mismatch` で拒否します。`authority` フィールドが常に ATA オーナーと一致するようにしてください。
+
+## Remaining accounts
+
+いくつかの Raydium インストラクションは固定アカウントの後に可変長のアカウントリストを追加します — **remaining accounts** です。
+
+- **CLMM `SwapV2`**: スワップが走査する可能性のある tick arrays の `TickArrayState` アカウント 1〜8 個、スワップ方向順。
+- **Farm v6 `Deposit` / `Harvest` / `Withdraw`**: ライブなリワードスロットごとに `(reward_vault, user_reward_ata)` ペア。
+- **Token-2022 transfer-hook mints**: transfer-hook プログラムとフックが必要とするアカウント。
+
+Anchor CPI ヘルパーは remaining accounts の型チェックを行いません。そのまま渡してください:
+
+```rust
+let cpi_ctx = CpiContext::new_with_signer(program, accounts, signer)
+    .with_remaining_accounts(ctx.remaining_accounts.to_vec());
+```
+
+**順序が重要です。** CLMM の場合:
+
+```
+remaining = [
+    tick_array_in_direction_0,    // first one crossed
+    tick_array_in_direction_1,
+    ...,
+]
+```
+
+farm v6 harvest の場合:
+
+```
+remaining = [
+    reward_vault_0, user_reward_ata_0,
+    reward_vault_1, user_reward_ata_1,
+    // omit any slot whose reward_state is Uninitialized
+]
+```
+
+呼び出しプログラムは、クライアントから受け取った remaining accounts を変更せずにそのまま渡さなければなりません。フィルタリングや並び替えを試みないでください。
+
+## コンポーズドコールのコンピュートバジェット
+
+CPI はコールフレーム自体に約 1,500 CU かかり、呼び出し先の CU 使用量が積み上がります。Raydium CPI ごとの大まかなバジェット:
+
+| コール | CU (SPL Token) | CU (Token-2022) |
+|------|----------------|-----------------|
+| CPMM swap_base_input | ~150,000 | ~200,000 |
+| CLMM swap_v2 (単一 tick array) | ~180,000 | ~230,000 |
+| CLMM swap_v2 (2 tick クロス) | ~220,000 | ~270,000 |
+| Farm v6 deposit | ~120,000 | ~150,000 |
+| Farm v6 harvest (リワードスロットあたり) | +30,000 | +40,000 |
+| AMM v4 swap_base_in | ~140,000 | n/a |
+
+各 CPI フレームに ~1,500、自分のプログラムのオーバーヘッドに ~20,000 を追加してください。`harvest → swap A → swap B → deposit LP → stake LP` を行う自動複利ボルトは簡単に 700k CU に達します。
+
+常に明示的な `ComputeBudgetProgram::set_compute_unit_limit` を設定してください:
+
+```ts
+import { ComputeBudgetProgram } from "@solana/web3.js";
+
+const tx = new Transaction().add(
+  ComputeBudgetProgram.setComputeUnitLimit({ units: 900_000 }),
+  ComputeBudgetProgram.setComputeUnitPrice({ microLamports: priorityFeeMicroLamports }),
+  yourInstruction,
+);
+```
+
+デフォルトの 200k CU 上限は、コンポーズドコールが完了するずっと前に静かに枯渇します。
+
+## エラーの伝播
+
+Raydium のプログラムは安定したエラーコードを持つ Anchor エラーを返します。呼び出しプログラムはそれらを `Err(ProgramError::Custom(code))` として受け取ります。デフォルトではバブルアップします:
+
+```rust
+cpi::swap_base_input(cpi_ctx, amount_in, minimum_amount_out)?;
+```
+
+特定のコードをインターセプトする場合:
+
+```rust
+use raydium_cp_swap::error::ErrorCode as CpmmErr;
+
+match cpi::swap_base_input(cpi_ctx, amount_in, minimum_amount_out) {
+    Ok(_) => {},
+    Err(err) if is_err(err, CpmmErr::ExceededSlippage) => {
+        // Your program might want to retry at a larger slippage, or unwind state.
+        return err!(YourErr::PoolTooVolatile);
+    }
+    Err(err) => return Err(err),
+}
+```
+
+エラーコードと意味のマッピングは IDL ポリシー（[`sdk-api/anchor-idl`](/ja/sdk-api/anchor-idl)）に基づいて安定しており、新しいコードは末尾に追加され、既存のコードの意味は変わりません。
+
+## 完全な実例: 指値注文エスクロー
+
+フロー:
+
+1. **`open_order`** — ユーザーが `amount_in` の `input_mint` をエスクロー PDA にデポジットし、目標 `min_amount_out` と有効期限を記録します。
+2. **`execute_order`** — 誰でも（キーパーが）現在のプールアカウントで呼び出します。プログラムが現在のクォート ≥ `min_amount_out` を確認し、Raydium スワップに CPI してアウトプットをエスクロー内に保持します。
+3. **`claim`** — ユーザーがエスクローからアウトプット mint を引き出します。
+
+```rust
+#[account]
+pub struct LimitOrder {
+    pub user:          Pubkey,
+    pub input_mint:    Pubkey,
+    pub output_mint:   Pubkey,
+    pub amount_in:     u64,
+    pub min_out:       u64,
+    pub expiry_unix:   i64,
+    pub state:         u8,    // 0 open, 1 filled, 2 cancelled, 3 expired
+    pub bump:          u8,
+}
+
+#[program]
+pub mod limit_orders {
+    use super::*;
+
+    pub fn execute_order(
+        ctx: Context<ExecuteOrder>,
+    ) -> Result<()> {
+        let order = &ctx.accounts.order;
+        require!(order.state == 0, OrderErr::NotOpen);
+        require!(Clock::get()?.unix_timestamp < order.expiry_unix, OrderErr::Expired);
+
+        let user_key = order.user;
+        let seeds: &[&[u8]] = &[b"order", user_key.as_ref(), &[order.bump]];
+        let signer: &[&[&[u8]]] = &[seeds];
+
+        let pre_out_balance = ctx.accounts.escrow_output_ata.amount;
+
+        let cpi_accounts = CpmmSwap {
+            payer:                ctx.accounts.keeper.to_account_info(),
+            authority:            ctx.accounts.order.to_account_info(),
+            amm_config:           ctx.accounts.amm_config.to_account_info(),
+            pool_state:           ctx.accounts.pool_state.to_account_info(),
+            input_token_account:  ctx.accounts.escrow_input_ata.to_account_info(),
+            output_token_account: ctx.accounts.escrow_output_ata.to_account_info(),
+            input_vault:          ctx.accounts.input_vault.to_account_info(),
+            output_vault:         ctx.accounts.output_vault.to_account_info(),
+            input_token_program:  ctx.accounts.token_program.to_account_info(),
+            output_token_program: ctx.accounts.token_program.to_account_info(),
+            input_token_mint:     ctx.accounts.input_mint.to_account_info(),
+            output_token_mint:    ctx.accounts.output_mint.to_account_info(),
+            observation_state:    ctx.accounts.observation_state.to_account_info(),
+        };
+
+        let cpi_ctx = CpiContext::new_with_signer(
+            ctx.accounts.cpmm_program.to_account_info(),
+            cpi_accounts,
+            signer,
+        );
+
+        // Let the escrow enforce the minimum — we trust Raydium's slippage, but we
+        // also re-check our own post-swap delta in case a future change ever relaxes it.
+        cpi::swap_base_input(cpi_ctx, order.amount_in, order.min_out)?;
+
+        ctx.accounts.escrow_output_ata.reload()?;
+        let delta = ctx.accounts.escrow_output_ata.amount
+            .checked_sub(pre_out_balance)
+            .ok_or(error!(OrderErr::AccountingError))?;
+        require!(delta >= order.min_out, OrderErr::InsufficientOutput);
+
+        let order = &mut ctx.accounts.order;
+        order.state = 1;
+        Ok(())
+    }
+}
+```
+
+キーパーがトランザクション手数料を支払います（キーパー手数料は別の場所で受け取ります — ここには示していません）。エスクロー PDA が CPI に署名します。Raydium 側のスリッページチェック *と* エスクロー自身のデルタチェックの両方がフロアを適用します — 二重の安全策です。
+
+## テスト
+
+インテグレーションテスト用にローカルバリデーターに Raydium プログラムをプル（`Anchor.toml` から）:
+
+```toml
+[test.validator]
+clone = [
+  { address = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK" }, # CPMM
+  { address = "CLMM...." },                                     # CLMM
+  { address = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8" }, # AMM v4
+  { address = "FarmqiPv5eAj3j1GMdMCMUGXqPUvmquZtMy86QH6rzhG" }, # Farm v6
+]
+```
+
+テストが実際にスワップを実行できるように、プールステートアカウントもクローンしてください。`anchor test` は起動時にメインネットからフェッチします。[`sdk-api/rust-cpi`](/ja/sdk-api/rust-cpi#testing-a-cpi-flow) を参照してください。
+
+## コンポジション特有の落とし穴
+
+### リエントランシー
+
+Solana には真のリエントランシーはありません — CPI は同じ呼び出し内で元のプログラムにコールバックすることはできません。しかし、論理的なリエントランシーを自分で作り出すことはできます: 状態を読み取る CPI の後で、CPI が状態を変更していないと仮定してコードが再度読み取るケースです。Raydium の CPI はあなたの状態に触れないため、フラッシュローンのコンテキストほどは懸念されません。しかし、Raydium をレンディングプロトコルと組み合わせる場合は注意が必要です。
+
+### アカウントのミュータビリティのずれ
+
+プログラムがアカウントを `mut` として渡しても Raydium が読み取り専用を期待している場合（またはその逆）、ランタイムは `InvalidAccountData` で呼び出しを拒否します。IDL で Raydium のインストラクションが期待するミュータビリティを常に確認してください。`anchor_cp_swap::cpi::accounts::Swap` はフィールドタイプを通じてこれを適用します。
+
+### Token-2022 プログラムフィールド
+
+入力 mint と出力 mint は異なるトークンプログラム配下にある場合があります — 一方が SPL Token、他方が Token-2022。CPI にはこのために別々の `input_token_program` と `output_token_program` フィールドがあります。常に各 mint の `owner` フィールドを確認し、正しいプログラムを各スロットにルーティングしてください。
+
+### バージョン化トランザクション
+
+2 回以上の Raydium CPI と ATA 作成を行うコンポーズドトランザクションは、レガシー（LUT なしの v0）トランザクションに収まらないことがほとんどです。アドレスルックアップテーブルを使った V0 を使用してください。Raydium のパブリック LUT は `raydium.getRaydiumLutAddresses()` で取得してください。
+
+## 参考資料
+
+- [`sdk-api/rust-cpi`](/ja/sdk-api/rust-cpi) — 低レベルの CPI メカニクス。
+- [`integration-guides/priority-fee-tuning`](/ja/integration-guides/priority-fee-tuning) — コンピュートバジェットのサイジング。
+- [`products/cpmm/code-demos`](/ja/products/cpmm/code-demos)、[`products/clmm/code-demos`](/ja/products/clmm/code-demos)、[`products/farm-staking/code-demos`](/ja/products/farm-staking/code-demos) — プロダクトごとの CPI スニペット。
+
+ソース:
+
+- [raydium-cp-swap CPI クレート](https://github.com/raydium-io/raydium-cp-swap)
+- [raydium-clmm CPI クレート](https://github.com/raydium-io/raydium-clmm)
+- [Anchor CPI ドキュメント](https://www.anchor-lang.com/docs/cross-program-invocations)

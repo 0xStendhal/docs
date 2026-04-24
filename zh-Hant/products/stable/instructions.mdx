@@ -1,0 +1,349 @@
+---
+title: "Stable AMM 指令"
+description: "完整指令集：Initialize、InitModelData、UpdateModelData、Deposit、Withdraw、SwapBaseIn、SwapBaseOut、MonitorStep、SetParams、WithdrawPnl、WithdrawSrm、PreInitialize、SimulateInfo。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/stable/instructions)
+</Info>
+
+<Info>
+  Stable AMM 與 AMM v4 共享大部分指令介面。獨有的指令為 `InitModelData` 和 `UpdateModelData`，用於建立與更新查詢表。所有其他操作（swap、deposit、withdraw、crank）均遵循與 AMM v4 相同的模式。
+</Info>
+
+## 指令清單
+
+| 指令 | 類別 | 說明 |
+|-------------|----------|-------|
+| `Initialize` | 生命週期 | 建立資金池（需預先配置 model-data 帳戶）。 |
+| `PreInitialize` | 生命週期 | 舊版預配置輔助工具。 |
+| `InitModelData` | 模型設定 | 建立並初始化查詢表。 |
+| `UpdateModelData` | 模型設定 | 每次呼叫最多填入 5 個表格元素。 |
+| `Deposit` | 流動性 | 添加流動性，獲得 LP。 |
+| `Withdraw` | 流動性 | 銷毀 LP，取回雙側資產。 |
+| `SwapBaseIn` | Swap | 精確輸入交換。 |
+| `SwapBaseOut` | Swap | 精確輸出交換。 |
+| `MonitorStep` | Crank | 結算 OpenBook，更新訂單。 |
+| `SetParams` | 管理 | 更改資金池參數。 |
+| `WithdrawPnl` | 管理 | 提取累積的協議費用。 |
+| `WithdrawSrm` | 舊版 | 提取 SRM 回饋（**舊版**）。 |
+| `SimulateInfo` | 診斷 | 唯讀報價輔助工具。 |
+
+## `Initialize`
+
+建立一個新的 Stable AMM 資金池，綁定現有的 OpenBook 市場與預先建立的 `ModelDataInfo` 帳戶。
+
+**參數**
+
+```
+nonce: u8
+open_time: u64
+```
+
+**帳戶**（可寫 `W`，簽名者 `S`）
+
+| # | 名稱 | W | S | 說明 |
+|---|------|---|---|-------|
+| 1 | `token_program` |   |   | SPL Token。 |
+| 2 | `system_program` |   |   | |
+| 3 | `rent` |   |   | |
+| 4 | `amm` | W |   | 資金池的 `AmmInfo` 帳戶。 |
+| 5 | `amm_authority` |   |   | 程式範圍的 PDA。 |
+| 6 | `amm_open_orders` | W |   | OpenBook `OpenOrders`。 |
+| 7 | `lp_mint` | W |   | 可替換的 LP 代幣 mint。 |
+| 8 | `coin_mint` |   |   | |
+| 9 | `pc_mint` |   |   | |
+| 10 | `pool_coin_token_account` | W |   | 資金池的 coin 金庫。 |
+| 11 | `pool_pc_token_account` | W |   | 資金池的 pc 金庫。 |
+| 12 | `amm_target_orders` | W |   | OpenBook 訂單網格。 |
+| 13 | `model_data_account` |   |   | **查詢表帳戶。** |
+| 14 | `serum_program` |   |   | OpenBook 程式。 |
+| 15 | `serum_market` |   |   | OpenBook 市場。 |
+| 16 | `user_dest_lp_token` | W |   | 創建者的 LP ATA（接收初始 LP）。 |
+| 17 | `user_wallet` | W | S | 創建者；支付租金，資助初始存款。 |
+| (選填) | `srm_token` | W |   | 用於費用折扣的 SRM 代幣帳戶（舊版）。 |
+
+**前置條件**
+
+- `model_data_account` 必須已由先前的 `InitModelData` 建立並初始化。
+- `lp_mint` 必須為空（零供應量）。
+- 金庫必須存在且由 `amm_authority` 擁有。
+
+**後置條件**
+
+- `AmmInfo` 已初始化所有參照。
+- `TargetOrders` 已清零，準備好接受第一次 `MonitorStep`。
+- 初始 LP 代幣已鑄造並發送至 `user_dest_lp_token`。
+- OpenBook 訂單**尚未**發布；第一次 `MonitorStep` 會發布它們。
+
+## `InitModelData`
+
+建立並初始化 `ModelDataInfo` 帳戶。必須在 `Initialize` 之前呼叫一次。
+
+**參數**
+
+```
+multiplier: u64       // scale factor (e.g., 10^6)
+```
+
+**帳戶**（可寫 `W`，簽名者 `S`）
+
+| # | 名稱 | W | S | 說明 |
+|---|------|---|---|-------|
+| 1 | `model_data_account` | W |   | 50k 元素的表格帳戶。 |
+| 2 | `amm_admin` |   | S | 資金池管理員（必須簽名以證明權限）。 |
+
+**前置條件**
+
+- `model_data_account` 必須足夠大（50k × 24 bytes 約需 ~1.2 MB）。
+- `model_data_account` 必須由 Stable 程式擁有。
+
+**後置條件**
+
+- `status = Initialized`。
+- `multiplier` 已設定。
+- `valid_data_count = 0`（尚無元素填入；呼叫 `UpdateModelData` 以新增）。
+- `elements` 陣列已清零。
+
+## `UpdateModelData`
+
+單次呼叫最多填入 5 個表格元素。必須在 `InitModelData` 之後、swap 開始使用查詢表之前呼叫。
+
+**參數**
+
+```
+array_data: [UpdateModelData; 5]
+
+pub struct UpdateModelData {
+  pub index: u64,
+  pub data: DataElement,
+}
+```
+
+**帳戶**（可寫 `W`，簽名者 `S`）
+
+| # | 名稱 | W | S | 說明 |
+|---|------|---|---|-------|
+| 1 | `amm_admin` |   | S | 簽名者（必須為資金池管理員）。 |
+| 2 | `model_data_account` | W |   | 表格帳戶。 |
+
+**前置條件**
+
+- `amm_admin` 必須符合 `AmmInfo.amm_admin`。
+- `array_data` 中的每個索引必須有效（在 50,000 以內）。
+- **元素必須已排序**（為了效能，鏈上不驗證）：x 升序、y 降序、price 升序。
+
+**後置條件**
+
+- 每筆輸入的元素寫入 `model_data_account.elements[index]`。
+- `valid_data_count` 更新為已寫入的最大索引 + 1。
+
+**治理說明：** 鏈上不強制執行排序順序或價格一致性。惡意或粗心的管理員可能破壞表格並導致錯誤的報價。實際上，Raydium 多簽控制此地址。
+
+## `Deposit`
+
+添加流動性，獲得 LP 代幣。
+
+**參數**
+
+```
+max_coin_amount: u64
+max_pc_amount: u64
+base_side: u64          // 0 = base on coin, 1 = base on pc
+```
+
+**帳戶** — 與 AMM v4 相同，約 13 個帳戶。必須包含 `model_data_account` 作為唯讀帳戶。
+
+**計算邏輯** — 使用查詢表計算比例的標準按比例分配。SDK 根據所需的 LP 數量計算 coin/pc 對，並對照最大上限進行檢查。
+
+## `Withdraw`
+
+銷毀 LP，按比例取回雙側資產。
+
+**參數**
+
+```
+amount: u64            // LP tokens to burn
+```
+
+**帳戶** — 與 AMM v4 相同，包含 `model_data_account` 作為唯讀帳戶。
+
+**前置條件**
+
+- `user_lp_token_account` 至少持有 `amount`。
+
+**後置條件**
+
+- `amount` LP 代幣已銷毀。
+- 使用者根據當前按比例分配（已調整累積費用）獲得 coin 和 pc 數量。
+
+## `SwapBaseIn`
+
+使用查詢表進行定價的精確輸入交換。
+
+**參數**
+
+```
+amount_in: u64
+minimum_amount_out: u64
+```
+
+**帳戶**（共約 17 個）
+
+| # | 名稱 | W | S | 說明 |
+|---|------|---|---|-------|
+| 1 | `token_program` |   |   | |
+| 2 | `amm` | W |   | |
+| 3 | `amm_authority` |   |   | |
+| 4 | `amm_open_orders` | W |   | |
+| 5 | `amm_target_orders` | W |   | |
+| 6 | `pool_coin_token_account` | W |   | |
+| 7 | `pool_pc_token_account` | W |   | |
+| 8 | `model_data_account` |   |   | **唯讀查詢表。** |
+| 9 | `serum_program` |   |   | |
+| 10 | `serum_market` | W |   | |
+| 11 | `serum_bids` | W |   | |
+| 12 | `serum_asks` | W |   | |
+| 13 | `serum_event_queue` | W |   | |
+| 14 | `serum_coin_vault` | W |   | |
+| 15 | `serum_pc_vault` | W |   | |
+| 16 | `serum_vault_signer` |   |   | |
+| 17 | `user_source_token` | W |   | 使用者的輸入代幣帳戶。 |
+| 18 | `user_dest_token` | W |   | 使用者的輸出代幣帳戶。 |
+| 19 | `user_owner` |   | S | 使用者（交易簽名者）。 |
+
+**前置條件**
+
+- `amm.status` 允許 swap。
+- `user_source_token` 持有 ≥ `amount_in`。
+
+**後置條件**
+
+- 使用者減少 `amount_in`，獲得 `amount_out ≥ minimum_amount_out`。
+- 資金池費用遞增 `need_take_pnl_*` 計數器。
+- 若已成交，OpenBook 訂單可能結算。
+
+**計算邏輯** — 查詢表插值，詳見 [`products/stable/math`](/zh-Hant/products/stable/math)。
+
+## `SwapBaseOut`
+
+精確輸出交換（`SwapBaseIn` 的反向操作）。帳戶相同，計算方向不同。
+
+**參數**
+
+```
+max_amount_in: u64
+amount_out: u64
+```
+
+## `MonitorStep`
+
+無需許可的 crank：結算 OpenBook 成交，更新限價單網格。
+
+**參數**
+
+```
+plan_order_limit: u16
+place_order_limit: u16
+cancel_order_limit: u16
+```
+
+**帳戶**（共約 18 個）— 與 AMM v4 的 `MonitorStep` 相同，加上 `model_data_account` 作為唯讀帳戶。
+
+**前置條件**
+
+- OpenBook 帳戶參照必須符合資金池綁定的市場。
+
+**後置條件**
+
+- 待處理的 OpenBook 成交已結算至資金池金庫。
+- 根據查詢表曲線向 OpenBook 發布新的限價單。
+- `TargetOrders` 已更新。
+
+## `SetParams`
+
+僅限管理員。更改資金池參數（狀態、費用、擁有者、model-data 金鑰等）。
+
+**參數**
+
+```
+param: u8              // which parameter to change (Status, State, Fees, etc.)
+value: Option<u64>    // new value (if param is numeric)
+new_pubkey: Option<Pubkey>  // new address (if param is an account key)
+fees: Option<Fees>    // new fees (if param is Fees)
+```
+
+**帳戶** — 依參數而異。始終需要 `amm_admin` 作為簽名者。
+
+**常用參數：**
+
+- `param = 0`（Status）— 更改操作位元遮罩。
+- `param = 9`（Fees）— 更改 trade_fee、pnl 分配等。
+- `param = 11`（ModelDataKey）— 重新綁定查詢表（罕見，需要管理員操作）。
+
+## `WithdrawPnl`
+
+僅限管理員。將 `need_take_pnl_*` 中累積的協議費用提取至指定的 PnL 帳戶。
+
+**參數** — 無（由狀態驅動）。
+
+**帳戶**（共約 14 個）
+
+| # | 名稱 | W | S | 說明 |
+|---|------|---|---|-------|
+| 1 | `token_program` |   |   | |
+| 2 | `amm` | W |   | |
+| 3 | `amm_authority` |   |   | |
+| 4 | `amm_open_orders` | W |   | |
+| 5 | `pool_coin_token_account` | W |   | |
+| 6 | `pool_pc_token_account` | W |   | |
+| 7 | `coin_pnl_dest` | W |   | 管理員的 coin 帳戶（接收費用）。 |
+| 8 | `pc_pnl_dest` | W |   | 管理員的 pc 帳戶（接收費用）。 |
+| 9 | `pnl_admin` |   | S | 簽名者（必須符合資金池所有權）。 |
+| 10+ | OpenBook 帳戶（約 4 個） |   |   | 優先結算待處理成交。 |
+
+**前置條件**
+
+- `pnl_admin` 必須經過授權。
+
+**後置條件**
+
+- `need_take_pnl_coin` 和 `need_take_pnl_pc` 轉移至管理員帳戶。
+- 計數器歸零。
+
+## `WithdrawSrm`
+
+**舊版**（**請勿在新資金池中使用**）。從早期 Serum 時代的資金池中提取 SRM 費用折扣代幣回饋。
+
+**參數**
+
+```
+amount: u64
+```
+
+## `SimulateInfo`
+
+供客戶端和 SDK 使用的唯讀報價輔助工具。
+
+**參數**
+
+```
+param: u8              // PoolInfo, SwapBaseInInfo, SwapBaseOutInfo, RunCrankInfo
+swap_base_in_value: Option<SwapInstructionBaseIn>
+swap_base_out_value: Option<SwapInstructionBaseOut>
+```
+
+**用法** — 透過 `simulateTransaction` 呼叫，以在不執行 swap 的情況下取得報價。
+
+## 下一步
+
+- [帳戶](/zh-Hant/products/stable/accounts) — 帳戶欄位佈局與大小。
+- [數學](/zh-Hant/products/stable/math) — 查詢表插值邏輯。
+- [程式碼範例](/zh-Hant/products/stable/code-demos) — 了解如何從 SDK 呼叫這些指令。
+
+來源：
+
+- `raydium-stable/program/src/instruction.rs`（enum 與 pack/unpack）
+- `raydium-stable/program/src/processor.rs`（執行邏輯）

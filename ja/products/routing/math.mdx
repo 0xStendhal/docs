@@ -1,0 +1,161 @@
+---
+title: "ルーティングの数学"
+description: "ルーターはそれ自体では価格計算を行いません。各ホップはそのプールプログラムのカーブに委譲します。マルチホップのスリッページは複合します。CLMMホップはlimit_pricesを使用します。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/routing/math)
+</Info>
+
+## ルーターは計算を行わない
+
+ルーティングプログラムは**いかなる価格ロジックも実装していません**。これは純粋なオーケストレーターです。ルートを受け取り、子プログラムにアカウントを渡し、トークンフローをチェーンします。
+
+各ホップは、それぞれのプールプログラムのカーブで価格を計算します：
+
+- **AMM v4 ホップ：** OpenBookハイブリッド価格設定を用いた定積公式（`x · y = k`）を使用します。[`products/amm-v4/math`](/ja/products/amm-v4/math) を参照してください。
+- **CPMM ホップ：** 設定可能な手数料ティアを持つ定積公式を使用します。[`products/cpmm/math`](/ja/products/cpmm/math) を参照してください。
+- **CLMM ホップ：** 集中流動性のティック数学を使用します。[`algorithms/clmm-math`](/ja/algorithms/clmm-math) を参照してください。
+- **Stable ホップ：** 同種資産のためのステーブルスワップカーブを使用します。[`products/stable/math`](/ja/products/stable/math) を参照してください。
+
+ルーターが関与するのは以下のみです：
+
+1. CPI経由で各プールのスワップ命令を呼び出す。
+2. 出力量を収集する。
+3. それを次のホップの入力量として渡す。
+4. 最終出力を呼び出し元のスリッページ上限と照合する。
+
+## スリッページの複合
+
+マルチホップルートでは、各ホップのスリッページが複合します。ホップ1での小さなスリッページは、ホップ2への入力量がすでに減少しているため、ホップ2でより大きなスリッページになります。
+
+**例：**
+
+```
+Route: USDC → SOL → STEP
+
+Pool 1 (USDC / SOL):
+  Input: 1000 USDC
+  Slippage: 1% (spot would give 0.5 SOL, but you get 0.495 SOL)
+  Output: 0.495 SOL
+
+Pool 2 (SOL / STEP):
+  Input: 0.495 SOL (already reduced)
+  Slippage: 1% (spot would give 495 STEP, but you get 490 STEP)
+  Output: 490 STEP
+
+Total effective slippage on USDC → STEP: 1.99%, not 1% + 1% = 2%.
+```
+
+`minimum_amount_out` を指定すると、ルーターはこのグローバルな上限に対して最終出力を確認します。各ホップはそれ自身のスワップをローカルな手数料体系と照合しますが、ルーターはルートの途中で再見積もりを行いません。ルートを事前に計算し、十分なスリッページ許容度を組み込む必要があります。
+
+## CLMMホップとlimit_prices
+
+CLMMプールへの各ホップについて、ルーターはプールの現在の `sqrt_price_x64` が指定された範囲内にあることを確認します。この範囲は `limit_prices` と呼ばれる `VecDeque<u128>` として渡されます：
+
+- ルート内のCLMMホップごとに1つの `sqrt_price_x64`。
+- `sqrt_price_x64` はCLMMで使用されるティックベースの価格表現です。定義については [`algorithms/clmm-math`](/ja/algorithms/clmm-math) を参照してください。
+- ルーターは以下を強制します：
+
+```
+  sqrt_price_lower <= pool.sqrt_price_x64 <= sqrt_price_upper
+```
+
+各CLMMホップについて、価格が範囲外の場合はスワップを拒否します。
+
+### 命令のバリアントとlimit_prices
+
+- **`SwapBaseInWithUserAccount`、`SwapBaseOutWithUserAccount`（レガシー、タグ0と1）：** `limit_prices` VecDequeは**必須**です。いずれかのホップがCLMMプールの場合、空のデックはエラーで拒否されます。CLMMホップごとに順番に1つの価格を指定する必要があります。
+
+- **`SwapBaseIn`、`SwapBaseOut`（現行、タグ8と9）：** `limit_prices` VecDequeは**任意**です。空のデックはサイレントに無視され、価格チェックは実行されません。新しいコードではこちらを使用してください。
+
+### limit_pricesの構築
+
+M個のCLMMホップを持つルートでは、デックにはちょうどMエントリが含まれている必要があります。ホップの順に並べてください：
+
+```
+limit_prices = [
+  sqrt_price_for_first_clmm_hop,
+  sqrt_price_for_second_clmm_hop,
+  ...
+]
+```
+
+### limit_pricesを確認するタイミング
+
+`sqrt_price_x64` はプールの現在の価格のスナップショットです。スワップが実行されると継続的に変化します。次の手順を実行してください：
+
+1. オンチェーンからプールの現在の状態を取得する。
+2. 許容範囲を計算する（例：現在価格の±0.5%）。
+3. その範囲を `limit_prices` にエンコードする。
+4. ルーター命令にその範囲を含める。
+
+トランザクションが着地する前にプールの価格が指定範囲を超えた場合、ルーターはそれを拒否します。
+
+## 手数料の処理
+
+各プールは設定に従って独自の手数料を請求します：
+
+- **AMM v4：** 0.25%（固定）、LP・プロトコル・ファンドで分配。
+- **CPMM：** `AmmConfig` ごとに設定可能（デフォルト0.25%、ティアによって分配が異なる）。
+- **CLMM：** プールごとに設定可能、入力量から差し引かれる。
+- **Stable：** AMM v4と同様、0.25%の分配。
+
+ルーターは**独自の手数料を取りません**。すべての手数料処理は各子プールに委譲されます。ホップNからの出力には、そのホップの手数料がすでに差し引かれています。
+
+各プールの手数料ドキュメントを参照してください：
+
+- [`products/amm-v4/fees`](/ja/products/amm-v4/fees)
+- [`products/cpmm/fees`](/ja/products/cpmm/fees)
+- [`products/clmm/fees`](/ja/products/clmm/fees)（利用可能な場合）
+- [`products/stable/fees`](/ja/products/stable/fees)（利用可能な場合）
+
+## マルチホップ会計の例
+
+USDC → SOL → STEPを、それぞれ0.25%手数料の2つの定積プールを通じてルーティングするとします：
+
+```
+Input: 1000 USDC
+Pool 1 (USDC/SOL):
+  Fee taken: ceil(1000 * 0.25%) = 2.5 USDC
+  Net input to curve: 997.5 USDC
+  Curve output (before slippage): 0.5 SOL
+  Slippage margin: assume 1%, so you get ~0.495 SOL
+
+Pool 2 (SOL/STEP):
+  Input: 0.495 SOL
+  Fee taken: ceil(0.495 * 0.25%) ≈ 0.001 SOL
+  Net input to curve: 0.494 SOL
+  Curve output: ~494 STEP
+  Slippage margin: 1%, so you get ~489 STEP
+
+Final output: ~489 STEP
+```
+
+ルーターは以下を検証します：
+
+```
+489 >= minimum_amount_out  // specified by caller
+```
+
+これが偽の場合、ルート全体がアトミックに失敗します。
+
+## 精度に関する考慮事項
+
+他のすべてのSolanaプログラムと同様に、ルーターは整数演算を使用します：
+
+- すべての量は `u64`（ランポートまたはトークンの最小単位）です。
+- カーブの計算では、オーバーフローを避けるために必要に応じて `u128` の中間値を使用します。
+- 丸め規則は子プログラムに依存します。ルーターは再丸めを行いません。
+
+極端な価格比率によってホップがゼロの量を生成する場合（例：10億:1のプールで1ランポートをスワップする）、ルーターはそのゼロを次のホップに伝播し、次のホップが不十分として拒否する可能性があります。各プールのエラーコードを参照してください。
+
+## 次のステップ
+
+- [`products/amm-v4/math`](/ja/products/amm-v4/math) — 定積数学。
+- [`products/cpmm/math`](/ja/products/cpmm/math) — Token-2022を使用したCPMM定積。
+- [`algorithms/clmm-math`](/ja/algorithms/clmm-math) — 集中流動性の価格設定。
+- [`products/stable/math`](/ja/products/stable/math) — ステーブルスワップカーブ。
+- [`products/routing/code-demos`](/ja/products/routing/code-demos) — ルーティング前の見積もり例。

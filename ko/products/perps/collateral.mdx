@@ -1,0 +1,103 @@
+---
+title: "담보 (Collateral)"
+description: "지원되는 담보 자산, 체인별 글로벌 한도, 사용자별 예치 한도, 그리고 USDC 정산 P&L이 비USDC 담보와 상호작용하는 방식."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/products/perps/collateral)
+</Info>
+
+<Info>
+  담보 파라미터는 Orderly Network에 의해 설정되며 주기적으로 변경됩니다. 아래 표는 스냅샷이므로, 가격 제시 또는 포지션 사이징 전에 항상 Orderly의 API에서 실시간 값을 가져오세요. Orderly의 공식 참고 문서: [orderly.network/docs/introduction/trade-on-orderly/multi-collateral](https://orderly.network/docs/introduction/trade-on-orderly/multi-collateral).
+</Info>
+
+## 정산 vs. 담보
+
+- **정산 통화: USDC.** 모든 P&L, 펀딩 수수료, 청산 회계는 예치한 자산에 관계없이 USDC로 이루어집니다.
+- **담보 자산: 다양.** USDT, SOL, ETH, BNB, WBTC, YUSD, USD1 (및 USDC 자체)을 예치할 수 있습니다. 비USDC 담보는 현재 시장 가치에 헤어컷(haircut)을 적용하여 보유되며, USDC 환산 기준으로 마진에 산입됩니다.
+
+실질적인 영향: SOL을 예치한 상태에서 SOL 가격이 절반으로 떨어지면, **퍼프 포지션이 움직이지 않더라도** 마진 비율이 악화됩니다. 실제 운영 환경에서는 USDC를 예치할 때는 존재하지 않는 중요한 리스크입니다.
+
+## 글로벌 한도 (전체 사용자 공유)
+
+이 한도는 계정별이 아니라 **프로토콜 전체**에 적용됩니다. 특정 자산의 글로벌 한도에 도달하면, 다른 사용자가 출금하기 전까지 해당 체인에서 해당 자산의 신규 예치가 거부됩니다.
+
+수량은 USDC 환산이 아닌 해당 자산 단위로 표시됩니다(SOL은 SOL, ETH는 ETH, USDT는 USDT 등).
+
+| 담보 | 체인 | 최대 한도 (글로벌, 자산 단위) |
+|---|---|---|
+| USDT | Arbitrum | 2,000,000 USDT |
+| ETH | Arbitrum | 1,000 ETH |
+| ETH | Base | 500 ETH |
+| BNB | BSC | 10,000 BNB |
+| USDT | BSC | 4,000,000 USDT |
+| USD1 | BSC | 1,000,000 USD1 |
+| YUSD | BSC | 500,000 YUSD |
+| ETH | Ethereum | 500 ETH |
+| USDT | Ethereum | 3,000,000 USDT |
+| USD1 | Ethereum | 1,000,000 USD1 |
+| YUSD | Ethereum | 500,000 YUSD |
+| WBTC | Ethereum | 80 WBTC |
+| SOL | Solana | 40,000 SOL |
+
+## 사용자별 한도
+
+이 한도는 **개별 지갑 / 퍼프 계정**에 적용됩니다.
+
+| 담보 | 계정당 최대 한도 (자산 단위) |
+|---|---|
+| USDT | 500,000 USDT |
+| ETH | 100 ETH |
+| SOL | 2,000 SOL |
+| BNB | 500 BNB |
+| YUSD | 50,000 YUSD |
+| WBTC | 5 WBTC |
+| USD1 | 500,000 USD1 |
+
+USDC는 정산 자산이므로 사용자별 한도가 별도로 명시되어 있지 않으며, 실질적인 한도는 플랫폼 / Orderly 측에서 허용하는 수준에 따라 결정됩니다.
+
+## 예치 및 출금 흐름
+
+**예치.** 사용자가 소스 체인에서 온체인 트랜잭션에 서명하여 자산을 Orderly의 볼트(vault)로 이동시킵니다. Orderly의 릴레이어가 예치를 확인하고 Solana 퍼프 계정 원장에 크레딧을 부여합니다. 크로스체인 예치(예: Arbitrum에서의 ETH)는 릴레이어가 소스 체인의 최종성을 기다려야 하기 때문에 네이티브 SOL 예치보다 시간이 더 걸립니다.
+
+**출금.** 사용자가 오프체인 요청에 서명하면 Orderly가 원장에서 차감하고 목적 체인에서 온체인 전송을 실행합니다. **출금 건당 고정 1 USDC 수수료**가 적용됩니다(Raydium이 아닌 Orderly가 설정). 출금으로 인해 마진 비율이 요구 임계값 아래로 떨어질 경우 출금이 실패합니다 — 미결 포지션을 뒷받침하는 담보는 출금할 수 없습니다.
+
+## 마진 회계
+
+혼합 담보를 가진 크로스마진 계정의 경우:
+
+```
+margin_usdc_equivalent
+  = sum over collateral assets (
+      asset_balance
+      × asset_price_usd
+      × (1 − haircut_fraction)
+    )
+
+free_margin  = margin_usdc_equivalent − initial_margin_used
+margin_ratio = margin_usdc_equivalent / maintenance_margin_required
+```
+
+- `asset_price_usd`는 Solana 풀이 아닌 Orderly의 가격 오라클에서 가져옵니다.
+- `haircut_fraction`은 담보 가격 급락에 대비하는 보호 장치입니다. USDC는 일반적으로 0%이며, SOL이나 ETH 같은 변동성 담보는 상당한 헤어컷이 적용됩니다.
+- `maintenance_margin_required`는 미결 포지션 전체에 걸쳐 각 포지션의 유지 마진 요건을 합산한 값입니다.
+
+## 통합 개발자를 위한 시사점
+
+- **헤어컷 없이 담보를 USDC 등가로 모델링하지 마세요** — 실질적인 구매력이 크게 낮을 수 있습니다.
+- **소스 체인 컨펌을 모니터링하세요.** 크로스체인 예치는 Orderly가 확인하기 전까지 사용할 수 없으며, Ethereum에서 ETH를 방금 예치한 사용자는 수 분간 "마진 부족" 메시지를 볼 수 있습니다.
+- **사용자별 한도를 준수하세요.** 한도를 확인하지 않는 자동 예치 로직은 사용자가 한도에 근접할 때 간헐적으로 실패합니다.
+- **USDC가 유일한 "고정" 담보입니다.** 담보와 정산 간의 FX 효과를 처리할 수 없는 포지션 사이징 시스템이라면 USDC 전용 예치를 사용하세요.
+
+## 다음 단계
+
+- [트레이딩 기초](/ko/products/perps/trading-basics)
+- [주문 유형](/ko/products/perps/order-types)
+- [수수료](/ko/products/perps/fees)
+
+출처:
+
+- Orderly Network 멀티 담보 참고 문서.
+- perps.raydium.io의 Raydium Perps UI 담보 패널.

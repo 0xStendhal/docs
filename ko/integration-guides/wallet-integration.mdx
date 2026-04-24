@@ -1,0 +1,213 @@
+---
+title: "지갑 연동"
+description: "지갑 UI에서 Raydium 포지션, 풀 지분, 팜 스테이킹, 미수령 보상 표시 — 감지 패턴, 트랜잭션 미리보기를 위한 시뮬레이션, Token-2022 표시 세부 사항."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/integration-guides/wallet-integration)
+</Info>
+
+<Info>
+  Raydium을 연동하는 지갑은 보통 사용자별로 네 가지 질문에 답해야 합니다: 이 사용자는 어떤 풀에 LP를 갖고 있는가? 어떤 포지션(CLMM NFT)을 보유하고 있는가? 어떤 팜에 스테이킹되어 있는가? 전체 가치는 얼마인가? 이 페이지에서 각각을 설명합니다.
+</Info>
+
+## Raydium 포지션 감지
+
+### 클래식 LP 토큰 (CPMM, AMM v4)
+
+이 토큰들은 다른 SPL Token과 동일하게 보입니다: 사용자의 ATA에 잔액이 있습니다. 지갑은 기본적으로 이를 일반 토큰으로 표시합니다. Raydium LP 포지션으로 식별하려면:
+
+1. 사용자의 토큰 계정을 열거합니다: `connection.getParsedTokenAccountsByOwner(user, { programId: TOKEN_PROGRAM_ID })`.
+2. 각 민트에 대해 Raydium의 민트 목록을 확인합니다: `GET https://api-v3.raydium.io/pools/info/lps?lps=<LP_MINT>,...` (호출당 최대 ~50개 LP 민트 일괄 처리).
+3. 일치하는 민트에 대해 API는 풀 참조를 반환합니다. 이를 사용하여 포지션의 토큰 기준 가치를 계산합니다:
+
+```
+token_a_owned = user_lp_balance * poolReserves.A / lpMint.supply
+token_b_owned = user_lp_balance * poolReserves.B / lpMint.supply
+usd_value     = token_a_owned * priceA_usd + token_b_owned * priceB_usd
+```
+
+LP 잔액과 언래핑된 금액을 모두 표시하세요 — 사용자는 LP 단위가 아닌 기초 토큰으로 생각합니다.
+
+### CLMM 포지션 NFT
+
+CLMM 포지션은 NFT입니다. 각 포지션의 `PersonalPositionState` PDA는 NFT 민트에서 파생됩니다. 감지하려면:
+
+1. 사용자의 NFT를 열거합니다. 레거시 Metaplex NFT의 경우: 공급량이 1이고 소수점이 0인 토큰 계정을 필터링합니다.
+2. 각 NFT 민트에 대해 PersonalPositionState PDA 파생을 시도합니다:
+
+```ts
+import { CLMM_PROGRAM_ID } from "@raydium-io/raydium-sdk-v2";
+
+const [positionPda] = PublicKey.findProgramAddressSync(
+  [Buffer.from("position"), nftMint.toBuffer()],
+  CLMM_PROGRAM_ID,
+);
+
+const accountInfo = await connection.getAccountInfo(positionPda);
+if (!accountInfo || !accountInfo.owner.equals(CLMM_PROGRAM_ID)) return null;
+// It's a Raydium CLMM position — decode.
+```
+
+3. `raydium.clmm.getPositionInfo({ positionPda })`를 통해 디코딩하여 다음을 얻습니다:
+   - `poolId` → 풀을 가져와 민트 확인
+   - `tickLower`, `tickUpper` → 범위 표시
+   - `liquidity`, `tokensOwedA/B` → 포지션 가치 + 미수령 수수료 계산
+   - `rewardInfos` → 스트림별 미수령 보상
+
+4. Token-2022 (`OpenPositionWithToken22Nft`)로 발행된 포지션 NFT의 경우, NFT 민트의 프로그램은 SPL Token이 아닌 Token-2022입니다. 스캔 시 둘 다 열거하세요.
+
+### 팜 스테이킹
+
+Farm v3 / v5 / v6은 각각 사용자별 원장 PDA를 가집니다. 파생 방법:
+
+```ts
+// Try all three farm versions for each of the user's potential farm interactions.
+// Cheapest approach: ask the API first, which has indexed all user positions.
+
+const r = await fetch(
+  `https://api-v3.raydium.io/positions/staking?wallet=${user.toBase58()}`
+).then(r => r.json());
+
+for (const s of r.data.stakings) {
+  // s.farmId, s.stakedAmount, s.pendingRewards[], s.poolApr, ...
+}
+```
+
+완전한 온체인 감지를 선호하는 지갑의 경우: 사용자와 선별된 "가능성 있는" 팜 ID 목록을 해시하여 가능한 `UserLedger` PDA를 반복합니다. 모든 팜 ID를 완전히 열거하는 것은 비실용적입니다(수천 개가 존재); API를 사용하세요.
+
+## 포지션 가치 계산
+
+### CPMM / AMM v4 LP
+
+```ts
+const poolInfo = await raydium.<type>.getPoolInfoFromRpc({ poolId });
+const myShare  = userLpBalance / poolInfo.lpMint.supply;
+const tokensA  = BigInt(poolInfo.mintAmountA) * BigInt(userLpBalance)
+                / BigInt(poolInfo.lpMint.supply);
+const tokensB  = BigInt(poolInfo.mintAmountB) * BigInt(userLpBalance)
+                / BigInt(poolInfo.lpMint.supply);
+```
+
+그런 다음 각 민트에 USD 가격을 곱합니다(`raydium.token` 또는 가격 오라클에서).
+
+### CLMM 포지션
+
+```ts
+const position = await raydium.clmm.getPositionInfo({ positionPda });
+const pool     = await raydium.clmm.getPoolInfoFromRpc({ poolId: position.poolId });
+
+const { amountA, amountB } = PoolUtils.getAmountsFromLiquidity({
+  sqrtPriceX64:  pool.sqrtPriceX64,
+  tickLower:     position.tickLower,
+  tickUpper:     position.tickUpper,
+  liquidity:     position.liquidity,
+  slippage:      0,  // for display, no slippage
+});
+
+// Pending fees — display separately as "uncollected"
+const fees = {
+  A: position.tokenFeesOwedA,
+  B: position.tokenFeesOwedB,
+};
+
+// Pending rewards — a CLMM pool has 0–3 reward streams.
+const rewards = position.rewardInfos.map(r => ({
+  mint:          r.rewardMint,
+  rewardAmount:  r.rewardAmountOwed,
+}));
+```
+
+다음과 같이 렌더링합니다:
+
+- 유동성 가치 (현재 가격 기준)
+- 미수령 수수료
+- 스트림별 미수령 보상
+- 범위: `[tickLower_price, tickUpper_price]` — 현재 가격이 범위 내에 있는지 시각적 바로 표시
+
+### 팜 스테이킹
+
+```ts
+// The API response already includes pending rewards; use it directly.
+const apr       = stakingFarm.apr;               // %, annualized
+const staked    = stakingFarm.stakedAmount;      // smallest units of staking mint
+const rewards   = stakingFarm.pendingRewards;    // array of { mint, amount }
+```
+
+온체인 계산의 경우, 팜의 회계를 그대로 반영합니다:
+
+```
+pending_reward_i = user.deposited
+                 * farm.reward_per_share_x64[i] / 2^64
+                 - user.reward_debts[i]
+```
+
+계산 전에 지연 업데이트 공식으로 `reward_per_share_x64`를 반드시 갱신하세요(경과 시간 × 발행률 ÷ 총 스테이킹량).
+
+## 미리보기를 위한 트랜잭션 시뮬레이션
+
+사용자가 서명하기 전에 지갑은 보통 잔액 변화를 미리 보여줍니다. `simulateTransaction`을 사용하세요:
+
+```ts
+const sim = await connection.simulateTransaction(tx, {
+  sigVerify: false,
+  commitment: "confirmed",
+  accounts: {
+    encoding: "base64",
+    addresses: [userTokenAtaA, userTokenAtaB, userLpAta].map(a => a.toBase58()),
+  },
+});
+
+// Decode each returned account's balance and diff against pre-tx balances.
+for (const [i, acctData] of sim.value.accounts!.entries()) {
+  const newBalance = decodeTokenAccount(acctData!.data[0]).amount;
+  // compare to pre-tx balance, show Δ
+}
+```
+
+`accounts` 파라미터는 검증자에게 나열된 주소의 시뮬레이션 후 계정 상태를 반환하도록 요청합니다. 명령어 형태만으로 잔액 변화를 예측하는 것보다 훨씬 정확합니다.
+
+### 시뮬레이션 함정
+
+- **CLMM 스왑은 유효한 틱 배열이 필요합니다.** 사용자의 입력 크기가 초기화되지 않은 틱 배열을 넘어가면 시뮬레이션이 실패합니다(실제 실행과 동일). UI에서 이를 명확하게 표시하세요.
+- **우선순위 수수료.** 시뮬레이션은 compute-budget 명령어 없이 실행됩니다. 기본 200k CU를 초과하는 대형 트랜잭션의 경우 시뮬레이션은 실패하지만 명시적 CU 한도를 설정한 실제 실행은 성공합니다. 시뮬레이션되는 tx에도 항상 CU 한도를 설정하세요.
+- **최신 블록해시.** 시뮬레이션은 현재 블록해시를 사용합니다; 서명에 >60초가 걸리면 tx가 무효화됩니다. 사용자가 망설일 경우 재시뮬레이션하세요.
+
+## Token-2022 표시
+
+Token-2022 프로그램 하의 토큰은 다른 위험 특성을 가지므로 지갑의 토큰 목록에 그렇게 표시해야 합니다:
+
+- **전송 수수료 민트**: 잔액 옆에 현재 `transferFeeBasisPoints`를 "전송 수수료: X%"로 표시합니다. 수신 시 경고하세요 — 사용자는 발신자가 보낸 것보다 적게 받는다는 사실을 모를 수 있습니다.
+- **전송 훅 민트**: 훅 프로그램 ID를 표시합니다. 악의적인 훅은 외부 전송을 막을 수 있습니다; 사용자가 훅이 예상한 것인지 확인하도록 하세요.
+- **양도 불가 민트**: "양도 불가"를 표시하고 스왑/전송을 비활성화합니다. 일반적으로 소울바운드 토큰 또는 자격증명입니다.
+- **이자 발생 민트**: `TokenAccount.amount`에서 파생된 UI 잔액은 발생한 이자를 **반영하지 않습니다**. 표시 값에는 `@solana/spl-token`의 `amountToUiAmount`(스케일링 팩터 적용)를 사용하세요.
+
+## 팜 APR 표시
+
+사용자에게 표시하는 APR은 모든 활성 보상 스트림을 USD로 환산하여 연간화해야 합니다:
+
+```ts
+let apr = 0;
+for (const r of farm.rewardInfos) {
+  if (r.rewardState !== 1) continue;   // skip not-running
+  const annualRewardTokens = Number(r.emissionPerSecond) * 86400 * 365 / 1e<decimals>;
+  const annualRewardValue  = annualRewardTokens * priceUsd(r.rewardMint);
+  const tvlValue           = Number(farm.totalStaked) * priceUsd(farm.stakingMint) / 1e<decimals>;
+  apr += annualRewardValue / tvlValue;
+}
+```
+
+`APR: X.Y%`로 표시합니다. 스테이킹 민트가 LP 토큰인 경우, 기초 LP의 기본 수수료 APR도 계산하고 합계를 "총 APR" 또는 "APR + 수수료"로 표시합니다.
+
+## 참고 링크
+
+- [`products/clmm/ticks-and-positions`](/ko/products/clmm/ticks-and-positions) — 포지션 가치 파생.
+- [`products/farm-staking/accounts`](/ko/products/farm-staking/accounts) — 팜 상태 필드.
+- [`algorithms/token-2022-transfer-fees`](/ko/algorithms/token-2022-transfer-fees) — 전송 수수료 토큰의 표시 의미론.
+
+출처:
+
+- Raydium SDK v2 — 포지션/팜 헬퍼.
+- `api-v3.raydium.io`의 사용자 포지션 엔드포인트.

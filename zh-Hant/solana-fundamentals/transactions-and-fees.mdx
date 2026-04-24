@@ -1,0 +1,280 @@
+---
+title: "交易與費用"
+description: "Solana 交易的結構、運作限制，以及典型 swap 所支付的兩類費用——Solana 網路費用與 Raydium 協議費用。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/solana-fundamentals/transactions-and-fees)
+</Info>
+
+<Info>
+  Solana 交易是一組以原子方式執行的指令列表。理解交易結構——指令、帳戶、簽署者、compute budget——是建構、除錯或優化任何 Raydium 相關應用的前提。本頁涵蓋該結構、對其施加限制的各項條件，以及兩類費用（Solana 網路費用、Raydium 協議費用）如何在實際 swap 中疊加。
+</Info>
+
+## 交易結構
+
+一筆 Solana 交易包含三個核心組成部分：
+
+- **Message**：有序的指令列表、指令所引用的帳戶，以及最新的 blockhash。
+- **Signatures**：每位簽署者各一個，證明交易已獲授權。
+- **Recent blockhash**：證明交易是近期發出的；包含過時 blockhash（超過 150 個 slot）的交易將被拒絕。
+
+### 指令
+
+一條指令包含：
+
+- `program_id` — 要呼叫的程式。
+- `accounts` — 程式可操作的帳戶（及其可寫/簽署者旗標）。
+- `data` — 程式解讀的不透明位元組。
+
+單筆交易可包含多條指令，按順序執行；若其中任何一條失敗，所有先前的指令皆會回滾（原子性）。
+
+一筆典型的 Raydium swap 交易包含：
+
+1. `ComputeBudget::SetComputeUnitLimit` — 提高預設 CU 上限。
+2. `ComputeBudget::SetComputeUnitPrice` — 設定優先費用。
+3. 可選的 `CreateAssociatedTokenAccount` — 若使用者尚未持有輸出 ATA，則建立一個。
+4. `Raydium::SwapBaseInput` — 執行 swap。
+5. 可選的 `CloseAccount` — 關閉 wrapped-SOL ATA。
+
+SDK 會透過 `raydium.trade.swap()` 自動打包這些指令。
+
+## 交易中的帳戶
+
+交易中任何指令所觸及的每個帳戶，都必須列在交易的帳戶金鑰清單中。每個帳戶都有旗標標示：
+
+- **Signer / non-signer**：帳戶擁有者是否必須簽署交易？
+- **Writable / read-only**：交易是否可修改該帳戶？
+
+執行環境會強制執行這些旗標：若程式嘗試寫入 non-writable 帳戶則失敗，且執行環境會拒絕缺少必要簽署者的交易。
+
+對於 CPMM swap，帳戶清單約有 13 個條目（參見 [`solana-fundamentals/account-model`](/zh-Hant/solana-fundamentals/account-model)）。跨越多個 tick array 的 CLMM swap 可能超過 20 個。
+
+## 交易大小限制
+
+Solana 將交易大小上限設為 **1232 bytes**，包含簽章、訊息及標頭。這是複雜交易中最常見的障礙——Raydium 的 CLMM 搭配多跳路由時，經常逼近此限制。
+
+典型約 1000 bytes 的 Raydium swap 細分：
+
+| 組成部分 | 大小 |
+|-----------|------|
+| Signature | 64 B |
+| Signature count | 1 B |
+| Message header | 3 B |
+| Blockhash | 32 B |
+| Account keys (13 × 32 B) | 416 B |
+| Instructions (4 × ~100-150 B) | 400–600 B |
+| **總計** | ~900–1100 B |
+
+### Address Lookup Tables (ALTs)
+
+ALTs 讓交易可以透過已發布表格中的 1-byte 索引來引用帳戶，而非完整的 32-byte 公鑰。這能大幅壓縮交易體積：
+
+- 直接引用 20 個帳戶的交易：約 640 B 的公鑰。
+- 使用 ALTs 的相同交易：約 20 B 的索引 + ALT 參照。
+
+Raydium 在主網維護了 CPMM/CLMM swap 路徑的 ALTs。SDK 會自動使用它們。建構多跳路由的聚合器也大量依賴 ALTs。
+
+```ts
+import { VersionedTransaction } from "@solana/web3.js";
+
+// SDK builds a v0 (versioned) tx with ALT references
+const { transaction } = await raydium.trade.swap({ /* ... */ });
+// transaction is a VersionedTransaction, not a legacy Transaction.
+```
+
+## Compute budget
+
+每筆交易都有 **compute unit (CU) budget**。超出預算會終止執行並導致交易失敗。
+
+- **預設值**：每筆交易 200,000 CU。
+- **最大值**：每筆交易 1,400,000 CU（透過 `ComputeBudget::SetComputeUnitLimit` 提升）。
+- **每個 block 上限**：每個 block 48M CU（協議層級）。
+
+典型 Raydium CU 消耗量（完整表格請見 [`integration-guides/priority-fee-tuning`](/zh-Hant/integration-guides/priority-fee-tuning)）：
+
+| 指令 | CU |
+|-------------|-----|
+| CPMM swap | ~140,000 |
+| CLMM swap（無 tick crossing） | ~170,000 |
+| CLMM swap（4 個 tick crossing） | ~320,000 |
+| Farm v6 stake | ~130,000 |
+| CPMM 建立流動池 | ~250,000 |
+
+請務必透過 `ComputeBudget` 明確設定 CU 限制；否則將使用 200k 預設值，對大多數 Raydium 指令而言過低。
+
+```ts
+import { ComputeBudgetProgram } from "@solana/web3.js";
+
+tx.add(
+  ComputeBudgetProgram.setComputeUnitLimit({ units: 300_000 }),
+);
+```
+
+若 CU 限制設得太低，交易在達到上限時會失敗；設得太高則可能在壅塞時被降低優先級（並且依計費模型而定，你會為未使用的 compute 付費）。
+
+## 優先費用
+
+除了基本交易費用（每個簽章 5000 lamports）之外，驗證者越來越傾向於優先處理支付**優先費用**的交易：以 microlamports 計價的每 CU 小費。
+
+```
+priority_fee = compute_unit_price (micro-lamports) × compute_unit_limit
+```
+
+範例：10,000 µL/CU × 300,000 CU = 3,000,000 µL = 0.003 SOL。
+
+優先費用是局部性的——它只影響在同一個 block 內的排序，不提升被納入 block 的機率。在壅塞期間設定合理的優先費用至關重要。
+
+```ts
+tx.add(
+  ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 10_000 }),
+);
+```
+
+如何動態調整大小，請參見 [`integration-guides/priority-fee-tuning`](/zh-Hant/integration-guides/priority-fee-tuning)。
+
+## 指令數與帳戶數限制
+
+除了 1232 bytes 的總大小限制之外：
+
+- **每筆交易最多帳戶數**：128。
+- **每條指令最多帳戶數 (CPI)**：64。
+- **每筆交易最多指令數**：無硬性限制，僅受大小限制約束。
+- **最大 CPI 深度**：4（一個程式可以呼叫另一個，再呼叫另一個，最多 4 層）。
+
+跨越多個 tick array 的 Raydium CLMM swap 可能緊逼帳戶限制——單次 swap 會觸及 pool、input/output vaults、input/output ATAs、多個 tick arrays、可能還有 transfer-hook 程式的額外帳戶，加上必要的 compute budget / system / token program 參照。透過 CPI 組合 Raydium 的設計（例如 auto-compounder）需要特別考量這一點。
+
+## Raydium swap 的費用類別
+
+使用者的 swap 交易支付兩類費用：
+
+### Solana 網路費用
+
+以 SOL 支付給驗證者。
+
+- **基本簽章費**：每個簽章 5000 lamports。幾乎永遠是 1 個簽章 = 0.000005 SOL。
+- **優先費用**：CU-price × CU-limit，以 microlamports 計。隨壅塞情況而異；參見 [`integration-guides/priority-fee-tuning`](/zh-Hant/integration-guides/priority-fee-tuning)。
+
+這些費用流向驗證者，與 Raydium 無關，即使交易失敗也會收取（某些優先費用邊緣情況除外）。
+
+### Raydium 協議費用
+
+從 swap 金額中扣除。
+
+- **Swap 費用**：輸入金額的百分比（CPMM 典型為 0.25%，CLMM 依層級為 0.01%–1%）。由 LPs 與協議分配。參見 [`operations/fee-parameters`](/zh-Hant/operations/fee-parameters)。
+
+這些費用屬於 Raydium 內部計費——使用者看到的是輸出金額比零費用流動池少。
+
+### 範例：\$1000 USDC → SOL，透過 CPMM 0.25% 層級
+
+| 費用類別 | 金額 | 流向 |
+|--------------|--------|---------|
+| 基本簽章費 | 0.000005 SOL (~\$0.0007) | 驗證者 |
+| 優先費用 (10k µL × 300k CU) | 0.003 SOL (~\$0.45) | 驗證者 |
+| CPMM swap 費用 (0.25%) | \$2.50 | LPs + 協議 |
+| **使用者總成本** | ~\$2.95 | |
+
+Slippage（價格衝擊 + 市場波動）不是費用，但同樣影響最終結果。
+
+## Versioned 交易
+
+Solana 有兩種交易格式：
+
+- **Legacy**：原始格式，不支援 ALT。
+- **v0 (Versioned)**：支援 ALTs，可擴展至未來版本。
+
+所有現代 Solana 工具使用 v0。Raydium SDK 預設發出 v0 交易。
+
+```ts
+// Building a v0 tx directly
+import { VersionedTransaction, TransactionMessage } from "@solana/web3.js";
+
+const msg = new TransactionMessage({
+  payerKey:        owner.publicKey,
+  recentBlockhash: blockhash,
+  instructions:    [ /* ... */ ],
+}).compileToV0Message([lookupTableAccount]);
+
+const tx = new VersionedTransaction(msg);
+tx.sign([owner]);
+```
+
+## Blockhash 時效性
+
+交易必須包含最近約 150 個 slot（約 60 秒）內的 blockhash。超過此視窗後，驗證者會拒絕交易。
+
+對於重試迴圈，每次重試時都應取得新的 blockhash：
+
+```ts
+async function sendWithRetry(tx, maxRetries = 3) {
+  for (let i = 0; i < maxRetries; i++) {
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash();
+    tx.message.recentBlockhash = blockhash;
+    tx.sign([owner]);
+    try {
+      return await connection.sendRawTransaction(tx.serialize());
+    } catch (e) {
+      if (i === maxRetries - 1) throw e;
+    }
+  }
+}
+```
+
+完整的逐步提高費用重試模式，請參見 [`integration-guides/priority-fee-tuning`](/zh-Hant/integration-guides/priority-fee-tuning)。
+
+## 並行執行
+
+Solana 在多核心驗證者上並行執行不衝突的交易。若兩筆交易都寫入同一個帳戶，則視為衝突。
+
+對 Raydium 的影響：
+
+- 同一流動池上的兩筆 swap 無法並行執行——兩者都會寫入 pool 狀態。
+- Pool A 上的 swap 與 Pool B 上的 swap，若帳戶清單不重疊，則可並行執行。
+- 唯讀交易永遠不會阻塞同一帳戶上的寫入者（唯讀之間可並行，但唯讀與寫入不能並行）。
+
+這就是為何 Solana 即使在單一流動池序列化的情況下，仍能維持高 DEX 吞吐量。
+
+## 交易確認層級
+
+提交交易時，你可選擇確認層級：
+
+| 層級 | 等待時間 | 最終性 |
+|-------|------|----------|
+| `processed` | ~400 ms | 未最終確認；可能回滾 |
+| `confirmed` | ~1 s | 超多數投票通過 |
+| `finalized` | ~13 s | 超多數已 rooted |
+
+對於 swap 使用者體驗，`confirmed` 是標準選擇。對於處理大額資產的操作（建立流動池、補充獎勵），`finalized` 較為安全。
+
+```ts
+await connection.sendAndConfirmTransaction(tx, [owner], {
+  commitment: "confirmed",
+});
+```
+
+## 模擬
+
+Solana 支援在提交前模擬交易：
+
+```ts
+const sim = await connection.simulateTransaction(tx);
+console.log(sim.value.logs);
+console.log(sim.value.unitsConsumed);
+```
+
+Raydium SDK 在計算 `getBestSwapInfo` 時，會在內部使用模擬來驗證所選路由確實能成功執行。模擬並非免費——它會消耗 RPC 容量——但能在付費之前捕捉錯誤。
+
+## 延伸閱讀
+
+- [`solana-fundamentals/account-model`](/zh-Hant/solana-fundamentals/account-model) — 交易中的帳戶。
+- [`solana-fundamentals/pdas-and-cpis`](/zh-Hant/solana-fundamentals/pdas-and-cpis) — 程式如何互相呼叫。
+- [`integration-guides/priority-fee-tuning`](/zh-Hant/integration-guides/priority-fee-tuning) — 調整 CU 限制與優先費用。
+- [`operations/fee-parameters`](/zh-Hant/operations/fee-parameters) — Raydium 協議費用結構。
+
+參考資料：
+
+- [Solana Transaction 文件](https://docs.solana.com/developing/programming-model/transactions)。
+- [Address Lookup Tables 提案](https://docs.solana.com/developing/lookup-tables)。
+- [Compute budget 文件](https://docs.solana.com/developing/programming-model/runtime)。

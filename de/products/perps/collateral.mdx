@@ -1,0 +1,103 @@
+---
+title: "Sicherheiten (Collateral)"
+description: "Unterstützte Sicherheiten-Assets, kettenweite globale Obergrenzen, benutzerindividuelle Einzahlungslimits und wie USDC-abgewickelter P&L mit Nicht-USDC-Sicherheiten interagiert."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/products/perps/collateral)
+</Info>
+
+<Info>
+  Collateral-Parameter werden von Orderly Network festgelegt und ändern sich periodisch. Die folgenden Tabellen sind eine Momentaufnahme; rufe stets aktuelle Werte von der Orderly-API ab, bevor du Quotes oder Positionsgrößen berechnest. Orderlyss offizielle Referenz: [orderly.network/docs/introduction/trade-on-orderly/multi-collateral](https://orderly.network/docs/introduction/trade-on-orderly/multi-collateral).
+</Info>
+
+## Abwicklung vs. Sicherheiten
+
+- **Abwicklungswährung: USDC.** Alle P&L-, Funding-Zahlungen und Liquidationsabrechnungen erfolgen in USDC, unabhängig davon, was du eingezahlt hast.
+- **Sicherheiten-Assets: mehrere.** USDT, SOL, ETH, BNB, WBTC, YUSD, USD1 (und USDC selbst) können eingezahlt werden. Nicht-USDC-Sicherheiten werden zum aktuellen Marktwert mit einem Haircut gehalten und in USDC-äquivalenten Beträgen auf deine Margin angerechnet.
+
+Praktische Konsequenz: Wenn du SOL einzahlst und der SOL-Preis sich halbiert, verschlechtert sich deine Margin-Ratio **auch wenn sich deine Perp-Positionen nicht bewegt haben**. Im Produktivbetrieb ist das ein wesentliches Risiko, das bei einer USDC-Einzahlung nicht besteht.
+
+## Globale Obergrenzen (gemeinsam für alle Nutzer)
+
+Diese Limits gelten für das **gesamte Protokoll**, nicht pro Konto. Wenn die globale Obergrenze für ein Asset erreicht ist, werden neue Einzahlungen dieses Assets (auf dieser Chain) abgelehnt, bis andere Nutzer Mittel abziehen.
+
+Mengenangaben sind in der eigenen Einheit des Assets (SOL in SOL, ETH in ETH, USDT in USDT usw.), nicht in USDC-Äquivalent.
+
+| Sicherheit | Chain | Max (global, in Asset-Einheiten) |
+|---|---|---|
+| USDT | Arbitrum | 2.000.000 USDT |
+| ETH | Arbitrum | 1.000 ETH |
+| ETH | Base | 500 ETH |
+| BNB | BSC | 10.000 BNB |
+| USDT | BSC | 4.000.000 USDT |
+| USD1 | BSC | 1.000.000 USD1 |
+| YUSD | BSC | 500.000 YUSD |
+| ETH | Ethereum | 500 ETH |
+| USDT | Ethereum | 3.000.000 USDT |
+| USD1 | Ethereum | 1.000.000 USD1 |
+| YUSD | Ethereum | 500.000 YUSD |
+| WBTC | Ethereum | 80 WBTC |
+| SOL | Solana | 40.000 SOL |
+
+## Benutzerindividuelle Obergrenzen
+
+Diese Limits gelten **pro einzelnem Wallet / Perps-Konto**.
+
+| Sicherheit | Max pro Konto (in Asset-Einheiten) |
+|---|---|
+| USDT | 500.000 USDT |
+| ETH | 100 ETH |
+| SOL | 2.000 SOL |
+| BNB | 500 BNB |
+| YUSD | 50.000 YUSD |
+| WBTC | 5 WBTC |
+| USD1 | 500.000 USD1 |
+
+USDC hat keine aufgeführte benutzerindividuelle Obergrenze, da es das Abwicklungs-Asset ist; das effektive Limit richtet sich nach dem jeweils gültigen Plattform- bzw. Orderly-seitigen Limit.
+
+## Ein- und Auszahlungsablauf
+
+**Einzahlung.** Ein Nutzer signiert eine On-Chain-Transaktion auf der Quell-Chain, die das Asset in Orderlys Vault überträgt. Orderlys Relayer bestätigt die Einzahlung und schreibt dem Solana-Perps-Konto-Ledger gut. Cross-Chain-Einzahlungen (z. B. ETH von Arbitrum) dauern länger als native SOL-Einzahlungen, da der Relayer auf die Finalität der Quell-Chain warten muss.
+
+**Auszahlung.** Der Nutzer signiert eine Off-Chain-Anfrage; Orderly belastet das Ledger und löst eine On-Chain-Überweisung auf der Ziel-Chain aus. Es fällt eine **pauschale Gebühr von 1 USDC pro Auszahlung** an (von Orderly festgelegt, nicht von Raydium). Auszahlungen schlagen fehl, wenn sie die Margin-Ratio unter den erforderlichen Schwellenwert senken würden — du kannst keine Sicherheiten abziehen, die eine offene Position decken.
+
+## Margin-Berechnung
+
+Für ein Cross-Margin-Konto mit gemischten Sicherheiten:
+
+```
+margin_usdc_equivalent
+  = sum over collateral assets (
+      asset_balance
+      × asset_price_usd
+      × (1 − haircut_fraction)
+    )
+
+free_margin  = margin_usdc_equivalent − initial_margin_used
+margin_ratio = margin_usdc_equivalent / maintenance_margin_required
+```
+
+- `asset_price_usd` stammt von Orderlys Preis-Oracle, nicht von einem Solana-Pool.
+- `haircut_fraction` schützt vor Preiseinbrüchen bei Sicherheiten. USDC liegt typischerweise bei 0 %; volatile Sicherheiten wie SOL oder ETH tragen einen wesentlichen Haircut.
+- `maintenance_margin_required` ist die Summe der Maintenance-Margin-Anforderungen aller offenen Positionen.
+
+## Hinweise für Integratoren
+
+- **Modelliere Sicherheiten nicht als USDC-Äquivalent ohne den Haircut** — die effektive Kaufkraft kann deutlich niedriger sein.
+- **Überwache die Bestätigung auf der Quell-Chain.** Cross-Chain-Einzahlungen sind erst nutzbar, wenn Orderly sie bestätigt hat; ein Nutzer, der gerade ETH von Ethereum eingezahlt hat, sieht möglicherweise noch einige Minuten lang „unzureichende Margin".
+- **Beachte die benutzerindividuellen Obergrenzen.** Automatisierte Einzahlungslogik, die das Limit nicht prüft, schlägt unregelmäßig fehl, wenn der Nutzer sich dem Limit nähert.
+- **USDC ist die einzige „flache" Sicherheit.** Für jedes Positionsgrößensystem, das keine FX-ähnlichen Effekte zwischen Sicherheit und Abwicklung verarbeiten kann, sollte ausschließlich USDC als Einzahlung erzwungen werden.
+
+## Weiterführende Themen
+
+- [Trading-Grundlagen](/de/products/perps/trading-basics)
+- [Ordertypen](/de/products/perps/order-types)
+- [Gebühren](/de/products/perps/fees)
+
+Quellen:
+
+- Orderly Network Multi-Collateral-Referenz.
+- Raydium Perps UI Collateral-Panel unter perps.raydium.io.

@@ -1,0 +1,103 @@
+---
+title: "Colateral"
+description: "Activos de colateral admitidos, límites globales por cadena, límites de depósito por usuario y cómo el P&L liquidado en USDC interactúa con colateral que no es USDC."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/perps/collateral)
+</Info>
+
+<Info>
+  Los parámetros de colateral son establecidos por Orderly Network y cambian periódicamente. Las tablas a continuación son una instantánea; siempre consulta los valores en tiempo real desde la API de Orderly antes de cotizar o dimensionar posiciones. Referencia canónica de Orderly: [orderly.network/docs/introduction/trade-on-orderly/multi-collateral](https://orderly.network/docs/introduction/trade-on-orderly/multi-collateral).
+</Info>
+
+## Liquidación vs. colateral
+
+- **Moneda de liquidación: USDC.** Todo el P&L, los pagos de financiamiento y la contabilidad de liquidaciones ocurren en USDC independientemente de lo que hayas depositado.
+- **Activos de colateral: múltiples.** Se pueden depositar USDT, SOL, ETH, BNB, WBTC, YUSD, USD1 (y el propio USDC). El colateral que no es USDC se mantiene a su valor de mercado actual con un descuento (haircut) y se contabiliza en tu margen en términos equivalentes a USDC.
+
+Consecuencia práctica: si depositas SOL y el precio de SOL cae a la mitad, tu ratio de margen se deteriora **incluso si tus posiciones perp no se han movido**. Para uso en producción, este es un riesgo significativo que no existe cuando depositas USDC.
+
+## Límites globales (compartidos entre todos los usuarios)
+
+Estos límites se aplican al **protocolo completo**, no por cuenta. Cuando se alcanza el límite global de un activo, los nuevos depósitos de ese activo (en esa cadena) son rechazados hasta que otros usuarios retiren.
+
+Las cantidades están denominadas en las unidades propias del activo (SOL en SOL, ETH en ETH, USDT en USDT, etc.), no en equivalente USDC.
+
+| Colateral | Cadena | Máximo (global, en unidades del activo) |
+|---|---|---|
+| USDT | Arbitrum | 2,000,000 USDT |
+| ETH | Arbitrum | 1,000 ETH |
+| ETH | Base | 500 ETH |
+| BNB | BSC | 10,000 BNB |
+| USDT | BSC | 4,000,000 USDT |
+| USD1 | BSC | 1,000,000 USD1 |
+| YUSD | BSC | 500,000 YUSD |
+| ETH | Ethereum | 500 ETH |
+| USDT | Ethereum | 3,000,000 USDT |
+| USD1 | Ethereum | 1,000,000 USD1 |
+| YUSD | Ethereum | 500,000 YUSD |
+| WBTC | Ethereum | 80 WBTC |
+| SOL | Solana | 40,000 SOL |
+
+## Límites por usuario
+
+Estos límites se aplican **por billetera individual / cuenta de perps**.
+
+| Colateral | Máximo por cuenta (en unidades del activo) |
+|---|---|
+| USDT | 500,000 USDT |
+| ETH | 100 ETH |
+| SOL | 2,000 SOL |
+| BNB | 500 BNB |
+| YUSD | 50,000 YUSD |
+| WBTC | 5 WBTC |
+| USD1 | 500,000 USD1 |
+
+USDC no tiene un límite por usuario listado porque es el activo de liquidación; el límite efectivo es el que permita en ese momento la plataforma / el límite del lado de Orderly.
+
+## Flujo de depósito y retiro
+
+**Depósito.** El usuario firma una transacción on-chain en la cadena de origen que mueve el activo al vault de Orderly. El relayer de Orderly reconoce el depósito y acredita el ledger de la cuenta de perps en Solana. Los depósitos entre cadenas (p. ej., ETH desde Arbitrum) tardan más que los depósitos nativos de SOL porque el relayer debe esperar la finalidad de la cadena de origen.
+
+**Retiro.** El usuario firma una solicitud off-chain; Orderly debita el ledger y emite una transferencia on-chain en la cadena de destino. Se aplica una **tarifa plana de 1 USDC por retiro** (establecida por Orderly, no por Raydium). Los retiros fallan si reducirían el ratio de margen por debajo del umbral requerido — no puedes retirar colateral que esté respaldando una posición abierta.
+
+## Contabilidad del margen
+
+Para una cuenta de margen cruzado con colateral mixto:
+
+```
+margin_usdc_equivalent
+  = sum over collateral assets (
+      asset_balance
+      × asset_price_usd
+      × (1 − haircut_fraction)
+    )
+
+free_margin  = margin_usdc_equivalent − initial_margin_used
+margin_ratio = margin_usdc_equivalent / maintenance_margin_required
+```
+
+- `asset_price_usd` proviene del oráculo de precios de Orderly, no de un pool de Solana.
+- `haircut_fraction` protege contra caídas en el precio del colateral. USDC es típicamente 0%; el colateral volátil como SOL o ETH lleva un haircut significativo.
+- `maintenance_margin_required` es la suma sobre las posiciones abiertas del requisito de margen de mantenimiento de cada posición.
+
+## Implicaciones para integradores
+
+- **No modeles el colateral como equivalente USDC sin aplicar el haircut** — el poder de compra efectivo puede ser materialmente menor.
+- **Monitorea la confirmación en la cadena de origen.** Los depósitos entre cadenas no son utilizables hasta que Orderly los reconozca; un usuario que acaba de depositar ETH desde Ethereum puede seguir viendo "margen insuficiente" durante varios minutos.
+- **Respeta los límites por usuario.** La lógica de depósito automatizada que no verifique el límite fallará intermitentemente cuando el usuario se acerque al mismo.
+- **USDC es el único colateral "plano".** Para cualquier sistema de dimensionamiento de posiciones que no pueda manejar efectos similares a los de divisas entre colateral y liquidación, insiste en depósitos exclusivamente en USDC.
+
+## Dónde ir a continuación
+
+- [Conceptos básicos de trading](/es/products/perps/trading-basics)
+- [Tipos de órdenes](/es/products/perps/order-types)
+- [Tarifas](/es/products/perps/fees)
+
+Fuentes:
+
+- Referencia multi-colateral de Orderly Network.
+- Panel de colateral de la UI de Raydium Perps en perps.raydium.io.

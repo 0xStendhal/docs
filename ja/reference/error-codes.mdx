@@ -1,0 +1,176 @@
+---
+title: "エラーコード"
+description: "RaydiumのオンチェーンプログラムごとのAnchorエラー列挙型。原因と推奨UXメッセージ付き。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/reference/error-codes)
+</Info>
+
+<Info>
+  **信頼できる情報源。** 以下のテーブルは、公開されているRaydiumリポジトリの各プログラムの `error.rs` から再生成されています。プログラムがアップグレードされて新しいバリアントが追加された場合は、抽出スクリプト（各テーブルの下部にリンクあり）を再実行し、テーブルを並び替えずに行を追記してください — Anchorのエラーコードは名前ではなく**ソース順**で割り当てられるため、並び替えるとインテグレーターのエラーハンドリングが壊れます。
+</Info>
+
+## Anchorエラーコードの仕組み
+
+Anchorは、プログラムの `ErrorCode` 列挙型の各バリアントに `6000` から始まる数値コードを割り当てます。失敗したトランザクションは以下を返します：
+
+- **数値エラーコード**（例：`0x1771` = 6001）— トランザクションログ内。
+- **エラー名**（例：`InvalidOwner`）— IDLから。
+- **`#[msg(...)]` 文字列** — Anchorが `log_messages` に出力したもの。
+
+インテグレーターはメッセージ文字列ではなく**数値コード**でマッチングしてください（文字列はバージョンを上げずに変更される可能性があります）。
+
+```ts
+// Example: detect the CPMM slippage error and surface a clean UX message.
+const CPMM_EXCEEDED_SLIPPAGE = 6005;
+
+try {
+  await sdk.cpmm.swap({ ... });
+} catch (err: any) {
+  const code = err?.error?.errorCode?.number ?? err?.code;
+  if (code === CPMM_EXCEEDED_SLIPPAGE) {
+    showToast("Price moved past your slippage tolerance. Increase slippage or retry.");
+    return;
+  }
+  throw err;
+}
+```
+
+## CPMMエラー（Standard AMM）
+
+プログラムID: [reference/program-addresses](/ja/reference/program-addresses#on-chain-programs) を参照。ソース: `raydium-cp-swap/programs/cp-swap/src/error.rs`。
+
+| コード | バリアント | `#[msg]` 文字列 | 典型的な原因 | 推奨UX |
+|------|---------|-----------------|---------------|----------------|
+| 6000 | `NotApproved` | Not approved | 呼び出し元が管理者命令に設定された権限ではない。 | "この操作を実行できるのはプールの管理者のみです。" |
+| 6001 | `InvalidOwner` | Input account owner is not the program address | 渡されたアカウントが誤ったプログラムに所有されている（多くの場合、誤ったトークンプログラムまたは誤ったプログラムのPDA）。 | "内部エラー: アカウントオーナーが一致しません — 更新して再試行してください。" |
+| 6002 | `EmptySupply` | Input token account empty | 正の量が必要なステップで、LPまたはトークンアカウントの残高がゼロ。 | "引き出すものがありません。" |
+| 6003 | `InvalidInput` | InvalidInput | 汎用的な不正引数（金額が範囲外、フラグが誤り）。 | "入力が無効です — 金額を確認して再試行してください。" |
+| 6004 | `IncorrectLpMint` | Address of the provided lp token mint is incorrect | 渡されたLPミントアカウントが `pool_state.lp_mint` と一致しない。 | "内部エラー: LPミントが誤っています — プールデータを更新してください。" |
+| 6005 | `ExceededSlippage` | Exceeds desired slippage limit | 実行価格がユーザーの `minAmountOut` / `maxAmountIn` より悪化している。 | "価格がスリッページ許容範囲を超えました。スリッページを増やすか再試行してください。" |
+| 6006 | `ZeroTradingTokens` | Given pool token amount results in zero trading tokens | デポジット/引き出しの計算でどちらかの側がゼロに丸められた（ポジションが小さすぎる）。 | "金額がこのプールの最小値を下回っています。" |
+| 6007 | `NotSupportMint` | Not support token_2022 mint extension *(ソースの文法)* | プールが安全に扱えないToken-2022拡張に遭遇した（例：`TransferHook`、`DefaultAccountState=Frozen`）。 | "このトークンにはRaydium CPMMがサポートしていない拡張があります。" |
+| 6008 | `InvalidVault` | invaild vault *(ソースのタイポ)* | 渡されたvaultアカウントが `pool_state` に記録されているものと一致しない。 | "内部エラー: vaultが誤っています — 更新して再試行してください。" |
+| 6009 | `InitLpAmountTooLess` | Init lp amount is too less(Because 100 amount lp will be locked) *(ソースの文法)* | プール初期化時に、計算されたLP供給量が永続的ロック量を下回っている。 | "初期流動性が小さすぎます。デポジット量を増やしてください。" |
+| 6010 | `TransferFeeCalculateNotMatch` | TransferFee calculate not match | Token-2022手数料ミントの転送後の観測金額が事前計算された期待値と一致しなかった。 | "トークン転送手数料がトランザクション途中で変更されました。再試行してください。" |
+| 6011 | `MathOverflow` | Math overflow | swap/デポジット/手数料計算の中間値がオーバーフローした。 | "この金額はプールには大きすぎます。" |
+| 6012 | `InsufficientVault` | Insufficient vault | プールvaultの残高が要求される出力をカバーするには不足している。 | "このサイズにはプールの流動性が不足しています。" |
+| 6013 | `InvalidFeeModel` | Invalid fee model | 管理者がオンチェーンで拒否される `AmmConfig` パラメーターの組み合わせを設定した。 | N/A — 管理者専用パス。 |
+| 6014 | `NoFeeCollect` | Fee is zero | 徴収可能な手数料がゼロの状態で `collect_protocol_fee` / `collect_fund_fee` が呼び出された。 | N/A — 管理者パス。ツールは無視するべき。 |
+
+再生成ソース: [github.com/raydium-io/raydium-cp-swap — error.rs](https://github.com/raydium-io/raydium-cp-swap/blob/master/programs/cp-swap/src/error.rs)。
+
+## CLMMエラー
+
+プログラムID: [reference/program-addresses](/ja/reference/program-addresses#on-chain-programs) を参照。ソース: `raydium-clmm/programs/amm/src/error.rs`。
+
+| コード | バリアント | `#[msg]` 文字列 | 典型的な原因 | 推奨UX |
+|------|---------|-----------------|---------------|----------------|
+| 6000 | `LOK` | LOK | swap内での再入・ロック違反。正常な使用では表面化しないはず。 | "内部エラー: プールがロックされています — 少し待ってから再試行してください。" |
+| 6001 | `NotApproved` | Not approved | 呼び出し元がこの命令に設定された管理者ではない。 | "この操作を実行できるのはプールの管理者のみです。" |
+| 6002 | `InvalidUpdateConfigFlag` | invalid update amm config flag | 管理者が `update_amm_config` に認識されない `param` 値を渡した。 | N/A — 管理者専用パス。 |
+| 6003 | `AccountLack` | Account lack | txから必要なremaining accountが欠落している（通常はtick-arrayまたはoracle拡張）。 | "内部エラー: アカウントが不足しています — プールデータを更新してください。" |
+| 6004 | `ClosePositionErr` | Remove liquidity, collect fees owed and reward then you can close position account | 流動性、未収手数料、または未収報酬が残っているポジションをクローズしようとした。 | "ポジションをクローズする前に、すべての流動性を引き出し、手数料/報酬を請求してください。" |
+| 6005 | `ZeroMintAmount` | Minting amount should be greater than 0 | 範囲/価格制約のためにデポジットの一方の側のトークンがゼロに計算された。 | "選択した範囲に対してポジション金額が小さすぎます。" |
+| 6006 | `InvalidTickIndex` | Tick out of range | `tick_lower` または `tick_upper` が `[-443636, 443636]` の範囲外。 | "このプールの価格範囲が境界を超えています。" |
+| 6007 | `TickInvalidOrder` | The lower tick must be below the upper tick | `tick_lower >= tick_upper`。 | "下限価格は上限価格より低くなければなりません。" |
+| 6008 | `TickLowerOverflow` | The tick must be greater, or equal to the minimum tick(-443636) | 下限tickのアンダーフロー。 | "下限価格が低すぎます。" |
+| 6009 | `TickUpperOverflow` | The tick must be lesser than, or equal to the maximum tick(443636) | 上限tickのオーバーフロー。 | "上限価格が高すぎます。" |
+| 6010 | `TickAndSpacingNotMatch` | tick % tick_spacing must be zero | 送信されたtickがプールの `tick_spacing` の倍数ではない。 | "最も近い有効な刻みに価格をスナップしてください。" |
+| 6011 | `InvalidTickArray` | Invalid tick array account | tick-arrayスロットに誤ったPDAが渡された。 | "内部エラー: tick arrayが誤っています — プールデータを更新してください。" |
+| 6012 | `InvalidTickArrayBoundary` | Invalid tick array boundary | tick-arrayインデックスのオフバイワンエラー。 | "内部エラー: tick-array境界エラー。" |
+| 6013 | `SqrtPriceLimitOverflow` | Square root price limit overflow | 呼び出し元が指定した `sqrt_price_limit` が有効範囲外。 | "価格制限が範囲外です。" |
+| 6014 | `SqrtPriceX64` | sqrt_price_x64 out of range | プールの現在のsqrt価格がswap途中で範囲外に移動した。 | "swapを再試行してください。" |
+| 6015 | `LiquiditySubValueErr` | Liquidity sub delta L must be smaller than before | 流動性減少時の内部不変条件違反。 | "内部エラー: 流動性計算エラー。" |
+| 6016 | `LiquidityAddValueErr` | Liquidity add delta L must be greater, or equal to before | 流動性増加時の内部不変条件違反。 | "内部エラー: 流動性計算エラー。" |
+| 6017 | `InvalidLiquidity` | Invalid liquidity when update position | 流動性デルタが無効（例：ゼロまたは負のオーバーフロー）。 | "流動性の金額が無効です。" |
+| 6018 | `ForbidBothZeroForSupplyLiquidity` | Both token amount must not be zero while supply liquidity | `amount_0_max` と `amount_1_max` の両方がゼロの流動性増加呼び出し。 | "少なくとも1つのトークンを提供してください。" |
+| 6019 | `LiquidityInsufficient` | Liquidity insufficient | ポジションの流動性が引き出し要求を満たすのに不足している。 | "引き出し量がポジションの流動性を超えています。" |
+| 6020 | `TransactionTooOld` | Transaction too old | デッドラインチェック: ブロック時刻が呼び出し元のデッドラインを過ぎている。 | "トランザクションが期限切れです — 再試行してください。" |
+| 6021 | `PriceSlippageCheck` | Price slippage check | 実行価格が呼び出し元のスリッページガードに失敗した。 | "価格がスリッページ許容範囲を超えました。スリッページを増やすか再試行してください。" |
+| 6022 | `TooLittleOutputReceived` | Too little output received | `SwapBaseInput`: 出力量が `other_amount_threshold` を下回った。 | "スリッページ超過 — 最小出力量が満たされませんでした。" |
+| 6023 | `TooMuchInputPaid` | Too much input paid | `SwapBaseOutput`: 入力量が `other_amount_threshold` を超えた。 | "スリッページ超過 — 最大入力量を超えました。" |
+| 6024 | `ZeroAmountSpecified` | Swap special amount can not be zero | swap命令の `amount` がゼロ。 | "ゼロより大きい金額を入力してください。" |
+| 6025 | `InvalidInputPoolVault` | Input pool vault is invalid | swapの入力vaultアカウントがプールに記録されたvaultと一致しない。 | "内部エラー: 入力vaultが誤っています — プールデータを更新してください。" |
+| 6026 | `TooSmallInputOrOutputAmount` | Swap input or output amount is too small | swapの計算がゼロに丸められた。通常は非常に小さなダスト。 | "このプールでswapするには金額が小さすぎます。" |
+| 6027 | `NotEnoughTickArrayAccount` | Not enought tick array account *(ソースのタイポ)* | swap範囲に対して十分なtick-array remaining accountが提供されていない。 | "内部エラー: tick-arrayが不足しています — プールデータを更新してください。" |
+| 6028 | `InvalidFirstTickArrayAccount` | Invalid first tick array account | 渡された最初のtick-arrayアカウントが現在のtickをカバーしていない。 | "内部エラー: 最初のtick arrayが誤っています — プールデータを更新してください。" |
+| 6029 | `InvalidRewardIndex` | Invalid reward index | `reward_index` が `[0, 2]` の範囲外。 | N/A — 管理者パス。 |
+| 6030 | `FullRewardInfo` | The init reward token reach to the max | プールにすでに最大数（3）の報酬ミントが設定されている。 | N/A — 管理者パス。 |
+| 6031 | `RewardTokenAlreadyInUse` | The init reward token already in use | 報酬ミントが既存のものと重複している。 | N/A — 管理者パス。 |
+| 6032 | `ExceptRewardMint` | The reward tokens must contain one of pool vault mint except the last reward | スロット2以前では、報酬ミントはプールのvaultミントのいずれかと一致しなければならない。 | N/A — 管理者パス。 |
+| 6033 | `InvalidRewardInitParam` | Invalid reward init param | 排出開始/終了時刻または1秒あたりのレートが不正。 | N/A — 管理者パス。 |
+| 6034 | `InvalidRewardDesiredAmount` | Invalid collect reward desired amount | 請求可能な金額と一致しない量で `CollectReward` が呼び出された。 | "現在請求できるものがありません。" |
+| 6035 | `InvalidRewardInputAccountNumber` | Invalid collect reward input account number | `CollectReward` に渡されたremaining accountの数が誤っている。 | "内部エラー: アカウント数が誤っています — 更新して再試行してください。" |
+| 6036 | `InvalidRewardPeriod` | Invalid reward period | 報酬排出期間が無効（`end <= start`、ゼロ期間）。 | N/A — 管理者パス。 |
+| 6037 | `NotApproveUpdateRewardEmissiones` | Modification of emissiones is allowed within 72 hours from the end of the previous cycle | 管理者がサイクル境界前後の72時間ウィンドウ外に排出量を変更しようとした。 | N/A — 管理者パス。 |
+| 6038 | `UnInitializedRewardInfo` | uninitialized reward info | 報酬スロットが初期化されていないのに参照された。 | N/A — 管理者パス。 |
+| 6039 | `NotSupportMint` | Not support token_2022 mint extension | CLMMがサポートできないToken-2022拡張に遭遇した。 | "このトークンにはRaydium CLMMがサポートしていない拡張があります。" |
+| 6040 | `MissingTickArrayBitmapExtensionAccount` | Missing tickarray bitmap extension account | swapがベースビットマップでカバーされていないtick範囲を越えた。拡張ビットマップアカウントが必要。 | "内部エラー: tick-array拡張が不足しています — プールデータを更新してください。" |
+| 6041 | `InsufficientLiquidityForDirection` | Insufficient liquidity for this direction | swapの方向に十分な流動性が存在しない。 | "このswapサイズには流動性が不足しています。" |
+| 6042 | `MaxTokenOverflow` | Max token overflow | 入力/出力量がu64を超えた。 | "この金額はプールには大きすぎます。" |
+| 6043 | `CalculateOverflow` | Calculate overflow | 手数料/流動性計算の算術オーバーフロー。 | "この金額はプールには大きすぎます。" |
+| 6044 | `TransferFeeCalculateNotMatch` | TransferFee calculate not match | Token-2022転送手数料の観測金額が期待値と一致しなかった。 | "トークン転送手数料がトランザクション途中で変更されました。再試行してください。" |
+
+再生成ソース: [github.com/raydium-io/raydium-clmm — error.rs](https://github.com/raydium-io/raydium-clmm/blob/master/programs/amm/src/error.rs)。
+
+## AMM v4、Farm v3 / v5 / v6、LaunchLabエラー
+
+これらのプログラムはそれぞれの章に記載されています（[`products/amm-v4/instructions`](/ja/products/amm-v4/instructions)、[`products/farm-staking/instructions`](/ja/products/farm-staking/instructions)、[`products/launchlab/instructions`](/ja/products/launchlab/instructions) 参照）。これらのプログラムはAnchorとプレーンなSolanaエラーサーフェスを混在して使用するため、エラーテーブルはここではなく命令リファレンスの隣に記載されています。以下のコードはそれらの章によって予約されています：
+
+| プログラム | コード範囲（Anchorのみ） | リファレンス |
+|---------|--------------------------|-----------|
+| AMM v4 | カスタムu32コード、Anchor形式ではない | [`products/amm-v4/instructions`](/ja/products/amm-v4/instructions) |
+| Farm v3 / v5 | カスタムu32コード | [`products/farm-staking/instructions`](/ja/products/farm-staking/instructions) |
+| Farm v6 | 6000+（Anchor） | [`products/farm-staking/instructions`](/ja/products/farm-staking/instructions) |
+| LaunchLab | 6000+（Anchor） | [`products/launchlab/instructions`](/ja/products/launchlab/instructions) |
+
+## SDKエラーをプログラムエラーにマッピングする
+
+公式TypeScript SDKはオンチェーンエラーを `SendTransactionError` に、Anchorプログラムの場合は `AnchorError` にラップします：
+
+```ts
+import { AnchorError } from "@coral-xyz/anchor";
+
+try {
+  await sdk.cpmm.swap({ ... });
+} catch (err) {
+  if (err instanceof AnchorError) {
+    console.log(err.error.errorCode.number, err.error.errorCode.code, err.error.errorMessage);
+    // 6005 ExceededSlippage "Exceeds desired slippage limit"
+  } else {
+    // Raw SendTransactionError — inspect err.logs for the "custom program error: 0x..." line.
+  }
+}
+```
+
+Anchorクライアントサイドを使用していない場合は、トランザクションログを解析してください：
+
+```
+Program <ProgramID> invoke [1]
+Program log: AnchorError caused by account: pool_state. Error Code: ExceededSlippage. Error Number: 6005. Error Message: Exceeds desired slippage limit.
+```
+
+パターン `Error Number: (\d+)` はAnchorバージョン間で安定しており、マッチングに安全に使用できます。
+
+## これらのテーブルを再生成する
+
+プログラムがアップグレードされて新しいエラーが追加された場合、ソースから再抽出してください：
+
+```bash
+# Clone and grep the error enum in order.
+git clone --depth=1 https://github.com/raydium-io/raydium-cp-swap
+awk '/#\[msg\(/{ gsub(/^[ \t]*#\[msg\("|"\)\][ \t]*/,""); m=$0; getline; gsub(/,/,""); gsub(/^[ \t]+/,""); print "6000+++\t" $0 "\t" m }' \
+  raydium-cp-swap/programs/cp-swap/src/error.rs
+# Replace 6000+++ with monotonically-increasing 6000,6001,... Append new rows to the table above.
+```
+
+新しいバリアントが追加された際は必ず [`reference/changelog`](/ja/reference/changelog) を更新し、SDKをアップグレードするインテグレーターがエラーハンドラーを更新する必要があることを知らせてください。
+
+ソース:
+
+- [raydium-cp-swap error.rs (mainnet CPMM)](https://github.com/raydium-io/raydium-cp-swap/blob/master/programs/cp-swap/src/error.rs)
+- [raydium-clmm error.rs (mainnet CLMM)](https://github.com/raydium-io/raydium-clmm/blob/master/programs/amm/src/error.rs)

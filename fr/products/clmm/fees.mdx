@@ -1,0 +1,181 @@
+---
+title: "Frais et récompenses CLMM"
+description: "Comment le CLMM répartit les frais de transaction entre les LPs, le protocole et le fonds ; comment le système de récompenses à trois emplacements émet vers les positions actives ; et comment tout cela se traduit en soldes par position."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/products/clmm/fees)
+</Info>
+
+## Niveaux de frais
+
+Les pools CLMM sont liés à un `AmmConfig` à la création ; cette configuration détermine le taux de frais de transaction, les parts du protocole et du fonds, ainsi que l'**espacement des ticks** (voir [`products/clmm/ticks-and-positions`](/fr/products/clmm/ticks-and-positions)). Niveaux publiés habituels (à confirmer en temps réel via `GET https://api-v3.raydium.io/main/clmm-config`) :
+
+| Indice `AmmConfig` | `trade_fee_rate` | Espacement des ticks | Utilisation typique |
+|---|---|---|---|
+| 0 | `100` (0,01 %) | 1 | Paires stables |
+| 1 | `500` (0,05 %) | 10 | Blue-chips corrélés |
+| 2 | `2_500` (0,25 %) | 60 | Paires standard |
+| 3 | `10_000` (1,00 %) | 200 | Actifs volatils ou longue traîne |
+
+Le taux de frais de transaction est exprimé en unités de `1/FEE_RATE_DENOMINATOR = 1/1_000_000` du volume. Les taux du protocole et du fonds utilisent le même dénominateur, mais sont appliqués aux **frais de transaction** et non au volume — même convention que dans le CPMM.
+
+## Répartition des frais par swap
+
+À chaque étape d'un swap (voir [`products/clmm/math`](/fr/products/clmm/math)) :
+
+```
+step_trade_fee   = ceil(step_input * trade_fee_rate / 1_000_000)
+step_protocol    = floor(step_trade_fee * protocol_fee_rate / 1_000_000)
+step_fund        = floor(step_trade_fee * fund_fee_rate     / 1_000_000)
+step_lp          = step_trade_fee - step_protocol - step_fund
+```
+
+- `step_lp` est versé dans `fee_growth_global_{input_side}_x64`, pondéré par la liquidité active courante : `fee_growth_global += step_lp × 2^64 / pool.liquidity`.
+- `step_protocol` s'accumule dans `PoolState.protocol_fees_token_{input_side}` — collecté via `CollectProtocolFee`.
+- `step_fund` s'accumule dans `PoolState.fund_fees_token_{input_side}` — collecté via `CollectFundFee`.
+
+Comme dans le CPMM, les parts du protocole et du fonds restent dans les coffres mais sont **exclues de la vue de liquidité de la courbe** : le calcul du swap lit `pool.liquidity`, qui n'est pas gonflé par les frais en attente non collectés.
+
+## Pourquoi les frais sont par côté
+
+Contrairement au CPMM (où les frais d'un swap sont toujours prélevés sur le token d'entrée et l'autre côté du pool ne voit pas l'accumulation protocole/fonds pour ce swap), dans le CLMM la même règle s'applique à chaque étape : **les frais s'accumulent dans le token qui est l'entrée pour cette étape**. Comme un swap multi-tick a une direction constante, toutes les étapes prélèvent des frais dans le même token — en pratique, les frais d'un swap donné vont donc d'*un* seul côté.
+
+Si un utilisateur échange token0 → token1, `fee_growth_global_0_x64` augmente ; `fee_growth_global_1_x64` n'augmente pas. Les positions perçoivent des frais en token0 sur ce swap. Le swap suivant peut aller dans l'autre sens et créditer `fee_growth_global_1_x64` à la place. Sur la durée, un pool équilibré accumule des frais des deux côtés.
+
+## Comptabilité des frais par position
+
+Chaque position stocke, au moment de son dernier contact :
+
+- `fee_growth_inside_0_last_x64` et `fee_growth_inside_1_last_x64` — la croissance des frais spécifique à la plage à ce snapshot.
+
+À chaque contact ultérieur (`IncreaseLiquidity`, `DecreaseLiquidity`, et implicitement toute transition d'état qui met à jour la croissance des frais liée aux ticks) :
+
+1. Le programme recalcule `fee_growth_inside_{0,1}_x64` à partir de la croissance des frais **globale** et des `fee_growth_outside_*` des deux ticks d'extrémité.
+2. Δ est ajouté à `tokens_fees_owed_{0,1}` pondéré par la liquidité de la position :
+
+   ```
+   Δ_fee_growth_inside_0 = fee_growth_inside_now_0 - fee_growth_inside_last_0
+   tokens_fees_owed_0  += Δ_fee_growth_inside_0 * position.liquidity / 2^64
+   ```
+
+3. `fee_growth_inside_{0,1}_last_x64` est mis à jour.
+
+Les tokens se déplacent physiquement uniquement lors d'un `DecreaseLiquidity` ou du chemin dédié `CollectFees` (dans l'ensemble d'instructions actuel de Raydium, les frais sont collectés dans le cadre de `DecreaseLiquidity`). Passer `liquidity = 0` dans un appel `DecreaseLiquidity` est l'idiome canonique pour « collecter uniquement ».
+
+### Les positions hors plage ne perçoivent rien
+
+Si la plage d'une position ne contient pas `tick_current`, le `fee_growth_inside` calculé pour elle est **borné par le haut** et ne bouge pas tant que le prix se situe en dehors. La position cesse d'accumuler des frais jusqu'à ce que le prix revienne dans sa plage. C'est une fonctionnalité, pas un bug — c'est ainsi que la liquidité concentrée concentre à la fois le *rendement en frais* et le capital.
+
+## Flux de récompenses
+
+Un pool CLMM peut avoir jusqu'à **trois** flux de récompenses actifs simultanément. Chaque flux est un tuple (mint de récompense, taux d'émission, heure de début, heure de fin) stocké dans `PoolState.reward_infos[i]`.
+
+```rust
+pub struct RewardInfo {
+    pub reward_state: u8,               // Uninitialized | Initialized | Open | Ended
+    pub open_time: u64,
+    pub end_time: u64,
+    pub last_update_time: u64,
+    pub emissions_per_second_x64: u128, // Q64.64 reward tokens per second
+    pub reward_total_emissioned: u64,
+    pub reward_claimed: u64,
+    pub token_mint:    Pubkey,
+    pub token_vault:   Pubkey,
+    pub authority:     Pubkey,           // who can SetRewardParams / fund
+    pub reward_growth_global_x64: u128,  // accumulator, Q64.64
+}
+```
+
+### Boucle de règlement
+
+Chaque instruction touchant à la liquidité (et `UpdateRewardInfos` en tant qu'instruction autonome) fait avancer tous les flux actifs jusqu'à `now` :
+
+```
+for each reward_info with state in {Open, Ended within grace}:
+    elapsed         = min(now, end_time) − last_update_time
+    if elapsed > 0 && pool.liquidity > 0:
+        reward_growth_global_x64 += emissions_per_second_x64 × elapsed × 2^64 / pool.liquidity
+        reward_total_emissioned  += emissions_per_second × elapsed
+    last_update_time = min(now, end_time)
+```
+
+Si `pool.liquidity == 0` sur un intervalle donné, les émissions pour cet intervalle **ne sont pas** distribuées (elles ne peuvent pas l'être ; il n'y a pas de liquidité active à rémunérer). Le budget restant reste dans le coffre de récompenses. Les protocoles qui émettent et oublient peuvent recharger ou terminer le flux via `SetRewardParams`.
+
+### Accumulation des récompenses par position
+
+Exactement comme les frais, avec une dimension supplémentaire par flux :
+
+```
+for each stream i:
+    reward_growth_inside_now_i   = compute_inside_i(pool, tick_lower, tick_upper)
+    Δ_i = reward_growth_inside_now_i - personal_position.reward_infos[i].growth_inside_last_x64
+    personal_position.reward_infos[i].reward_amount_owed += Δ_i * personal_position.liquidity / 2^64
+    personal_position.reward_infos[i].growth_inside_last_x64 = reward_growth_inside_now_i
+```
+
+Les utilisateurs réclament leurs récompenses via `CollectReward`, qui transfère `reward_amount_owed` du coffre du flux vers l'utilisateur et remet le compteur à zéro.
+
+### Seules les positions actives perçoivent des récompenses
+
+`reward_growth_inside` utilise la même formule que `fee_growth_inside` — via les accumulateurs tick-outside — de sorte que les positions situées en dehors de la plage de prix courante n'accumulent pas de récompenses. Cela reflète le choix de conception d'Uniswap v3 « les incitations vont à la liquidité active » et aligne l'intérêt des LPs avec la couverture du prix spot.
+
+### Alimentation et arrêt des flux
+
+Un flux est créé via `InitializeReward`, qui dépose le budget total (`emissions_per_second × (end_time − open_time)`) dans le coffre de récompenses du flux à l'avance. Le programme rejette `InitializeReward` si le solde du financeur est insuffisant. `SetRewardParams` peut prolonger `end_time` ou augmenter le taux d'émission ; toute réduction de l'un ou l'autre est bloquée pour éviter de rogner les émissions déjà promises aux LPs.
+
+Lorsque `now > end_time`, le flux passe à l'état `Ended` mais son `reward_growth_global_x64` continue d'être lu — les LPs peuvent toujours appeler `CollectReward` pour les montants historiquement gagnés bien après la fin des émissions.
+
+## Collecte administrative
+
+| Signataire | Instruction | Effet |
+|--------|-------------|--------|
+| `amm_config.owner` | `CollectProtocolFee` | Transfère `protocol_fees_token_{0,1}` vers un destinataire. |
+| `amm_config.fund_owner` | `CollectFundFee` | Transfère `fund_fees_token_{0,1}` vers un destinataire. |
+
+Aucune de ces opérations ne modifie la courbe — les montants accumulés sont déjà en dehors de `pool.liquidity`. Voir [`security/admin-and-multisig`](/fr/security/admin-and-multisig) pour savoir qui détient ces signataires sur le mainnet.
+
+## Interactions avec Token-2022
+
+Les frais et récompenses sont tous libellés dans l'un des tokens du pool ou du flux. Les extensions Token-2022 se comportent de la même façon que dans le CPMM :
+
+- **Frais de transfert sur le mint d'entrée d'un swap.** Le pool reçoit `amount_in − mint_transfer_fee`. L'entrée de l'étape du programme CLMM est calculée sur le montant net, de sorte que les accumulateurs de frais du pool reflètent les tokens réellement dans le coffre.
+- **Frais de transfert sur le mint de sortie.** Le pool envoie `amount_out` ; l'utilisateur reçoit `amount_out − mint_transfer_fee`. Les vérifications de slippage doivent être effectuées sur le montant reçu par l'utilisateur.
+- **Frais de transfert sur un mint de récompense.** Les émissions sont libellées en unités « entrées-dans-le-coffre » au moment de `InitializeReward` (le financeur paie les frais de transfert du mint dans le coffre). Les retraits lors de `CollectReward` entraînent ensuite un autre frais de transfert du mint ; les LPs doivent s'attendre à une légère décote sur les tokens de récompense à frais de transfert.
+- **Mints non transférables / confidentiels / membres d'un groupe.** Rejetés lors de `CreatePool` / `InitializeReward`.
+
+L'effet combiné sur un swap multi-hop avec frais de transfert peut être substantiel. Les quoteurs qui l'ignorent surestimeront les montants ; voir [`algorithms/token-2022-transfer-fees`](/fr/algorithms/token-2022-transfer-fees) pour le calcul de référence.
+
+## Lecture des frais et récompenses hors chaîne
+
+```ts
+const pool = await raydium.clmm.getPoolInfoFromRpc(poolId);
+const position = await raydium.clmm.getOwnerPositionInfo({
+  wallet: owner.publicKey,
+});
+
+for (const p of position) {
+  console.log("Position", p.nftMint.toBase58(),
+              "range", p.tickLower, "→", p.tickUpper,
+              "L", p.liquidity.toString(),
+              "fees owed:", p.tokenFeesOwed0.toString(),
+              p.tokenFeesOwed1.toString(),
+              "rewards owed:", p.rewardInfos.map(r => r.rewardAmountOwed.toString()));
+}
+```
+
+`tokenFeesOwed*` et `rewardAmountOwed` sont des snapshots pris au dernier contact avec la position. Pour voir les valeurs **actuelles** (reflétant la croissance depuis lors), appelez `IncreaseLiquidity` avec une liquidité nulle en simulation, ou recalculez simplement en utilisant les `fee_growth_*` globaux et les deux snapshots tick-outside.
+
+## Pour aller plus loin
+
+- [`products/clmm/math`](/fr/products/clmm/math) — dérivation complète de `fee_growth_inside`.
+- [`products/clmm/instructions`](/fr/products/clmm/instructions) — listes de comptes pour `CollectReward`, `InitializeReward`, `SetRewardParams`.
+- [`algorithms/token-2022-transfer-fees`](/fr/algorithms/token-2022-transfer-fees) — cotation avec des mints à frais de transfert.
+- [`reference/fee-comparison`](/fr/reference/fee-comparison) — matrice de frais CLMM/CPMM/AMM-v4 côte à côte.
+
+Sources :
+
+- [`raydium-io/raydium-clmm` — `states/pool.rs`, `libraries/fixed_point_64.rs`](https://github.com/raydium-io/raydium-clmm)
+- Livre blanc « Uniswap v3 Core », §7 (croissance des frais)

@@ -1,0 +1,250 @@
+---
+title: "Stable AMM 코드 데모"
+description: "API에서 Stable AMM 풀을 식별하는 방법, Liquidity 모듈을 통해 스왑하는 방법(version=5 풀을 네이티브로 처리), 오프체인 stable-curve 헬퍼 사용법."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/products/stable/code-demos)
+</Info>
+
+<Info>
+  **버전 안내**
+
+  - SDK: `@raydium-io/raydium-sdk-v2@0.2.41-alpha`
+  - 클러스터: Solana `mainnet-beta`
+  - Stable AMM 프로그램 ID: `5quBtoiQqxF9Jv6KYKctB59NT3gtJD2Y65kdnB1Uev3h` ([`reference/program-addresses`](/ko/reference/program-addresses) 참고)
+  - 마지막 검증: 2026-04
+
+  SDK의 `liquidity` 모듈은 Stable AMM 풀을 네이티브로 처리합니다. Stable 풀은 `ApiV3PoolInfoStandardItem`에서 **`version: 5`** (또는 `pooltype: "StablePool"`)로 나타납니다. AMM v4(`version: 4`) 상수곱 풀과 동일한 `addLiquidity` / `removeLiquidity` / 스왑 헬퍼가 작동하며, SDK가 변형을 감지하여 올바른 명령어를 자동으로 생성합니다. 오프체인 stable-curve 수학은 `src/raydium/liquidity/stable.ts`에 있습니다.
+</Info>
+
+## 설정
+
+```bash
+npm install @raydium-io/raydium-sdk-v2 @solana/web3.js @solana/spl-token
+```
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
+import BN from "bn.js";
+import bs58 from "bs58";
+
+const connection = new Connection(clusterApiUrl("mainnet-beta"));
+const owner = Keypair.fromSecretKey(bs58.decode(process.env.PRIVATE_KEY!));
+
+const raydium = await Raydium.load({
+  connection,
+  owner,
+  cluster: "mainnet",
+  // 선택 사항: `liquidity/stable.ts`의 쿼팅 헬퍼를 직접 호출하려면
+  // stable curve 모델 레이아웃을 로드합니다. 풀 수준의 swap / add / remove는
+  // 지연 로드하므로 대부분의 경우 이 단계를 건너뛸 수 있습니다.
+});
+
+// 최초 1회: 오프체인 stable-curve 헬퍼에서 사용하는 온체인 모델 데이터 레이아웃을
+// 프리페치합니다. getStablePrice / getDxByDyBaseIn / getDyByDxBaseIn을
+// 직접 호출하는 경우에만 필요합니다. addLiquidity / removeLiquidity / swap은
+// 이 과정이 필요 없습니다.
+await raydium.liquidity.initLayout();
+```
+
+## Stable 풀 식별하기
+
+`ApiV3PoolInfoStandardItem`에서 동일한 두 가지 신호:
+
+```ts
+const isStable =
+  pool.version === 5 ||
+  pool.pooltype.includes("StablePool"); // SDK가 내부적으로 이 문자열 검사를 사용함
+
+// 또는 프로그램 ID로 확인:
+const STABLE_AMM_PROGRAM_ID = "5quBtoiQqxF9Jv6KYKctB59NT3gtJD2Y65kdnB1Uev3h";
+const isStableByProgram = pool.programId === STABLE_AMM_PROGRAM_ID;
+```
+
+AMM v4(`version: 4`, 상수곱)와 Stable AMM(`version: 5`) 모두 SDK의 동일한 `LiquidityModule` API를 통해 처리됩니다. 내부적으로 모듈은 다음으로 디스패치합니다:
+
+- v4 풀: `InstructionType.AmmV4AddLiquidity` / `AmmV4RemoveLiquidity`
+- v5(Stable) 풀: `InstructionType.AmmV5AddLiquidity` / `AmmV5RemoveLiquidity`
+
+풀 키와 함께 반환되는 풀의 `programId`가 SDK에 어느 프로그램으로 CPI할지 알려주므로, 직접 하드코딩할 필요가 없습니다.
+
+## 민트 쌍으로 풀 찾기
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+
+// 예시로 사용할 두 가지 일반적인 민트
+const mintA = new PublicKey("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"); // USDT
+const mintB = new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"); // USDC
+
+const pools = await raydium.api.fetchPoolByMintPair({
+  mint1: mintA.toBase58(),
+  mint2: mintB.toBase58(),
+});
+
+const stablePool = pools.find(
+  (p) => p.version === 5 || p.pooltype.includes("StablePool"),
+);
+
+if (!stablePool) {
+  throw new Error("No Stable pool exists for this mint pair");
+}
+
+console.log("Stable pool id:", stablePool.id);
+console.log("Stable pool programId:", stablePool.programId);
+console.log("TVL:", stablePool.tvl);
+```
+
+민트 쌍에 v4(상수곱) 풀과 v5(stable) 풀이 모두 있으면 응답에 둘 다 포함됩니다. 필요에 따라 하나를 선택하거나, [AMM 라우팅](/ko/products/routing) 프로그램에 전달하여 최적 경로를 선택하게 하세요.
+
+## Stable 풀을 통한 스왑
+
+`LiquidityModule.swap` 흐름은 v4 풀과 동일한 형태입니다 — v5 풀 객체를 전달하기만 하면 됩니다:
+
+```ts
+import { Percent, TokenAmount, toToken } from "@raydium-io/raydium-sdk-v2";
+
+const inputAmount = new TokenAmount(toToken(stablePool.mintA), 1_000_000); // 1 USDT
+const slippage = new Percent(50, 10_000); // 0.5%
+
+// SDK 내부의 stable-curve 헬퍼를 사용하여 예상 출력을 계산합니다.
+const { amountOut, minAmountOut } = raydium.liquidity.computeAmountOut({
+  poolInfo: stablePool,
+  amountIn: inputAmount,
+  mintIn:  stablePool.mintA.address,
+  mintOut: stablePool.mintB.address,
+  slippage,
+});
+
+console.log("Expected out:", amountOut.toSignificant());
+console.log("Minimum out:", minAmountOut.toSignificant());
+
+// 스왑 트랜잭션 빌드 및 서명.
+const { transaction, execute } = await raydium.liquidity.swap({
+  poolInfo: stablePool,
+  amountIn:    inputAmount.raw,
+  amountOut:   minAmountOut.raw,
+  fixedSide:   "in",
+  txVersion:   TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Stable swap tx:", txId);
+```
+
+SDK는 풀 키에서 풀의 `programId`를 읽어 Stable AMM 프로그램으로 디스패치합니다. 별도의 `programId` 인수는 필요하지 않습니다.
+
+## 유동성 추가 및 제거
+
+`addLiquidity`와 `removeLiquidity`는 v4 및 v5 풀에서 동일하게 작동합니다:
+
+```ts
+import { Percent, TokenAmount, toToken } from "@raydium-io/raydium-sdk-v2";
+
+const amountInA = new TokenAmount(toToken(stablePool.mintA), 100_000_000); // 100 USDT
+const slippage  = new Percent(50, 10_000); // 0.5%
+
+// 커브가 이 크기의 A에 대해 요구하는 B 금액을 계산합니다.
+const { anotherAmount, minAnotherAmount } = raydium.liquidity.computePairAmount({
+  poolInfo: stablePool,
+  amount:   amountInA.toSignificant(),
+  baseIn:   true,
+  slippage,
+});
+
+const { execute } = await raydium.liquidity.addLiquidity({
+  poolInfo: stablePool,
+  amountInA,
+  amountInB:      anotherAmount,
+  otherAmountMin: minAnotherAmount,
+  fixedSide:      "a",
+  txVersion:      TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Add-liquidity tx:", txId);
+```
+
+`pooltype.includes("StablePool")`이 true이므로 SDK는 내부적으로 `InstructionType.AmmV5AddLiquidity`를 생성합니다. 대응하는 `removeLiquidity` 흐름은 대칭적입니다 — `lpAmount`와 각 측면에서 수용할 최소 금액을 입력하세요.
+
+## 오프체인 쿼트 헬퍼 (stable.ts)
+
+서버 측 쿼팅이나 백테스팅을 위해 SDK는 기본 stable-curve 수학을 노출합니다:
+
+```ts
+import {
+  getStablePrice,
+  getDxByDyBaseIn,
+  getDyByDxBaseIn,
+} from "@raydium-io/raydium-sdk-v2";
+
+// 이 함수들을 사용하기 전에 initLayout()을 한 번 호출해야 합니다
+// (온체인 `ModelDataInfo` PDA를 SDK의 StableLayout 캐시에 로드합니다).
+await raydium.liquidity.initLayout();
+
+const modelData = raydium.liquidity.stableLayout;
+
+// 풀의 현재 리저브에서의 스팟 가격.
+const price = getStablePrice(modelData, /* x */, /* y */, /* withFee */);
+console.log("Spot price:", price);
+
+// 쿼트: dx 입력 시 dy 출력량 (수수료 미적용)?
+const dyOut = getDyByDxBaseIn(modelData, /* x */, /* y */, /* dx */);
+
+// 쿼트: 목표 dy 출력을 위해 필요한 dx 입력량?
+const dxIn  = getDxByDyBaseIn(modelData, /* x */, /* y */, /* dy */);
+```
+
+이것들은 순수 함수입니다 — RPC도, 서명도 필요 없습니다. 온체인 `ModelDataInfo`는 `initLayout()`에 의해 한 번 가져와 `raydium.liquidity.stableLayout`에 캐시됩니다. 현재 리저브(`x`, `y`)를 전달하면 헬퍼가 룩업 테이블을 이진 탐색하고 주변 두 `DataElement` 행 사이를 선형 보간하여 계산합니다. 기반 알고리즘은 [`products/stable/math`](/ko/products/stable/math)를 참고하세요.
+
+## AMM 라우팅을 통한 라우팅 (멀티홉 / 최적 가격)
+
+직접 경로를 선택하고 싶지 않다면 [AMM 라우팅](/ko/products/routing) 프로그램이 모든 Raydium AMM(v4 / CPMM / CLMM / Stable)을 고려하여 최적의 조합으로 라우팅합니다:
+
+```ts
+const route = await raydium.tradeV2.fetchRoutes({
+  inputMint:  mintA,
+  outputMint: mintB,
+  amount:     new BN(1_000_000),
+  slippage,
+});
+
+// route.routes[0].poolType는 최적 경로가 어떤 프로그램을 사용하는지 알려줍니다;
+// Stable 풀이 최적 경로에 포함된 경우 "Stable"이 여기에 나타납니다.
+console.log(route.routes[0]);
+
+const { execute } = await raydium.tradeV2.swap({
+  inputMint:    mintA,
+  outputMint:   mintB,
+  inputAmount:  new BN(1_000_000),
+  swapResult:   route.routes[0],
+  slippage,
+  txVersion:    TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+```
+
+이것은 프로덕션 스왑퍼 및 애그리게이터를 위한 권장 방법입니다 — Stable 풀이 존재하는지, 또는 오늘 더 나은 경로인지 수동으로 결정할 필요가 없습니다.
+
+## 권장 사항
+
+1. **최종 사용자 스왑의 경우** [`tradeV2`](/ko/products/routing) 라우팅 흐름을 선호하세요. Stable을 포함한 모든 Raydium 풀 유형을 처리합니다.
+2. **풀별 작업**(알려진 Stable 풀에서의 LP 추가 / 제거)의 경우 `LiquidityModule`을 직접 사용하세요 — v5 풀을 자동 감지합니다.
+3. **오프체인 쿼팅 / 분석의 경우** `initLayout()` 이후 `getStablePrice` / `getDyByDxBaseIn` / `getDxByDyBaseIn`을 호출하세요. 모델 데이터가 캐시된 후에는 쿼트당 RPC 트래픽이 없습니다.
+4. **원시 `SwapBaseIn` 명령어를 직접 인코딩하지 마세요.** Stable AMM 프로그램(AMM v4에서 포크됨)은 V1 스왑 진입점에 17–19개의 OpenBook 계정이 필요하며, `model_data_account`가 그 중에 위치합니다. SDK의 사전 빌드된 헬퍼가 모든 계정과 순서를 올바르게 처리합니다. 직접 구현하면 오류가 발생하기 쉽습니다.
+
+## 다음 단계
+
+- [수학](/ko/products/stable/math) — 룩업 테이블 보간이 작동하는 방식.
+- [명령어](/ko/products/stable/instructions) — 전체 명령어 참조.
+- [AMM 라우팅](/ko/products/routing) — AMM v4, CPMM, CLMM, Stable에 걸친 멀티풀 라우팅.
+
+출처:
+
+- [`raydium-sdk-V2/src/raydium/liquidity/liquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2/blob/master/src/raydium/liquidity/liquidity.ts) — 모듈 진입점; v4 / v5 디스패치.
+- [`raydium-sdk-V2/src/raydium/liquidity/stable.ts`](https://github.com/raydium-io/raydium-sdk-V2/blob/master/src/raydium/liquidity/stable.ts) — `StableLayout`, `getStablePrice`, `getDxByDyBaseIn`, `getDyByDxBaseIn`.

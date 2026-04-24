@@ -1,0 +1,179 @@
+---
+title: "Комиссии за перевод Token-2022 при свопах"
+description: "Как расширение transfer-fee в Token-2022 изменяет учёт сумм до/после свопа, какие продукты Raydium поддерживают это расширение, и граничные случаи, которые необходимо учитывать интеграторам (асимметричные комиссии, обновления комиссий, максимальные ограничения, нетрансферабельные расширения)."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/algorithms/token-2022-transfer-fees)
+</Info>
+
+<Info>
+  Матрица поддержки: **CPMM** полностью поддерживает Token-2022, включая минты с transfer-fee. **CLMM** поддерживает Token-2022 с transfer-fee через явные аккаунты `SwapV2`. **AMM v4** не поддерживает Token-2022 вообще. **LaunchLab** не поддерживает Token-2022 для базового минта (он создаёт классические SPL-минты). **Farm v6** поддерживает Token-2022 как для минтов стейкинга, так и для минтов наград.
+</Info>
+
+## Что такое transfer fee
+
+Token-2022 — это вторая программа SPL Token (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` → `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`). Среди её расширений **transfer-fee** заставляет каждый вызов `TransferChecked` для минта удерживать комиссию из переводимой суммы. Комиссия направляется получателю, назначенному mint authority, и может быть обновлена authority (в пределах установленных границ).
+
+Минт с transfer fee имеет два ключевых параметра:
+
+- **`transfer_fee_basis_points`** — ставка комиссии (например, 100 = 1%).
+- **`maximum_fee`** — абсолютный максимум за один перевод (чтобы крупные переводы не порождали неограниченные комиссии).
+
+У минта одновременно может быть **две** активные конфигурации transfer-fee: «новая» (действующая сейчас) и «старая» (выводимая из использования). Это дизайн «переходов между эпохами» — изменения transfer fee вступают в силу на границе эпохи, чтобы не удивлять транзакции в полёте.
+
+## Почему это важно для свопов
+
+Vaults пула хранят реальные балансы. Когда пользователь вызывает своп в Raydium:
+
+1. Пользователь отправляет `amount_in` в vault пула. Если **in-mint** имеет transfer fee, vault получает `amount_in − fee_in`, а не `amount_in`.
+2. Математика свопа работает с суммой, фактически полученной vault.
+3. Пул отправляет `amount_out` на ATA пользователя. Если **out-mint** имеет transfer fee, пользователь получает `amount_out − fee_out`, а не `amount_out`.
+
+Если программа свопа наивно использует сырой аргумент `amount_in`, проверка инварианта завершится ошибкой, потому что vault получил меньше, чем думает программа. С другой стороны, если вычислить `amount_out` без вычитания исходящей transfer fee, пользователь обнаружит нехватку средств.
+
+Raydium CPMM и CLMM (через `SwapV2`) решают это следующим образом:
+
+- **До свопа**: вычисляют `in_after_fee = amount_in − transfer_fee_on(amount_in, in_mint)` и используют `in_after_fee` в расчётах кривой.
+- **После свопа**: вычисляют `out_gross = amount_out_from_curve`, отправляют `out_gross` пользователю через `TransferChecked`, который сама программа Token-2022 уменьшит на transfer fee.
+
+Проверка допустимого отклонения (slippage) по `minAmountOut` производится относительно `out_gross` (то, что отправляет пул), **а не** относительно суммы, получаемой пользователем. Именно так поступают все крупные DEX на Solana при работе с Token-2022, и это важно, потому что:
+
+- Если бы пул проверял сумму после fee, обновление комиссии между котировкой и исполнением приводило бы к откату сделки.
+- Проверка до вычета fee привязывает сбой к качеству самой котировки, а не к сторонним изменениям комиссий.
+
+UI должны вычитать ожидаемую Token-2022 transfer fee при отображении суммы «Вы получите».
+
+## Вычисление комиссии Token-2022
+
+Программа SPL Token-2022 предоставляет детерминированный вспомогательный метод. На Rust:
+
+```rust
+use spl_token_2022::extension::transfer_fee::TransferFeeConfig;
+use spl_token_2022::extension::StateWithExtensions;
+
+let mint_data = ...;
+let state = StateWithExtensions::<Mint>::unpack(&mint_data)?;
+let config = state.get_extension::<TransferFeeConfig>()?;
+
+let epoch = Clock::get()?.epoch;
+let fee_bp = config.get_epoch_fee(epoch).transfer_fee_basis_points;
+let max_fee = u64::from(config.get_epoch_fee(epoch).maximum_fee);
+
+let fee = (amount as u128 * fee_bp as u128 / 10_000).min(max_fee as u128) as u64;
+```
+
+На TypeScript (через `@solana/spl-token`):
+
+```ts
+import { getTransferFeeConfig, getTransferFeeAmount } from "@solana/spl-token";
+
+const config = getTransferFeeConfig(mintAccount);
+const currentEpochFee = config.olderTransferFee.epoch <= currentEpoch
+  ? config.newerTransferFee
+  : config.olderTransferFee;
+
+const rate   = currentEpochFee.transferFeeBasisPoints;
+const maxFee = currentEpochFee.maximumFee;
+const fee    = Math.min(Math.floor(amount * rate / 10_000), Number(maxFee));
+```
+
+## Скорректированные формулы свопа (CPMM, точный вход)
+
+Пусть `f_pool` — ставка комиссии пула, `f_in` — ставка transfer fee входящего минта, `max_in` — его максимальный порог, `f_out` — ставка transfer fee исходящего минта, `max_out` — его максимальный порог.
+
+```
+transfer_fee_in  = min(amount_in · f_in / 10_000, max_in)
+vault_received   = amount_in − transfer_fee_in
+
+pool_fee         = ceil(vault_received · f_pool / 1_000_000)
+amount_after     = vault_received − pool_fee
+amount_out_gross = y · amount_after / (x + amount_after)
+
+transfer_fee_out = min(amount_out_gross · f_out / 10_000, max_out)
+user_receives    = amount_out_gross − transfer_fee_out
+```
+
+Проверка slippage: `amount_out_gross ≥ min_amount_out` (не `user_receives ≥ min_amount_out`). Значение `minAmountOut` устанавливается SDK как `expected_gross · (1 − slippage)` — граница удерживается на стороне «отправлено», а не «получено».
+
+## Скорректированные формулы (CPMM, точный выход)
+
+SDK итерирует для нахождения `amount_in` такого, чтобы `user_receives = amount_out_exact`:
+
+```
+# user wants to receive amount_out_exact after transfer fee
+amount_out_gross = amount_out_exact + transfer_fee_out_for(amount_out_exact)
+
+# then solve CPMM exact-output for amount_after:
+amount_after     = ceil(x · amount_out_gross / (y − amount_out_gross))
+
+# then add pool fee:
+vault_received   = ceil(amount_after · 1_000_000 / (1_000_000 − f_pool))
+
+# then add in transfer fee:
+amount_in = ceil(vault_received · 10_000 / (10_000 − f_in))
+# (or iterate — see fee-cap edge case below)
+```
+
+Ограничения `max_in` / `max_out` делают вычисление нелинейным, потому что после достижения порога комиссия перестаёт расти. SDK в `computeAmountIn` / `computeAmountOut` обрабатывает это с помощью итераций, если наивная формула выходит за пределы порога.
+
+## Граничные случаи
+
+### Асимметричные комиссии (одна сторона с комиссией, другая — без)
+
+Часто встречается на практике. Приведённые выше формулы уже учитывают это — если одна сторона имеет `f_in = 0`, соответствующие слагаемые обнуляются. В программе нет специальной обработки этого случая.
+
+### Обновление комиссии во время свопа
+
+Если transfer fee минта изменилась между моментом получения котировки и моментом исполнения, своп либо завершится с несколько ухудшенными условиями (пользователь несёт разницу в пределах допуска slippage), либо откатится (валовой выход упадёт ниже `minAmountOut`). Slippage-ограничения поглощают это; дополнительная защита не требуется.
+
+### Максимальный порог комиссии
+
+Как только сделка становится достаточно крупной, чтобы достичь `maximum_fee`, комиссия насыщается и дальнейший рост равен нулю. Это делает эффективную ставку асимптотически стремящейся к нулю для очень крупных сделок, что может приводить к странным ценовым кривым на рынках с низкой ликвидностью. `computeAmountOut` в SDK учитывает это.
+
+### Расширение NonTransferable
+
+Некоторые минты Token-2022 используют расширение `NonTransferable`, которое отклоняет все вызовы `Transfer`, кроме переводов к mint authority и от неё. Такие минты **не могут** использоваться в пуле Raydium вообще. `CreatePool` отклоняет их при инициализации.
+
+### Минты с начислением процентов
+
+Token-2022 также поддерживает расширение `InterestBearingConfig`, которое делает балансы внешне растущими со временем. Пулы Raydium читают сырые балансы vault (которые игнорируют начисление процентов), поэтому в пуле с минтом, начисляющим проценты, LP получают накопленные проценты в виде чистого подарка при выводе (баланс vault рос быстрее, чем представление суммы LP). Интеграторам следует воспринимать это как незначительный нюанс, но документировать его для стороны LP.
+
+### Transfer hooks
+
+Расширение `TransferHook` в Token-2022 позволяет выполнять произвольный CPI при каждом переводе. Raydium CPMM поддерживает их — инструкция свопа передаёт аккаунты хука — но это увеличивает потребление CU и требует корректного поведения хука. CLMM `SwapV2` также поддерживает хуки. AMM v4 не поддерживает Token-2022 вообще, поэтому вопрос здесь не возникает.
+
+## Пример вычислений
+
+Пул CPMM, `x = 1_000_000 USDY, y = 1_000_000 USDC`, комиссия пула 0.25%.
+
+- USDY имеет transfer fee 1%, `max_fee = 10_000` (0.01 USDY с 6 знаками после запятой).
+- USDC не имеет transfer fee.
+
+Пользователь меняет `amount_in = 1_000 USDY` на USDC (точный вход).
+
+```
+transfer_fee_in = min(1_000 · 100 / 10_000, 10_000)  = 10     // 1%, well under cap
+vault_received  = 1_000 − 10 = 990
+
+pool_fee        = ceil(990 · 2_500 / 1_000_000)  = 3    // 0.25%
+amount_after    = 990 − 3 = 987
+
+amount_out_gross = 1_000_000 · 987 / (1_000_000 + 987) = 986_027 / ...  ≈ 985.97
+```
+
+≈ 985.97 USDC. Исходящая transfer fee отсутствует, поэтому пользователь получает 985.97 USDC.
+
+## Ссылки
+
+- [`products/cpmm/overview`](/ru/products/cpmm/overview) — поддержка Token-2022 в CPMM.
+- [`products/clmm/instructions`](/ru/products/clmm/instructions) — `SwapV2` vs `Swap` для маршрутизации Token-2022.
+- [`solana-fundamentals/spl-token-and-token-2022`](/ru/solana-fundamentals/spl-token-and-token-2022) — общая модель расширений Token-2022.
+
+Источники:
+
+- [Документация расширения transfer-fee в SPL Token-2022](https://spl.solana.com/token-2022/extensions#transfer-fees)
+- Исходный код программы Raydium CPMM (обработка Token-2022 в `SwapBaseInput` / `SwapBaseOutput`).
+- Исходный код программы Raydium CLMM (`SwapV2`).

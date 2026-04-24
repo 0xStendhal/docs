@@ -1,0 +1,104 @@
+---
+title: "ルーティングアカウント"
+description: "AMM ルーティングプログラムにおける各ホップのアカウント渡し方法: すべての中間トークン用ユーザー ATA、そしてルートの各区間ごとのプールアカウントブロック。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/routing/accounts)
+</Info>
+
+## アカウントレイアウト: ユーザー ATA で一貫して処理
+
+有効なすべてのスワップバリアントは、中間トークンを**ユーザーが管理する ATA**を通じてルーティングします。ユーザーは入力 ATA、すべての中間 ATA、および最終出力 ATA を所有します。アクティブな処理において、共有またはルーター所有の中間トークンアカウントは存在しません。
+
+特性:
+
+- ユーザーは中間トークンごとに 1 つの ATA を所有します。
+- ユーザーはすべての ATA をアカウントリストで提供します。
+- 各中間 ATA はあらかじめ存在している必要があります（wSOL の場合は `CreateSyncNative` で、その他の mint の場合は SPL Associated Token Account プログラムを使用して、ルーティング前に初期化してください）。
+- ルーターは各ホップで一方の ATA から次のプールのバルトへ転送します。
+- 各中間 ATA はルート完了後、開始時と同じ残高で終了します。つまり、ルートは前のホップが生成した金額を消費します。
+
+`USDC → SOL → STEP` のルートのフロー例:
+
+```
+Accounts list:
+  [
+    USDC_input_ata (user, signer),
+    SOL_intermediate_ata (user),
+    STEP_output_ata (user),
+    token_program,
+
+    amm_program_1, *amm1_accounts,    // hop 1: USDC → SOL
+    amm_program_2, *amm2_accounts,    // hop 2: SOL → STEP
+  ]
+
+Hop 1: USDC_input_ata → AMM1 → SOL_intermediate_ata
+Hop 2: SOL_intermediate_ata → AMM2 → STEP_output_ata
+```
+
+## ホップごとのアカウントレイアウト
+
+各ホップのアカウントは連続して渡されます。ルーターは各ホップのブロックの最初のアカウント（プログラム ID）を読み取ることで子プログラムを識別し、適切なハンドラーにディスパッチします。
+
+各ホップについて、ルーターは次のようにグループ化されたアカウントを期待します:
+
+```
+[
+  program_id,         // Identifies which pool program (AMM v4, CPMM, CLMM, Stable)
+  *child_accounts,    // All accounts required by that pool's swap instruction
+]
+```
+
+子アカウントはプールタイプによって異なります:
+
+### AMM v4 ホップ
+
+約 18 アカウント: プール、authority、バルト、mint、OpenBook マーケットアカウント（AMM v4 の OpenBook 統合は現在アクティブではありませんが、後方互換性のためアカウントリストに保持されています）、トークンプログラム。完全なリストは [`products/amm-v4/accounts`](/ja/products/amm-v4/accounts) を参照してください。
+
+### CPMM ホップ
+
+約 11〜13 アカウント: プールステート、authority、バルト（2）、mint（2）、トークンプログラム、システムプログラム、associated token プログラム。[`products/cpmm/accounts`](/ja/products/cpmm/accounts) を参照してください。
+
+### CLMM ホップ
+
+約 15 以上のアカウント: プール、tick 配列、バルト、mint、observation ステート、署名者、トークンプログラム。[`products/clmm/accounts`](/ja/products/clmm/accounts) を参照してください。
+
+### Stable ホップ
+
+AMM v4 と同様です。[`products/stable/accounts`](/ja/products/stable/accounts) を参照してください。
+
+## トークンフローと ATA の所有権
+
+- 呼び出し元は `user_input_ata` で署名します。
+- 呼び出し元は入力・中間・出力のすべての ATA を**所有していなければなりません**。中間 ATA の所有者が署名者でない場合、ルーターはトランザクションを拒否します。
+- 呼び出し元の `user_input_ata` 残高は、最初のホップの入力（タグ 0 / 8 の場合は `amount_in`、タグ 1 / 9 の場合は `maximum_amount_in`）に対して十分である必要があります。
+- 各中間 ATA はオンチェーンにすでに存在していなければなりません。存在しない場合は事前に作成してください。通常は [SPL Associated Token Account プログラム](https://spl.solana.com/associated-token-account) を使用するか、wSOL ATA の場合は `CreateSyncNative`（タグ 5）を使用します。
+
+## CreateSyncNative 命令
+
+wrapped SOL を通じてルーティングする必要があり、wSOL ATA を手動で作成・同期したくない場合は、[`CreateSyncNative`](/ja/products/routing/instructions#createsyncnative-tag-5)（タグ 5）を使用してください:
+
+```
+CreateSyncNative(amount)
+```
+
+これにより、呼び出し元のウォレット配下に wSOL ATA が作成され、System Program を介して `amount` の SOL が転送され、1 つの命令で同期されます。ルーティング前に新しい wSOL ATA を初期化する際に便利です。
+
+## CloseTokenAccount 命令
+
+ルート完了後、中間 ATA（最も一般的なのは wSOL ATA）を閉じてレントを回収したい場合があります。[`CloseTokenAccount`](/ja/products/routing/instructions#closetokenaccount-tag-6)（タグ 6）を使用してください:
+
+```
+CloseTokenAccount
+```
+
+クローズ前にトークンアカウントのトークン残高がゼロである必要があります。ルーターは自動的に空にしません。
+
+## 次のステップ
+
+- [`products/routing/instructions`](/ja/products/routing/instructions) — 各命令の引数の形式とアカウントリストの順序。
+- [`products/routing/code-demos`](/ja/products/routing/code-demos) — TypeScript でルートを構築する方法。
+- [`reference/program-addresses`](/ja/reference/program-addresses) — 子プログラム ID。

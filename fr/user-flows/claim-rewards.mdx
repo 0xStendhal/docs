@@ -1,0 +1,202 @@
+---
+title: "Réclamer des récompenses"
+description: "Collecter les récompenses des farms Raydium et récupérer les frais et récompenses des positions CLMM."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/user-flows/claim-rewards)
+</Info>
+
+<Info>
+  Les récompenses s'accumulent automatiquement ; elles restent en attente jusqu'à ce que vous les réclamiez activement. Cette page couvre deux chemins de réclamation : **la collecte farm** (pour les positions farm stakées) et **la collecte CLMM** (pour les positions de liquidité concentrée, qui disposent à la fois de frais de swap et de flux de récompenses optionnels).
+</Info>
+
+## Collecte farm (harvest)
+
+### Ce qui s'accumule
+
+Pour chaque flux de récompense actif `i` :
+
+```
+pending_i = user_stake × (reward_per_share_i_now - user.reward_debt_i) / 2^64
+```
+
+`reward_per_share` augmente en continu selon `emission_per_second / total_staked × elapsed`. Votre solde en attente croît tant que vous maintenez le stake ; une collecte le transfère dans votre portefeuille et réinitialise la dette.
+
+### Interface utilisateur
+
+1. Rendez-vous sur votre position farm sur [raydium.io/portfolio](https://raydium.io/portfolio).
+2. Cliquez sur **Harvest**. L'interface affiche les montants en attente par flux de récompense.
+3. Confirmez. Une seule transaction collecte tous les flux simultanément.
+
+La collecte ne retire pas le stake — vos LP restent stakés et l'accumulation reprend après la collecte.
+
+### Programmatique
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({ connection, owner, cluster: "mainnet" });
+
+// 1. Find user's staked positions from the API.
+const positions = await fetch(
+  `https://api-v3.raydium.io/positions/staking?wallet=${owner.publicKey.toBase58()}`
+).then(r => r.json());
+
+// 2. Harvest per farm.
+for (const p of positions.data.stakings) {
+  const { execute } = await raydium.farm.harvest({
+    farmId:     p.farmId,
+    txVersion:  TxVersion.V0,
+    computeBudgetConfig: { units: 300_000, microLamports: 50_000 },
+  });
+  const { txId } = await execute({ sendAndConfirm: true });
+  console.log("Harvested from", p.farmId, "- tx:", txId);
+}
+```
+
+### Dépôt combiné + collecte
+
+Les instructions `deposit` / `withdraw` de Farm v6 règlent les récompenses en attente en effet de bord (le programme met à jour le `reward_debt` de chaque flux de récompense par rapport au dernier compteur par share) ; les helpers du SDK transfèrent automatiquement les montants réglés vers vos ATAs de récompense. Si vous souhaitez collecter puis déposer davantage, un simple dépôt avec `amount: X` effectue les deux en une seule transaction :
+
+```ts
+await raydium.farm.deposit({
+  farmId,
+  amount: new BN(10_000_000),   // depositing 10 LP
+  txVersion: TxVersion.V0,
+});
+// This auto-harvests any pending rewards before adjusting stake.
+```
+
+Idem pour `withdraw`. Si vous souhaitez uniquement collecter (sans modifier le stake), passez `amount: 0` à `deposit` ou utilisez `harvest` explicitement.
+
+## Collecte des frais CLMM
+
+Les positions CLMM génèrent des **frais de swap** dans les deux mints du pool. Les frais s'accumulent en tant que `tokenFeesOwedA` et `tokenFeesOwedB` sur le PDA de position. La collecte les transfère dans votre portefeuille.
+
+### Interface utilisateur
+
+1. [Page Portfolio](https://raydium.io/portfolio) → section CLMM → votre position.
+2. Cliquez sur **Collect Fees** sur la carte de position.
+3. Confirmez.
+
+### Programmatique
+
+```ts
+const pool = await raydium.clmm.getPoolInfoFromRpc({ poolId });
+const position = await raydium.clmm.getPositionInfo({ nftMint });
+
+const { execute } = await raydium.clmm.collectFee({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: nftMint,
+  txVersion:       TxVersion.V0,
+  computeBudgetConfig: { units: 200_000, microLamports: 50_000 },
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+### Quand collecter
+
+Les frais continuent de s'accumuler tant que la position est dans la plage. La collecte ne compose pas — les frais collectés vont dans votre portefeuille, pas de retour dans la position. Pour composer :
+
+1. Collectez les frais.
+2. Swappez un côté pour équilibrer la paire.
+3. Appelez `increasePositionFromBase` avec les montants rééquilibrés.
+
+Des auto-compounders tiers effectuent cela via CPI. Consultez [`integration-guides/cpi-integration`](/fr/integration-guides/cpi-integration) pour le modèle vault.
+
+## Collecte des récompenses CLMM
+
+Si le pool dispose de flux de récompenses (optionnel, configuré par le créateur du pool), ils s'accumulent par position, séparément des frais.
+
+```ts
+const { execute } = await raydium.clmm.collectRewards({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: nftMint,
+  txVersion:       TxVersion.V0,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+### Collecte combinée frais + récompenses
+
+La plupart des flux utilisateur souhaitent les deux en une seule transaction. Utilisez `harvestAllRewards` :
+
+```ts
+await raydium.clmm.harvestAllRewards({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: nftMint,
+  txVersion:       TxVersion.V0,
+});
+```
+
+Cela émet à la fois `collectFee` et `collectRewards` dans une seule transaction.
+
+## Timing et économie des frais de gaz
+
+Une collecte coûte environ \$0.003 en frais de priorité (~0.00002 SOL à des taux modestes). Pour un cadre de comparaison APR :
+
+- **Collecte quotidienne** : \$1/mois en frais. Raisonnable pour des stakes >\$5k.
+- **Collecte hebdomadaire** : \$0.14/mois. Bonne valeur par défaut.
+- **Collecte mensuelle** : \$0.04/mois. Pour les petites positions.
+
+Si les récompenses en attente valent moins de 10× le frais de priorité, passez votre tour — laissez-les s'accumuler davantage. Il n'y a pas de délai ; les récompenses n'expirent pas.
+
+## Pièges courants
+
+### 1. Collecte juste avant la fin du flux de récompense
+
+Si un flux de récompense se termine alors que vous avez un solde non réclamé, rien de grave ne se produit — votre solde en attente cesse simplement de croître pour ce flux. Vous pouvez toujours le réclamer à tout moment avant que l'administrateur du farm appelle `withdrawReward` pour récupérer le solde résiduel du vault (les administrateurs laissent généralement les reliquats aux utilisateurs ; cela ne concerne que les arrêts d'urgence).
+
+### 2. Frais de transfert sur les mints de récompense
+
+La collecte d'une récompense Token-2022 avec des frais de transfert : le net reçu est inférieur à l'affichage du solde en attente. L'interface devrait afficher le net après frais. Si vous appelez le programme directement, tenez-en compte.
+
+### 3. `user_ledger` / PDA de position manquant
+
+La première collecte après une longue période d'inactivité peut échouer avec `AccountNotFound` si votre user_ledger n'a jamais été créé (cela arrive si vous n'avez reçu que du stake par airdrop, sans avoir jamais explicitement déposé). Solution : effectuez un `deposit` de 0 pour initialiser le ledger, puis collectez.
+
+### 4. Les récompenses CLMM nécessitent des comptes restants
+
+`collectRewards` a besoin de comptes restants pour chaque flux de récompense actif : des paires `(reward_vault, user_reward_ata)`. Le SDK gère cela ; les instructions construites manuellement les omettent souvent et échouent.
+
+### 5. Frais de priorité trop bas
+
+En cas de congestion, les transactions de collecte restent en file d'attente. Si l'émission de récompenses est sensible au temps (par exemple, un pool avec des opportunités d'auto-recompounding), augmentez temporairement le frais de priorité.
+
+### 6. Collecte sur de nombreux farms
+
+Collecter depuis 10+ farms en un seul lot peut atteindre la limite de taille de transaction si chaque farm a plusieurs flux de récompense. Divisez en plusieurs transactions avec 3–5 farms chacune.
+
+## Vérification
+
+Après la collecte :
+
+```ts
+// Your reward mint balance should have increased.
+const pre  = /* previously recorded */;
+const post = await connection.getTokenAccountBalance(userRewardAta);
+console.log("Received:", Number(post.value.uiAmount) - Number(pre.uiAmount));
+
+// Farm pending should reset.
+const farm = await raydium.farm.fetchFarmInfo({ farmId });
+const userLedger = await raydium.farm.fetchUserLedger({ farmId, owner });
+// userLedger.reward_debts should now equal farm.reward_per_share × userLedger.deposited
+```
+
+## Références
+
+- [`products/farm-staking/instructions`](/fr/products/farm-staking/instructions) — détails de l'instruction harvest.
+- [`products/clmm/fees`](/fr/products/clmm/fees) — récompenses intégrées du CLMM.
+- [`integration-guides/cpi-integration`](/fr/integration-guides/cpi-integration) — vaults d'auto-compounding.
+- [`integration-guides/wallet-integration`](/fr/integration-guides/wallet-integration) — affichage des récompenses en attente dans une interface portefeuille.
+
+Sources :
+
+- Raydium SDK v2 `farm.harvest` / `clmm.collectFee` / `clmm.collectRewards`.

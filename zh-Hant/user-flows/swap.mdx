@@ -1,0 +1,229 @@
+---
+title: "Swap"
+description: "透過 Raydium 執行代幣 Swap：UI 流程、SDK 流程、路由器如何選擇 AMM v4 vs CPMM vs CLMM、滑點與手續費調整，以及常見失敗模式。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/user-flows/swap)
+</Info>
+
+<Info>
+  Swap 是最常見的使用者操作。本頁從 UI 與 TS SDK 兩個角度說明整個流程，解釋 Raydium 如何選擇路由池，並整理你可能遇到的失敗模式。
+</Info>
+
+## 輸入參數
+
+每次 Swap 都需要：
+
+- **Token in**（mint 地址 + 數量）
+- **Token out**（mint 地址）
+- **Slippage 容忍度**（UI 預設 0.5%；波動性交易對預設 1%）
+- **Priority fee**（預設自動計算大小）
+
+數量可指定為「exact-in」（你設定支付多少；輸出自動計算）或「exact-out」（你設定收到多少；輸入自動計算）。UI 預設為 exact-in；程式化流程自行選擇。
+
+## UI 操作流程
+
+在 [raydium.io/swap](https://raydium.io/swap)：
+
+1. **輸入數量。** 選擇輸入與輸出代幣；在任一欄位輸入數量，另一欄位將根據當前報價自動填入。
+
+2. **確認路由。** 路由面板顯示 Raydium 選擇的池：
+   - 單池（最常見）："SOL → USDC via CLMM 0.05%"
+   - 多跳："SOL → USDC via CPMM，再 USDC → RAY via CLMM"
+   - 分割："SOL → USDC via 60% CLMM 0.05%，40% CPMM 0.25%"
+
+   每一跳顯示：TVL、手續費與預期價格衝擊。大額交易在衝擊超過 1% 時會顯示醒目警告。
+
+3. **確認 slippage。** 預設 0.5%。穩定交易對為 0.1%；meme 代幣為 2–5%。若在查看期間報價變動（價格波動），UI 每 10 秒重新報價並閃示提示。
+
+4. **設定 priority fee。** 預設自動；三個等級：
+   - **Normal**（第 50 百分位）— 預設
+   - **Fast**（第 75 百分位）
+   - **Turbo**（第 95 百分位）
+   進階使用者可輸入特定的 micro-lamports/CU 數值。
+
+5. **確認並簽名。** 交易送出；UI 追蹤確認狀態。一般壅塞情況下預計 5–15 秒。
+
+6. **Swap 後。** UI 顯示實際收到的數量（可能與報價相差最多 slippage 的幅度）；點擊連結至 tx explorer 查看完整詳情。
+
+## 程式化操作流程
+
+最簡單的路徑——讓 SDK 選擇池：
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({
+  connection: new Connection("https://api.mainnet-beta.solana.com"),
+  owner,
+  cluster: "mainnet",
+});
+
+// 1. Fetch pool info for the specific pool you want to route through.
+//    For multi-pool routing, use raydium.trade.getAllRoute and raydium.trade.getBestSwapInfo.
+const pool = await raydium.api.fetchPoolById({
+  ids: "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2",  // SOL-USDC CLMM
+});
+
+// 2. Build and execute.
+const { execute, transaction } = await raydium.trade.swap({
+  poolKeys:   pool[0] as any,
+  amountIn:   new BN(100_000_000),         // 0.1 SOL
+  amountOut:  new BN(0),                    // computed
+  fixedSide:  "in",
+  inputMint:  "So11111111111111111111111111111111111111112",
+  txVersion:  TxVersion.V0,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Swap tx:", txId);
+```
+
+跨多個池的路由：
+
+```ts
+// Discover all pools, compute best route, assemble tx:
+const allPools = await raydium.trade.loadRoutePools();
+const route = raydium.trade.getBestSwapInfo({
+  inputMint:  mintIn,
+  outputMint: mintOut,
+  amountIn:   new BN(10_000_000_000),       // 10 SOL
+  slippage:   0.005,
+  pools:      allPools,
+});
+console.log("Chosen route:", route.routeType, "amountOut:", route.amountOut.toString());
+
+const { execute } = await raydium.trade.swap({
+  ...route,
+  txVersion: TxVersion.V0,
+});
+await execute({ sendAndConfirm: true });
+```
+
+## 路由如何選擇池
+
+當同一交易對存在多個池時，Raydium 的路由器（以及 SDK 的 `getBestSwapInfo`）依以下順序選擇：
+
+1. **扣除手續費後 `amountOut` 最高。** 計算每個符合條件的池的報價；選擇輸出最多的那個。
+2. **TVL 作為決勝條件。** 較高的 TVL 意味著對下一筆交易的衝擊較小——對報價到送出之間的價格波動更具抵抗力。
+3. **優先選擇單池而非多跳。** 多跳會疊加手續費與 slippage；只有在多跳超出單池報價 >5 bps 時，路由器才選擇多跳。
+4. **大額交易考慮分割。** 交易規模 >1% 任一池 TVL 時，考慮跨池分割（近期版本的 SDK 會自動執行）。
+
+典型交易對的產品比較：
+
+- **CPMM pools** 在低 TVL（`<$1M`）場景佔主導，因為建立成本低且 Swap 手續費直接分配給 LP。
+- **CLMM pools** 在波動性交易對的中/高 TVL 場景佔主導——集中流動性在常見價格區間內提供更好的報價。
+- **AMM v4** pools 在具備深度 OpenBook 整合的長期交易對（SOL-USDC、RAY-USDC）佔主導。大多數新交易對從不使用 AMM v4。
+
+## Token-2022 轉帳手續費
+
+若輸入或輸出 mint 為帶有轉帳手續費的 Token-2022：
+
+- SDK 報價會自動計入。
+- 報價的 `amountOut` 是使用者扣除手續費後實際收到的淨額。
+- UI 顯示的「手續費」分為「Pool fee」（LP 手續費）與「Transfer fee」（支付給 mint 發行方）。
+
+參見 [`algorithms/token-2022-transfer-fees`](/zh-Hant/algorithms/token-2022-transfer-fees)。
+
+## Slippage
+
+Slippage 保護使用者免受報價與執行之間不利價格變動的影響。SDK 將你的 slippage 百分比轉換為鏈上程式強制執行的 `minimumAmountOut`：
+
+```
+minimumAmountOut = expectedAmountOut × (1 - slippage)
+```
+
+若實際輸出低於此值，交易將以 `ExceededSlippage` 回滾。常用預設值：
+
+| 交易對類型 | Slippage |
+|-----------|----------|
+| 穩定幣對穩定幣 | 0.01–0.1% |
+| 主流對主流（SOL/USDC）| 0.1–0.5% |
+| 中市值波動性代幣 | 0.5–1% |
+| Meme 代幣 | 2–5% |
+| 帶轉帳手續費的 Token-2022 | 在 slippage 基礎上加上轉帳手續費 |
+
+Slippage 設太緊會在正常價格波動下頻繁回滾。Slippage 設太鬆則容易遭受三明治攻擊（參見 [`integration-guides/routing-and-mev`](/zh-Hant/integration-guides/routing-and-mev)）。
+
+## Priority fees
+
+預設：從目標池近期手續費的第 50 百分位自動計算大小。當緊迫性有要求時可覆蓋：
+
+```ts
+computeBudgetConfig: {
+  units: 300_000,
+  microLamports: 200_000,    // ~5× default, "Turbo"
+}
+```
+
+計算邏輯請參見 [`integration-guides/priority-fee-tuning`](/zh-Hant/integration-guides/priority-fee-tuning)。
+
+## 常見失敗模式
+
+### 交易以 `ExceededSlippage` 回滾
+
+報價與執行之間的價格移動超過你的容忍度。解決方案：
+
+1. 增加 slippage（但先確認是否有三明治攻擊風險）。
+2. 縮小交易規模（減少衝擊）。
+3. 使用 Jito bundles（無記憶體池，無搶先交易）。
+4. 重新報價並重試；價格可能只是短暫波動。
+
+### 交易逾時
+
+Priority fee 對當前壅塞情況而言過低。解決方案：提高 priority fee；參見 `integration-guides/priority-fee-tuning`。
+
+### CLMM swap 出現 `InvalidAccountData`
+
+缺少 `observation_state` 帳戶，或 tick arrays 未載入。SDK 始終會填充這些內容；手動建立的指令往往會遺漏。
+
+### 「Pool not found」/ 過期的池資料
+
+池是最近建立的，尚未完成索引。直接透過 ID 重新抓取：
+
+```ts
+await raydium.clmm.getPoolInfoFromRpc({ poolId });
+```
+
+### 輸出為零或極小
+
+Swap 規模超出池的流動性。該池深度不足；將交易分散到多個池，或等待更多流動性注入。
+
+### 交易成功但餘額未變動
+
+少見情況：你的輸出可能被發送到不同的 ATA（例如你傳入了非預設的 ATA）。檢查交易的所有 ATA 交易後餘額變化，而不只是主要 ATA。
+
+## 驗證
+
+```ts
+// Confirm transaction details after landing:
+const tx = await connection.getParsedTransaction(txId, { maxSupportedTransactionVersion: 0 });
+console.log("Pre/post token balances:");
+for (const balance of tx.meta.postTokenBalances) {
+  const pre = tx.meta.preTokenBalances.find(p => p.accountIndex === balance.accountIndex);
+  const delta = Number(balance.uiTokenAmount.uiAmount) - Number(pre?.uiTokenAmount.uiAmount ?? 0);
+  if (Math.abs(delta) > 0.0001) {
+    console.log(balance.mint, delta);
+  }
+}
+```
+
+預期輸出：輸入 mint 為負 delta，輸出 mint 為正 delta，其他地方接近淨零（計入手續費後）。
+
+## 延伸閱讀
+
+- [`products/cpmm/instructions`](/zh-Hant/products/cpmm/instructions) / [`products/clmm/instructions`](/zh-Hant/products/clmm/instructions) — 各產品的 Swap 指令詳情。
+- [`algorithms/slippage-and-price-impact`](/zh-Hant/algorithms/slippage-and-price-impact) — 正式定義。
+- [`integration-guides/aggregator`](/zh-Hant/integration-guides/aggregator) — 深入說明路由邏輯。
+- [`integration-guides/priority-fee-tuning`](/zh-Hant/integration-guides/priority-fee-tuning) — 手續費計算。
+
+資料來源：
+
+- Raydium SDK v2 `raydium.trade.swap` helper。
+- [raydium.io/swap](https://raydium.io/swap) — 正式 Swap UI。

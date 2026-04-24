@@ -1,0 +1,256 @@
+---
+title: "攻擊向量"
+description: "針對 AMM 的已知攻擊模式及 Raydium 的具體風險暴露 — 三明治攻擊/MEV、價格操縱、捐贈攻擊、Token-2022 hook 濫用、組合性漏洞 — 包括 Raydium 如何防禦每一種攻擊。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/security/attack-vectors)
+</Info>
+
+<Info>
+  AMM 對惡意程式碼來說是一個極具吸引力的目標：LP 的資金存放在完全可見的池子中；每筆 swap 都會以確定性的方式改變價格。本頁整理了已在任何 AMM 上被實證的攻擊類型、它們如何具體適用於 Raydium，以及 Raydium（和整合者）如何防禦。
+</Info>
+
+## 1. 三明治攻擊 / MEV 攻擊
+
+### 攻擊手法
+
+機器人監控 mempool / gossip stream，發現用戶的 swap 後，先搶先以相同方向買入（推高價格），讓用戶的交易以更差的價格執行，再跟單以反向賣出。機器人賺取差價。
+
+### 風險暴露
+
+- **最高暴露**：低 TVL 的 CPMM 池和 AMM v4 池 — 即使是小額交易也能顯著移動價格。
+- **較低暴露**：深度 CLMM 池 — 在 tick 範圍內的交易不會移動價格。
+- **無暴露**：farm 收割、LP 存入（強制執行比例，不以同樣方式對價格敏感）。
+
+### 防禦措施
+
+- **Jito bundles**（[`integration-guides/routing-and-mev`](/zh-Hant/integration-guides/routing-and-mev)）將交易隱藏於公開 mempool 之外。
+- **嚴格的滑點設定** — 越接近預期值的最低輸出，越能讓三明治攻擊無利可圖。低於約 0.3% 時，大多數三明治攻擊都會虧損。
+- **較小的交易規模** — 將一筆 \$100k 的 swap 拆分為 10 × \$10k；每筆移動的價格更小。
+
+### Raydium 的立場
+
+Raydium 的核心程式不強制執行反 MEV 保護 — 在程式層面保持中立。保護發生在提交層（Jito、錢包內建保護）。UI 預設滑點為 0.5%，對大多數池子而言是合理的。
+
+## 2. 價格操縱
+
+### 攻擊手法
+
+大型交易者透過閃電貸款或自資大戶，暫時移動池子的價格，觸發下游依賴該價格的操作（清算、預言機衍生的借貸、衍生品結算），然後將價格恢復正常。
+
+### 風險暴露
+
+- **Raydium 原生操作**：無暴露。現貨 swap 進出只需支付來回手續費；交易者虧損。
+- **整合程式**：若它們直接讀取 Raydium 池子價格則面臨暴露。
+
+### 防禦措施
+
+- **使用 TWAP**，而非現貨價格，用於組合性場景（參見 [`security/oracle-and-token-risks`](/zh-Hant/security/oracle-and-token-risks)）。
+- **CLMM ObservationState** 提供短窗口 TWAP，若沒有持續的資本投入則無法操縱。
+- **多重預言機共識**：若您的程式讀取 Raydium、Pyth 和 Jupiter，並且只在它們的差異在 1% 以內時才執行，則對任何單一來源的閃電貸款操縱都不夠用。
+
+### Raydium 的立場
+
+CLMM 內建了 ObservationState TWAP 支援；忽略它而使用現貨價格的整合者需自行承擔風險。Raydium 的前端使用多個價格來源顯示美元報價。
+
+## 3. 捐贈 / 通膨攻擊
+
+### 攻擊手法
+
+新池子中的第一個 LP 存入極少量（例如，各 1 個 6 位小數的 token → 發行 1 單位 LP）。然後攻擊者透過 SPL Token 轉帳，直接將 1,000,000 個 token「捐贈」到池子的 vault。現在 1 個 LP 單位代表各 500,000 個 mint。任何後續存入少於該金額的 LP 都會被四捨五入為 0 個 LP 單位，從而失去其存款。
+
+### 風險暴露
+
+- **CPMM / AMM v4**：在新建立的低流動性池子上可能面臨暴露。
+- **CLMM**：無暴露（沒有共用的 LP mint；每個倉位都是其自身的 NFT，具有明確的流動性價值）。
+
+### 防禦措施
+
+CPMM 的 `initialize` 指令將最低 LP 數量鎖定在池子中（靈感來自 Uniswap V2 的 `MINIMUM_LIQUIDITY` 模式）。這意味著第一個 LP 收到 `sqrt(x × y) - MINIMUM_LIQUIDITY`，而 `MINIMUM_LIQUIDITY`（1000 單位）被銷毀至 null。捐贈攻擊要求攻擊者捐贈遠超初始存款的金額，這使其在經濟上不可行。
+
+此外，Raydium 的 SDK 會在初始存款金額極小時發出醒目警告，並引導用戶存入合理金額。
+
+### Raydium 的立場
+
+`MINIMUM_LIQUIDITY` 鎖定機制已內建於 CPMM；AMM v4 有類似機制。創建池子的用戶應為每個 mint 至少提供 `10,000+` 單位，以在任何情況下使捐贈攻擊不具經濟效益。
+
+## 4. Token-2022 transfer-hook 濫用
+
+### 攻擊手法
+
+mint 的 transfer hook 可升級。攻擊者在 mint 啟動時部署一個無害的 hook，在 Raydium 上架，從用戶處累積 LP。之後，將 hook 升級以封鎖所有轉帳（有效地軟跑路 — 用戶無法提款）。攻擊者讓池子僅在單一方向可交易，低價買入 LP，解鎖 hook，獲利。
+
+### 風險暴露
+
+包含 transfer-hook mint 的池子。
+
+### 防禦措施
+
+- **程式層面**：Raydium 程式在 swap 時呼叫 hook；若 hook 封鎖，swap 將回滾。但這在機制上無法阻止該攻擊。
+- **UI 層面**：Raydium 標記含有 transfer-hook mint 的池子。
+- **整合者層面**：聚合器應預設跳過 transfer-hook mints，並只將已驗證的 hook 加入白名單。
+
+### Raydium 的立場
+
+Raydium 不禁止 transfer-hook 池子（存在合法的 hook），但會明確標記它們。過濾 `tags.includes("TRANSFER_HOOK")` 的聚合器可視需要排除。
+
+## 5. 組合性 / CPI 漏洞
+
+### 攻擊手法
+
+一個程式透過 CPI 組合 Raydium 並引入漏洞：例如，它傳入錯誤的 `observation_state`、CLMM swap 的錯誤 tick arrays，或重複使用一個帳戶。攻擊者找到有漏洞的組合並加以利用。
+
+### 風險暴露
+
+- **有漏洞的整合者** — 通常是漏洞的來源。
+- **Raydium** — 僅當漏洞在 Raydium 程式本身中觸發非預期行為時。
+
+### 歷史案例
+
+Raydium 的程式從未透過 CPI 被利用 — Raydium 的帳戶驗證器會捕捉格式錯誤的帳戶並回滾。更廣泛生態系統中的漏洞發生在自定義程式的漏洞上，這些程式*組合*了 AMM，但問題並非源自 AMM。
+
+### 防禦措施
+
+- 在可能的情況下，呼叫程式應使用 Anchor CPI helpers（而非手動建構的指令）— 類型安全可捕捉大多數誤用。
+- 針對主網分叉狀態的整合測試涵蓋組合性場景。
+
+## 6. 管理員 / 金鑰洩漏
+
+### 攻擊手法
+
+管理員金鑰（升級授權、AmmConfig admin、協議費用請領）遭到洩漏。攻擊者部署惡意升級以抽乾池子，或修改 AmmConfigs 將費用路由至攻擊者錢包，或抽乾協議費用。
+
+### 風險暴露
+
+所有記錄於 [`security/admin-and-multisig`](/zh-Hant/security/admin-and-multisig) 中的角色。
+
+### 防禦措施
+
+- 升級授權上的 **3/4 多簽**需要洩漏 4 個獨立簽名者。
+- 升級的 **24 小時時間鎖**讓用戶在惡意升級生效前有時間撤出。
+- **運營監控** — 透過 Squads 的公開佇列對任何多簽活動發出警報。
+
+### 歷史事件
+
+AMM v4 的 pool authority 金鑰於 2022 年 12 月遭到洩漏（多簽前）。修復方案：將所有授權移至 Squads 多簽。修復後，無任何事件。
+
+## 7. 針對 CLMM tick 數學的經濟攻擊
+
+### 攻擊手法
+
+一個複雜的攻擊者利用 CLMM tick 數學中的進位或費用計算邊緣案例。在*其他* CLMM 實作（非 Raydium）中發現的例子：
+
+- 對用戶不利的手續費增長計算，累積塵埃。
+- tick 越界時記入/借記錯誤的 fee_growth delta。
+- `sqrtPrice * liquidity` 乘積中的整數溢位。
+
+### 風險暴露
+
+複雜的自定義數學。審計和模糊測試是主要防禦手段。
+
+### Raydium 的立場
+
+CLMM 已通過兩次獨立審計（OtterSec + MadShield）以及持續的基於屬性的模糊測試。迄今未發現影響生產環境的漏洞。`sqrt_price_x64` Q64.64 算術使用飽和 128 位元數學，並附有涵蓋邊界 tick 的單元測試。
+
+## 8. Position NFT 混淆攻擊
+
+### 攻擊手法
+
+用戶被誘騙簽署一筆將其 CLMM position NFT 轉移給攻擊者的交易。攻擊者現在擁有該倉位的流動性。
+
+### 風險暴露
+
+任何 position NFT 持有者。
+
+### 防禦措施
+
+- 錢包 UI 應識別 Raydium position NFT 並明確顯示（而非作為可「發送」的通用 NFT）。
+- 用戶應警惕簽署轉移 NFT 的交易。
+
+### Raydium 的立場
+
+Position NFT 實作 Metaplex 的 metadata 標準；了解 CLMM 倉位的錢包應用程式將其顯示為流動性倉位，而非可交易的 NFT。截至 2026 年，大多數主要 Solana 錢包都對其有特殊呈現。
+
+## 9. Farm 獎勵流操縱
+
+### 攻擊手法
+
+Farm 創建者注資獎勵 vault，吸引質押者，然後使用使待收取獎勵計算出現異常的參數呼叫 `restartRewards`，竊取收割價值。
+
+### 風險暴露
+
+具有惡意創建者的 farm。Farm v6 嚴格限制創建者的權力；此攻擊無效。
+
+### 防禦措施
+
+Farm v6 的管理指令（`setRewards`、`restartRewards`、`addReward`）保留按比例的權益 — reward_per_share 在變更時即時調整，因此變更前的累積不會被追溯性地破壞。
+
+### Raydium 的立場
+
+OtterSec 的 farm 審計特別測試了 restart-rewards 場景；未發現漏洞。
+
+## 10. 模擬與執行差異
+
+### 攻擊手法
+
+攻擊者構造一筆模擬成功但執行時回滾的交易（或反之）。用於騷擾依賴模擬顯示的錢包。
+
+### 風險暴露
+
+根據模擬顯示「您將收到 X」的錢包。
+
+### 防禦措施
+
+- 使用與實際提交相同的 blockhash 呼叫 `simulateTransaction`。
+- 將預期輸出顯示為「≈」（約）而非精確值。
+- 在提交前立即重新模擬。
+
+### Raydium 的立場
+
+CLMM 模擬在給定當前池子狀態下是確定性的；差異僅在模擬與執行之間狀態變化時發生（正常情況，透過滑點範圍處理）。
+
+## 摘要表
+
+| 向量 | Raydium 特定性 | 防禦位置 | 用戶的殘餘風險 |
+|--------|------------------|-------------|-------------------------|
+| 三明治 / MEV | 是 | 提交層（Jito、滑點） | 使用 Jito 時低 |
+| 價格操縱 | 僅組合性 | 使用 TWAP | 使用 TWAP 時低 |
+| 捐贈攻擊 | CPMM | MINIMUM_LIQUIDITY | 低 |
+| Transfer-hook 濫用 | Token-2022 池 | UI 標記 | 未驗證 hook 為中等 |
+| CPI 漏洞 | 整合者的漏洞 | Raydium 驗證器回滾 | 低（漏洞留在整合者） |
+| 管理員洩漏 | 所有程式 | 多簽 + 時間鎖 | 低（24 小時反應時間） |
+| CLMM tick 數學 | CLMM | 審計 + 模糊測試 | 低 |
+| Position NFT 混淆 | CLMM | 錢包 UX | 現代錢包下低 |
+| Farm 操縱 | Farm v6 | 有限的創建者權力 | 低 |
+| 模擬差異 | 任何 | 錢包 UX | 低 |
+
+## 用戶可以做什麼
+
+- 預設使用嚴格滑點；僅在必要時提高。
+- 使用支援 Jito 的錢包 / swap 流程。
+- 在提供 LP 前驗證 mint extensions。
+- 監控 Squads 多簽的待處理升級。
+- 分散投資於多個池子；不要將所有 LP 集中在一個新推出的池子。
+
+## 整合者可以做什麼
+
+- 使用 ObservationState TWAP 進行衍生品定價。
+- 透過 CPI 組合時驗證帳戶約束。
+- 按 `tags` 欄位過濾池子（跳過 `scam`、`honeypot`、未驗證的 transfer-hook）。
+- 設置合理的滑點範圍；不要接受用戶輸入的 0 滑點。
+- 謹慎使用 `simulateTransaction` — 記錄說明這是估算值。
+
+## 參考資料
+
+- [`security/oracle-and-token-risks`](/zh-Hant/security/oracle-and-token-risks) — Token-2022 風險深度解析。
+- [`security/admin-and-multisig`](/zh-Hant/security/admin-and-multisig) — 授權結構。
+- [`security/disclosure`](/zh-Hant/security/disclosure) — 漏洞獎勵計畫。
+- [`integration-guides/routing-and-mev`](/zh-Hant/integration-guides/routing-and-mev) — MEV 緩解措施。
+
+來源：
+
+- [Rekt News](https://rekt.news) — DeFi 事後分析，為本清單提供參考。
+- 審計報告連結於 [`security/audits`](/zh-Hant/security/audits)。

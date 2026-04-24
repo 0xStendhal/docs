@@ -1,0 +1,232 @@
+---
+title: "Fee parameters"
+description: "Every configurable fee across Raydium's products — where it's set, who can change it, how changes propagate, and the history of past adjustments."
+---
+
+<Info>
+  Raydium's fee surface is larger than users realize. Each product has a swap fee, a protocol fee share, and sometimes creation fees. Each is set per-config, not per-pool, and each has distinct change authority. This page is the comprehensive reference.
+</Info>
+
+## Fee types
+
+There are four distinct fee types in Raydium, each with different mechanics:
+
+### 1. Swap fee
+
+Charged on every swap as a fraction of the input amount. Distributed between LPs and the protocol.
+
+### 2. Protocol fee share
+
+The portion of the swap fee that goes to protocol treasury (vs LPs).
+
+### 3. Pool creation fee
+
+Paid once by the pool creator. Funds protocol treasury; compensates for the permissionless-creation griefing surface.
+
+### 4. One-time deposit fees (LaunchLab)
+
+Applied during launch or graduation events. Split between project creator and protocol.
+
+## Per-product breakdown
+
+### AMM v4
+
+| Fee | Value | Config | Change authority |
+|-----|-------|--------|------------------|
+| Swap fee | 0.25% (25 / 10,000) | Hardcoded in pool state at creation | Pool admin (3/5 treasury multisig) per-pool |
+| Protocol fee share | 12% of swap fee (3 / 25) | Same | Pool admin |
+| Pool creation | ~0.6 SOL rent | OpenBook + pool account rent | Rent-based, not a fee |
+
+**Notes**: Changes via `updateAmm` instruction affect one pool at a time; no system-wide switch. Current pools have not been touched since deploy.
+
+### CPMM
+
+| Fee | Value | Config | Change authority |
+|-----|-------|--------|------------------|
+| Swap fee (default) | 0.25% (2,500 / 1,000,000) | AmmConfig | AmmConfig admin (3/5 treasury multisig) |
+| Protocol fee share | 12% of swap fee | AmmConfig (`protocolFeeRate` field) | AmmConfig admin |
+| Fund fee share | 0% (reserved for future use) | AmmConfig | AmmConfig admin |
+| Pool creation | ~0.15 SOL rent + 0.2 SOL protocol fee | Hardcoded | Protocol team via upgrade |
+| Withdraw fee | 0% | — | N/A |
+
+Other AmmConfigs exist at different swap-fee tiers (0.01%, 1%). Each is its own config with its own admin settings, but in practice all Raydium-managed configs use the same authority.
+
+### CLMM
+
+| Fee | Value | Config | Change authority |
+|-----|-------|--------|------------------|
+| Swap fee | Varies per AmmConfig (0.01–1%) | AmmConfig (`tradeFeeRate`) | AmmConfig admin |
+| Protocol fee share | 12% | AmmConfig (`protocolFeeRate`) | AmmConfig admin |
+| Fund fee share | 0% | AmmConfig (`fundFeeRate`) | AmmConfig admin |
+| Tick spacing | 1 / 10 / 60 / 200 (tied to fee tier) | AmmConfig | AmmConfig admin |
+| Pool creation | ~0.1 SOL (pool + tick arrays) | Rent-based | N/A |
+| Position creation | ~0.006 SOL per position | Rent-based | N/A |
+
+### Farm v6
+
+| Fee | Value | Config | Change authority |
+|-----|-------|--------|------------------|
+| Deposit / withdraw / harvest | 0% | N/A | N/A |
+| Farm creation | ~0.1 SOL rent | Rent-based | N/A |
+| Unused-reward reclaim | 0% | N/A | Farm creator (not protocol) |
+
+Farms don't charge swap fees because they aren't pools; no protocol fee exists.
+
+### LaunchLab
+
+| Fee | Value | Config | Change authority |
+|-----|-------|--------|------------------|
+| Swap fee during bonding curve | 1% on buy, 1% on sell | LaunchConfig | LaunchLab admin |
+| Creator fee share | 50% of swap fee | LaunchConfig | LaunchLab admin |
+| Protocol fee share | 50% of swap fee | LaunchConfig | LaunchLab admin |
+| Graduation fee | 5% of raised quote | LaunchConfig | LaunchLab admin |
+| Graduation bounty | 0.1 SOL (fixed) | Hardcoded | Via upgrade |
+| Post-graduation pool swap fee | 0.25% (follows CPMM default) | CPMM AmmConfig | CPMM AmmConfig admin |
+
+## Change authority summary
+
+| Level | Authority | Timelock | Scope |
+|-------|-----------|----------|-------|
+| Program code (fee logic) | 3/4 multisig | 24h | All programs |
+| AmmConfig fees (CPMM/CLMM) | 3/5 treasury multisig | None | Config-scoped (affects all pools at that tier) |
+| AMM v4 per-pool | 3/5 treasury multisig | None | One pool |
+| LaunchLab config | 3/5 treasury multisig | None | All launches |
+
+## Propagation
+
+### AmmConfig change → all pools using that config
+
+CPMM and CLMM pools reference their AmmConfig by PDA. Changing an AmmConfig's fee rate changes the fee for every pool using that config simultaneously. This is why the multisig is cautious about updates — one click affects potentially hundreds of pools.
+
+Operationally, the protocol team creates *new* AmmConfigs for new fee tiers rather than modifying existing ones. Current deployed configs have never been changed since creation.
+
+### Per-pool AMM v4 change
+
+AMM v4 fee updates are pool-scoped, so propagation is just the one pool.
+
+### Program upgrade → all pools
+
+An upgrade that changes fee *logic* (e.g. a bug fix in how fees are calculated) affects all pools of that product. This is why upgrades are timelocked 24h — users have time to unwind.
+
+## Historical parameter changes
+
+### AMM v4
+
+- **Deploy 2021**: 0.25% / 12% protocol share. Unchanged since.
+
+### CPMM
+
+- **Deploy 2024**: 0.25% default config / 12% protocol share. Created 1% and 0.01% additional configs for exotic and stable pairs.
+- **2025-03**: No changes yet; proposals to reduce protocol share to 8% pending DAO discussion.
+
+### CLMM
+
+- **Deploy 2022**: Configs for 0.01%, 0.05%, 0.25%, 1%.
+- **2023-05**: Added 0.1% config after community request (bridged stablecoin pairs).
+- **2023-09**: Added 2% config for long-tail / high-volatility pairs.
+- **2024-02**: Protocol share reduced from 15% to 12% per RIP-11.
+
+### Farm v6
+
+- No fee changes; no protocol fee.
+
+### LaunchLab
+
+- **Deploy 2024**: 1% / 1% on buy/sell; 50/50 creator/protocol split; 5% graduation fee.
+- **2024-11**: Graduation bounty introduced at 0.1 SOL to ensure graduation happens promptly.
+
+## How to read the current values
+
+### CPMM / CLMM AmmConfig
+
+```ts
+const ammConfig = await raydium.cpmm.getAmmConfig(configId);
+console.log({
+  tradeFeeRate:    ammConfig.tradeFeeRate,     // 2500 = 0.25%
+  protocolFeeRate: ammConfig.protocolFeeRate,  // 120_000 = 12% (of 1_000_000)
+  fundFeeRate:     ammConfig.fundFeeRate,      // 0
+});
+```
+
+Remember that CPMM uses a `1/1_000_000` denominator throughout; CLMM the same. AMM v4 uses `1/10_000`.
+
+### AMM v4 pool fees
+
+```ts
+const pool = await raydium.liquidity.getPoolInfoFromRpc({ poolId });
+console.log({
+  tradeFeeNumerator: pool.poolInfo.tradeFeeNumerator,   // 25 out of 10_000
+  ownerTradeFeeNumerator: pool.poolInfo.ownerTradeFeeNumerator,  // 0 or 3 out of 10_000
+  ownerTradeFeeDenominator: pool.poolInfo.ownerTradeFeeDenominator, // 10_000
+});
+```
+
+### LaunchLab config
+
+```ts
+const launchConfig = await raydium.launchpad.fetchLaunchConfig();
+console.log({
+  buyFeeRate:        launchConfig.buyFeeRate,       // 10_000 = 1%
+  sellFeeRate:       launchConfig.sellFeeRate,      // 10_000 = 1%
+  creatorShare:      launchConfig.creatorShare,     // 500_000 = 50%
+  graduationFeeRate: launchConfig.graduationFeeRate, // 50_000 = 5%
+});
+```
+
+## Fee economic model
+
+### LP share
+
+LPs receive the non-protocol portion of swap fees: for a 0.25% swap fee with 12% protocol share, LPs get `0.25% × 0.88 = 0.22%` per swap.
+
+Actual APR to LPs depends on volume:
+
+```
+Daily_volume × 0.22% / pool_TVL × 365 = annualized %
+```
+
+A \$10M-TVL pool doing \$5M/day volume: `5M × 0.0022 / 10M × 365 = 40%` APR from fees alone. Farm incentives stack on top.
+
+### Protocol treasury accrual
+
+Protocol fees accrue to the AmmConfig's `protocolOwner` account (a PDA owned by the multisig). Withdrawable by admin any time. Typical flow: admin withdraws monthly, ~50% goes to RAY buyback-burn (per RIP-7), remainder retained in treasury.
+
+### Creator share (LaunchLab)
+
+Creator fees accrue to a per-launch vault the creator can claim:
+
+```ts
+await raydium.launchpad.collectCreatorFees({ launchId });
+```
+
+Unclaimed creator fees stay in the vault indefinitely.
+
+## Pitfalls
+
+### 1. Mixing fee conventions
+
+CPMM/CLMM use `x/1_000_000`; AMM v4 uses `x/10_000`. Building a cross-product analytics tool requires knowing which denominator applies. See [`algorithms/constant-product`](/algorithms/constant-product).
+
+### 2. Stale protocol-fee-rate
+
+If your code caches the AmmConfig's fee rate and the admin updates it, your quotes diverge. Re-fetch AmmConfig periodically (1-hour cache is safe; 24h is too stale).
+
+### 3. Token-2022 transfer fees ≠ Raydium fees
+
+A Token-2022 mint's transfer fee is paid to the mint authority, not to LPs or Raydium. Effective total fee on a Token-2022 swap is `pool_fee + transfer_fee`, but the two have different destinations.
+
+### 4. LaunchLab's 1% is high
+
+A typical DEX swap fee is 0.25%; LaunchLab's 1% reflects the speculative nature of primary-market trading. Users should understand before participating.
+
+## Pointers
+
+- [`operations/dao-and-ray`](/operations/dao-and-ray) — who proposes/votes on fee changes.
+- [`security/admin-and-multisig`](/security/admin-and-multisig) — multisig details.
+- [`products/cpmm/accounts`](/products/cpmm/accounts), [`products/clmm/accounts`](/products/clmm/accounts) — on-chain representation.
+- [`reference/fee-comparison`](/reference/fee-comparison) — side-by-side comparison table.
+
+Sources:
+
+- AmmConfig on-chain reads via Raydium SDK v2.
+- RIP history on the [Realms governance interface](https://app.realms.today).

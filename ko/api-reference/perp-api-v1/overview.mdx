@@ -1,0 +1,319 @@
+---
+title: Perps API 개요
+description: Raydium 무기한 선물을 위한 구성 및 메타데이터 서비스.
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/api-reference/perp-api-v1/overview)
+</Info>
+
+## Perps API란 무엇인가요?
+
+Raydium Perps API (V1)는 Raydium 무기한 선물 프론트엔드 및 통합을 위한 구성 및 메타데이터 서비스입니다. 다음을 제공합니다:
+
+- **UI 구성** – 현재 버전, 최소 버전 지원
+- **RPC 엔드포인트** – UI용 화이트리스트 Solana RPC 엔드포인트
+- **시장 통계** – 24h/7d/30d 거래량 및 미결제약정
+- **지역 제한** – 국가별 이용 가능 여부 확인
+- **풀 메타데이터** – 활성 perp 마켓 및 거래량 데이터
+- **캠페인 데이터** – 리더보드, 사용자 통계 및 보상
+- **P&L 공유** – 공유 가능한 포지션 스크린샷 생성
+
+**중요**: 주문 실행 자체는 Orderly Network의 API가 담당합니다. 이 서비스는 프론트엔드 지원 및 메타데이터에 집중합니다.
+
+## 아키텍처 개요
+
+Perps 시스템은 두 가지 독립적인 구성 요소로 이루어집니다:
+
+1. **Raydium Perp API (이 서비스)** – 구성을 읽고, UI 데이터를 제공하며, 이미지를 생성합니다
+2. **Orderly Network** – 주문 실행, 포지션 관리 및 정산을 담당합니다
+
+사용자가 Raydium UI를 통해 perp 주문을 실행할 때:
+1. UI가 이 API에서 마켓 구성을 가져옵니다 (풀, RPC, 이용 가능 여부)
+2. UI가 Orderly Network의 API로 주문을 전송합니다
+3. Orderly가 주문을 실행하고 포지션 상태를 유지합니다
+4. UI가 Orderly의 API 또는 캠페인 엔드포인트에서 포지션 데이터와 통계를 가져옵니다
+
+이러한 분리를 통해 Raydium은 메타데이터와 브랜딩을 관리하고, Orderly는 주문 매칭 및 정산의 핵심 작업을 처리합니다.
+
+## 카테고리별 API 엔드포인트
+
+### 메인 엔드포인트
+핵심 서비스 정보 및 이용 가능 여부 확인.
+
+#### `GET /main/version`
+현재 안정적인 UI 버전 및 최소 지원 버전을 반환합니다.
+
+**용도**: 클라이언트의 UI 버전이 아직 지원되는지 확인합니다.
+
+**응답**:
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "latest": "1.2.0",
+    "least": "1.0.0"
+  }
+}
+```
+
+#### `GET /main/rpcs`
+UI에서 사용할 화이트리스트 Solana RPC 엔드포인트를 반환합니다.
+
+**용도**: UI의 RPC 선택기에 데이터를 제공하고, 클라이언트가 안정적인 Raydium 승인 엔드포인트에 연결되도록 합니다.
+
+#### `GET /main/info`
+마켓 전체 통계를 반환합니다.
+
+**용도**: 대시보드에 24h 거래량, 7d 거래량, 30d 거래량 및 전체/롱/숏 미결제약정을 표시합니다.
+
+**응답**:
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "volume": {
+      "24h": 1234567,
+      "7d": 9876543,
+      "30d": 50000000
+    },
+    "openInterest": {
+      "long": 5000000,
+      "short": 3000000,
+      "all": 8000000
+    }
+  }
+}
+```
+
+#### `GET /main/availability-check`
+사용자의 지역에서 perp 거래가 가능한지 확인합니다.
+
+**용도**: 제한된 지역(예: 미국)에서 접근을 경고하거나 제한합니다.
+
+**작동 방식**:
+- Cloudflare의 `cf-ipcountry` 헤더를 읽습니다 (Cloudflare 뒤에 있는 경우)
+- 헤더가 없으면 기본 구성으로 폴백합니다
+- 지역별 이용 가능 상태를 반환합니다
+
+**응답**:
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "available": true,
+    "country": "US"
+  }
+}
+```
+
+#### `GET /main/temp-key?wallet=...`
+초기 인증 또는 임시 서명을 위한 임시 Ed25519 키페어를 생성합니다.
+
+**용도**: 특정 인증 흐름을 위한 비수탁형 임시 키 생성.
+
+**응답**:
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "key": "ed25519:AAAA..."
+  }
+}
+```
+
+### 풀 엔드포인트
+무기한 마켓 구성.
+
+#### `GET /pool/default-list`
+24h/7d/30d 거래량과 함께 기본 perp 마켓 목록을 반환합니다.
+
+**용도**: 마켓 선택기 또는 대시보드 위젯에 이용 가능한 perp 페어를 제공합니다.
+
+**응답**:
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": [
+    {
+      "symbol": "BTC/USDC",
+      "volume24h": "1000000",
+      "volume7d": "7000000",
+      "volume30d": "30000000"
+    }
+  ]
+}
+```
+
+### 캠페인 엔드포인트
+리더보드, 사용자 통계 및 보상 데이터.
+
+#### `GET /campaign/configs`
+활성 캠페인 파라미터 및 규칙을 반환합니다.
+
+**용도**: UI에 캠페인 조건 및 참여 요건을 표시합니다.
+
+#### `GET /campaign/user?wallet=...&index=0`
+사용자의 캠페인 통계(거래량, P&L, 점수, 획득 보상)를 반환합니다.
+
+**용도**: 사용자 프로필 또는 계정 대시보드에 표시합니다.
+
+**응답** (기록이 없는 사용자는 기본값으로 0 데이터를 반환):
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "userInfo": {
+      "index": "42",
+      "walletAddress": "11111...1111",
+      "volume": 500000,
+      "pnl": 25000,
+      "pnlW": 22500,
+      "score": 850,
+      "rewards": [...]
+    }
+  }
+}
+```
+
+#### `GET /campaign/list?index=0`
+주어진 캠페인 인덱스의 리더보드를 반환합니다 (페이지네이션).
+
+**용도**: 상위 트레이더 및 순위를 표시합니다.
+
+**응답**:
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "updateTime": 1699999999000,
+    "rows": [
+      {
+        "rank": 1,
+        "wallet": "11111...1111",
+        "volume": 5000000,
+        "pnl": 250000,
+        "score": 9500
+      }
+    ]
+  }
+}
+```
+
+### 공유 엔드포인트
+공유 가능한 포지션 스크린샷 생성.
+
+#### `POST /share/position`
+사용자의 현재 perp 포지션의 공유 가능한 이미지를 생성합니다.
+
+**용도**: 실시간 포지션의 소셜 공유 (Twitter, Discord).
+
+**요청**:
+```json
+{
+  "symbol": "BTC/USDC",
+  "side": "long",
+  "size": "0.5",
+  "entryPrice": "45000",
+  "markPrice": "46000",
+  "pnl": "500",
+  "leverage": "5x"
+}
+```
+
+**응답**:
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "imgFileName": "abc123def456",
+    "msg": "Position image generated"
+  }
+}
+```
+
+#### `POST /share/history-position`
+실현 P&L과 함께 청산된 포지션의 공유 가능한 이미지를 생성합니다.
+
+**용도**: 손익 세부 정보와 함께 청산된 거래를 공유합니다.
+
+**요청**:
+```json
+{
+  "symbol": "ETH/USDC",
+  "side": "short",
+  "size": "10",
+  "entryPrice": "2500",
+  "exitPrice": "2450",
+  "realizedPnl": "500"
+}
+```
+
+**응답**: `/share/position`과 동일합니다.
+
+## 응답 봉투
+
+모든 엔드포인트는 표준 봉투를 반환합니다:
+
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "success": true,
+  "data": { ... }
+}
+```
+
+오류 시:
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "success": false,
+  "msg": "Error message or code"
+}
+```
+
+## 캐싱
+
+대부분의 엔드포인트는 `cache-control: max-age=60` 헤더를 반환합니다. 이는 다음을 의미합니다:
+- 결과는 서버 측에서 캐시되며 60초마다 업데이트됩니다
+- 클라이언트도 부하를 줄이기 위해 60초 동안 캐시할 수 있습니다
+- 실시간 데이터는 보장되지 않으며, 0–60초의 지연이 발생할 수 있습니다
+
+## 지역 이용 가능 여부
+
+지역 제한은 `cf-ipcountry` 헤더(Cloudflare)를 통해 처리됩니다. 지원 지역 및 제한 사항은 서버 측에서 구성되며 주기적으로 업데이트됩니다.
+
+## 네트워크 엔드포인트
+
+| 환경 | 호스트 |
+|-------------|------|
+| 프로덕션 | `api-perp-v1.raydium.io` |
+
+devnet 버전은 제공되지 않습니다. perp 거래는 메인넷 전용입니다.
+
+## Orderly Network와의 통합
+
+주문을 실행하려면:
+
+1. `/campaign/user` 또는 `/main/info`를 호출하여 메타데이터를 가져오고 사용자에게 표시합니다
+2. **Orderly Network의 API**로 주문을 전송합니다 (이 API가 아닙니다)
+3. Orderly가 거래 확인 및 포지션 상태를 반환합니다
+4. 나중에 `/campaign/user`를 다시 호출하여 업데이트된 통계를 확인합니다
+
+Raydium의 perp API는 주문 실행을 처리하지 않습니다. 순수하게 읽기 전용 메타데이터 및 구성 서비스입니다.
+
+## 참고
+
+- [OpenAPI 사양](/ko/api-reference/openapi/perp-api-v1.yaml)
+- [Raydium 무기한 선물](/ko/products/perps)
+- [Orderly Network](https://orderly.network)

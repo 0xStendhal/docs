@@ -1,0 +1,256 @@
+---
+title: "Vecteurs d'attaque"
+description: "Patterns d'attaque connus contre les AMM et expositions spécifiques de Raydium — sandwich/MEV, manipulation de prix, attaques par donation, abus de hook Token-2022, bugs de composabilité — et comment Raydium se défend contre chacun."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/security/attack-vectors)
+</Info>
+
+<Info>
+  Un AMM est une cible de choix pour du code adversarial : les fonds des LP se trouvent dans des pools entièrement visibles ; chaque swap modifie le prix de façon déterministe. Cette page recense les classes d'attaques qui ont été démontrées contre des AMM, comment elles s'appliquent à Raydium en particulier, et ce que Raydium (et les intégrateurs) font pour s'en défendre.
+</Info>
+
+## 1. Attaques sandwich / MEV
+
+### Attaque
+
+Un bot surveille le mempool / flux gossip, repère le swap d'un utilisateur, achète dans la même direction en front-run (faisant monter le prix), laisse la transaction de l'utilisateur s'exécuter au prix détérioré, puis vend en sens inverse en back-run. Le bot empoche le spread.
+
+### Exposition
+
+- **Plus exposés** : les pools CPMM et AMM v4 à faible TVL — même les petites transactions déplacent le prix de façon significative.
+- **Moins exposés** : les pools CLMM profonds — les trades intra-tick ne déplacent pas le prix.
+- **Non exposés** : les harvests de farm, les dépôts LP (ratio appliqué, pas sensible au prix de la même manière).
+
+### Défenses
+
+- **Les bundles Jito** ([`integration-guides/routing-and-mev`](/fr/integration-guides/routing-and-mev)) cachent la transaction du mempool public.
+- **Slippage serré** — un minimum-out proche de l'attendu rend les sandwichs non rentables. En dessous de ~0.3%, la plupart des sandwichs perdent de l'argent.
+- **Tailles de transaction réduites** — fractionnez un swap de \$100k en 10× \$10k ; chacun déplace moins le prix.
+
+### Position de Raydium
+
+Les programmes core de Raydium n'appliquent pas de protections anti-MEV — ils sont neutres au niveau programme. La protection intervient à la couche de soumission (Jito, protection intégrée des wallets). L'UI fixe le slippage par défaut à 0.5%, ce qui est raisonnable pour la plupart des pools.
+
+## 2. Manipulation de prix
+
+### Attaque
+
+Un gros trader déplace temporairement le prix d'un pool (via un flash loan ou une baleine autofinancée), déclenche une action en aval qui dépend du prix (une liquidation, un emprunt dérivé d'un oracle, un paiement de dérivé), puis ramène le prix à la normale.
+
+### Exposition
+
+- **Opérations natives Raydium** : non exposées. Un swap aller-retour dans un pool entraîne simplement des frais ; le trader perd de l'argent.
+- **Programmes intégrés** : exposés s'ils lisent le prix d'un pool Raydium naïvement.
+
+### Défenses
+
+- **Utilisez des TWAP**, pas des prix spot, pour la composabilité (voir [`security/oracle-and-token-risks`](/fr/security/oracle-and-token-risks)).
+- **L'`ObservationState` CLMM** fournit un TWAP sur une courte fenêtre, non manipulable sans un engagement de capital soutenu.
+- **Consensus multi-oracle** : si votre programme lit Raydium, Pyth et Jupiter et n'agit que lorsqu'ils s'accordent à 1% près, la manipulation par flash loan d'une seule source ne suffit pas.
+
+### Position de Raydium
+
+Le CLMM embarque le support TWAP via `ObservationState` ; les intégrateurs qui l'ignorent et utilisent les prix spot sont seuls responsables. Le frontend de Raydium utilise plusieurs sources de prix pour l'affichage en USD.
+
+## 3. Attaques par donation / inflation
+
+### Attaque
+
+Le premier LP d'un nouveau pool dépose une somme infime (ex. : 1 token chacun de mints à 6 décimales → 1 unité LP émise). L'attaquant « donne » ensuite 1 000 000 tokens directement dans le vault du pool via un transfert SPL Token. Désormais, 1 unité LP représente 500 000 de chaque mint. Tout LP suivant qui dépose moins que ça se voit arrondir à 0 unité LP et perd son dépôt.
+
+### Exposition
+
+- **CPMM / AMM v4** : potentiellement exposés sur des pools nouvellement créés à faible liquidité.
+- **CLMM** : non exposé (pas de mint LP partagé ; chaque position est son propre NFT avec une valeur de liquidité explicite).
+
+### Défenses
+
+L'instruction `initialize` du CPMM bloque un montant LP minimum dans le pool (inspiré du pattern `MINIMUM_LIQUIDITY` d'Uniswap V2). Le premier LP reçoit ainsi `sqrt(x × y) - MINIMUM_LIQUIDITY`, les `MINIMUM_LIQUIDITY` (1000 unités) étant brûlés vers null. Une attaque par donation exige que l'attaquant donne >> le dépôt initial, ce qui devient non rentable.
+
+De plus, le SDK de Raydium avertit fortement quand le dépôt initial est infime et guide les utilisateurs vers des montants sensibles.
+
+### Position de Raydium
+
+Le verrouillage `MINIMUM_LIQUIDITY` est intégré au CPMM ; AMM v4 dispose d'un mécanisme similaire. Les utilisateurs créant des pools devraient les amorcer avec au moins `10 000+` unités de chaque mint pour rendre les attaques par donation non rentables dans tous les cas.
+
+## 4. Abus de transfer-hook Token-2022
+
+### Attaque
+
+Le transfer hook d'un mint est upgradeable. L'attaquant déploie un hook innocent au lancement du mint, se fait lister sur Raydium, accumule des LP auprès des utilisateurs. Plus tard, il met à niveau le hook pour bloquer tous les transferts (soft-rug effectif — les utilisateurs ne peuvent pas retirer). L'attaquant rend le pool échangeable dans un seul sens, rachète des LP à bas prix, débloque les hooks, et gagne.
+
+### Exposition
+
+Les pools incluant un mint à transfer-hook.
+
+### Défenses
+
+- **Au niveau programme** : les programmes Raydium invoquent le hook lors des swaps ; si le hook bloque, le swap est annulé. Cela ne prévient pas l'attaque mécaniquement.
+- **Au niveau UI** : Raydium signale les pools avec des mints à transfer-hook.
+- **Au niveau intégrateur** : les agrégateurs devraient ignorer les mints à transfer-hook par défaut et ne mettre en liste blanche que les hooks vérifiés.
+
+### Position de Raydium
+
+Raydium n'interdit pas les pools à transfer-hook (des hooks légitimes existent), mais les balise clairement. Les agrégateurs filtrant sur `tags.includes("TRANSFER_HOOK")` peuvent les exclure si souhaité.
+
+## 5. Exploits de composabilité / CPI
+
+### Attaque
+
+Un programme compose Raydium via CPI et introduit un bug : par exemple, il passe le mauvais `observation_state`, les mauvais tableaux de tick pour un swap CLMM, ou effectue un double-spend d'un compte. L'attaquant identifie la composition défectueuse et l'exploite.
+
+### Exposition
+
+- **L'intégrateur défaillant** — généralement la source du bug.
+- **Raydium** — seulement si le bug déclenche un comportement non intentionnel dans les programmes Raydium eux-mêmes.
+
+### Exemples historiques
+
+Aucun des programmes de Raydium n'a été exploité via CPI — les validateurs de comptes de Raydium détectent les comptes mal formés et annulent. Les exploits dans l'écosystème plus large ont eu lieu via des bugs dans des programmes personnalisés qui *composaient* avec un AMM sans que le bug provienne de l'AMM.
+
+### Défenses
+
+- Les programmes appelants devraient utiliser les helpers CPI Anchor (pas des instructions construites manuellement) lorsque possible — la sécurité de type détecte la plupart des usages incorrects.
+- Les tests d'intégration sur un état forké du mainnet couvrent les cas de composition.
+
+## 6. Compromission d'admin / de clés
+
+### Attaque
+
+Une clé admin (autorité de mise à niveau, admin AmmConfig, claim de frais de protocole) est compromise. L'attaquant déploie une mise à niveau malveillante qui vide les pools, ou modifie les AmmConfigs pour rediriger les frais vers un wallet attaquant, ou vide les frais de protocole.
+
+### Exposition
+
+Tous les rôles documentés dans [`security/admin-and-multisig`](/fr/security/admin-and-multisig).
+
+### Défenses
+
+- **Multisig 3/4** sur l'autorité de mise à niveau — compromis requérant 4 signataires indépendants.
+- **Timelock de 24 heures** sur les mises à niveau — laisse aux utilisateurs le temps de se désengager avant qu'une mise à niveau malveillante n'entre en vigueur.
+- **Surveillance opérationnelle** — alertes sur toute activité multisig via la file publique de Squads.
+
+### Incident historique
+
+La clé d'autorité du pool d'AMM v4 a été compromise en décembre 2022 (avant le multisig). Correction : toute autorité transférée vers le multisig Squads. Aucun incident depuis.
+
+## 7. Attaques économiques sur les mathématiques de tick CLMM
+
+### Attaque
+
+Un attaquant sophistiqué exploite des cas limites d'arrondi ou de comptabilité des frais dans les mathématiques de tick CLMM. Exemples trouvés dans *d'autres* implémentations CLMM (pas Raydium) :
+
+- Comptabilité de fee-growth qui arrondit contre l'utilisateur, accumulant de la poussière.
+- Franchissement de tick créditant/débitant le mauvais delta `fee_growth`.
+- Dépassement d'entier dans les produits `sqrtPrice * liquidity`.
+
+### Exposition
+
+Des mathématiques complexes sur mesure. Les audits et le fuzzing sont la défense principale.
+
+### Position de Raydium
+
+Le CLMM a fait l'objet de deux audits indépendants (OtterSec + MadShield) ainsi que d'un fuzzing continu basé sur des propriétés. Aucun bug impactant la production n'a été trouvé à ce jour. L'arithmétique `sqrt_price_x64` Q64.64 utilise des mathématiques 128 bits à saturation avec des tests unitaires couvrant les ticks limites.
+
+## 8. Confusion de NFT de position
+
+### Attaque
+
+Un utilisateur est trompé en signant une transaction qui transfère son NFT de position CLMM à un attaquant. L'attaquant possède désormais la liquidité de la position.
+
+### Exposition
+
+Tout détenteur de NFT de position.
+
+### Défenses
+
+- Les UIs de wallet devraient reconnaître les NFTs de position Raydium et les afficher distinctement (pas comme des NFTs génériques à « envoyer »).
+- Les utilisateurs devraient se méfier de signer des transactions qui transfèrent des NFTs.
+
+### Position de Raydium
+
+Les NFTs de position implémentent le standard de métadonnées Metaplex ; les applications wallet qui comprennent les positions CLMM les affichent comme des positions de liquidité plutôt que des NFTs échangeables. La plupart des principaux wallets Solana les distinguent spécialement depuis 2026.
+
+## 9. Manipulation du flux de récompenses de farm
+
+### Attaque
+
+Un créateur de farm alimente le vault de récompenses, attire des stakers, puis appelle `restartRewards` avec des paramètres qui rendent le calcul des récompenses en attente aberrant, volant ainsi la valeur du harvest.
+
+### Exposition
+
+Les farms avec des créateurs malveillants. Farm v6 limite étroitement les pouvoirs du créateur ; cette attaque ne fonctionne pas.
+
+### Défenses
+
+Les instructions admin de Farm v6 (`setRewards`, `restartRewards`, `addReward`) préservent les droits au prorata — le `reward_per_share` est ajusté au moment du changement, de sorte qu'aucune accumulation antérieure n'est rétroactivement corrompue.
+
+### Position de Raydium
+
+L'audit farm d'OtterSec a spécifiquement testé les scénarios de restart-rewards ; aucun exploit trouvé.
+
+## 10. Divergence simulation-vs-exécution
+
+### Attaque
+
+Un attaquant construit une transaction qui simule avec succès mais est annulée à l'exécution (ou inversement). Utilisé pour griever les wallets qui se fient à la simulation pour l'affichage.
+
+### Exposition
+
+Les wallets affichant « vous recevrez X » basé sur la simulation.
+
+### Défenses
+
+- Utiliser `simulateTransaction` avec le même blockhash que la soumission réelle.
+- Afficher la sortie attendue avec « ≈ » (approximativement) et non comme une valeur exacte.
+- Simuler à nouveau immédiatement avant la soumission.
+
+### Position de Raydium
+
+La simulation CLMM est déterministe étant donné l'état actuel du pool ; la divergence ne survient que si l'état change entre la simulation et l'exécution (cas normal, géré via les limites de slippage).
+
+## Tableau récapitulatif
+
+| Vecteur | Spécifique à Raydium | Défendu au niveau | Risque résiduel pour les utilisateurs |
+|--------|------------------|-------------|-------------------------|
+| Sandwich / MEV | Oui | Couche de soumission (Jito, slippage) | Faible si Jito utilisé |
+| Manipulation de prix | Composabilité uniquement | Utiliser des TWAP | Faible si TWAP consommé |
+| Attaque par donation | CPMM | MINIMUM_LIQUIDITY | Faible |
+| Abus de transfer-hook | Pools Token-2022 | Signalement UI | Moyen pour les hooks non vérifiés |
+| Exploits CPI | Bugs des intégrateurs | Validateurs Raydium annulent | Faible (bug reste chez l'intégrateur) |
+| Compromission admin | Tous les programmes | Multisig + timelock | Faible (24h pour réagir) |
+| Mathématiques de tick CLMM | CLMM | Audits + fuzzing | Faible |
+| Confusion NFT de position | CLMM | UX du wallet | Faible avec les wallets modernes |
+| Manipulation de farm | Farm v6 | Pouvoirs créateur limités | Faible |
+| Divergence de simulation | Tous | UX du wallet | Faible |
+
+## Ce que les utilisateurs peuvent faire
+
+- Privilégier un slippage serré ; ne l'augmenter qu'en cas de nécessité.
+- Utiliser des wallets / flux de swap compatibles Jito.
+- Vérifier les extensions de mint avant de fournir de la liquidité.
+- Surveiller le multisig Squads pour les mises à niveau en attente.
+- Diversifier entre les pools ; ne pas concentrer tout son LP dans un seul pool de nouveau lancement.
+
+## Ce que les intégrateurs peuvent faire
+
+- Utiliser les TWAP `ObservationState` pour la tarification des dérivés.
+- Valider les contraintes de compte lors de la composition via CPI.
+- Filtrer les pools par champ `tags` (ignorer `scam`, `honeypot`, transfer-hook non vérifié).
+- Fixer des limites de slippage raisonnables ; ne pas accepter un slippage de 0 depuis l'entrée utilisateur.
+- Utiliser `simulateTransaction` avec précaution — documenter que c'est une estimation.
+
+## Références
+
+- [`security/oracle-and-token-risks`](/fr/security/oracle-and-token-risks) — Risques Token-2022 en détail.
+- [`security/admin-and-multisig`](/fr/security/admin-and-multisig) — Structure d'autorité.
+- [`security/disclosure`](/fr/security/disclosure) — Programme de bug bounty.
+- [`integration-guides/routing-and-mev`](/fr/integration-guides/routing-and-mev) — Mitigations MEV.
+
+Sources :
+
+- [Rekt News](https://rekt.news) — Post-mortems DeFi alimentant cette liste.
+- Rapports d'audit liés dans [`security/audits`](/fr/security/audits).

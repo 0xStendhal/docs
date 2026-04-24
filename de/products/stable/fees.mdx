@@ -1,0 +1,101 @@
+---
+title: "Stable AMM Gebühren"
+description: "Identisch mit AMM v4: 0,25% Handelsgebühr, 0,22% LP / 0,03% Protokoll-Split. Keine Fund-Gebühr, keine Creator-Gebühr."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/products/stable/fees)
+</Info>
+
+## Das Gebührenmodell
+
+Stable AMM verwendet **dieselbe Gebührenstruktur wie AMM v4**. Es gibt nur eine Gebührenstufe pro Pool (festgelegt bei der Initialisierung); Pools können nicht auf höhere Stufen umkonfiguriert werden.
+
+| Feld | Standard | Bedeutung |
+|-------|---------|---------|
+| `swap_fee_numerator / swap_fee_denominator` | `25 / 10_000` | **Bruttohandelsgebühr: 0,25%** des Eingangsvolumens. |
+| `trade_fee_numerator / trade_fee_denominator` | `25 / 10_000` | Dieselben 0,25%, verwendet von der OpenBook-Integration für die Orderpreisgestaltung. |
+| `pnl_numerator / pnl_denominator` | `12 / 100` | **Protokollanteil an der Gebühr: 12%** — d. h. `0,25% × 12% = 0,03%` des Volumens. |
+| `min_separate_numerator / min_separate_denominator` | `4 / 10_000` | Interner Rundungs-Mindestwert. |
+
+Es gibt **keine Fund-Gebühr** und **keine Creator-Gebühr** — diese sind Erfindungen nach AMM v4 (CPMM/CLMM). Stable AMM existierte vor dieser Konvention.
+
+## Wie die Aufteilung berechnet wird
+
+Bei jedem Swap:
+
+```
+gross_fee = ceil(amount_in * (swap_fee_numerator / swap_fee_denominator))    // e.g., 0.25% of amount_in
+pnl_portion = gross_fee * (pnl_numerator / pnl_denominator)                  // 12% of gross_fee
+lp_portion = gross_fee − pnl_portion                                          // 88% of gross_fee
+```
+
+- **`lp_portion`** verbleibt im Vault, erhöht `k` und kommt LPs bei der Einlösung zugute.
+- **`pnl_portion`** erhöht `AmmInfo.out_put.need_take_pnl_coin` oder `need_take_pnl_pc` (je nach Eingabe-Token) und wird durch `WithdrawPnl` abgeführt.
+
+Derselbe **invariantenerhaltende Trick** wie bei CPMM: Der PnL-Betrag befindet sich physisch im Vault, wird aber von den „effektiven Reserven" abgezogen, die in der Kurvenberechnung verwendet werden, sodass seine Entnahme den Preis nicht verschiebt.
+
+## PnL aus OpenBook (identisch mit AMM v4)
+
+Wenn die Limit-Orders des Pools auf OpenBook ausgeführt werden, kann er auf der Taker-Seite stehen und die Market-Maker/Taker-Spread verdienen oder verlieren. Diese Ausführungen werden während `MonitorStep` abgerechnet und schreiben/belasten die Pool-Reserven. Das Programm verfolgt sie in `out_put.total_pnl_{coin,pc}`-Zählern für Analysezwecke.
+
+Dieser **OpenBook-PnL ist unabhängig von der 0,03%-Protokollgebühr**. Er erhöht die Pool-Reserven und kommt LPs und Protokoll proportional zugute. Die operative Kopplung an OpenBook ist ein Grund, warum CPMM (orderbuchunabhängig) nun der Standard für neue Pools ist.
+
+## Abführung
+
+Der Raydium-Multisig (oder wer auch immer `amm_admin` kontrolliert) ruft `WithdrawPnl` auf, um abzuführen:
+
+1. Rechnet zunächst alle ausstehenden OpenBook-Ausführungen ab (über interne Crank-Logik).
+2. Überträgt `need_take_pnl_coin` und `need_take_pnl_pc` aus den Vaults auf admin-festgelegte Konten.
+3. Setzt die Zähler auf null.
+
+Die Operation verschiebt die Kurve nicht. LPs sehen keine Preisänderung.
+
+## LP-Gebühreneinlösung
+
+Es gibt keine dedizierte „Gebühren einsammeln"-Instruktion. LP-Gebühren akkumulieren sich in den Vaults und erhöhen die Reserven. LPs realisieren sie, indem sie LP-Token über `Withdraw` verbrennen. Der Wert eines LP-Tokens wächst, wenn die Reserven wachsen.
+
+## Visualisierung: Wohin \$1.000 Volumen fließen
+
+Bei einem USDC-schweren `Swap` von \$1.000 gegen einen Stable Pool mit Standardparametern:
+
+```
+Gross trade fee (0.25%):     $2.50
+  LP share   (0.22%):         $2.20  → stays in pool, raises k
+  PnL share  (0.03%):         $0.30  → need_take_pnl_pc, swept by WithdrawPnl
+User receives (minus curve):  $997.50
+```
+
+Vergleich mit AMM v4 (identisch) und CPMM (0,25%-Stufe, keine Creator-Gebühr): CPMM gibt LPs \$2,10, Protokoll \$0,30, Fund \$0,10.
+
+## Vergleichstabelle
+
+| | Stable AMM | AMM v4 | CPMM `index=0` |
+|---|---|---|---|
+| Handelsgebühr | 0,25% | 0,25% | 0,25% |
+| LP | 0,22% | 0,22% | 0,21% |
+| Protokoll | 0,03% | 0,03% | 0,03% |
+| Fund | Keine | Keine | 0,01% |
+| Creator | Keine | Keine | Standardmäßig 0 |
+
+Vollständige Matrix: [`reference/fee-comparison`](/de/reference/fee-comparison).
+
+## Hinweise für Integratoren
+
+- **Kursstellung:** Lesen Sie `AmmInfo` stets von der Chain; hardcodieren Sie keine Gebühren. Prinzipiell kann `SetParams` diese ändern, obwohl der Multisig die Standardwerte nicht geändert hat.
+- **Kurve vs. Gebühren:** Die 0,25%-Gebühr ist unabhängig davon, ob die Kurve eine Formel ist (x·y=k in AMM v4) oder eine Lookup-Tabelle (Stable). Beide wenden dieselben 0,25% auf den Eingabebetrag an.
+- **Keine Rewards:** Stable Pools unterstützen keine On-Pool-Reward-Emissionen. Ecosystem-Farms (Farm v3/v5/v6) verwalten das Staking anderswo.
+
+## Nächste Schritte
+
+- [`products/stable/math`](/de/products/stable/math) — Gebührenanwendung in der Swap-Mathematik.
+- [`products/stable/instructions`](/de/products/stable/instructions) — `WithdrawPnl`-Kontoliste.
+- [`products/amm-v4/fees`](/de/products/amm-v4/fees) — Tiefergehende Gebührenableitung für den OpenBook-Pfad.
+- [`reference/fee-comparison`](/de/reference/fee-comparison) — Alle Produkte im direkten Vergleich.
+
+Quellen:
+
+- `raydium-stable/program/src/state.rs` (`Fees` struct)
+- On-chain `AmmInfo.fees`-Felder auf Live-Mainnet-Pools

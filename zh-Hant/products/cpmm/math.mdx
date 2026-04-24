@@ -1,0 +1,234 @@
+---
+title: "CPMM 數學原理"
+description: "恆積不變量、SwapBaseInput 與 SwapBaseOutput、Token-2022 轉帳手續費處理，以及觀測帳戶的更新方式。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/cpmm/math)
+</Info>
+
+## 不變量
+
+CPMM 在其兩個金庫（vault）上維持經典的恆積不變量：
+
+$$
+x \cdot y = k
+$$
+
+其中 `x` 是收款後扣除任何 Token-2022 轉帳手續費的 vault0 餘額，`y` 同理。每次 swap 在計入歸屬於 LP 的交易手續費後，必須使 `k' ≥ k`（協議/基金/創建者份額*不*回補至金庫——詳見下方[曲線上的手續費](#fees-on-the-curve)）。因此，隨著 LP 累積手續費，`k` 會單調遞增。
+
+LP 份額以池子的儲備金定價，而非以 `k` 定價：
+
+$$
+\text{LP price in token0} = \frac{x}{\text{lpSupply}}, \qquad \text{LP price in token1} = \frac{y}{\text{lpSupply}}
+$$
+
+銷毀 `ΔLP` 個 LP 代幣，可精確取回 `ΔLP × x / lpSupply` 的 token0 與 `ΔLP × y / lpSupply` 的 token1。存入或提取時，曲線與 `k` 均不變動——只有 swap 才會改變價格。
+
+## Swap 路徑上的手續費模型
+
+CPMM 每次 swap 收取**一筆交易手續費**。手續費從使用者的輸入金額中扣除；*扣除手續費後*的金額才進入曲線計算。交易手續費隨後分配給協議、基金和（選填的）創建者份額——這些份額從**金庫會計帳目中提取**，不貢獻於 `k`。只有 LP 份額留在金庫中並使 `k` 增長。
+
+定義：
+
+- `FEE_RATE_DENOMINATOR = 1_000_000`
+- `trade_fee_rate` — 來自 `AmmConfig`，例如 `2500` = 0.25%
+- `protocol_fee_rate`、`fund_fee_rate`、`creator_fee_rate` — 均以 `1/FEE_RATE_DENOMINATOR` **的交易手續費**為單位，而非交易量的單位
+
+因此每次 swap 的分配如下：
+
+```
+trade_fee      = ceil(gross_amount * trade_fee_rate / FEE_RATE_DENOMINATOR)
+protocol_fee   = floor(trade_fee * protocol_fee_rate / FEE_RATE_DENOMINATOR)
+fund_fee       = floor(trade_fee * fund_fee_rate     / FEE_RATE_DENOMINATOR)
+creator_fee    = floor(trade_fee * creator_fee_rate  / FEE_RATE_DENOMINATOR)   // 0 if disabled
+lp_fee         = trade_fee - protocol_fee - fund_fee - creator_fee
+```
+
+`protocol_fee + fund_fee + creator_fee` 的部分會加入金庫，但在池子狀態中單獨追蹤（`protocol_fees_token*`、`fund_fees_token*` 以及創建者手續費計數器）。當恆積不變量檢查 `k' ≥ k` 時，使用的是金庫餘額**減去**那些已累積但尚未提取的手續費——因此 LP 僅獲取 `lp_fee`。
+
+收取指令詳見 [`products/cpmm/fees`](/zh-Hant/products/cpmm/fees)。
+
+## SwapBaseInput（固定輸入）
+
+「使用者精確給出 `amount_in` 的輸入幣種，並接收至少 `minimum_amount_out` 的輸出幣種。」
+
+暫時忽略 Token-2022：
+
+```
+amount_in_after_trade_fee = amount_in - trade_fee
+amount_out                = y − (x * y) / (x + amount_in_after_trade_fee)
+```
+
+以代數表示：
+
+$$
+\text{amount\_out} = \frac{y \cdot \Delta x_{\text{net}}}{x + \Delta x_{\text{net}}}
+$$
+
+其中 `Δx_net = amount_in_after_trade_fee`。
+
+程式隨後更新金庫會計帳目，使 `trade_fee` 中應歸屬於協議/基金/創建者的部分存入「已累積」桶（不納入曲線的下一個 `x`），而 LP 份額則加入 `x` 供下次 swap 使用。
+
+### 輸入端的 Token-2022
+
+若輸入幣種具有轉帳手續費擴充，**代幣合約（mint）**在從使用者轉帳至金庫時會扣除其手續費。因此金庫實際收到 `amount_in − transfer_fee_in`。CPMM 程式因此計算：
+
+```
+amount_actually_received = amount_in − transfer_fee_in(amount_in)
+trade_fee                = ceil(amount_actually_received * trade_fee_rate / FEE_RATE_DENOMINATOR)
+amount_in_after_trade_fee = amount_actually_received − trade_fee
+```
+
+並以 `amount_in_after_trade_fee` 執行曲線計算。這很重要，因為**曲線價格是根據實際入帳金庫的淨額計算的**，而非使用者的原始輸入金額。
+
+### 輸出端的 Token-2022
+
+若輸出幣種有轉帳手續費，池子從其金庫向使用者發送 `amount_out`。**代幣合約**在轉出時會扣取手續費，因此使用者實際收到 `amount_out − transfer_fee_out(amount_out)`。程式照常從曲線計算 `amount_out`，但在顯示報價時，將池子的「金庫發送」數字轉換為「使用者實收」數字是整合方的責任。
+
+### 滑點檢查
+
+計算出 `amount_out` 後：
+
+```
+require(amount_out >= minimum_amount_out, "AmountSpecifiedLessThanMinimum")
+```
+
+若輸出幣種收取轉帳手續費，SDK 會在設定 `minimum_amount_out` 前先套用轉帳手續費，使滑點常數以使用者實際收到的金額為基準，而非金庫發送的金額。
+
+## SwapBaseOutput（固定輸出）
+
+「使用者將精確收到 `amount_out` 的輸出幣種，並願意最多支付 `maximum_amount_in` 的輸入幣種。」
+
+對曲線進行 `Δx_net` 的反推：
+
+$$
+\Delta x_{\text{net}} = \left\lceil \frac{x \cdot \text{amount\_out}}{y - \text{amount\_out}} \right\rceil
+$$
+
+取上限很重要——它確保整數截斷後 `k' ≥ k`。然後：
+
+```
+// Work backwards from the net in to the gross in.
+// fee is applied on the gross, so:
+//   net = gross − ceil(gross * rate / D)
+//       ≈ gross * (D − rate) / D
+// inverting with ceiling in the right places:
+gross_needed = ceil(Δx_net * D / (D − trade_fee_rate))
+```
+
+對於 Token-2022 輸入，包裝為：
+
+```
+gross_needed_before_mint_fee
+  = inflate_for_transfer_fee(gross_needed, input_mint)
+```
+
+使使用者支付足夠金額，以便在代幣合約扣除轉帳手續費後，池子仍能收到 `gross_needed`。
+
+### 滑點檢查
+
+```
+require(gross_needed_before_mint_fee <= maximum_amount_in, "AmountSpecifiedExceedsMaximum")
+```
+
+## 計算範例
+
+池子狀態，忽略 Token-2022：
+
+- `x = 1_000_000_000_000`（1,000,000.000000 的 token0，6 位小數）
+- `y = 2_000_000_000_000`（2,000,000.000000 的 token1，6 位小數）
+- `AmmConfig`：`trade_fee_rate = 2500`、`protocol_fee_rate = 120_000`、`fund_fee_rate = 40_000`、`creator_fee_rate = 0`
+
+使用者：以 `amount_in = 1_000_000_000`（1,000.000000 的 token0）執行 `SwapBaseInput`。
+
+```
+trade_fee                = ceil(1_000_000_000 * 2500 / 1_000_000)       = 2_500_000
+  protocol_fee           = floor(2_500_000 * 120_000 / 1_000_000)       = 300_000
+  fund_fee               = floor(2_500_000 *  40_000 / 1_000_000)       = 100_000
+  lp_fee                 = 2_500_000 − 300_000 − 100_000 − 0            = 2_100_000
+
+amount_in_after_trade_fee = 1_000_000_000 − 2_500_000                    = 997_500_000
+
+amount_out = y − (x * y) / (x + Δx_net)
+           = 2_000_000_000_000
+             − (1_000_000_000_000 * 2_000_000_000_000)
+               / (1_000_000_000_000 + 997_500_000)
+           ≈ 1_995_015_009
+
+new_vault0_raw   = x + amount_in                                        = 1_001_000_000_000
+new_vault1       = y − amount_out                                       ≈ 1_998_004_984_991
+
+// Of the 1_000_000_000 received in vault0, 400_000 is "accrued fee"
+// (protocol + fund) that the curve should exclude:
+curve_x          = new_vault0_raw − (protocol_fees_token0 + fund_fees_token0)
+                 = 1_001_000_000_000 − 400_000
+                 = 1_000_999_600_000
+
+k' = curve_x * new_vault1 ≈ 2.000_002_501_E24  ≥  k = 2.0E24   ✓
+```
+
+若輸入幣種具有 1% 的 Token-2022 轉帳手續費，金庫將收到 `990_000_000` 個代幣而非 `1_000_000_000`，後續所有計算均使用該淨額。
+
+## 觀測更新規則
+
+每次 swap 時，程式評估是否將新的觀測值推入環形緩衝區：
+
+```
+let since_last = now − observations[head].block_timestamp;
+if since_last >= MIN_OBSERVATION_INTERVAL {
+    let price0 = (vault1 << 32) / vault0;            // Q32.32-ish
+    let price1 = (vault0 << 32) / vault1;
+    let head' = (head + 1) % OBSERVATION_NUM;
+    observations[head'] = Observation {
+        block_timestamp: now,
+        cumulative_token0_price_x32:
+            observations[head].cumulative_token0_price_x32 + price0 * since_last,
+        cumulative_token1_price_x32:
+            observations[head].cumulative_token1_price_x32 + price1 * since_last,
+    };
+    head = head';
+}
+```
+
+兩個特性：
+
+- **累積價格，而非即時價格。** 單一觀測值不代表價格。若要取得從時間 `t0` 到 `t1` 的 TWAP，請讀取最接近兩端的觀測值，並計算 `(cumulative(t1) − cumulative(t0)) / (t1 − t0)`。
+- **取樣有速率限制。** 同一個 slot 中連續的 swap 可能共用一個觀測值。因此，在 swap 後立即讀取觀測值可能會看起來比實際落後一個 slot——這是正常現象。
+
+更多詳情見 [`products/clmm/accounts`](/zh-Hant/products/clmm/accounts)。
+
+## 曲線上的手續費
+
+這是較為微妙的部分，值得特別說明。曲線的算術運算針對的是**淨**金庫餘額——即原始 SPL 餘額減去已累積的協議/基金/創建者手續費。具體示意：
+
+```
+raw_vault_balance   = what an RPC getTokenAccountBalance returns
+accrued_fees        = protocol_fees_token{0,1} + fund_fees_token{0,1} + creator_fees
+curve_balance       = raw_vault_balance − accrued_fees
+invariant           = curve_balance0 * curve_balance1
+```
+
+對整合方的影響：
+
+- **不要以原始餘額進行報價。** 請先扣除已累積手續費欄位，或以模擬方式呼叫 `SwapBaseInput` 並取其回傳值。
+- **`CollectProtocolFee` 將代幣從金庫移出。** 收取後，`raw_vault_balance` 下降，但 `curve_balance` 不變；池子的價格不會移動。這是刻意的設計。
+
+## 精度與溢位
+
+- 所有曲線算術使用 `u128` 中間值，以防止 `x * y` 溢位。
+- 除法向零捨入，但 `SwapBaseOutput` 的 `Δx_net` 向上取整，以及手續費計算中 `trade_fee` 向上取整、子分割向下取整。這些捨入方向的選擇確保不變量不因整數截斷而減少。
+- 金庫比例極端（數十億：1）的池子在小額交易時可能觸及精度下限；程式在該情況下回傳 `ZeroTradingTokens`。詳見 [`reference/error-codes`](/zh-Hant/reference/error-codes)。
+
+## 下一步
+
+- [`products/cpmm/fees`](/zh-Hant/products/cpmm/fees) — 完整的手續費等級與收取語意。
+- [`products/cpmm/instructions`](/zh-Hant/products/cpmm/instructions) — 呼叫此數學邏輯的指令。
+- [`algorithms/constant-product`](/zh-Hant/algorithms/constant-product) — AMM v4 與 CPMM 共用的 `x · y = k` 推導及邊界情況。
+
+來源：
+
+- [`raydium-io/raydium-cp-swap` — swap math in `states/curve.rs`](https://github.com/raydium-io/raydium-cp-swap)
+- Raydium 審計報告，連結於 [`security/audits`](/zh-Hant/security/audits)

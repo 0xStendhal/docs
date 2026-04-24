@@ -1,0 +1,213 @@
+---
+title: "ウォレット統合"
+description: "ウォレット UI における Raydium のポジション、プール持ち分、ファーム Stakes、未収報酬の表示 — 検出パターン、トランザクションプレビューのシミュレーション、Token-2022 表示の詳細。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/integration-guides/wallet-integration)
+</Info>
+
+<Info>
+  Raydium を統合するウォレットは、通常ユーザーごとに 4 つの質問に答える必要があります: このユーザーはどのプールに LP を持っているか？どのポジション（CLMM NFT）を保有しているか？どのファームに Stake しているか？合計でいくらの価値があるか？このページでは各項目を説明します。
+</Info>
+
+## Raydium ポジションの検出
+
+### クラシック LP トークン（CPMM、AMM v4）
+
+これらは通常の SPL Token と同様に見えます: ユーザーの ATA が残高を保持します。ウォレットはデフォルトでこれを単なるトークンとして表示します。Raydium の LP ポジションとして識別するには:
+
+1. ユーザーのトークンアカウントを列挙します: `connection.getParsedTokenAccountsByOwner(user, { programId: TOKEN_PROGRAM_ID })`。
+2. 各 mint について、Raydium の mint リストを確認します: `GET https://api-v3.raydium.io/pools/info/lps?lps=<LP_MINT>,...`（1 回のコールにつき最大約 50 個の LP mint をバッチ処理）。
+3. 一致する mint については、API がプール参照を返します。それを使用してポジションのトークン建て価値を計算します:
+
+```
+token_a_owned = user_lp_balance * poolReserves.A / lpMint.supply
+token_b_owned = user_lp_balance * poolReserves.B / lpMint.supply
+usd_value     = token_a_owned * priceA_usd + token_b_owned * priceB_usd
+```
+
+LP 残高とアンラップされた金額の両方を表示してください — ユーザーは LP 単位ではなく、原資産のトークンで考えます。
+
+### CLMM ポジション NFT
+
+CLMM のポジションは NFT です。各ポジションの `PersonalPositionState` PDA は NFT mint から導出されます。検出するには:
+
+1. ユーザーの NFT を列挙します。レガシー Metaplex NFT の場合: supply が 1 で decimals が 0 のトークンアカウントをフィルタリングします。
+2. 各 NFT mint について、PersonalPositionState PDA の導出を試みます:
+
+```ts
+import { CLMM_PROGRAM_ID } from "@raydium-io/raydium-sdk-v2";
+
+const [positionPda] = PublicKey.findProgramAddressSync(
+  [Buffer.from("position"), nftMint.toBuffer()],
+  CLMM_PROGRAM_ID,
+);
+
+const accountInfo = await connection.getAccountInfo(positionPda);
+if (!accountInfo || !accountInfo.owner.equals(CLMM_PROGRAM_ID)) return null;
+// It's a Raydium CLMM position — decode.
+```
+
+3. `raydium.clmm.getPositionInfo({ positionPda })` でデコードし、以下を取得します:
+   - `poolId` → プールをフェッチして mint を解決する
+   - `tickLower`, `tickUpper` → レンジを表示する
+   - `liquidity`, `tokensOwedA/B` → ポジション価値 + 未収手数料を計算する
+   - `rewardInfos` → ストリームごとの未収報酬
+
+4. Token-2022 (`OpenPositionWithToken22Nft`) 下で発行されたポジション NFT の場合、NFT mint のプログラムは SPL Token ではなく Token-2022 です。スキャン時は両方を列挙してください。
+
+### Farm Stakes
+
+Farm v3 / v5 / v6 はそれぞれユーザーごとの ledger PDA を持ちます。導出方法:
+
+```ts
+// Try all three farm versions for each of the user's potential farm interactions.
+// Cheapest approach: ask the API first, which has indexed all user positions.
+
+const r = await fetch(
+  `https://api-v3.raydium.io/positions/staking?wallet=${user.toBase58()}`
+).then(r => r.json());
+
+for (const s of r.data.stakings) {
+  // s.farmId, s.stakedAmount, s.pendingRewards[], s.poolApr, ...
+}
+```
+
+完全オンチェーンの検出を好むウォレットの場合: 「可能性の高い」ファーム ID のキュレーションリストとユーザーをハッシュ化して `UserLedger` PDA を反復処理します。すべてのファーム ID を網羅的に列挙することは非現実的です（数千件存在します）；API を使用してください。
+
+## ポジション価値の計算
+
+### CPMM / AMM v4 LP
+
+```ts
+const poolInfo = await raydium.<type>.getPoolInfoFromRpc({ poolId });
+const myShare  = userLpBalance / poolInfo.lpMint.supply;
+const tokensA  = BigInt(poolInfo.mintAmountA) * BigInt(userLpBalance)
+                / BigInt(poolInfo.lpMint.supply);
+const tokensB  = BigInt(poolInfo.mintAmountB) * BigInt(userLpBalance)
+                / BigInt(poolInfo.lpMint.supply);
+```
+
+次に、各 mint の USD 価格（`raydium.token` または価格オラクルから）を掛け合わせます。
+
+### CLMM ポジション
+
+```ts
+const position = await raydium.clmm.getPositionInfo({ positionPda });
+const pool     = await raydium.clmm.getPoolInfoFromRpc({ poolId: position.poolId });
+
+const { amountA, amountB } = PoolUtils.getAmountsFromLiquidity({
+  sqrtPriceX64:  pool.sqrtPriceX64,
+  tickLower:     position.tickLower,
+  tickUpper:     position.tickUpper,
+  liquidity:     position.liquidity,
+  slippage:      0,  // for display, no slippage
+});
+
+// Pending fees — display separately as "uncollected"
+const fees = {
+  A: position.tokenFeesOwedA,
+  B: position.tokenFeesOwedB,
+};
+
+// Pending rewards — a CLMM pool has 0–3 reward streams.
+const rewards = position.rewardInfos.map(r => ({
+  mint:          r.rewardMint,
+  rewardAmount:  r.rewardAmountOwed,
+}));
+```
+
+以下のように表示します:
+
+- 流動性価値（現在の価格）
+- 未収手数料
+- ストリームごとの未収報酬
+- レンジ: 現在の価格がレンジ内かどうかを示すビジュアルバー付きの `[tickLower_price, tickUpper_price]`
+
+### Farm Stake
+
+```ts
+// The API response already includes pending rewards; use it directly.
+const apr       = stakingFarm.apr;               // %, annualized
+const staked    = stakingFarm.stakedAmount;      // smallest units of staking mint
+const rewards   = stakingFarm.pendingRewards;    // array of { mint, amount }
+```
+
+オンチェーン計算の場合、ファームのアカウンティングを再現します:
+
+```
+pending_reward_i = user.deposited
+                 * farm.reward_per_share_x64[i] / 2^64
+                 - user.reward_debts[i]
+```
+
+計算前に、遅延更新式（経過時間 × 発行レート ÷ total_staked）で `reward_per_share_x64` を必ず更新してください。
+
+## プレビューのためのトランザクションシミュレーション
+
+ユーザーが署名する前に、ウォレットは通常残高の変化をプレビューします。`simulateTransaction` を使用します:
+
+```ts
+const sim = await connection.simulateTransaction(tx, {
+  sigVerify: false,
+  commitment: "confirmed",
+  accounts: {
+    encoding: "base64",
+    addresses: [userTokenAtaA, userTokenAtaB, userLpAta].map(a => a.toBase58()),
+  },
+});
+
+// Decode each returned account's balance and diff against pre-tx balances.
+for (const [i, acctData] of sim.value.accounts!.entries()) {
+  const newBalance = decodeTokenAccount(acctData!.data[0]).amount;
+  // compare to pre-tx balance, show Δ
+}
+```
+
+`accounts` パラメータは、バリデータにリストされたアドレスのシミュレーション後のアカウント状態を返すよう要求します。インストラクションの形状から残高変化を予測しようとするよりもはるかに正確です。
+
+### シミュレーションの落とし穴
+
+- **CLMM Swap には有効な tick 配列が必要です。** ユーザーの入力サイズが未初期化の tick 配列をまたぐ場合、シミュレーションは（実行と同様に）リバートします。UI でこれを明確に表示してください。
+- **優先手数料。** シミュレーションはコンピュートバジェット命令が適用されない状態で実行されます。デフォルトの 200k CU を超える大きなトランザクションの場合、シミュレーションは失敗しますが、明示的な CU 制限を設定した実際の実行は成功します。シミュレートする tx にも常に CU 制限を設定してください。
+- **新鮮なブロックハッシュ。** シミュレーションは現在のブロックハッシュを使用します。署名に 60 秒以上かかると tx が無効になります。ユーザーが迷う場合は再シミュレーションしてください。
+
+## Token-2022 の表示
+
+Token-2022 プログラム下のトークンは、リスクの性質が異なるため、ウォレットのトークンリストでその旨をラベル表示する必要があります:
+
+- **Transfer-fee mint**: 残高の横に現在の `transferFeeBasisPoints` を「Transfer fee: X%」として表示します。受信時に警告を表示してください — ユーザーは送信者が送った額より少ない金額を受け取ることに気づかない場合があります。
+- **Transfer-hook mint**: フック プログラム ID を表示します。悪意のあるフックは送信トランザクションをブロックする可能性があります。ユーザーがフックが期待通りのものであることを確認できるようにしてください。
+- **Non-transferable mint**: 「Non-transferable」と表示し、Swap/送信を無効にします。これらは通常、ソウルバウンドトークンまたはクレデンシャルです。
+- **Interest-bearing mint**: `TokenAccount.amount` から導出された UI 残高は、発生した利息を**反映しません**。表示値には `@solana/spl-token` の `amountToUiAmount`（スケーリングファクターを適用）を使用してください。
+
+## Farm APR の表示
+
+ユーザーに表示する APR は、すべてのアクティブな報酬ストリームを USD に換算して年換算で合算する必要があります:
+
+```ts
+let apr = 0;
+for (const r of farm.rewardInfos) {
+  if (r.rewardState !== 1) continue;   // skip not-running
+  const annualRewardTokens = Number(r.emissionPerSecond) * 86400 * 365 / 1e<decimals>;
+  const annualRewardValue  = annualRewardTokens * priceUsd(r.rewardMint);
+  const tvlValue           = Number(farm.totalStaked) * priceUsd(farm.stakingMint) / 1e<decimals>;
+  apr += annualRewardValue / tvlValue;
+}
+```
+
+`APR: X.Y%` として表示します。Staking mint が LP トークンの場合、原資産 LP のベース手数料 APR も計算し、合計を「Total APR」または「APR + fees」としてラベル表示してください。
+
+## 参考リンク
+
+- [`products/clmm/ticks-and-positions`](/ja/products/clmm/ticks-and-positions) — ポジション価値の導出。
+- [`products/farm-staking/accounts`](/ja/products/farm-staking/accounts) — ファームステートのフィールド。
+- [`algorithms/token-2022-transfer-fees`](/ja/algorithms/token-2022-transfer-fees) — Transfer-fee トークンの表示セマンティクス。
+
+参考資料:
+
+- Raydium SDK v2 — ポジション/ファームヘルパー。
+- `api-v3.raydium.io` のユーザーポジションエンドポイント。

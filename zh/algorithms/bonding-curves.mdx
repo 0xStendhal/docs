@@ -1,0 +1,242 @@
+---
+title: "联合曲线"
+description: "代币发行曲线背后的数学原理——二次方、线性和虚拟储备 CPMM 变体——成本/收益/现货价格的推导，以及 LaunchLab 使用的毕业阈值数学。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/algorithms/bonding-curves)
+</Info>
+
+<Info>
+  本页推导通用联合曲线数学原理。关于 LaunchLab 的具体实现，请参阅 [`products/launchlab/bonding-curve`](/zh/products/launchlab/bonding-curve)。推导以连续形式给出；链上代码以定点算术实现其离散类比。
+</Info>
+
+## 什么是联合曲线
+
+**联合曲线**是一个确定性价格函数 `p(s)`，它将代币价格与当前流通数量（`s` 表示"已售出的供应量"）联系起来。买家通过向合约发送抵押品来购买；合约按曲线规定的边际价格发行新代币单位。卖家归还代币单位并获得积分退款。
+
+与 CPMM 池相比，有两个关键特性：
+
+- **无需交易对手。** 发行合约即为做市商；流动性由协议保证。
+- **单调价格。** 每次净买入时价格上涨，每次净卖出时价格下跌。
+
+当发行方不希望用抵押品预先注入 AMM 池时，联合曲线是标准的启动机制。
+
+## 通用定价公式
+
+对于任意连续价格函数 `p(s)`：
+
+**在供应量 `s` 处的现货价格**：
+
+```
+p(s) = the curve formula
+```
+
+**从 `s_0` 买到 `s_1`（其中 `s_1 > s_0`）的成本**：
+
+```
+cost(s_0, s_1) = ∫_{s_0}^{s_1} p(s) ds = P(s_1) − P(s_0)
+```
+
+其中 `P(s) = ∫ p(s) ds` 是曲线的原函数。从几何意义上讲，`cost` 是 `p` 在 `s_0` 到 `s_1` 之间的面积。
+
+**从 `s_1` 卖回到 `s_0` 的收益**：
+
+```
+proceeds(s_1, s_0) = cost(s_0, s_1)
+```
+
+（对称性：在同一区间内买卖交换相同的抵押品——不计费用。）
+
+**买入的平均价格**：
+
+```
+avg = cost(s_0, s_1) / (s_1 − s_0)
+```
+
+## 常见曲线族
+
+### 线性
+
+```
+p(s) = a + b · s
+```
+
+```
+P(s)            = a·s + (b/2)·s²
+cost(s_0, s_1)  = a·(s_1 − s_0) + (b/2)·(s_1² − s_0²)
+```
+
+价格随供应量成比例上涨。适用于发行方希望在整个生命周期内有可预期、适中加价的"稳定"启动。
+
+### 二次方
+
+```
+p(s) = k · s²                      // or  k · (s / S_max)² for a normalized form
+```
+
+```
+P(s)            = (k / 3) · s³
+cost(s_0, s_1)  = (k / 3) · (s_1³ − s_0³)
+```
+
+价格以二次方速度上涨。早期买家获得接近零的价格（平坦起始区域）；后期买家支付更陡的溢价。这是 LaunchLab 默认的曲线类型（`curve_type = 0`）。
+
+### 虚拟储备 CPMM（Pump 风格）
+
+该曲线是一个带有预设初始报价储备 `V_q` 的标准 CPMM：
+
+```
+effective_y = V_q + collateral_received
+effective_x = S_max − s
+(effective_x) · (effective_y) = V_q · S_max      // invariant
+```
+
+现货价格：
+
+```
+p(s) = effective_y / effective_x
+     = V_q · S_max / (S_max − s)² · ... (derivable via implicit differentiation)
+```
+
+从 `s_0` 移动到 `s_1` 的成本：
+
+```
+cost(s_0, s_1) = V_q · S_max / (S_max − s_1) − V_q · S_max / (S_max − s_0)
+              = V_q · (s_1 − s_0) · S_max / ((S_max − s_0) · (S_max − s_1))
+```
+
+这种变体有一个优雅的特性：在毕业时（`s = S_graduate`），边际价格等于由储备 `(S_max − S_graduate, V_q + cost(0, S_graduate))` 注入的下游 CPMM 池的开盘价格。交接无缝衔接。LaunchLab 将其暴露为 `curve_type = 1`。
+
+## 离散实现
+
+在链上，`s` 和 `cost` 都是整数（最小面额单位）。连续积分 `cost(s_0, s_1)` 在存在封闭形式时直接从封闭形式计算（线性、二次方）。对于没有封闭形式逆函数的曲线（二次方，给定 `cost`，求 `s_1`），使用牛顿迭代：
+
+```
+# Solve quadratic: (k/3)·s_1³ = (k/3)·s_0³ + cost
+# Initialize with s_guess ≈ cbrt(3·cost/k + s_0³)
+for i in 0..MAX_ITER:
+    f    = (k/3)·s_guess³ − (k/3)·s_0³ − cost
+    f'   = k·s_guess²
+    step = f / f'
+    s_guess -= step
+    if |step| < precision_floor: break
+```
+
+LaunchLab 将迭代次数上限设为约 10 次，如果残差仍超过容差则以 `NotConverged` 回滚。实际上，这只会在域的极端边界附近触发；生产环境的 swap 在 2–3 次迭代内收敛。
+
+## 费用集成
+
+费用叠加在曲线成本之上，而非包含在其中。买入时：
+
+```
+cost_curve  = cost(base_sold, base_sold + base_out)
+fee         = ceil(cost_curve · buy_numerator / buy_denominator)
+quote_in    = cost_curve + fee
+```
+
+卖出时：
+
+```
+proceeds_curve = cost(base_sold − base_in, base_sold)
+fee            = ceil(proceeds_curve · sell_numerator / sell_denominator)
+quote_out      = proceeds_curve − fee
+```
+
+费用的 LP 部分保留在 `quote_vault` 中，实际上使曲线对后续买家更加陡峭——储备增长而不发行更多供应。协议和创建者部分在单独的计数器中追踪，以便后续提取。
+
+## 毕业阈值
+
+当曲线收到足够的抵押品以在与当前曲线价格匹配的价格注入外部 AMM 池时，曲线"毕业"。对于参数为 `(k, S_max, S_graduate)` 的二次方曲线：
+
+```
+quote_to_graduate = cost(0, S_graduate) · (1 + buy_fee_rate)
+                  = (k / 3) · S_graduate³ · (1 + f_buy)
+```
+
+一旦 `quote_vault ≥ quote_to_graduate`，`Graduate` 指令创建一个 CPMM 池，其参数为：
+
+```
+cpmm_base_reserve  = S_max − S_graduate        // unsold curve supply
+cpmm_quote_reserve = quote_vault − accrued_fee_counters
+cpmm_initial_price = cpmm_quote_reserve / cpmm_base_reserve
+```
+
+对于虚拟储备曲线，根据构造：
+
+```
+cpmm_initial_price == p(S_graduate)           // exact equality
+```
+
+对于二次方曲线，等式是近似的；"误差"被吸收到 `S_graduate` 的舍入中（通常为 `0.8 · S_max`）以及最终跨越阈值买入的剩余抵押品中。
+
+## 与 CPMM 池的无常损失对比
+
+纯联合曲线启动**没有**无常损失（Uniswap 意义上的）：市场没有"另一方"需要再平衡。曲线按需发行供应，唯一的"LP"就是合约本身。
+
+毕业后，生成的 CPMM 池与其他 CPMM 池行为相同——如果 LP 未被销毁，则受通常的无常损失动态影响。这就是为什么**销毁** LP 的毕业后策略在公开启动中占主导地位：它使池永久化，并消除任何由 LP 提款驱动的价格冲击。
+
+## 计算示例
+
+曲线：二次方，`k = 40`，`S_max = 1e9`，`S_graduate = 0.8 · S_max = 8e8`。买入费 1%。
+
+### `s = 5e8` 处的价格
+
+```
+p(5e8) = 40 · (5e8 / 1e9)² = 40 · 0.25 = 10
+```
+
+每个基础单位 10 个报价单位。
+
+### 首次买入 1e6 基础的成本
+
+```
+cost(0, 1e6) = (40/3) · (1e6)³
+             = (40/3) · 1e18
+             ≈ 1.333e19     (smallest quote units)
+```
+
+含 1% 费用：
+
+```
+quote_in = 1.333e19 · 1.01 ≈ 1.347e19
+```
+
+### 毕业阈值
+
+```
+cost(0, 8e8) = (40/3) · (8e8)³
+             = (40/3) · 5.12e26
+             ≈ 6.827e27
+quote_to_graduate ≈ 6.827e27 · 1.01 ≈ 6.895e27
+```
+
+### 毕业时的价格
+
+```
+p(8e8) = 40 · 0.64 = 25.6
+```
+
+### 毕业后 CPMM 储备
+
+```
+cpmm_base  = 1e9 − 8e8 = 2e8
+cpmm_quote ≈ 6.827e27  (less fee-counter deductions)
+cpmm_price ≈ 3.41e19 per base — which matches p(8e8) after units are accounted for
+```
+
+（单位：需要仔细追踪小数位；此示例仅供说明。）
+
+## 相关链接
+
+- [`products/launchlab/bonding-curve`](/zh/products/launchlab/bonding-curve) — 这些公式的链上 LaunchLab 实现。
+- [`products/launchlab/instructions`](/zh/products/launchlab/instructions) — `Buy`、`Sell`、`Graduate` 账户级规范。
+- [`algorithms/constant-product`](/zh/algorithms/constant-product) — 毕业后 CPMM 如何使用这些储备。
+
+参考资料：
+
+- Raydium LaunchLab 程序源码（二次方 + 虚拟储备曲线实现）。
+- Bancor 白皮书（线性联合曲线，历史文献）。
+- Pump.fun 公开事后分析（虚拟储备变体）。

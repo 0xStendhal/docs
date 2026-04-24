@@ -1,0 +1,202 @@
+---
+title: "報酬の請求"
+description: "Raydiumファームからの報酬の収穫と、CLMMポジションからの手数料および報酬の回収。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/user-flows/claim-rewards)
+</Info>
+
+<Info>
+  報酬は自動的に積み立てられ、あなたが能動的に請求するまで「保留中」として残ります。このページでは2つの請求経路について説明します：**ファームハーベスト**（ステーキングしているファームポジション向け）と **CLMM収集**（集中流動性ポジション向け。スワップ手数料とオプションの報酬ストリームの両方があります）。
+</Info>
+
+## ファームハーベスト
+
+### 何が積み立てられるか
+
+各ライブ報酬ストリーム `i` に対して：
+
+```
+pending_i = user_stake × (reward_per_share_i_now - user.reward_debt_i) / 2^64
+```
+
+`reward_per_share` は `emission_per_second / total_staked × elapsed` に基づいて継続的に増加します。ステークを保持している間は保留残高が増加し、ハーベストを実行するとウォレットに転送され、デットがリセットされます。
+
+### UI
+
+1. [raydium.io/portfolio](https://raydium.io/portfolio) でファームポジションを確認します。
+2. **Harvest** をクリックします。UIには報酬ストリームごとの保留額が表示されます。
+3. 確認します。1つのトランザクションですべてのストリームが一度にハーベストされます。
+
+ハーベストはステークを引き出しません — LPはステークされたままで、ハーベスト後も積み立ては続きます。
+
+### プログラムによる操作
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({ connection, owner, cluster: "mainnet" });
+
+// 1. APIからユーザーのステーキングポジションを取得します。
+const positions = await fetch(
+  `https://api-v3.raydium.io/positions/staking?wallet=${owner.publicKey.toBase58()}`
+).then(r => r.json());
+
+// 2. ファームごとにハーベストします。
+for (const p of positions.data.stakings) {
+  const { execute } = await raydium.farm.harvest({
+    farmId:     p.farmId,
+    txVersion:  TxVersion.V0,
+    computeBudgetConfig: { units: 300_000, microLamports: 50_000 },
+  });
+  const { txId } = await execute({ sendAndConfirm: true });
+  console.log("Harvested from", p.farmId, "- tx:", txId);
+}
+```
+
+### デポジットとハーベストの組み合わせ
+
+Farm v6の `deposit` / `withdraw` 命令は、副作用として保留中の報酬を精算します（プログラムは各報酬ストリームの `reward_debt` を最新のper-shareカウンターに対して更新します）。SDKヘルパーは精算された金額を自動的に報酬ATAに転送します。ハーベストしてからさらにデポジットしようとしている場合、`amount: X` の単一デポジットで両方を1つのトランザクションで実行できます：
+
+```ts
+await raydium.farm.deposit({
+  farmId,
+  amount: new BN(10_000_000),   // depositing 10 LP
+  txVersion: TxVersion.V0,
+});
+// This auto-harvests any pending rewards before adjusting stake.
+```
+
+`withdraw` も同様です。ハーベストのみ（ステーク変更なし）を行いたい場合は、`deposit` に `amount: 0` を渡すか、明示的に `harvest` を使用してください。
+
+## CLMM collect-fee
+
+CLMMポジションは両方のプールmintで**スワップ手数料**を獲得します。手数料はポジションPDA上の `tokenFeesOwedA` と `tokenFeesOwedB` として積み立てられます。収集するとウォレットに転送されます。
+
+### UI
+
+1. [ポートフォリオページ](https://raydium.io/portfolio) → CLMMセクション → ポジション。
+2. ポジションカードの **Collect Fees** をクリックします。
+3. 確認します。
+
+### プログラムによる操作
+
+```ts
+const pool = await raydium.clmm.getPoolInfoFromRpc({ poolId });
+const position = await raydium.clmm.getPositionInfo({ nftMint });
+
+const { execute } = await raydium.clmm.collectFee({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: nftMint,
+  txVersion:       TxVersion.V0,
+  computeBudgetConfig: { units: 200_000, microLamports: 50_000 },
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+### いつ収集するか
+
+ポジションがレンジ内にある限り、手数料は積み立てられ続けます。収集は複利になりません — 収集された手数料はポジションに戻るのではなく、ウォレットに送られます。複利にするには：
+
+1. 手数料を収集します。
+2. 一方のサイドをスワップしてペアのバランスを取ります。
+3. リバランスされた金額で `increasePositionFromBase` を呼び出します。
+
+CPIを通じてこれを行うサードパーティの自動複利サービスがあります。Vaultパターンについては [`integration-guides/cpi-integration`](/ja/integration-guides/cpi-integration) を参照してください。
+
+## CLMM collect-reward
+
+プールに報酬ストリームがある場合（オプション、プール作成者が設定）、手数料とは別にポジションごとに積み立てられます。
+
+```ts
+const { execute } = await raydium.clmm.collectRewards({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: nftMint,
+  txVersion:       TxVersion.V0,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+### 手数料と報酬の同時収集
+
+ほとんどのユーザーフローでは1つのトランザクションで両方を求めます。`harvestAllRewards` を使用してください：
+
+```ts
+await raydium.clmm.harvestAllRewards({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: nftMint,
+  txVersion:       TxVersion.V0,
+});
+```
+
+これにより、単一のトランザクションで `collectFee` と `collectRewards` の両方が発行されます。
+
+## タイミングとガスのエコノミクス
+
+ハーベストのコストは優先手数料で約\$0.003（適度なレートで約0.00002 SOL）です。APR比較のフレームワークとして：
+
+- **毎日ハーベスト**: 月\$1の手数料。\$5k超のステークには合理的。
+- **毎週ハーベスト**: 月\$0.14。良いデフォルト。
+- **毎月ハーベスト**: 月\$0.04。小さいポジション向け。
+
+保留中の報酬が優先手数料の10倍未満の価値しかない場合は、ハーベストをスキップして、さらに積み立てさせましょう。期限はありません。報酬は失効しません。
+
+## 落とし穴
+
+### 1. 報酬終了直前のハーベスト
+
+未請求の残高がある状態で報酬ストリームが終了しても、悪いことは起きません — そのストリームに対してペンディング残高の増加が止まるだけです。ファーム管理者が `withdrawReward` を呼び出してVaultの残高を回収するまでいつでも請求できます（管理者は通常、ユーザーのために残高を残します。これは緊急シャットダウン時のみ懸念事項です）。
+
+### 2. 報酬mintにおけるTransfer-fee
+
+Token-2022の転送手数料付き報酬をハーベストする場合：実際に受け取る額は保留残高の表示より少なくなります。UIは手数料後の純額を表示するはずです。プログラムを直接呼び出している場合は、これを考慮してください。
+
+### 3. `user_ledger` / ポジションPDAの欠如
+
+長期間アイドル後の最初のハーベストは、`user_ledger` が作成されていない場合（ステークをエアドロップで受け取ったが、明示的にデポジットしたことがない場合に発生）、`AccountNotFound` で失敗することがあります。修正方法：0の `deposit` を行ってレジャーを初期化してからハーベストします。
+
+### 4. CLMMの報酬にはremaining accountsが必要
+
+`collectRewards` は各ライブ報酬ストリームに対してremaining accounts（`(reward_vault, user_reward_ata)` のペア）が必要です。SDKがこれを処理します。手動で構築した命令ではこれが省略され、リバートすることがよくあります。
+
+### 5. 優先手数料が低すぎる
+
+輻輳時、ハーベストトランザクションはキューで待機します。報酬の発行が時間的に重要な場合（例：自動複利機会があるプール）、一時的に優先手数料を上げてください。
+
+### 6. 多くのファームにまたがって請求する
+
+10以上のファームから一括でハーベストすると、各ファームに複数の報酬ストリームがある場合にトランザクションサイズの制限に達することがあります。1回あたり3〜5のファームに分けて複数のトランザクションに分割してください。
+
+## 検証
+
+ハーベスト後：
+
+```ts
+// Your reward mint balance should have increased.
+const pre  = /* previously recorded */;
+const post = await connection.getTokenAccountBalance(userRewardAta);
+console.log("Received:", Number(post.value.uiAmount) - Number(pre.uiAmount));
+
+// Farm pending should reset.
+const farm = await raydium.farm.fetchFarmInfo({ farmId });
+const userLedger = await raydium.farm.fetchUserLedger({ farmId, owner });
+// userLedger.reward_debts should now equal farm.reward_per_share × userLedger.deposited
+```
+
+## 参考リンク
+
+- [`products/farm-staking/instructions`](/ja/products/farm-staking/instructions) — harvest命令の詳細。
+- [`products/clmm/fees`](/ja/products/clmm/fees) — CLMMの組み込み報酬。
+- [`integration-guides/cpi-integration`](/ja/integration-guides/cpi-integration) — 自動複利Vault。
+- [`integration-guides/wallet-integration`](/ja/integration-guides/wallet-integration) — ウォレットUIでの保留中報酬の表示。
+
+ソース：
+
+- Raydium SDK v2 `farm.harvest` / `clmm.collectFee` / `clmm.collectRewards`。

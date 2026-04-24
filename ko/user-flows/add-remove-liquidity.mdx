@@ -1,0 +1,273 @@
+---
+title: "유동성 추가 또는 제거"
+description: "Raydium의 세 가지 제품 전반에 걸친 유동성 예치 및 인출 — CPMM과 AMM v4는 LP 토큰, CLMM은 포지션 NFT를 사용합니다."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/user-flows/add-remove-liquidity)
+</Info>
+
+<Info>
+  유동성 작업은 제품마다 다릅니다. **CPMM과 AMM v4**는 fungible LP 토큰을 사용합니다: 두 mint에 예치하면 자신의 지분을 나타내는 LP 토큰을 받고, 해당 LP 토큰을 소각하여 인출합니다. **CLMM**은 포지션 NFT를 사용합니다: 각 포지션은 고유한 범위를 가진 NFT이며, fungible 지분을 발행하는 대신 기초 유동성을 "증가" 또는 "감소"시킵니다.
+</Info>
+
+## 제품 비교
+
+| | CPMM | AMM v4 | CLMM |
+|--|------|--------|------|
+| LP 표현 방식 | Fungible LP 토큰 (SPL Token) | Fungible LP 토큰 (SPL Token) | 포지션 NFT |
+| 범위 | 항상 전체 범위 | 항상 전체 범위 | 사용자 설정 |
+| 예치 시 비율 | 풀의 현재 비율 | 풀의 현재 비율 | 범위 대비 현재 가격에 따라 다름 |
+| 보상 발생 | LP 보유자에게 풀 수수료 | LP 보유자에게 풀 수수료 + OpenBook PnL | 포지션 보유자에게 스왑 수수료; 별도 보상 스트림 설정 가능 |
+| 추적 방법 | SPL Token 잔액 | SPL Token 잔액 | CLMM 포지션 PDA |
+
+## CPMM: 예치
+
+### UI
+
+1. 풀 페이지로 이동합니다.
+2. 한 mint의 금액을 입력하면 — 다른 mint는 풀의 현재 비율에 맞게 자동으로 채워집니다.
+3. "X LP 토큰을 받게 됩니다"와 결과적인 풀 점유율을 확인합니다.
+4. 확인합니다.
+
+### 프로그래밍 방식
+
+```ts
+const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId });
+
+const { execute, transaction } = await raydium.cpmm.addLiquidity({
+  poolInfo:  pool.poolInfo,
+  poolKeys:  pool.poolKeys,
+  inputAmount: new BN(1_000_000_000),   // 1 of mintA (9 decimals)
+  baseIn: true,                          // the amount is for mintA; mintB auto-computed
+  slippage: 0.01,                        // 1% tolerance on ratio
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+SDK는 ATA 생성, Token-2022 전송 수수료 조정, 필요 시 SOL 래핑을 자동으로 처리합니다.
+
+## CPMM: 인출
+
+### UI
+
+1. 풀 페이지 → "Remove" 탭.
+2. 소각할 LP 토큰의 양(또는 퍼센트 슬라이더)을 입력합니다.
+3. 받게 될 mintA + mintB를 미리 확인합니다.
+4. 확인합니다.
+
+### 프로그래밍 방식
+
+```ts
+const { execute } = await raydium.cpmm.withdrawLiquidity({
+  poolInfo: pool.poolInfo,
+  poolKeys: pool.poolKeys,
+  lpAmount: new BN(100_000_000),         // burn 100M LP units
+  slippage: 0.01,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+## AMM v4: 예치 및 인출
+
+CPMM과 동일한 API 형태이지만, `raydium.liquidity`를 통해 사용합니다:
+
+```ts
+const pool = await raydium.liquidity.getPoolInfoFromRpc({ poolId });
+
+// Deposit:
+await raydium.liquidity.addLiquidity({
+  poolInfo: pool.poolInfo,
+  amountInA: new BN(1_000_000_000),
+  amountInB: new BN(100_000_000),
+  // ...
+});
+
+// Withdraw:
+await raydium.liquidity.removeLiquidity({
+  poolInfo: pool.poolInfo,
+  lpAmount: new BN(50_000_000),
+  // ...
+});
+```
+
+**CPMM과의 차이점:**
+
+- Token-2022 지원 없음 — AMM v4는 SPL Token mint만 허용합니다.
+- 보상 발생에 OpenBook PnL이 포함되며, `MonitorStep` 크랭크를 통해 적립됩니다. 마지막 크랭크 호출 이후 PnL이 쌓인 경우 LP 지분이 예상보다 약간 더 크게 보일 수 있습니다.
+- 수수료 표기 방식은 `x/1_000_000` 대신 `x/10_000`입니다 (자세한 내용은 [`algorithms/constant-product`](/ko/algorithms/constant-product) 참조). 올바르게 표시하세요.
+
+대부분의 사용자는 AMM v4 포지션을 CPMM으로 마이그레이션해야 합니다 — [`user-flows/migrate-amm-v4-to-cpmm`](/ko/user-flows/migrate-amm-v4-to-cpmm) 참조.
+
+## CLMM: 포지션 열기 / 증가 / 감소 / 닫기
+
+CLMM 포지션은 NFT입니다. 네 가지 작업이 있습니다:
+
+1. **포지션 열기** — 초기 범위와 유동성으로 새 포지션 NFT를 발행합니다.
+2. **유동성 증가** — 기존 포지션(동일 NFT)에 유동성을 추가합니다.
+3. **유동성 감소** — 포지션에서 유동성을 제거합니다(부분 인출).
+4. **포지션 닫기** — 0으로 감소시키고 NFT를 소각합니다.
+
+### 열기
+
+```ts
+const pool = await raydium.clmm.getPoolInfoFromRpc({ poolId });
+
+const { execute, extInfo } = await raydium.clmm.openPositionFromBase({
+  poolInfo:   pool.poolInfo,
+  poolKeys:   pool.poolKeys,
+  tickLower:  TickUtils.getTickWithPriceAndTickspacing(new Decimal("80"),  pool.poolInfo.config.tickSpacing, ...),
+  tickUpper:  TickUtils.getTickWithPriceAndTickspacing(new Decimal("120"), pool.poolInfo.config.tickSpacing, ...),
+  base:       "MintA",
+  baseAmount: new BN(500_000_000),       // 0.5 mintA
+  otherAmountMax: new BN(100_000_000),   // up to 100 mintB
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+console.log("Position NFT:", extInfo.nftMint.toBase58());
+```
+
+`baseAmount`와 틱 범위에 따라 다른 mint의 필요량이 결정됩니다. 현재 가격이 `tickLower` 근처이면 다른 mint 요구량이 0에 가까워집니다. `tickUpper` 근처이면 포지션의 거의 전부가 mintB가 됩니다.
+
+### 증가
+
+```ts
+const position = await raydium.clmm.getPositionInfo({ nftMint });
+
+await raydium.clmm.increasePositionFromBase({
+  poolInfo:   pool.poolInfo,
+  positionNftMint: position.nftMint,
+  base:       "MintA",
+  baseAmount: new BN(100_000_000),
+  otherAmountMax: new BN(50_000_000),
+  txVersion: TxVersion.V0,
+});
+```
+
+### 감소
+
+```ts
+await raydium.clmm.decreaseLiquidity({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: position.nftMint,
+  liquidity:       new BN(1_000_000_000),  // partial: burn this much liquidity
+  amountMinA:      new BN(0),
+  amountMinB:      new BN(0),
+  closePosition:   false,                   // keep the NFT
+  txVersion: TxVersion.V0,
+});
+```
+
+### 닫기
+
+`closePosition: true`와 `liquidity: position.liquidity`를 설정하여 완전히 청산합니다:
+
+```ts
+await raydium.clmm.decreaseLiquidity({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: position.nftMint,
+  liquidity:       position.liquidity,
+  closePosition:   true,
+  amountMinA:      new BN(0),
+  amountMinB:      new BN(0),
+  txVersion: TxVersion.V0,
+});
+```
+
+닫으면 NFT 렌트(~0.003 SOL)와 포지션 PDA 렌트(~0.003 SOL)가 반환됩니다.
+
+## CLMM: 예치 시 비율 관련 주의사항
+
+현재 가격이 포지션 범위 밖에 있으면, 예치가 **단일 자산**으로 이루어집니다 — 하나의 mint만 필요합니다:
+
+- 현재 가격 < `tickLower`: mintA만 필요.
+- 현재 가격 > `tickUpper`: mintB만 필요.
+
+이는 의도적인 경우도 있고(가격이 범위 안으로 들어올 때 채워지는 주문형 포지션을 원하는 경우) 의도치 않은 경우도 있습니다(범위가 잘못된 경우). UI에서는 단일 자산으로 예치할 때 경고를 표시합니다.
+
+## CLMM의 미수령 수수료
+
+CLMM 포지션은 `tokenFeesOwedA` / `tokenFeesOwedB`로 수수료를 적립합니다 — 포지션 유동성에 자동으로 추가되지 않습니다. 수령하려면:
+
+```ts
+await raydium.clmm.collectFee({
+  poolInfo: pool.poolInfo,
+  positionNftMint: position.nftMint,
+  txVersion: TxVersion.V0,
+});
+```
+
+유동성 감소 시에도 수수료 수령이 트리거되므로, 닫기 + 수령은 하나의 트랜잭션으로 처리됩니다.
+
+## 포지션 보상
+
+풀에 보상 스트림이 있는 경우, 별도로 수령합니다:
+
+```ts
+await raydium.clmm.collectRewards({
+  poolInfo: pool.poolInfo,
+  positionNftMint: position.nftMint,
+  txVersion: TxVersion.V0,
+});
+```
+
+[`user-flows/claim-rewards`](/ko/user-flows/claim-rewards) 참조.
+
+## 검증
+
+예치 후 (CPMM/AMM v4):
+
+```ts
+const lpBalance = await connection.getTokenAccountBalance(userLpAta);
+console.log("LP token balance:", lpBalance.value.uiAmountString);
+```
+
+포지션 열기/증가 후 (CLMM):
+
+```ts
+const position = await raydium.clmm.getPositionInfo({ nftMint });
+console.log("Liquidity:", position.liquidity.toString());
+console.log("Range:", position.tickLower, "→", position.tickUpper);
+```
+
+## 주의사항
+
+### 1. 예치 비율의 슬리피지
+
+예치 비율(각 mint의 단위 수)은 견적 시점에 계산됩니다. 견적과 실행 사이에 풀 가격이 변동하면 비율이 맞지 않습니다. Raydium 프로그램은 슬리피지 한도를 적용하며 초과 시 되돌립니다. 기본 1%는 대부분의 경우 충분하지만, 변동성이 큰 페어에서는 높이세요.
+
+### 2. 예치 시 Token-2022 전송 수수료
+
+전송 수수료가 있는 Token-2022 mint를 예치할 때: 풀 vault가 보낸 금액보다 적게 받습니다. LP 토큰 계산은 실제 수령된 금액을 기준으로 하므로, 지분이 예상보다 작아집니다. UI에서 이를 공개해야 하며, 직접 빌드하는 경우 [`algorithms/token-2022-transfer-fees`](/ko/algorithms/token-2022-transfer-fees)를 읽어보세요.
+
+### 3. 인출 시 먼지(dust)
+
+CPMM/AMM v4에서 인출할 때 반올림으로 인해 vault에 1–2 최소 단위가 남을 수 있습니다. 이는 무해하며 완벽한 정밀도를 가진 LP가 아닌 한 아무런 영향이 없습니다. CLMM도 동일한 문제가 있습니다 — 유동성 기준 감소는 정수 토큰 단위로 반올림됩니다.
+
+### 4. CLMM 포지션 ≠ LP 토큰
+
+CLMM 신규 사용자는 종종 "LP 토큰"에 대해 `getTokenAccountBalance`를 시도하고 아무것도 보지 못합니다. CLMM 포지션은 NFT입니다; `getOwnerPositionInfo`를 통해 열거하세요.
+
+### 5. 미수령 보상이 있는 상태에서 닫기
+
+`closePosition: true`는 보상 청구 remaining accounts가 존재해야 합니다. 직접 트랜잭션을 빌드하면서 이를 생략하면 닫기가 되돌아갑니다. remaining accounts를 자동으로 처리하는 `raydium.clmm.decreaseLiquidity`를 사용하세요.
+
+## 참고 링크
+
+- [`products/cpmm/accounts`](/ko/products/cpmm/accounts), [`products/clmm/accounts`](/ko/products/clmm/accounts), [`products/amm-v4/accounts`](/ko/products/amm-v4/accounts) — 온체인 상태.
+- [`user-flows/claim-rewards`](/ko/user-flows/claim-rewards) — 보상 수령.
+- [`integration-guides/wallet-integration`](/ko/integration-guides/wallet-integration) — 지갑 UI에서 포지션 표시.
+- [`algorithms/clmm-math`](/ko/algorithms/clmm-math) — 범위 비율 공식.
+
+출처:
+
+- Raydium SDK v2 `cpmm` / `liquidity` / `clmm` 모듈.

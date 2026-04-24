@@ -1,0 +1,208 @@
+---
+title: "CPMM 수수료"
+description: "CPMM이 거래 수수료를 LP, 프로토콜 트레저리, 펀드 멀티시그, (선택적으로) 풀 생성자에게 어떻게 분배하는지 — 누가 무엇을, 언제 수령하는지."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/products/cpmm/fees)
+</Info>
+
+## 네 가지 수수료 등급
+
+CPMM 거래 수수료는 사용자의 입력 금액에서 차감되며 최대 네 곳으로 분배됩니다:
+
+1. **LP 수수료** — 볼트에 남아 `k`를 증가시킵니다. LP 토큰 소각 시 암묵적으로 청구됩니다.
+2. **프로토콜 수수료** — `PoolState.protocol_fees_token*` 카운터에 적립되며, `protocol_owner` 서명자가 `CollectProtocolFee`를 통해 수금합니다.
+3. **펀드 수수료** — `PoolState.fund_fees_token*`에 적립되며, `fund_owner` 서명자가 `CollectFundFee`를 통해 수금합니다.
+4. **생성자 수수료** (선택적) — 풀별로 적립되며, 풀 생성자가 `CollectCreatorFee`를 통해 수금합니다. 풀이 0이 아닌 생성자 수수료율로 초기화된 경우에만 활성화됩니다.
+
+네 가지 중 세 가지(LP, 프로토콜, 펀드)는 풀의 `AmmConfig`에 의해 관리됩니다. 생성자 수수료율은 `PoolState` 자체에 존재하며 풀 생성 시 고정됩니다.
+
+## 비율 및 단위
+
+네 가지 비율 모두 `u64`이며 `FEE_RATE_DENOMINATOR = 1_000_000`을 분모로 하는 단위로 표현됩니다.
+
+- **`trade_fee_rate`** 는 **거래 볼륨**의 분수입니다. `2500` ⇒ 사용자 입력의 0.25%.
+- **`protocol_fee_rate`**, **`fund_fee_rate`**, **`creator_fee_rate`** 는 볼륨이 아닌 **거래 수수료**의 분수입니다. `120_000` ⇒ 거래 수수료의 12%.
+
+메인넷에서 `AmmConfig[index=0]`("표준" 0.25% 풀)의 기본 파라미터는 참고용입니다:
+
+| 필드 | 값 | 유효 비율 |
+|-------|-------|-------------------|
+| `trade_fee_rate` | `2500` | 볼륨의 0.25% |
+| `protocol_fee_rate` | `120000` | 거래 수수료의 12% ≈ **볼륨의 0.030%** |
+| `fund_fee_rate` | `40000` | 거래 수수료의 4% ≈ **볼륨의 0.010%** |
+| `creator_fee_rate` | `0` (기본값) | 0% |
+| → LP 수수료 실효 | | **볼륨의 0.210%** |
+
+따라서 `AmmConfig[0]`에서 \$1,000 스왑 시: 총 거래 수수료 \$2.50 중 \$2.10은 LP에, \$0.30은 프로토콜에, \$0.10은 펀드에, \$0은 생성자에게 귀속됩니다.
+
+현재 메인넷 값은 `GET https://api-v3.raydium.io/main/cpmm-config`에서 확인하세요 — 비율은 관리자가 변경할 수 있으므로 하드코딩하지 말고 매번 새로 읽어야 합니다.
+
+## 코드에서의 분배
+
+```rust
+// From raydium-cp-swap/programs/cp-swap/src/states/curve.rs, paraphrased:
+
+const FEE_RATE_DENOMINATOR_VALUE: u64 = 1_000_000;
+
+pub struct FeeBreakdown {
+    pub amount_in_after_fee: u64,
+    pub trade_fee:     u64,
+    pub protocol_fee:  u64,
+    pub fund_fee:      u64,
+    pub creator_fee:   u64,
+}
+
+fn take_fee(
+    amount: u64,
+    trade_rate: u64,
+    protocol_rate: u64,
+    fund_rate: u64,
+    creator_rate: u64,
+) -> FeeBreakdown {
+    let trade_fee =
+        ((amount as u128) * (trade_rate as u128))
+            .div_ceil(FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+
+    let protocol_fee = (trade_fee as u128 * protocol_rate as u128
+                        / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+    let fund_fee     = (trade_fee as u128 * fund_rate as u128
+                        / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+    let creator_fee  = (trade_fee as u128 * creator_rate as u128
+                        / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+
+    FeeBreakdown {
+        amount_in_after_fee: amount - trade_fee,
+        trade_fee,
+        protocol_fee,
+        fund_fee,
+        creator_fee,
+    }
+}
+```
+
+참고:
+
+- `trade_fee`는 **올림** 처리하여 풀이 수수료를 덜 받는 일이 없도록 합니다.
+- 하위 분배는 **내림** 처리하여 합계가 거래 수수료를 초과하지 않도록 합니다(나머지는 LP 몫으로 귀속됩니다).
+- `lp_fee = trade_fee − protocol_fee − fund_fee − creator_fee`는 암묵적입니다 — 커브에 남아 있는 거래 수수료 부분입니다.
+
+## "적립된" 수수료와 커브의 상호작용
+
+중요한 미묘함: **프로토콜, 펀드, 생성자 수수료 부분은 각각의 `Collect*` 명령어가 호출될 때까지 물리적으로 볼트에 남아 있습니다**. 그러나 커브의 볼트 잔액 계산에서는 제외됩니다.
+
+스왑 한 번 후의 구체적인 예:
+
+```
+raw_vault_0_balance = getTokenAccountBalance(vault_0).amount
+                    = lp_entitled + protocol_fees_token0
+                      + fund_fees_token0 + creator_fees_token0
+
+curve_x = raw_vault_0_balance − (protocol_fees_token0
+                                  + fund_fees_token0
+                                  + creator_fees_token0)
+```
+
+프로그램은 `k' ≥ k`를 강제할 때 `curve_x`(및 유사한 `curve_y`)를 사용합니다. 이것이 비-LP 수수료가 LP 몫을 부풀리지 **않고** 목적지에 도달하는 방식입니다.
+
+설계 시 고려해야 할 사항:
+
+- **원시 잔액으로 가격을 산출하는 것은 잘못된 방법입니다.** `getTokenAccountBalance`를 기반으로 쿼터를 구축하면 풀이 실제로 제공할 가격을 지속적으로 과대평가합니다. 항상 적립된 수수료를 차감하거나 `SwapBaseInput` / API를 통해 시뮬레이션하세요.
+- **`CollectProtocolFee`는 가격을 움직이지 않습니다.** 볼트에서 토큰을 이동시키고 `protocol_fees_token*` 카운터를 0으로 초기화하므로 `curve_x`와 `curve_y`는 변하지 않습니다.
+- **LP 수수료는 카운터에 적립되지 않습니다.** 볼트 잔액에 암묵적으로 포함됩니다. 축적된 LP 수수료에 대한 LP의 권리는 LP 토큰 소각(즉, `Withdraw`)을 통해 행사됩니다 — `CollectLpFee`는 존재하지 않습니다.
+
+## Token-2022 전송 수수료와의 상호작용
+
+Token-2022 전송 수수료는 CPMM이 아닌 **민트**에 의해 적용됩니다. 스왑, 예치, 인출, `Collect*` 수금 등 모든 토큰 전송에 적용됩니다. CPMM의 거래 수수료 계산은 **실제로 볼트에 도달한** 금액, 즉 입력 민트의 전송 수수료(있는 경우)를 차감한 금액을 기준으로 합니다.
+
+따라서 최악의 경우 사용자는 입력 정확 스왑에서 세 가지 별도의 비용을 부담합니다:
+
+1. `amount_in`에 대한 입력 민트의 전송 수수료 (민트의 수수료 권한자에게).
+2. 나머지에 대한 풀의 `trade_fee` (위와 같이 분배).
+3. `amount_out`에 대한 출력 민트의 전송 수수료 (민트의 수수료 권한자에게).
+
+SDK의 쿼터는 세 가지 모두를 고려하여 `minimum_amount_out`이 사용자가 실제로 수령하는 금액으로 표시됩니다. 자체 쿼터를 작성하는 경우 이 동작을 반영하지 않으면 슬리피지 확인이 체계적으로 너무 관대해집니다.
+
+자세한 도출 과정은 [`algorithms/token-2022-transfer-fees`](/ko/algorithms/token-2022-transfer-fees)를 참고하세요.
+
+## 생성자 수수료
+
+생성자 수수료는 선택적이며 수수료 등급이 아닌 풀별로 적용됩니다:
+
+- **`Initialize` 시 활성화** — 명령어 데이터의 플래그를 통해 활성화됩니다. 비율은 `PoolState`에 직접 설정됩니다.
+- **상한 제한** — CPMM 프로그램의 관리자 관리 상한에 의해 제한됩니다(작성 시점 기준 상한은 거래 수수료의 10%, 즉 `creator_fee_rate ≤ 100_000`; 설정 전 프로그램 소스를 확인하세요).
+- **`CollectCreatorFee`를 통해 수금** — `PoolState.pool_creator`가 서명합니다.
+- **생성 후 비활성화는 지원되지 않습니다.** 생성자가 수수료를 없애려면 영구적으로 0으로 유지해야 합니다; 서명자 변경은 관리자 마이그레이션이 필요합니다.
+
+생성자 수수료는 Raydium의 "Burn & Earn" 패턴의 메커니즘입니다: LP 토큰은 [LP Lock](/ko/reference/program-addresses) 프로그램 하에 잠기므로 생성자는 유동성을 인출할 수 없지만 `CollectCreatorFee`는 무기한으로 청구할 수 있습니다.
+
+## 수금 운영 흐름
+
+| 서명자 | 명령어 | 초기화되는 소스 카운터 | 일반적인 주기 |
+|--------|-------------|------------------------|-----------------|
+| `amm_config.protocol_owner` | `CollectProtocolFee` | `protocol_fees_token{0,1}` | 주간 또는 프로그래밍 방식 |
+| `amm_config.fund_owner` | `CollectFundFee` | `fund_fees_token{0,1}` | 주간 또는 프로그래밍 방식 |
+| `pool_state.pool_creator` | `CollectCreatorFee` | 생성자 카운터 | 언제든지 |
+
+프로토콜 및 펀드 소유자는 메인넷의 Raydium 멀티시그입니다; [`security/admin-and-multisig`](/ko/security/admin-and-multisig)를 참고하세요. 생성자 서명자는 `Initialize`를 실행한 계정입니다.
+
+## 수수료 등급 변경
+
+수수료 비율은 관리자가 `UpdateAmmConfig`를 통해 변경할 수 있습니다([`products/cpmm/instructions`](/ko/products/cpmm/instructions) 참고). 변경 사항은 해당 `AmmConfig`에 바인딩된 모든 풀의 **다음 스왑**부터 적용됩니다 — 풀이 매 스왑마다 설정을 로드하기 때문에 마이그레이션이 필요 없습니다.
+
+관리자가 할 수 없는 것:
+
+- 풀을 한 `AmmConfig`에서 다른 `AmmConfig`로 이동.
+- 이미 적립된 수수료를 소급하여 재계산.
+- `protocol_owner` / `fund_owner` 서명 없이 수수료 수금.
+
+## 실행 중인 풀에서 수수료 읽기
+
+```ts
+// Off-chain: current accrued fees
+const pool = await connection.getAccountInfo(poolStatePda);
+const decoded = PoolState.decode(pool.data);
+console.log(
+  "Protocol accrued:",
+  decoded.protocolFeesToken0.toString(),
+  decoded.protocolFeesToken1.toString(),
+);
+console.log(
+  "Fund accrued:",
+  decoded.fundFeesToken0.toString(),
+  decoded.fundFeesToken1.toString(),
+);
+
+// Off-chain: effective rates today
+const config = await fetch("https://api-v3.raydium.io/main/cpmm-config")
+  .then((r) => r.json());
+const tier = config.data.find((t) => t.index === decoded.ammConfigIndex);
+console.log(
+  "LP effective:",
+  (tier.tradeFeeRate - tier.protocolFeeRate - tier.fundFeeRate) /
+    1_000_000 *
+    100,
+  "%",
+);
+```
+
+## CLMM 및 AMM v4와의 비교
+
+자세한 나란히 비교 표는 [`reference/fee-comparison`](/ko/reference/fee-comparison)를 참고하세요. 요약:
+
+- **AMM v4**는 고정 0.25% 거래 수수료를 사용하며 LP/프로토콜 분배 방식이 다르고 펀드 수수료가 없습니다.
+- **CLMM** 수수료는 틱 간격 등급별로, 풀 단위가 아닌 포지션 단위로 적립되며, `DecreaseLiquidity` 또는 `CollectFees`를 통해 청구됩니다.
+
+## 다음으로 이동
+
+- [`products/cpmm/math`](/ko/products/cpmm/math) — 거래 수수료 차감이 커브에 연결되는 방식.
+- [`products/cpmm/instructions`](/ko/products/cpmm/instructions) — `Collect*` 명령어 계정 목록.
+- [`algorithms/token-2022-transfer-fees`](/ko/algorithms/token-2022-transfer-fees) — 풀 거래 수수료와 민트 전송 수수료를 올바르게 결합하는 방법.
+
+출처:
+
+- [`raydium-io/raydium-cp-swap` — `states/config.rs`, `states/pool.rs`, `states/curve.rs`](https://github.com/raydium-io/raydium-cp-swap)
+- [Raydium API — `GET /main/cpmm-config`](https://api-v3.raydium.io/main/cpmm-config)

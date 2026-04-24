@@ -1,0 +1,160 @@
+---
+title: "估算 CLMM APR"
+description: "Raydium 如何计算 CLMM 池显示的 APR 数值、如何在开仓前对假定范围估算 APR，以及使历史 APR 产生误导的边缘情况。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/algorithms/clmm-apr)
+</Info>
+
+<Info>
+  Raydium UI 上 CLMM 池显示的 **APR** 是过去 24 小时**在范围内流动性**的实现费用 APR，折算为年化。这不是*您的头寸*实际赚取的 APR——那取决于您的范围、您在范围内的时间，以及您在交易窗口期间活跃流动性中的份额。
+</Info>
+
+## 核心公式
+
+对于 CLMM 池，Raydium 显示的每日费用 APR 计算方式如下：
+
+```
+apr_24h = (fees_24h / tvl_in_range_24h) · 365
+```
+
+其中：
+
+- `fees_24h` 是过去 24 小时内 LP 侧累计的 swap 费用总和（以美元计）。
+- `tvl_in_range_24h` 是窗口期内**在范围内**流动性的时间加权平均美元价值。
+
+分母正是 CLMM APR 与 CPMM APR 的区别所在。CPMM 使用池子的总 TVL，因为每一美元都在持续贡献。CLMM 只使用在范围内的子集，因为超出范围的资金不赚取任何费用。
+
+## 您的实际 APR
+
+显示的 APR 是池子的统计数据，而非您头寸的数据。您的 APR 取决于四个乘数：
+
+```
+your_APR = headline_APR
+         · (your_in_range_fraction / pool_in_range_fraction)     # 集中度奖励
+         · time_in_range                                          # 在范围内的时间
+         · (1 − transfer_fee_haircut)                             # token-2022 税费
+         · compounding_factor                                     # 如果您自动复投
+```
+
+- **集中度奖励。** 如果您的范围比池子整体平均范围更窄，每个活跃 tick 中您每美元流动性的占比就高于平均 LP。范围越窄 = 奖励越大（相应地，无常损失 IL 放大也成正比）。
+- **在范围内的时间。** 如果您只有 40% 的时间在范围内，则乘以 0.40。
+- **Transfer 手续费折扣。** 对于带有转账手续费的 Token-2022 mint，每次手续费收取都会经过一次转账，本身会消耗若干基点。
+- **复利。** 如果您每周 `collectFee` 并重新部署到相同范围，有效 APR 约为 `(1 + daily_APR)^365 − 1`。不复利则是线性的。
+
+### 实际示例
+
+假设 SOL/USDC CLMM 池有以下参数：
+
+- 24 小时交易量：\$120M
+- 费率档位：0.05%（扣除协议分成后 LP 获得 88% 的费用）
+- 总 TVL：\$40M
+- 在范围内的 TVL：\$18M（池子当前 45% 在范围内）
+
+```
+fees_24h = 120M · 0.0005 · 0.88 = $52,800
+apr_24h  = (52,800 / 18,000,000) · 365 = 107%
+```
+
+Raydium UI 显示该池子 **APR 为 107%**。（本示例使用流动性深、交易量大的池子以使数字更直观；典型 CLMM 池的 APR 从 10% 到 50% 不等，低交易量池子往往远低于 10%。）
+
+现在您考虑开仓：
+
+- 您的范围：足够窄，集中度是平均水平的 2 倍。
+- 预期在范围内时间：70%（您每周检查一次）。
+- 无 Token-2022 费用，无自动复利。
+
+```
+your_APR ≈ 107% · 2 · 0.70 = 150%
+```
+
+这是估算，不是保证。实际交易量可能在一周内减半或翻倍。
+
+## 为什么历史 APR 是滞后信号
+
+CLMM APR 的变动速度**远快于** CPMM APR，因为在范围内 TVL 分母变动很快：
+
+- 大幅价格波动会将大量头寸推出范围，缩小分母。您剩余的在范围内 TVL 看起来"APR 更高"——但这只是因为竞争者离场，而通常交易量也随之下降。
+- 当池子价格触及新的历史高点时，可能在短时间内出现 500–1000% 的 APR，因为大多数头寸是按照较低价格设置的，只有少数激进的 LP 仍在范围内。
+- 市场稳定后，LP 重新调整，APR 均值回归。
+
+实用原则：
+
+- **忽略 24 小时以内的 APR。** 噪声太大。
+- **优先参考 7 天和 30 天窗口。** Raydium 通过 [`GET /pools/info/ids`](/zh/sdk-api/rest-api) 提供两者——字段为 `week.apr` 和 `month.apr`。
+- **对您的具体范围进行历史回测**，在投入大量资金前先分析历史交易量和价格数据。
+
+## 数学原理（单 tick 步骤）
+
+在单个 tick 内，CLMM 的行为类似于在该 tick 中活跃流动性 `L` 上运行的 CPMM。费用以每单位流动性在 `fee_growth_global_X` 和 `fee_growth_global_Y` 中累积。对于流动性为 `Lₚ`、跨越 tick 范围 `[i_lo, i_hi]` 的头寸：
+
+```
+fees_earned_X = Lₚ · (fee_growth_inside_X(i_lo, i_hi, now) − fee_growth_inside_X(i_lo, i_hi, t_open))
+fees_earned_Y = Lₚ · (fee_growth_inside_Y(i_lo, i_hi, now) − fee_growth_inside_Y(i_lo, i_hi, t_open))
+```
+
+其中 `fee_growth_inside` 从全局累加器中减去 `i_lo` 以下和 `i_hi` 以上的费用增长。详情见 [`algorithms/clmm-math`](/zh/algorithms/clmm-math)。
+
+要计算未来某段时间内预期范围的*预期*费用，估算如下：
+
+```
+expected_fees_per_day = Σ_ticks_in_range (volume_at_tick · fee_rate · your_share_at_tick)
+```
+
+Raydium 的 SDK 提供 `getEstimateAprFromPositionAndPool`，该方法使用近期每 tick 交易量直方图进行估算。
+
+## SDK 辅助方法
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+
+const raydium = await Raydium.load({ owner, connection });
+const pool = await raydium.clmm.getPoolInfoFromRpc({ poolId });
+
+const apr = await raydium.clmm.estimatedApr({
+  poolInfo: pool.poolInfo,
+  poolKeys: pool.poolKeys,
+  tickLower: -100,   // your intended range
+  tickUpper:  100,
+  volumeUsd24h: pool.poolInfo.day.volume, // or a custom estimate
+});
+
+console.log(`Expected APR: ${apr.feeApr * 100}% (fee-only, excludes farm incentives)`);
+```
+
+如果池子附带了 Farm，该方法还会单独返回 Farm APR。您完整的"LP APR"为 `feeApr + farmApr`。
+
+## Farm APR 的位置
+
+Raydium CLMM 池可以在上面叠加 Farm v6 排放奖励。Farm 奖励以**奖励 mint**（通常为 RAY 或合作伙伴代币）支付，独立于 swap 费用。Raydium UI 通常显示：
+
+```
+Total APR = Fee APR + Farm APR [in $X, Y, Z reward mints]
+```
+
+Farm APR 的计算方式类似，但使用奖励排放计划和奖励 mint 当前美元价格。与费用 APR 不同，它不受波动率影响——它是固定计划。
+
+有关 Farm 排放数学，请参见 [`products/farm-staking/overview`](/zh/products/farm-staking/overview)。
+
+## 常见误区
+
+- **"APR 会自动复利。"** 不会。费用必须通过 `collectFee` 领取，然后手动重新部署。Raydium 不会自动复利 CLMM 费用。
+- **"我的 APR = 显示的 APR。"** 仅当您的集中度为平均水平、在范围内时间为 100%，且复利频率相同时才成立。这三个条件通常都不满足。
+- **"更高费率档位 = 更高 APR。"** 仅在更高费率下交易量仍能维持时才成立。1% 费率的交易对可能显示 50% APR，但交易量可能只有 1/10；净收益低于 0.25% 时：120% × 0.1 = 12%。
+- **"超出范围的头寸没有风险。"** 它们没有手续费收入，但在现有代币构成上承受完整的 IL——头寸现在"100% 都是某一侧代币"。
+
+## 相关资源
+
+- [`algorithms/clmm-math`](/zh/algorithms/clmm-math) — 费用增长累加器的完整推导。
+- [`algorithms/impermanent-loss`](/zh/algorithms/impermanent-loss) — LP 方程中的损失部分。
+- [`user-flows/choosing-a-pool-type`](/zh/user-flows/choosing-a-pool-type) — 使用本 APR 估算的决策框架。
+- [`sdk-api/rest-api`](/zh/sdk-api/rest-api) — 实时交易量 / APR 接口。
+
+来源：
+
+- Raydium SDK v2 `estimatedApr` 实现。
+- Raydium UI 池子页面（实时 APR 字段）。
+- Uniswap V3 费用增长推导。

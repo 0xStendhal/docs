@@ -1,0 +1,267 @@
+---
+title: "Farm / Staking 명령어"
+description: "CreateFarm, Deposit, Withdraw, Harvest, AddReward / SetRewards / RestartRewards, WithdrawReward — farm v3, v5, v6 전반에 걸친 전체 명령어 목록."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/products/farm-staking/instructions)
+</Info>
+
+<Info>
+  Farm 명령어는 버전별로 다릅니다. v6의 `Deposit`은 v5 farm에서 호출할 수 없으며 그 반대도 마찬가지입니다. SDK는 farm의 프로그램 오너를 읽어 디스패치하며, 온체인 CPI의 경우 사전에 올바른 프로그램 ID를 선택해야 합니다.
+</Info>
+
+## 명령어 목록
+
+| 목적 | v3 | v5 | v6 |
+|---------|----|----|----|
+| Farm 생성 | `CreateFarm` | `CreateFarm` | `CreateFarm` |
+| 사용자 ledger 추가 (암묵적일 수 있음) | `CreateUserLedger` | `CreateAssociatedLedger` | `Deposit`에 암묵적으로 포함 |
+| 스테이킹 | `Deposit` | `Deposit` | `Deposit` |
+| 언스테이킹 | `Withdraw` | `Withdraw` | `Withdraw` |
+| 보상만 수령 | N/A (`Deposit 0` 사용) | N/A (`Deposit 0` 사용) | `Harvest` |
+| 생성 후 보상 스트림 추가 | N/A | `AddReward` | `AddReward` |
+| 기존 보상 스트림 수정 | N/A | `SetRewards` | `SetRewards` |
+| end_time 이후 보상 재시작 | N/A | `RestartRewards` | `RestartRewards` |
+| 미청구 보상 예산 회수 (관리자) | N/A | `WithdrawReward` | `WithdrawReward` |
+
+v3 및 v5에서 스테이킹 변경 없이 보상을 수령하는 표준 방법은 `amount = 0`으로 `Deposit`을 호출하는 것입니다. 프로그램은 이를 순수 정산으로 처리합니다. v6에서는 명확성을 위해 명시적인 `Harvest`가 도입되었습니다.
+
+SDK는 이 모든 것을 `raydium.farm.deposit({ ... })` 등으로 추상화합니다. 아래 섹션에서는 수동으로 명령어를 빌드해야 하는 통합자(애그리게이터, 모니터링 도구, SDK 확장)를 위한 기반 계정 목록을 설명합니다.
+
+## `CreateFarm` (v6)
+
+새로운 v6 farm을 생성합니다.
+
+**인수**
+
+```
+reward_info_count: u8               // number of reward streams at creation (1..=5)
+reward_infos: [
+  {
+    open_time:            u64,
+    end_time:             u64,
+    emission_per_second_x64: u128,   // Q64.64
+    mint:                 Pubkey,    // reward mint
+    token_program:        Pubkey,    // SPL or Token-2022
+  }
+]
+```
+
+**계정** (요약, `reward_info_count = 1` 기준)
+
+| # | 이름 | W | S | 비고 |
+|---|------|---|---|-------|
+| 1 | `creator` | W | S | 렌트 지불, farm 소유. |
+| 2 | `farm_state` | W |   | 새 `FarmState` 계정. |
+| 3 | `farm_authority` |   |   | PDA `[farm_id]`. |
+| 4 | `staking_mint` |   |   | |
+| 5 | `staking_vault` | W |   | authority의 ATA 또는 PDA vault로 생성됨. |
+| 6 | `staking_token_program` |   |   | |
+| 7 | `reward_mint` |   |   | |
+| 8 | `reward_vault` | W |   | 초기 예산을 수령함. |
+| 9 | `reward_token_program` |   |   | |
+| 10 | `reward_sender_ata` | W |   | 보상 mint에 대한 생성자의 ATA; 이 명령어에 의해 소진됨. |
+| 11 | `system_program` |   |   | |
+| 12 | `token_program` |   |   | |
+| 13 | `associated_token_program` |   |   | |
+| 14 | `rent` |   |   | |
+
+**전제 조건**
+
+- `open_time > now`, `end_time > open_time`.
+- `creator` ATA에 보상 mint의 `emission_per_second_x64 × (end_time − open_time) / 2^64` 이상이 보유되어 있어야 함.
+- `staking_mint`에 동결 권한이 없거나 동결 권한이 비활성화되어 있어야 함.
+
+**사후 조건**
+
+- `FarmState` 초기화, `total_staked = 0`.
+- 보상 vault가 전체 스트림 예산으로 충전됨.
+- 생성자의 보상 ATA가 해당 금액만큼 소진됨.
+
+## `Deposit` (v6)
+
+스테이킹 mint의 `amount`를 스테이킹합니다.
+
+**인수**
+
+```
+amount: u64
+```
+
+**계정**
+
+| # | 이름 | W | S |
+|---|------|---|---|
+| 1 | `user` | W | S |
+| 2 | `user_ledger` | W |   |
+| 3 | `farm_state` | W |   |
+| 4 | `farm_authority` |   |   |
+| 5 | `staking_vault` | W |   |
+| 6 | `user_staking_ata` | W |   |
+| 7..(7+n) | `reward_vault_{i}` | W |   |
+| ... | `user_reward_ata_{i}` | W |   |
+| last−2 | `system_program` |   |   |
+| last−1 | `token_program` |   |   |
+| last | `associated_token_program` |   |   |
+
+`user_ledger`가 존재하지 않으면 SDK가 `CreateAccount` 방식의 ix를 앞에 추가합니다; v6 프로그램은 system program 계정이 있으면 지연 생성도 가능합니다. 나머지 계정 패턴: 각 활성 보상에 대해 `(reward_vault, user_reward_ata)`를 추가하여 정산이 지급될 수 있도록 합니다.
+
+**효과**
+
+1. 지연 업데이트 공식을 사용하여 각 활성 보상 스트림의 `reward_per_share_x64[i]`를 갱신합니다.
+2. `pending_i = user_ledger.deposited × reward_per_share_x64[i] / 2^64 − user_ledger.reward_debts[i]`를 계산합니다.
+3. `reward_vault_{i}`에서 `user_reward_ata_{i}`로 `pending_i`를 전송합니다.
+4. `user_staking_ata`에서 `staking_vault`로 `amount` 스테이킹 mint를 전송합니다.
+5. `user_ledger.deposited += amount`를 업데이트하고 `reward_debts[i]`를 재스냅샷합니다.
+6. `farm_state.total_staked += amount`를 업데이트합니다.
+
+**전제 조건**
+
+- 실제 스테이킹의 경우 `amount > 0` (v6은 `amount = 0`을 금지함 — 수령 전용은 `Harvest` 사용).
+- `user_staking_ata`에 최소 `amount` 이상 보유.
+- 각 활성 보상 vault가 이 사용자에게 지급해야 할 미청구 금액 이상을 보유.
+
+## `Withdraw` (v6)
+
+`amount`를 언스테이킹합니다.
+
+**인수**
+
+```
+amount: u64
+```
+
+**계정** — `Deposit`과 동일합니다.
+
+**효과** — `Deposit`과 동일한 정산 후, 스테이킹 mint를 사용자에게 반환합니다: `staking_vault → user_staking_ata`. `total_staked`와 `user_ledger.deposited`가 모두 감소합니다.
+
+**전제 조건**
+
+- `amount ≤ user_ledger.deposited`.
+- Farm이 일시 중지되지 않은 상태.
+
+## `Harvest` (v6)
+
+스테이킹 변경 없이 미청구 보상을 수령합니다.
+
+**인수** — 없음.
+
+**계정** — `Deposit`과 동일하며, 스테이킹 측 이동 없음.
+
+**효과** — `reward_per_share_x64[i]`를 갱신하고, `pending_i`를 지급하고, `reward_debts[i]`를 재스냅샷합니다. `total_staked` 또는 `deposited`에 변화 없음.
+
+## `AddReward` (v5/v6)
+
+사용 가능한 슬롯이 있는 기존 farm에 새 보상 스트림을 추가합니다.
+
+**인수**
+
+```
+reward_info: {
+  open_time:            u64,
+  end_time:             u64,
+  emission_per_second_x64: u128,
+  mint:                 Pubkey,
+  token_program:        Pubkey,
+}
+```
+
+**전제 조건**
+
+- 빈 슬롯이 존재해야 함 (v6에서 `reward_info_count < 5`, v5에서 `< 2`).
+- `open_time ≥ now` (미래도 가능)이거나, 프로그램 버전이 허용하는 경우에만 `open_time < now` 허용 — v6은 허용, v5는 불가.
+
+**사후 조건**
+
+- 새 스트림이 인덱스 `reward_info_count`에서 초기화되고 `reward_info_count++`.
+- 보상 vault가 호출자의 ATA로부터 전체 스트림 예산으로 충전됨.
+
+**일반적인 오류** — mint가 기존 슬롯과 충돌할 경우 `RewardAlreadyExists`.
+
+## `SetRewards` (v5/v6)
+
+기존 보상 스트림을 연장하거나 보충합니다. mint 변경 불가; `end_time` 단축 불가; 실행 중인 `emission_per_second_x64` 감소 불가.
+
+**인수**
+
+```
+reward_index:         u8
+new_open_time:        u64,
+new_end_time:         u64,
+new_emission_per_second_x64: u128,
+```
+
+**전제 조건**
+
+- 스트림이 여전히 실행 중이어야 함 (`reward_state == 1`).
+- `new_end_time ≥ current end_time`.
+- 필요한 추가 예산 `(new_emission × new_duration − already_emissioned)`이 발신자의 ATA에 존재하며, 명령어에 의해 보상 vault로 전송됨.
+
+v5에서는 동등한 호출이 더 작은 인수 세트를 가진 `SetRewards`입니다 (활성 스트림에서 초당 변경 불가).
+
+## `RestartRewards` (v5/v6)
+
+`end_time`이 지난 후 스트림을 재시작합니다. 이미 슬롯이 있는 mint에 대한 `AddReward`와 개념적으로 동일합니다.
+
+**인수** — 해당 인덱스의 `AddReward`와 동일한 구조.
+
+**전제 조건**
+
+- `reward_state == 2` (종료됨).
+- 호출자가 슬롯의 `reward_sender` (v6) 또는 farm `owner` (v5)이어야 함.
+
+## `WithdrawReward` (v5/v6)
+
+스트림이 종료되고 모든 스테이커가 harvest할 기회를 가진 후 보상 vault 잔액의 관리자 회수.
+
+**인수**
+
+```
+reward_index: u8
+```
+
+**전제 조건**
+
+- 스트림이 종료된 상태 (`reward_state == 2`).
+- `reward_total_emissioned == reward_claimed + vault_balance` (현재 미지급 없음).
+
+**효과** — 나머지를 `reward_sender_ata`로 이동합니다. 프로그램은 스테이커에게 미청구 보상이 있는 동안 출금을 방지하지 않으므로, 관리자는 지연된 스테이커를 대신해 먼저 harvest하거나 직접 수령하도록 해야 합니다. 조기에 회수하면 사용자는 미청구 보상에 대한 접근권을 잃습니다. **조기에 호출하지 마십시오.**
+
+## v5 차이점
+
+- `Deposit` / `Withdraw`는 v6과 동일한 구조이나 보상 슬롯을 최대 2개까지 사용하고 `reward_per_share`는 다른 기수의 고정소수점인 `u128`을 사용합니다.
+- `CreateAssociatedLedger`는 첫 번째 `Deposit` 전에 별도로 호출해야 하는 필수 단계이며, v6에서는 통합되었습니다.
+- `AddReward`는 사용 가능하지만 `Harvest`는 없습니다 (`Deposit 0` 사용).
+
+## v3 차이점
+
+- 단일 보상 스트림. `AddReward` 없음, 두 번째 슬롯 없음.
+- `Deposit 0`이 수령하는 유일한 방법입니다.
+- 첫 번째 `Deposit` 전에 `CreateUserLedger`를 호출해야 합니다.
+
+## 상태 변화 매트릭스
+
+| 명령어 | `total_staked` | `user.deposited` | `reward_per_share` | 보상 vault |
+|-------------|----------------|------------------|---------------------|----------------|
+| `CreateFarm` | 0 | — | 0 | 생성자에 의해 충전 |
+| `Deposit(n)` | +n | +n | 갱신 | −pending (지급됨) |
+| `Withdraw(n)` | −n | −n | 갱신 | −pending |
+| `Harvest` | — | — | 갱신 | −pending |
+| `AddReward` | — | — | — | +새 예산 |
+| `SetRewards` | — | — | — | +추가 예산 |
+| `RestartRewards` | — | — | — | +예산 |
+| `WithdrawReward` | — | — | — | −잔액 |
+
+## 다음 단계
+
+- [`products/farm-staking/code-demos`](/ko/products/farm-staking/code-demos) — TypeScript 예제.
+- [`products/farm-staking/accounts`](/ko/products/farm-staking/accounts) — `FarmState` / `UserLedger` / `UserStake` 레이아웃.
+- [`reference/error-codes`](/ko/reference/error-codes) — farm 오류 열거형.
+
+출처:
+
+- [Raydium SDK v2 `Farm` 모듈](https://github.com/raydium-io/raydium-sdk-V2)
+- Raydium farm 프로그램 소스 (v3 / v5 / v6)

@@ -1,0 +1,88 @@
+---
+title: "CPMM 概要"
+description: "Raydium の CPMM（Standard AMM）とは何か、AMM v4 との違い、使い分けの指針。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/cpmm/overview)
+</Info>
+
+## 概要（一段落）
+
+CPMM — **C**onstant **P**roduct **M**arket **M**aker、Raydium の UI では「Standard AMM」として表示されます — は、古典的な `x · y = k` AMM を Solana ネイティブで実装したものです。OpenBook のオーダーブックも Serum の旧仕様も、SPL Token と Token-2022 以外の外部依存もありません。各プールは（2 つのトークン vault、1 つの LP mint）の三つ組であり、プログラムが所有する authority PDA によって管理され、vault 残高の積によって価格が決まります。Raydium が新規の constant-product プールすべてに推奨する AMM であり、`/pools/create` エンドポイントおよびウェブ UI の「Create pool」フローがデフォルトで対象とするものです。
+
+## CPMM が提供する機能
+
+- **Token-2022 のファーストクラスサポート。** Transfer-fee、permanent-delegate、transfer-hook、default-account-state、interest-bearing の各拡張に対応しています。特に Transfer fee はスワップの計算に影響し、取引の正しい側に適用されます — [`algorithms/token-2022-transfer-fees`](/ja/algorithms/token-2022-transfer-fees) を参照してください。
+- **4 段階の手数料ティアによる予測可能な手数料。** 各プールは作成時に選択した `AmmConfig` を参照します。この設定には、取引手数料率、プロトコル手数料シェア、ファンド手数料シェア、そして（オプションで）クリエイター手数料シェアが含まれます。デフォルト値と手数料分配の計算式は [`products/cpmm/fees`](/ja/products/cpmm/fees) にあります。
+- **観測リングバッファによるオンチェーン TWAP。** スワップのたびに `observation` アカウントが更新されます。外部コントラクトはカスタムオラクルなしに累積価格観測値を読み取って TWAP を計算できます。
+- **フラットなアカウント構造。** プールは 6 つの PDA（authority、pool state、LP mint、2 つの vault、observation）で完全に記述されます。マーケットごとの OpenBook アカウント、イベントキュー、リクエストキューはありません。トランザクションのコンピュートコストとアカウント数は AMM v4 より低くなります。
+- **Burn-and-earn 対応。** LP トークンを [LP Lock](/ja/reference/program-addresses) プログラムでロックすることで、プール作成者は流動性を引き出す権利を手放しながら手数料の受け取りを継続できます。「恒久的」な流動性ローンチに利用されます。
+
+## CPMM でないもの
+
+- **集中型流動性ではありません。** Uniswap v2 と同様に、流動性は価格レンジ全体に均等に分散されます。現在価格付近に流動性を集中させる資本効率の高いマーケットメイキングが必要な場合は [CLMM](/ja/products/clmm) を使用してください。
+- **ハイブリッドではありません。** [AMM v4](/ja/products/amm-v4) と異なり、CPMM プールは OpenBook マーケットに指値注文を置きません。CPMM プールをまたぐルーティングは CLOB ではなく [AMM Routing](/ja/reference/program-addresses) プログラムを経由します。
+- **任意のカーブには対応していません。** カーブは constant product にハードコードされています。トークンローンチ用のボンディングカーブが必要な場合は [LaunchLab](/ja/products/launchlab) を使用してください。LaunchLab はファンドが満たされると CPMM プールに移行します。
+
+## CPMM と AMM v4 の違い
+
+| 項目 | AMM v4 | CPMM |
+|-----------|--------|------|
+| カーブ | Constant product | Constant product |
+| OpenBook 依存 | 非活性（元々 OpenBook マーケットに注文を出していたが統合は無効化済み） | なし |
+| Token-2022 サポート | なし（SPL Token のみ） | **あり**（Transfer fee を含む） |
+| V2 スワップのアカウント数 | 約 9 | 約 11 |
+| スワップあたりのコンピュートユニット | 約 80k〜120k（V2 パス） | 約 60k〜100k |
+| TWAP オラクル | ネイティブオラクルアカウントなし | `observation` リングバッファ |
+| 現在の新規プール作成 | デフォルトではない（プログラムは受け付ける） | デフォルト |
+| 状態 | 完全稼働 | アクティブ、推奨 |
+
+移行の経緯についての詳しい解説は [`protocol-overview/versions-and-migration`](/ja/protocol-overview/versions-and-migration) にあります。
+
+## 概念モデル
+
+CPMM プールはプログラムが所有するオブジェクトで、`vault0`（token0）、`vault1`（token1）、LP mint の供給量の 3 つの残高を保持します。LP mint の供給量はデポジターのプールに対する請求権を追跡し、トークン vault が実際の資産を保有します。その他すべて — authority PDA、observation アカウント、手数料設定ポインター — はその 3 変数の関係を取引可能・手数料徴収可能・観測可能にするための補助情報です。
+
+ユーザー向けの操作はすべて明確に定義された状態遷移に集約されます。
+
+- **Deposit:** token0 と token1 を送り込み、LP をユーザーに mint する。価格に変動なし。
+- **Withdraw:** ユーザーから LP を burn し、プールの現在の比率で token0 と token1 を送り出す。価格に変動なし。
+- **Swap:** 一方のトークンを送り込み、もう一方を送り出す。比率は `x · y = k` カーブ（手数料控除後）に沿って移動し、observation アカウントが新しい価格をサンプリングする。
+
+手数料の回収（`CollectProtocolFee`、`CollectFundFee`）はそれぞれの authority が署名する別トランザクションであり、スワップのたびに発生するわけではありません。計算式は [`products/cpmm/math`](/ja/products/cpmm/math) に、インストラクションセットは [`products/cpmm/instructions`](/ja/products/cpmm/instructions) に記載されています。
+
+## CPMM を選ぶタイミング
+
+以下の場合は CPMM を選んでください。
+
+- 新しいトークンや新しいペアをローンチする際、どの価格レンジで取引が発生するか強い見解がない場合。
+- 一方または両方のトークンが Token-2022 拡張を使用している場合。
+- 動的でティックベースのモデルではなく、シンプルなトレードごとの手数料モデルを望む場合。
+- Raydium 経由でルーティングしたいが、CLMM ポジションの複雑さを引き受けたくない場合。
+
+以下の場合は [CLMM](/ja/products/clmm) を選んでください。
+
+- ペアがステーブルまたは高い相関性を持つ（stablecoin-stablecoin、LST-SOL）場合で、等価付近に流動性を集中させたい場合。
+- TVL あたりの手数料 APR を高めるため、レンジを積極的に管理する意欲のあるマーケットメイキングチームの場合。
+
+以下の場合は [AMM v4](/ja/products/amm-v4) を選んでください。
+
+- 既存の AMM v4 ツールを移行中であり、新しいプールを作成しない場合。
+
+（注: AMM v4 の OpenBook ハイブリッドモードはすでに非活性化されています — それは AMM v4 を選ぶ理由にはなりません。）
+
+## 次のステップ
+
+- [Accounts（アカウント）](/ja/products/cpmm/accounts) — CPMM プールの 6 つの PDA とその導出方法。
+- [Math（計算式）](/ja/products/cpmm/math) — `SwapBaseInput` vs `SwapBaseOutput`、Token-2022 Transfer fee の処理、observation の更新。
+- [Instructions（インストラクション）](/ja/products/cpmm/instructions) — アカウントリストを含む完全なインストラクション一覧。
+- [Fees（手数料）](/ja/products/cpmm/fees) — 4 方向の手数料分配と回収方法。
+- [Code demos（コードデモ）](/ja/products/cpmm/code-demos) — create / swap / deposit / withdraw の実行可能な TypeScript スニペット。
+
+参考資料:
+
+- [Raydium CP-Swap ソースコード — `raydium-io/raydium-cp-swap`](https://github.com/raydium-io/raydium-cp-swap)
+- [`reference/program-addresses`](/ja/reference/program-addresses) — 正規のプログラム ID

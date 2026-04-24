@@ -1,0 +1,183 @@
+---
+title: "AMM v4 수학"
+description: "AMM v4의 수수료 관례, 준비금-오더북 가격 변환, 목표 주문 그리드 구성, PnL 정산 단계를 포함한 상수곱 불변식."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/products/amm-v4/math)
+</Info>
+
+## 불변식
+
+풀은 `coin_reserve × pc_reserve = k`를 유지하며, 여기서:
+
+```
+coin_reserve = coin_vault_balance
+             + orders_posted_on_openbook.base
+             + pending_coin_fill_not_yet_settled
+pc_reserve   = pc_vault_balance
+             + orders_posted_on_openbook.quote
+             + pending_pc_fill_not_yet_settled
+             - accrued_pnl_pc
+```
+
+주목할 사항 두 가지:
+
+1. 준비금에는 **OpenBook에 제출된** 금액이 포함됩니다. AMM의 지정가 주문은 유동성의 일부로 남아 있으며 — 오더북에 "잃어버린" 것이 아니라 단지 에스크로 상태입니다. 온체인 vault 잔액만으로 `k`를 계산하면 준비금이 과소평가됩니다.
+2. PnL 발생액(`need_take_pnl_*`)이 차감되어 관리자가 수수료를 가져갈 때 곡선이 보존됩니다. CPMM의 `protocol_fees_*` 제외와 동일한 원칙입니다.
+
+모든 `Swap*` 작업은 LP의 수수료 몫을 준비금에 다시 추가한 후 `k' ≥ k`를 보장합니다.
+
+## 수수료 관례
+
+AMM v4는 CPMM / CLMM의 `1/1_000_000` 관례 대신 **비율 수수료**(분자/분모 쌍)를 사용합니다. 온체인 `Fees` 구조체(프로그램 소스의 [`Fees::initialize`](https://github.com/raydium-io/raydium-amm/blob/master/program/src/state.rs) 참조)의 기본값은 다음과 같습니다:
+
+```
+Fees {
+  min_separate_numerator:    5,
+  min_separate_denominator:  10_000,   //  5/10_000 = 0.05%
+
+  trade_fee_numerator:      25,
+  trade_fee_denominator:    10_000,    // 25/10_000 = 0.25% — OpenBook 지정가 주문 가격 책정에 사용
+
+  pnl_numerator:            12,
+  pnl_denominator:          100,       // 12/100   = 12%   — 스왑 수수료 중 프로토콜 몫
+
+  swap_fee_numerator:       25,
+  swap_fee_denominator:     10_000,    // 25/10_000 = 0.25% — AMM 경로 스왑의 총 수수료
+}
+```
+
+해석 (공개된 메인넷 기본값):
+
+- **총 스왑 수수료:** `swap_fee = amount_in × 25 / 10_000 = 0.25%` (총 입력의).
+- **프로토콜 몫:** `pnl_numerator / pnl_denominator = 12 / 100 = 12%` **스왑 수수료 중**, 이는 거래량의 `0.25% × 12% = 0.03%`에 해당합니다. 이 몫은 PnL 카운터에 누적되고 `WithdrawPnl`로 가져갑니다.
+- **LP 몫:** 스왑 수수료의 나머지 `88%`, 거래량의 `0.25% × 88% = 0.22%`에 해당합니다. 풀에 남아 `k`를 증가시킵니다.
+- **펀드 몫 없음.** AMM v4에는 CPMM/CLMM의 펀드 수수료 분할이 없습니다.
+
+`pnl_numerator / pnl_denominator`는 거래량이 아닌 **수수료의** 분수입니다 — 이 필드 이름에 대한 흔한 오해에 주의하세요.
+
+`trade_fee_numerator / trade_fee_denominator`(역시 `25 / 10_000`)는 AMM의 지정가 주문 그리드에 대한 수수료 포함 가격 계산 시 OpenBook 통합이 사용하는 별도의 필드입니다. 기본적으로 `swap_fee`와 같지만 다른 코드 경로에서 읽습니다.
+
+이러한 기본값에서의 편차는 드물지만 일부 레거시 풀에 존재합니다. 가격을 제시하기 전에 항상 `AmmInfo.fees`에서 수수료를 읽으세요.
+
+## 직접 스왑 수학 (AMM 경로)
+
+가장 단순한 경우: 사용자가 OpenBook과 상호작용 없이 풀의 vault에 대해 스왑합니다. 풀의 내부 준비금(온북 할당 포함)이 분모입니다.
+
+**SwapBaseIn (정확한 입력):**
+
+```
+amount_after_fee = amount_in − ceil(amount_in × swap_fee_numerator / swap_fee_denominator)
+amount_out = amount_after_fee × out_reserve
+           / (in_reserve + amount_after_fee)
+require(amount_out >= minimum_amount_out)
+```
+
+여기서 사용된 준비금은 **유효** 준비금입니다. 역사적으로 이는 `coin_vault_balance + coin_posted_on_openbook + ...` (AMM의 vault 및 OpenBook 주문에 잠긴 토큰)이었습니다. **OpenBook 비활성화 이후 온북 잔액은 0**이므로, 유효 준비금은 원시 vault 잔액과 동일합니다. OpenBook 측을 새로 고치던 `MonitorStep` / 암묵적 정산 경로는 더 이상 실질적으로 필요하지 않습니다.
+
+**SwapBaseOut (정확한 출력):**
+
+```
+amount_in_after_fee = ceil(in_reserve × amount_out / (out_reserve − amount_out))
+amount_in_gross     = ceil(amount_in_after_fee × swap_fee_denominator
+                            / (swap_fee_denominator − swap_fee_numerator))
+require(amount_in_gross <= maximum_amount_in)
+```
+
+## 오더북 상호작용 (역사적)
+
+<Note>
+  **더 이상 활성화되지 않음.** 이 섹션에 설명된 그리드 구성은 AMM v4가 *원래* 곡선을 OpenBook 마켓에 미러링하던 방식을 반영합니다. OpenBook 통합은 비활성화되었으며 풀은 더 이상 OpenBook에 주문을 게시하거나 유지하지 않습니다. 아래 수학은 맥락 보존을 위해 남겨두었습니다 — 온체인 `target_orders` / `amm_open_orders` 계정이 어떤 용도로 크기가 정해졌는지, 그리고 keeper가 더 이상 크랭크하지 않음에도 프로그램이 여전히 `MonitorStep` 관련 파라미터를 검증하는 이유를 설명합니다.
+</Note>
+
+사용자 스왑과 별도로, AMM v4는 역사적으로 OpenBook 마켓에 **그리드** 형태의 지정가 주문을 게시했습니다. 그리드는 `AmmInfo` 파라미터로 계산되었습니다:
+
+- **`depth`** — 각 사이드의 가격 레벨 수.
+- **`amount_wave`** — 레벨당 기본 크기 단위.
+- **`min_size`**, **`coin_lot_size`**, **`pc_lot_size`** — OpenBook 마켓 제약 조건.
+- **`state_data.swap_acc_coin_fee`**, **`swap_acc_pc_fee`** — 마지막 `TakePnl` 이후 누적 수수료 카운터.
+
+프로그램은 현재 곡선 가격에서 일정 비율 단계로 걸어나가며 레벨별 가격을 도출합니다:
+
+```
+price_level(k) = curve_price × (1.0001 ^ k)       # 개념적으로
+size_level(k)  = amount_wave × f(depth, k)        # depth에 따라 테이퍼됨
+```
+
+정확한 가격과 크기는 `build_orders`에서 계산된 `target_orders`에 의해 결정되고, 각 `MonitorStep`마다 `amm_open_orders`와 비교됩니다. 차이가 있으면 취소 + 새 게시가 발생합니다. OpenBook에서 새로 체결된 주문은 OpenBook 측을 새로 고치는 다음 작업 시 풀 vault로 정산됩니다.
+
+인테그레이터가 그리드를 직접 계산할 필요는 거의 없습니다 — Raydium keeper가 유지합니다 — 하지만 다음을 아는 것이 유용합니다:
+
+- 상당한 **온북** 유동성이 있는 풀은 해당 유동성이 유휴 상태가 아닌 `k`에 기여합니다.
+- 오래된 OpenBook 마켓(이벤트 큐 가득 참, 크랭크 차단)은 그리드 업데이트를 방해합니다. 그러면 AMM은 다음 크랭크까지 가시적인 오더북과 괴리된 가격을 제시할 수 있습니다.
+
+## 정산 단계 (PnL)
+
+0.03% 프로토콜 몫은 `state_data.need_take_pnl_coin`과 `state_data.need_take_pnl_pc`에 누적됩니다. `TakePnl`은 이 금액을 vault에서 관리자 지정 목적지로 이동하고 카운터를 0으로 초기화합니다.
+
+핵심 속성: 불변식의 준비금은 항상 누적 PnL을 **차감하여** 계산되므로, `TakePnl`은 곡선을 이동시키지 않습니다. 이는 CPMM 관례와 일치합니다.
+
+## 계산 예시
+
+풀 상태:
+
+- `coin_reserve = 1_000_000_000_000` (1,000,000 coin-side; 소수점 6자리)
+- `pc_reserve   = 2_000_000_000_000` (2,000,000 pc-side; 소수점 6자리)
+- 수수료: 기본값 `swap = 25/10_000`, `pnl = 3/10_000`.
+
+사용자: `SwapBaseIn` 정확한 입력 `1_000_000_000` coin (1,000 coin).
+
+```
+swap_fee        = ceil(1_000_000_000 * 25 / 10_000)    = 2_500_000
+amount_after_fee =                                      997_500_000
+
+amount_out = amount_after_fee * pc_reserve
+           / (coin_reserve + amount_after_fee)
+           = 997_500_000 * 2_000_000_000_000
+           / (1_000_000_000_000 + 997_500_000)
+           ≈ 1_995_015_009  (1,995.015 pc)
+
+// Of the 2_500_000 swap fee:
+pnl_share = 2_500_000 * 3 / 25  = 300_000    (goes to protocol via need_take_pnl_coin)
+lp_share  = 2_500_000 * 22 / 25 = 2_200_000  (stays in coin_reserve)
+
+new coin_reserve = 1_000_000_000_000 + 1_000_000_000                 = 1_001_000_000_000
+                   (of which 300_000 is accrued PnL)
+  curve coin_reserve = 1_001_000_000_000 − 300_000 = 1_000_999_700_000
+new pc_reserve   = 2_000_000_000_000 − 1_995_015_009                 ≈ 1_998_004_984_991
+
+k' = curve_coin_reserve * new_pc_reserve
+   ≈ 2.000_002_701E24
+k  = 1_000_000_000_000 * 2_000_000_000_000
+   = 2.0E24
+k' > k   ✓
+```
+
+LP 몫(`2_200_000`)은 별도로 분리되지 않습니다 — 단순히 `k'`를 올리는 잔여분입니다.
+
+## 정밀도 규칙
+
+- 준비금 곱셈은 `u128`을 사용하며, 최종 나눗셈은 0 방향으로 반올림합니다.
+- `swap_fee`는 올림합니다(풀이 수수료를 과소 청구하지 않도록).
+- `SwapBaseOut`의 `amount_in`은 올림합니다(사용자가 과소 지불하지 않도록).
+- 극단적인 준비금 비율을 가진 풀은 매우 작은 입력에서 `ZeroTradingTokens`가 발생할 수 있습니다. CPMM과 동일한 관례입니다.
+
+## CPMM 대비 제한 사항
+
+- AMM v4의 준비금에는 OpenBook 에스크로 부분이 포함되므로, 인테그레이터는 `getTokenAccountBalance`만으로는 정확하게 가격을 제시할 수 없습니다. 항상 전체 상태(vault + `open_orders.free` + `open_orders.locked`)를 가져오거나 SDK / API 견적을 사용하세요.
+- AMM v4는 구조화된 온체인 TWAP을 노출하지 않습니다. AMM v4 기반 가격이 필요한 외부 소비자는 거래 로그에서 직접 계산해야 합니다.
+- Token-2022는 지원되지 않습니다.
+
+## 다음 단계
+
+- [`products/amm-v4/instructions`](/ko/products/amm-v4/instructions) — `SwapBaseIn`, `Deposit` 등이 연결되는 곳.
+- [`products/amm-v4/fees`](/ko/products/amm-v4/fees) — 전체 수수료 메커니즘, `TakePnl` 세부 사항.
+- [`algorithms/constant-product`](/ko/algorithms/constant-product) — 공유 유도.
+
+출처:
+
+- [Raydium AMM 프로그램 소스 — `raydium-io/raydium-amm`](https://github.com/raydium-io/raydium-amm)
+- Raydium SDK v2 `Liquidity` 모듈

@@ -1,0 +1,179 @@
+---
+title: "Token-2022 轉帳費用於 Swap 中的處理方式"
+description: "說明 Token-2022 的轉帳費用擴充功能如何改變 Swap 前後的金額計算，哪些 Raydium 產品支援此功能，以及整合者需要處理的邊界情況（非對稱費用、費用更新、最大費用上限、不可轉讓擴充功能）。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/algorithms/token-2022-transfer-fees)
+</Info>
+
+<Info>
+  支援矩陣：**CPMM** 完整支援 Token-2022，包含轉帳費用 mint。**CLMM** 透過明確的 `SwapV2` 帳戶支援含轉帳費用的 Token-2022。**AMM v4** 完全不支援 Token-2022。**LaunchLab** 不支援 Token-2022 作為基礎 mint（它建立的是傳統 SPL mint）。**Farm v6** 在質押與獎勵 mint 上均支援 Token-2022。
+</Info>
+
+## 什麼是轉帳費用
+
+Token-2022 是第二代 SPL Token 程式（`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` → `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`）。在其擴充功能中，**transfer-fee** 擴充功能會讓每筆 `TransferChecked` 從轉帳金額中扣除費用。費用會路由至由 mint 授權方指定的接收者，並可由授權方在限定範圍內更新。
+
+帶有轉帳費用的 mint 有兩個相關參數：
+
+- **`transfer_fee_basis_points`** — 費率（例如 100 = 1%）。
+- **`maximum_fee`** — 每筆轉帳的絕對上限（以防止大額交易產生無上限的費用）。
+
+一個 mint 可以同時有**兩個**有效的轉帳費用配置：「較新」的（目前生效）與「較舊」的（正在排程淘汰）。這是「epoch 過渡」設計——轉帳費用的變更在 epoch 邊界後才生效，以避免影響進行中的交易。
+
+## 為什麼這對 Swap 很重要
+
+Pool 的 vault 持有實際餘額。當使用者呼叫 Raydium swap 時：
+
+1. 使用者向 pool vault 傳送 `amount_in`。若 **in-mint** 有轉帳費用，vault 收到的是 `amount_in − fee_in`，而非 `amount_in`。
+2. Swap 的數學計算基於 vault 實際收到的金額。
+3. Pool 向使用者的 ATA 傳送 `amount_out`。若 **out-mint** 有轉帳費用，使用者收到的是 `amount_out − fee_out`，而非 `amount_out`。
+
+若 swap 程式未考慮此情況而直接使用原始 `amount_in` 參數，不變量檢查會失敗，因為 vault 收到的金額比程式預期的少。反之，若計算 `amount_out` 時未扣除出向轉帳費用，使用者將面臨短少的情況。
+
+Raydium CPMM 與 CLMM（透過 `SwapV2`）的處理方式為：
+
+- **Swap 前**：計算 `in_after_fee = amount_in − transfer_fee_on(amount_in, in_mint)`，並在曲線數學中使用 `in_after_fee`。
+- **Swap 後**：計算 `out_gross = amount_out_from_curve`，透過 `TransferChecked` 將 `out_gross` 傳送給使用者，Token-2022 程式本身會再扣除轉帳費用。
+
+使用者的 `minAmountOut` 滑點邊界是針對 `out_gross`（pool 傳送的金額）進行檢查，**而非**針對使用者實際收到的金額。這是所有主要 Solana DEX 處理 Token-2022 的方式，其重要性在於：
+
+- 若 pool 檢查的是扣費後的金額，報價與執行之間若發生費用更新，交易將會回滾。
+- 檢查扣費前的金額，將失敗歸因於報價品質本身，而非使用者的帶外費用變更。
+
+UI 在顯示「您將收到」時，應扣除預期的 Token-2022 轉帳費用。
+
+## 計算 Token-2022 費用
+
+SPL Token-2022 程式提供了一個確定性的輔助函式。以 Rust 撰寫：
+
+```rust
+use spl_token_2022::extension::transfer_fee::TransferFeeConfig;
+use spl_token_2022::extension::StateWithExtensions;
+
+let mint_data = ...;
+let state = StateWithExtensions::<Mint>::unpack(&mint_data)?;
+let config = state.get_extension::<TransferFeeConfig>()?;
+
+let epoch = Clock::get()?.epoch;
+let fee_bp = config.get_epoch_fee(epoch).transfer_fee_basis_points;
+let max_fee = u64::from(config.get_epoch_fee(epoch).maximum_fee);
+
+let fee = (amount as u128 * fee_bp as u128 / 10_000).min(max_fee as u128) as u64;
+```
+
+以 TypeScript 撰寫（透過 `@solana/spl-token`）：
+
+```ts
+import { getTransferFeeConfig, getTransferFeeAmount } from "@solana/spl-token";
+
+const config = getTransferFeeConfig(mintAccount);
+const currentEpochFee = config.olderTransferFee.epoch <= currentEpoch
+  ? config.newerTransferFee
+  : config.olderTransferFee;
+
+const rate   = currentEpochFee.transferFeeBasisPoints;
+const maxFee = currentEpochFee.maximumFee;
+const fee    = Math.min(Math.floor(amount * rate / 10_000), Number(maxFee));
+```
+
+## 調整後的 Swap 公式（CPMM，精確輸入）
+
+設 `f_pool` 為 pool 費率，`f_in` 為 in-mint 轉帳費率，`max_in` 為其最大上限，`f_out` 為 out-mint 轉帳費率，`max_out` 為其最大上限。
+
+```
+transfer_fee_in  = min(amount_in · f_in / 10_000, max_in)
+vault_received   = amount_in − transfer_fee_in
+
+pool_fee         = ceil(vault_received · f_pool / 1_000_000)
+amount_after     = vault_received − pool_fee
+amount_out_gross = y · amount_after / (x + amount_after)
+
+transfer_fee_out = min(amount_out_gross · f_out / 10_000, max_out)
+user_receives    = amount_out_gross − transfer_fee_out
+```
+
+滑點檢查：`amount_out_gross ≥ min_amount_out`（而非 `user_receives ≥ min_amount_out`）。SDK 將使用者的 `minAmountOut` 設定為 `expected_gross · (1 − slippage)`——邊界保持在「傳送」側，而非「收到」側。
+
+## 調整後的公式（CPMM，精確輸出）
+
+SDK 透過迭代找到 `amount_in`，使得 `user_receives = amount_out_exact`：
+
+```
+# 使用者希望在轉帳費用後收到 amount_out_exact
+amount_out_gross = amount_out_exact + transfer_fee_out_for(amount_out_exact)
+
+# 接著求解 CPMM 精確輸出的 amount_after：
+amount_after     = ceil(x · amount_out_gross / (y − amount_out_gross))
+
+# 加上 pool 費用：
+vault_received   = ceil(amount_after · 1_000_000 / (1_000_000 − f_pool))
+
+# 加上 in 轉帳費用：
+amount_in = ceil(vault_received · 10_000 / (10_000 − f_in))
+# （或透過迭代——請參閱下方費用上限邊界情況）
+```
+
+`max_in` / `max_out` 上限使計算變成非線性，因為一旦達到上限，費用就不再增長。SDK 的 `computeAmountIn` / `computeAmountOut` 透過迭代處理天真公式超過上限的情況。
+
+## 邊界情況
+
+### 非對稱費用（一側有費用，另一側沒有）
+
+實務上很常見。上述公式已處理此情況——若一側 `f_in = 0`，相關項目自然消除。程式中不需要特殊處理。
+
+### Swap 途中費用更新
+
+若 mint 的轉帳費用在報價時間與執行時間之間發生變更，swap 要麼在稍差的經濟條件下成交（使用者在滑點容忍範圍內承擔差異），要麼回滾（總輸出降至 `minAmountOut` 以下）。滑點邊界吸收了這個情況；不需要額外的保護機制。
+
+### 最大費用上限
+
+一旦交易金額大到觸及 `maximum_fee`，費用就會飽和，進一步增長為零。這使得有效費率在極大額交易中漸近於零，可能在流動性極低的市場上造成奇怪的定價曲線。SDK 的 `computeAmountOut` 已考慮此情況。
+
+### 不可轉讓擴充功能
+
+某些 Token-2022 mint 使用 `NonTransferable` 擴充功能，該功能會拒絕所有 `Transfer` 呼叫，除非對象是 mint 授權方。此類 mint **無法**在 Raydium pool 中使用。`CreatePool` 在初始化時會拒絕它們。
+
+### 計息 mint
+
+Token-2022 也支援 `InterestBearingConfig` 擴充功能，使餘額隨時間增長。Raydium 的 pool 讀取原始 vault 餘額（忽略利息累積），因此在帶有計息 mint 的 pool 中，LP 在贖回時會將累積的利息作為純粹的額外收益獲得（vault 餘額的增長速度超過 LP 供應量的表示）。整合者應將此視為非問題，但需為 LP 側記錄說明。
+
+### 轉帳 hook
+
+Token-2022 的 `TransferHook` 擴充功能允許在每次轉帳時執行任意 CPI。Raydium CPMM 支援這些功能——swap 指令會轉發 hook 帳戶——但這會增加 CU 開銷，且需要 hook 行為良好。CLMM `SwapV2` 也支援 hook。AMM v4 完全不支援 Token-2022，因此此問題不適用。
+
+## 實際範例
+
+CPMM pool，`x = 1_000_000 USDY, y = 1_000_000 USDC`，pool 費用 0.25%。
+
+- USDY 有 1% 轉帳費用，`max_fee = 10_000`（精度 6 位小數下為 0.01 USDY）。
+- USDC 無轉帳費用。
+
+使用者以 `amount_in = 1_000 USDY` 換取 USDC（精確輸入）。
+
+```
+transfer_fee_in = min(1_000 · 100 / 10_000, 10_000)  = 10     // 1%，遠低於上限
+vault_received  = 1_000 − 10 = 990
+
+pool_fee        = ceil(990 · 2_500 / 1_000_000)  = 3    // 0.25%
+amount_after    = 990 − 3 = 987
+
+amount_out_gross = 1_000_000 · 987 / (1_000_000 + 987) = 986_027 / ...  ≈ 985.97
+```
+
+≈ 985.97 USDC。無出向轉帳費用，因此使用者收到 985.97 USDC。
+
+## 延伸資源
+
+- [`products/cpmm/overview`](/zh-Hant/products/cpmm/overview) — CPMM Token-2022 支援。
+- [`products/clmm/instructions`](/zh-Hant/products/clmm/instructions) — Token-2022 路由中 `SwapV2` 與 `Swap` 的比較。
+- [`solana-fundamentals/spl-token-and-token-2022`](/zh-Hant/solana-fundamentals/spl-token-and-token-2022) — 通用 Token-2022 擴充功能模型。
+
+來源：
+
+- [SPL Token-2022 轉帳費用擴充功能文件](https://spl.solana.com/token-2022/extensions#transfer-fees)
+- Raydium CPMM 程式原始碼（`SwapBaseInput` / `SwapBaseOutput` Token-2022 處理）。
+- Raydium CLMM 程式原始碼（`SwapV2`）。

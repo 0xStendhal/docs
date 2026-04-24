@@ -1,0 +1,269 @@
+---
+title: "토큰 출시 (LaunchLab)"
+description: "LaunchLab을 통한 엔드투엔드 토큰 출시: 커브 선택, 초기 설정, 졸업 전 본딩 커브 활동 모니터링, 졸업된 CPMM 풀 검증."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/user-flows/launch-token-launchlab)
+</Info>
+
+<Info>
+  LaunchLab은 Raydium의 1차 시장 출시 플랫폼입니다. 프로젝트는 토큰 공급량을 본딩 커브에 예치하고, 구매자들은 SOL(또는 다른 쿼트 민트)을 사용하여 커브에서 거래합니다. 졸업 임계값에 도달하면 커브의 자산이 자동으로 CPMM 풀로 마이그레이션되며, 토큰은 자유롭게 거래 가능해집니다. 이 페이지는 프로젝트 측에서 전체 플로우를 안내합니다.
+</Info>
+
+## 필요한 것
+
+- **Token mint** — 판매하려는 토큰. 다음 조건을 충족해야 합니다:
+  - 전체 공급량이 지갑에 민팅됨 (커브에 예치하기 위해).
+  - 출시 전 Mint authority가 폐기됨 (그렇지 않으면 새로운 민팅으로 커브 가격을 조작할 수 있음).
+- **메타데이터** — 이름, 심볼, 이미지, 소셜 링크. Metaplex 메타데이터 또는 유사한 것.
+- **지갑** — 생성 렌트 + 볼트 펀딩 + 우선 수수료를 위한 ~1 SOL (졸업 자체는 졸업자가 지불하며, 크리에이터가 아님).
+- **다음 항목에 대한 결정**:
+  - 커브 타입 (이차 vs 가상 준비금 CPMM).
+  - 졸업 임계값.
+  - LP 처리 정책 (Burn / Lock / ToCreator).
+  - 초기 가격 및 상한.
+
+## 커브 선택
+
+LaunchLab은 두 가지 커브 계열을 지원합니다:
+
+### 이차 커브 (`curve_type = 0`)
+
+가격이 판매된 공급량에 따라 이차 함수적으로 증가합니다. 고전적인 "공정 출시" 느낌 — 초기 구매자는 가격 이점을 얻고, 후기 구매자는 더 많이 지불하며, 가격이 부드럽게 가속됩니다.
+
+```
+price(s) = a * s^2 + b * s + c
+```
+
+여기서 `s`는 판매된 공급량입니다. 일반적으로 `a > 0` (볼록). 초기와 졸업 가격 사이의 스프레드는 `a, b, c`와 상한이 주어지면 결정론적입니다.
+
+적합한 경우: 참신한 출시, 밈, 커뮤니티 주도 프로젝트.
+
+### 가상 준비금 CPMM (`curve_type = 1`)
+
+*가상* 준비금을 사용하여 상수 곱 AMM을 에뮬레이션합니다 — 커브는 `x * y = k`인 CPMM처럼 동작하지만 풀은 인출되지 않는 합성 토큰으로 시작됩니다.
+
+```
+price = virtual_quote_reserve / virtual_base_reserve
+```
+
+구매자가 구매함에 따라 `virtual_base_reserve`는 감소하고 `virtual_quote_reserve`는 증가합니다 — 커브는 졸업 후 CPMM과 동일하게 보입니다. 더 부드러운 인수인계.
+
+적합한 경우: 예측 가능한 졸업 후 가격 연속성을 원하는 출시.
+
+## UI 안내
+
+[raydium.io/launchpad/create](https://raydium.io/launchpad/create)에서:
+
+1. **토큰.** 민트 주소를 붙여넣기. UI가 메타데이터를 가져와 표시합니다.
+2. **커브 타입.** 이차 또는 가상 CPMM 선택; UI가 각각의 가격 차트 미리보기를 표시합니다.
+3. **졸업 임계값.** 기본값: `total_base_supply`가 모두 판매된 후 커브가 종료됨. 대안: 특정 `graduation_quote_amount`에서 종료 (예: 85 SOL).
+4. **쿼트 민트.** SOL (기본값), USDC, 또는 다른 민트. SOL이 표준입니다.
+5. **LP 처리 정책:**
+   - **Burn** — LP 토큰이 졸업 시 사용 불가능한 주소로 전송됩니다. 크리에이터가 유동성을 회수할 수 없으며, 사용자는 풀을 영구적으로 신뢰합니다.
+   - **Lock** — LP 토큰이 `lock_duration` 동안 시간 잠금 에스크로로 전송됩니다.
+   - **ToCreator** — LP 토큰이 크리에이터에게 전송됩니다. 가장 유연하지만, 신뢰 최소화가 가장 낮습니다.
+
+   대부분의 신뢰받는 출시는 Burn을 사용합니다.
+
+6. **검토.** UI가 요약을 제공합니다: 예상 가격 범위, 커브가 매진될 경우 초기 조달 금액, 졸업 CPMM 설정.
+7. **서명.** 하나의 트랜잭션으로 출시 상태 + 기본 볼트 + 쿼트 볼트가 생성되고, 지갑에서 기본 볼트로 `total_base_supply`가 전송됩니다.
+
+## 프로그래밍 방식 안내
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({ connection, owner, cluster: "mainnet" });
+
+const baseMint  = new PublicKey("MyNewToken...");
+const quoteMint = new PublicKey("So11111111111111111111111111111111111111112"); // SOL
+
+const { execute, extInfo } = await raydium.launchpad.createLaunchpad({
+  programId:      LAUNCHPAD_PROGRAM_ID,
+  baseMint,
+  quoteMint,
+  curveType:      0,                           // quadratic
+  totalBaseSupply:    new BN("1000000000000000000"),   // 1B tokens with 9 decimals
+  graduationQuoteAmount: new BN("85000000000"),         // 85 SOL
+  lpDisposalPolicy:   "Burn",
+  priceCurveParams: {
+    a: new BN("1"),
+    b: new BN("0"),
+    c: new BN("0"),
+  },
+  startTime: new BN(Math.floor(Date.now() / 1000) + 300),  // start in 5 min
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 400_000, microLamports: 50_000 },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Launch ID:", extInfo.launchId.toBase58());
+console.log("Base vault:", extInfo.baseVault.toBase58());
+console.log("Quote vault:", extInfo.quoteVault.toBase58());
+```
+
+## 졸업 전 모니터링
+
+API를 통해 활동을 추적합니다:
+
+```ts
+const status = await fetch(
+  `https://api-v3.raydium.io/launchpad/status?launchId=${launchId}`
+).then(r => r.json());
+
+console.log("Sold so far:",       status.baseSold.toString());
+console.log("Quote raised:",      status.quoteRaised.toString());
+console.log("Current price:",     status.currentPriceUsd);
+console.log("Graduation progress:", status.graduationProgress, "%");
+```
+
+또는 온체인 상태를 직접 디코딩합니다:
+
+```ts
+const launchState = await raydium.launchpad.fetchLaunchState(launchId);
+console.log({
+  baseSold:   launchState.baseSold.toString(),
+  quoteHeld:  launchState.quoteHeld.toString(),
+  graduated:  launchState.graduated,
+});
+```
+
+### 관찰할 지표
+
+- **판매 비율**: 판매된 기본 토큰의 비율. 졸업 임계값은 일반적으로 80–100% 판매 시점입니다.
+- **현재 가격**: 현재 `baseSold`에서 커브를 통해 도출됩니다.
+- **고유 구매자**: 인덱서를 통한 고유 지불자 수.
+- **구매 대 판매 비율**: 초기 출시는 점차 느려지는 강한 매수 압력을 보입니다.
+
+24시간 후 판매 비율이 `<10%`라면 마케팅이 충분한지 검토하세요. LaunchLab은 주목받지 못한 출시를 구제하지 않습니다.
+
+## 졸업
+
+졸업은 누구나 호출할 수 있는 별도의 트랜잭션입니다 (보통 임계값에 도달한 것을 처음 알아챈 사람이 작은 `graduation_bounty`를 받습니다). 크리에이터로서는 초기 설정 이후 별도의 조치가 필요하지 않습니다.
+
+### 졸업이 수행하는 작업
+
+1. 볼트 잔액을 읽습니다.
+2. 커브를 닫습니다 (더 이상 커브에 대한 매수/매도 불가).
+3. 볼트 잔액을 초기 유동성으로 하는 새로운 CPMM 풀을 생성합니다.
+4. 볼트 잔액을 기반으로 초기 LP 토큰을 민팅합니다.
+5. 설정된 정책에 따라 LP 토큰을 처리합니다 (Burn / Lock / ToCreator).
+
+졸업 후 CPMM 풀이 활성화되어 일반 Raydium 라우팅을 통해 거래됩니다.
+
+### 졸업 모니터링
+
+```ts
+const launchState = await raydium.launchpad.fetchLaunchState(launchId);
+if (launchState.graduated) {
+  const cpmmPoolId = launchState.graduatedCpmmPool;
+  console.log("Graduated to CPMM pool:", cpmmPoolId.toBase58());
+}
+```
+
+### 수동 졸업
+
+아무도 바운티를 청구하지 않고 졸업을 강제하려면 직접 호출할 수 있습니다:
+
+```ts
+await raydium.launchpad.graduate({
+  launchId,
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 600_000, microLamports: 100_000 },
+});
+```
+
+졸업은 상당한 CU를 사용합니다; 600k를 예산으로 설정하세요.
+
+## 졸업 후
+
+### CPMM 풀 검증
+
+```ts
+const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId: cpmmPoolId });
+console.log("CPMM price:", pool.poolInfo.price);
+console.log("CPMM TVL:  ", pool.poolInfo.tvl);
+```
+
+CPMM 풀은 다음을 가져야 합니다 (대략):
+
+- 기본 토큰 잔액: `total_base_supply - baseSold` + 커브 잔여분.
+- 쿼트 토큰 잔액: `quoteRaised - graduationFee`.
+- 가격: 마지막 커브 가격과 일치.
+
+### LP 처리 검증
+
+- **Burn**: LP 민트의 공급량이 1nc1nerator11111111111111111111111111111111 또는 유사한 주소로 전송된 것을 보여줌.
+- **Lock**: 잠금 해제 타임스탬프가 있는 에스크로 PDA에 LP 토큰 존재.
+- **ToCreator**: 크리에이터 지갑에 LP 토큰 존재.
+
+### 크리에이터 수수료 수집
+
+크리에이터 수수료 공유를 설정한 경우 주기적으로 호출합니다:
+
+```ts
+await raydium.launchpad.collectCreatorFees({
+  launchId,
+  txVersion: TxVersion.V0,
+});
+```
+
+수수료는 졸업 전 커브 거래와 졸업 후 CPMM 풀에서 발생합니다 (`ToCreator` LP인 경우).
+
+## 공지 체크리스트
+
+졸업 후 공지에는 다음이 포함되어야 합니다:
+
+- [ ] 졸업 트랜잭션 해시.
+- [ ] 새로운 CPMM 풀 ID.
+- [ ] LP 처리 증명 (burn tx / lock tx / 크리에이터 지갑).
+- [ ] 애그리게이터 커버리지 예상 시간 (지갑은 일반적으로 5분 이내에 인덱싱됨).
+- [ ] 토큰 컨트랙트 검증 (공지 채널 전반에 걸쳐 민트 주소 일치 확인).
+
+## 주의사항
+
+### 1. Mint authority가 폐기되지 않음
+
+`baseMint.mintAuthority`가 여전히 제어 가능한 키라면 새로운 공급량을 민팅하여 자신의 커브에 판매할 수 있습니다. Mint authority를 폐기하지 않은 출시는 애그리게이터와 리스팅 사이트에서 사기로 처리됩니다. 출시 전에 폐기하세요.
+
+### 2. 잘못된 커브 파라미터
+
+`a`가 너무 높은 이차 커브는 초기 토큰을 거의 무료로 만들고 (가격 ≈ 0) 후기 토큰을 터무니없이 비싸게 만듭니다. `a`가 너무 낮은 커브는 거의 선형이 됩니다 ("본딩" 느낌이 사라짐). 먼저 devnet에서 파라미터를 테스트하세요.
+
+### 3. 졸업 임계값이 너무 높음
+
+졸업에 현실적인 수요보다 더 많은 자본이 필요하다면, 커브는 절대 졸업하지 못하고 구매자들은 커브에 다시 판매하는 것 외에는 옵션이 없는 토큰을 보유하게 됩니다 (더 나쁜 가격에). 실제로 달성 가능한 임계값을 선택하세요.
+
+### 4. 쿼트 민트 사기
+
+쿼트 민트가 커스텀 토큰 (SOL/USDC가 아님)이라면 사용자들이 신뢰하지 않습니다. 쿼트로는 SOL 또는 USDC를 사용하세요.
+
+### 5. 기본 볼트 펀딩 누락
+
+SDK는 생성 시 지갑에서 `totalBaseSupply`를 전송합니다. 지갑에 없으면 트랜잭션이 되돌려집니다. 서명 전에 잔액을 확인하세요.
+
+### 6. LP 처리 = Burn은 되돌릴 수 없음
+
+LP가 1nc1nerator로 전송되면 누구도 유동성을 회수할 수 없습니다, *당신도 포함*. 이것이 핵심입니다 — 신뢰 최소화. 확실하지 않다면 Burn을 선택하지 마세요.
+
+### 7. 졸업 후 CPMM 수수료 티어
+
+졸업된 풀은 LaunchLab의 기본 CPMM 설정 (0.25%)을 사용합니다. 1% 또는 0.01%를 원한다면 졸업 후 직접 두 번째 CPMM 풀을 생성하고 유동성을 마이그레이션해야 합니다 — 번거롭고 유동성이 분산됩니다. 기본값을 수용하거나 LaunchLab 대신 직접 CPMM 생성을 통해 출시하세요.
+
+## 관련 링크
+
+- [`products/launchlab/overview`](/ko/products/launchlab/overview) — LaunchLab 개념.
+- [`products/launchlab/bonding-curve`](/ko/products/launchlab/bonding-curve) — 커브 수학.
+- [`products/launchlab/instructions`](/ko/products/launchlab/instructions) — 인스트럭션 레퍼런스.
+- [`algorithms/bonding-curves`](/ko/algorithms/bonding-curves) — 일반 본딩 커브 수학.
+
+출처:
+
+- Raydium SDK v2 `launchpad` 모듈.
+- `api-v3.raydium.io` 엔드포인트를 통한 출시 상태.

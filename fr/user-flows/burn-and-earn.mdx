@@ -1,0 +1,107 @@
+---
+title: "Burn & Earn (verrouillage permanent de liquidité)"
+description: "Verrouillez définitivement une position LP CPMM ou CLMM tout en conservant le droit de réclamer les frais de trading via un NFT Raydium Fee Key transférable."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/user-flows/burn-and-earn)
+</Info>
+
+<Info>
+  **Ce que « burn » signifie ici.** Malgré le nom, les tokens LP / NFT de position sont **verrouillés** dans un escrow détenu par le programme, et non détruits. La liquidité ne peut jamais être retirée, mais les frais continuent de s'accumuler et peuvent être réclamés par quiconque détient le Fee Key NFT. Le NFT est transférable ; celui qui le possède possède le flux de frais.
+</Info>
+
+## Ce qu'est Burn & Earn
+
+Burn & Earn est une fonctionnalité Raydium qui permet à un créateur de pool (ou à tout LP) de rendre un dépôt **permanent** on-chain tout en conservant le droit de percevoir les frais de trading. Une position devient non rachetable, mais un **Raydium Fee Key** NFT nouvellement frappé représente le droit continu à `collectFees` depuis cette position verrouillée.
+
+Cas d'usage courants :
+
+- **Confiance au lancement.** Les projets s'engagent à ne pas rug-puller en verrouillant le LP du déployeur. Les holders peuvent vérifier on-chain que la liquidité est permanente.
+- **Collectible générateur de revenus.** Un NFT échangeable qui génère du rendement. Vendez le NFT ; transférez le flux de frais.
+- **LP de qualité trésorerie.** Protocoles souhaitant conserver indéfiniment de la liquidité à des fins de marque / découverte, tout en monétisant le côté frais.
+
+## Types de pools pris en charge
+
+| Programme | Support Burn & Earn |
+|---|---|
+| CPMM | Oui |
+| CLMM | **Plage complète uniquement** (recommandé) |
+| AMM v4 (Hybrid) | Non supporté |
+
+Pour CLMM, seules les positions couvrant la plage de prix complète devraient être verrouillées. Une fois verrouillée, vous ne pouvez pas rééquilibrer — si le prix sort de votre plage choisie, vous cessez définitivement de percevoir des frais sur cette position. Une position Burn & Earn à plage étroite est presque toujours une erreur.
+
+## Comment le verrouillage fonctionne au niveau du programme
+
+1. Le token LP d'origine (CPMM) ou le NFT de position (CLMM) est transféré dans un PDA détenu par le programme Burn & Earn.
+2. Un **Fee Key NFT** est frappé à destination de l'appelant. Ses métadonnées pointent vers le PDA de la position verrouillée.
+3. Burn & Earn expose `collectFees` (ou l'appel équivalent selon le type de pool) qui :
+   - Vérifie que le signataire détient le Fee Key NFT pour la position verrouillée concernée.
+   - Appelle l'instruction de réclamation de frais du programme de pool sous-jacent via CPI.
+   - Achemine les frais collectés vers les ATAs du détenteur du Fee Key.
+4. Il n'existe pas de `withdraw` correspondant — le LP / la position sous-jacente ne sort jamais de l'escrow.
+
+Le Fee Key est un NFT SPL standard. Il peut être vendu sur n'importe quelle marketplace NFT Solana, déplacé entre wallets, utilisé comme collatéral sur des protocoles de prêt acceptant les NFT, ou intégré dans un autre contrat. Quiconque le détient au moment d'un appel `collectFees` reçoit les frais.
+
+## Présentation de l'interface
+
+1. Créez un pool CPMM, ou un pool CLMM avec une position plage complète, comme d'habitude.
+2. Allez dans **Liquidité → Créer → Burn & Earn**.
+3. Sélectionnez la position à verrouiller.
+4. Vérifiez les détails de la position (adresse NFT, taille, pool) et tapez la phrase de confirmation affichée par l'interface. Cette friction est intentionnelle car l'opération est irréversible.
+5. Cliquez sur **Confirmer, verrouiller la liquidité définitivement**.
+6. Un Fee Key NFT arrive dans votre wallet. Il apparaît sur la page Portfolio sous les positions verrouillées.
+
+Réclamez les frais de la même façon que pour toute autre position — via la page Portfolio ou via `collectFees`.
+
+## Surface API
+
+L'endpoint d'informations sur les pools retourne un champ `burnPercent` indiquant la part de la liquidité de ce pool verrouillée via Burn & Earn :
+
+```http
+GET https://api-v3.raydium.io/pools/info/list
+  ?poolType=standard
+  &poolSortField=default
+  &sortType=desc
+  &pageSize=1
+  &page=1
+```
+
+```json
+{
+  "data": [
+    {
+      "id": "...",
+      "burnPercent": 99.17,
+      ...
+    }
+  ]
+}
+```
+
+`burnPercent` est un indicateur pratique pour signaler la confiance : un token dont le LP est brûlé à 99%+ est dramatiquement moins susceptible d'être rug-pullé qu'un token dont le LP est brûlé à 0%.
+
+## Pièges à éviter
+
+- **Irréversible.** Le côté LP ne peut jamais être récupéré. Confirmez que le montant est quelque chose que vous êtes prêt à ne plus jamais toucher.
+- **Les plages étroites CLMM sont un piège.** Verrouillez uniquement des positions CLMM plage complète, à moins de vraiment comprendre qu'une position verrouillée à plage limitée cesse de générer des frais dès que le prix sort de la bande.
+- **Perdre le Fee Key NFT, c'est perdre les frais pour toujours.** Traitez-le comme un acte de propriété. Ne le brûlez pas accidentellement ; ne le stakez pas dans un contrat hostile.
+- **Mints Token-2022 avec frais de transfert** : Burn & Earn les prend en charge, mais la retenue de frais de transfert s'applique à chaque réclamation de frais — anticipez-la.
+- **Il n'existe pas de verrouillage partiel.** Si vous souhaitez 50% verrouillé et 50% mobile, divisez d'abord la position en deux, puis verrouillez uniquement l'une d'elles.
+
+## LaunchLab utilise Burn & Earn en coulisses
+
+Les tokens diplômés de [LaunchLab](/fr/products/launchlab) utilisent Burn & Earn pour le LP post-migration. La répartition par défaut sur le propre LaunchLab de Raydium : **90% des tokens LP sont brûlés** (verrouillés dans Burn & Earn) et **10% vont au créateur sous forme de Fee Key NFT**. Les autres plateformes construites sur LaunchLab peuvent configurer différentes répartitions burn / créateur / plateforme. Voir [`products/launchlab/platforms`](/fr/products/launchlab/platforms) et [`products/launchlab/creator-fees`](/fr/products/launchlab/creator-fees).
+
+## Où aller ensuite
+
+- [`products/cpmm/instructions`](/fr/products/cpmm/instructions) — mécaniques de réclamation de frais CPMM.
+- [`products/clmm/instructions`](/fr/products/clmm/instructions) — mécaniques de réclamation de frais CLMM.
+- [`products/launchlab/creator-fees`](/fr/products/launchlab/creator-fees) — utilisation côté créateur des Fee Key NFTs.
+
+Sources :
+
+- Interface web Raydium flux Burn & Earn sur raydium.io/liquidity.
+- Schéma de réponse `api-v3.raydium.io/pools/info/list`.

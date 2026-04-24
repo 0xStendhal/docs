@@ -1,0 +1,415 @@
+---
+title: "從自訂程式進行 CPI"
+description: "針對呼叫 Raydium 的鏈上程式的組合模式——托管、聚合器代理、自動複利 Vault——含完整範例，涵蓋帳戶建構、PDA 簽署者、remaining accounts 及 compute budget 規劃。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/integration-guides/cpi-integration)
+</Info>
+
+<Info>
+  [`sdk-api/rust-cpi`](/zh-Hant/sdk-api/rust-cpi) 涵蓋了呼叫每個 Raydium 程式的底層機制。本頁是較高層次的補充說明：*為何*要將 Raydium 組合進你自己的程式、*哪種*模式適合你的使用情境，以及端對端所需的完整黏合程式碼。
+</Info>
+
+## 何時 CPI 是正確工具
+
+當交易需要與只有你的程式才能進行的其他鏈上狀態變更原子性地發生時，自訂程式才有意義。常見情境：
+
+- **托管 / 限價單程式** — 使用者將某個 mint 存入你的托管帳戶，你的程式監控價格條件，觸發後原子性地透過 Raydium 進行 swap 並貸記使用者帳戶。
+- **聚合器代理** — 單一指令將 swap 路由經過 Raydium 及一個或多個其他 DEX，所有跳轉都在你程式擁有的單一滑點檢查下執行。
+- **自動複利 Vault** — 將 LP 或農場質押存入你的 Vault，Vault 按排程收割獎勵、重新提供流動性、發行份額代幣。
+- **策略 Vault** — 透過 CLMM 進行 swap 來再平衡的槓桿 LP 倉位；在一筆交易中平倉並 swap 抵押品的清算人。
+- **附自訂歸屬的代幣發行平台** — 你的程式持有歸屬代幣，並按排程釋放到 Raydium 池中。
+
+如果你只想從鏈下程式碼發送 swap，CPI 過於複雜——請使用 SDK。只有當與你自己的狀態原子性是需求時，CPI 的複雜性才值得。
+
+## 組合模式
+
+### 模式一：薄代理
+
+你的程式公開單一指令，驗證某些策略（例如白名單 mint 對、已驗證使用者的費用折扣），然後轉發給 Raydium。
+
+```
+┌──────────────┐   user tx    ┌────────────────┐  CPI  ┌──────────┐
+│ user         │─────────────▶│ your program   │──────▶│ Raydium  │
+└──────────────┘              │  (validate)    │       │  (CPMM)  │
+                              └────────────────┘       └──────────┘
+```
+
+狀態存放於使用者的 ATA 中。你的程式不持有代幣。信任足跡最小。
+
+### 模式二：托管
+
+你的程式擁有一個持有使用者輸入 mint 的 PDA。觸發時，PDA 簽署 CPI 給 Raydium，以 swap 自身餘額。
+
+```
+           deposit                   trigger
+   user ───────────▶  PDA vault  ───────────────▶  Raydium swap
+                     (your prog)                    (signed by PDA)
+                                                            │
+                                                            ▼
+                                                    PDA vault (output mint)
+                                                            │
+                                                     withdraw ▼
+                                                         user
+```
+
+關鍵細節：PDA 透過 `CpiContext::new_with_signer` 進行簽署。見[簽署者種子](#pda-signer-seeds)。
+
+### 模式三：組合多跳
+
+你的程式在一個指令中發出多個 CPI，對所有跳轉強制執行單一滑點限制。Raydium swap 指令各自有 `minimum_amount_out`，但你將其設為 0（或非常寬鬆的下限），並在最後一跳之後自行強制執行嚴格的最終最小值。
+
+```
+instruction:
+  CPI swap: tokenA → tokenB   (raydium, loose min)
+  CPI swap: tokenB → tokenC   (raydium / third-party, loose min)
+  CPI swap: tokenC → tokenD   (raydium, loose min)
+  require(user.tokenD_ata.amount - pre_balance >= user_min_out)
+```
+
+這為整個路由提供了單一的回滾閘門。只有當你信任每個跳轉的滑點安全性時才使用此模式；否則，讓每個跳轉強制執行自己的最小值。
+
+### 模式四：Vault / 策略
+
+你的程式在 PDA 中持有 LP 代幣或農場質押。Keeper（或使用者）呼叫 `compound()`，其中：
+
+1. 從農場收割獎勵。
+2. 將獎勵 swap 為池代幣（CPI 進入 CPMM 或 CLMM）。
+3. 將所得重新存入 LP（另一個 CPI）。
+4. 質押新的 LP（再一個 CPI）。
+
+全部在一筆交易中，使 Vault 的 NAV 原子性地移動。Compute budget 通常為 600k–1M CU；地址查詢表為必要條件。
+
+## 帳戶列表建構
+
+呼叫程式的 `Accounts` 結構體映射 Raydium 程式的帳戶順序，但大多數 Raydium 端帳戶是 `UncheckedAccount`，因為 Raydium 自行驗證它們。你只對*你*擁有的帳戶添加約束：
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_spl::token::{Token, TokenAccount};
+
+#[derive(Accounts)]
+pub struct EscrowSwap<'info> {
+    /// The escrow PDA; holds input mint and signs the CPI.
+    #[account(
+        mut,
+        seeds = [b"escrow", user.key().as_ref()],
+        bump = escrow.bump,
+    )]
+    pub escrow: Account<'info, Escrow>,
+
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    // ----- Raydium-side accounts, mostly unchecked -----
+
+    /// CHECK: validated by CPMM
+    #[account(mut)] pub pool_state: UncheckedAccount<'info>,
+    /// CHECK: validated by CPMM
+    pub amm_config: UncheckedAccount<'info>,
+    /// CHECK: validated by CPMM
+    pub pool_authority: UncheckedAccount<'info>,
+    #[account(mut)] pub input_vault:  Account<'info, TokenAccount>,
+    #[account(mut)] pub output_vault: Account<'info, TokenAccount>,
+    /// CHECK: validated by CPMM
+    #[account(mut)] pub observation_state: UncheckedAccount<'info>,
+
+    /// Escrow's input ATA — owned by the escrow PDA.
+    #[account(
+        mut,
+        associated_token::mint = input_mint,
+        associated_token::authority = escrow,
+    )]
+    pub escrow_input_ata: Account<'info, TokenAccount>,
+
+    /// Escrow's output ATA.
+    #[account(
+        mut,
+        associated_token::mint = output_mint,
+        associated_token::authority = escrow,
+    )]
+    pub escrow_output_ata: Account<'info, TokenAccount>,
+
+    pub input_mint:  Account<'info, anchor_spl::token::Mint>,
+    pub output_mint: Account<'info, anchor_spl::token::Mint>,
+
+    pub cpmm_program:       Program<'info, raydium_cp_swap::program::RaydiumCpSwap>,
+    pub token_program:      Program<'info, Token>,
+    pub token_program_2022: Program<'info, anchor_spl::token_2022::Token2022>,
+}
+```
+
+這種不對稱性——對你的帳戶嚴格驗證，對 Raydium 的帳戶使用 `UncheckedAccount`——並非懶惰。接收方驗證自己的帳戶；在呼叫方雙重驗證只會白耗 CU，且在 Raydium 發布新的結構體佈局欄位時有脫節風險。
+
+## CPI 呼叫本身
+
+```rust
+use raydium_cp_swap::cpi::{self, accounts::Swap as CpmmSwap};
+
+pub fn escrow_swap(
+    ctx: Context<EscrowSwap>,
+    amount_in: u64,
+    minimum_amount_out: u64,
+) -> Result<()> {
+    let user_key = ctx.accounts.user.key();
+    let bump     = ctx.accounts.escrow.bump;
+    let seeds: &[&[u8]] = &[b"escrow", user_key.as_ref(), &[bump]];
+    let signer: &[&[&[u8]]] = &[seeds];
+
+    let cpi_accounts = CpmmSwap {
+        payer:                ctx.accounts.user.to_account_info(),
+        authority:            ctx.accounts.escrow.to_account_info(),
+        amm_config:           ctx.accounts.amm_config.to_account_info(),
+        pool_state:           ctx.accounts.pool_state.to_account_info(),
+        input_token_account:  ctx.accounts.escrow_input_ata.to_account_info(),
+        output_token_account: ctx.accounts.escrow_output_ata.to_account_info(),
+        input_vault:          ctx.accounts.input_vault.to_account_info(),
+        output_vault:         ctx.accounts.output_vault.to_account_info(),
+        input_token_program:  ctx.accounts.token_program.to_account_info(),
+        output_token_program: ctx.accounts.token_program.to_account_info(),
+        input_token_mint:     ctx.accounts.input_mint.to_account_info(),
+        output_token_mint:    ctx.accounts.output_mint.to_account_info(),
+        observation_state:    ctx.accounts.observation_state.to_account_info(),
+    };
+
+    let cpi_ctx = CpiContext::new_with_signer(
+        ctx.accounts.cpmm_program.to_account_info(),
+        cpi_accounts,
+        signer,
+    );
+
+    cpi::swap_base_input(cpi_ctx, amount_in, minimum_amount_out)?;
+    Ok(())
+}
+```
+
+### PDA 簽署者種子
+
+只有當作為 `authority` 傳入的 PDA 符合呼叫方所宣稱的衍生方式時，CPI 才能成功。兩者必須在以下方面達成一致：
+
+1. 種子位元組序列（此處為 `[b"escrow", user.key().as_ref()]`）。
+2. Bump。
+3. 呼叫程式 ID（你的程式，而非 Raydium 的）。
+
+Raydium 不在乎 authority 是誰——它只在乎 `authority` 簽名涵蓋了交易，且輸入 ATA 由該 authority 擁有。驗證發生在 `anchor_spl::token::transfer`：ATA 的 `authority` 欄位必須等於簽署者。
+
+常見錯誤：將 `user` 作為 authority 傳入（並從由托管 PDA 擁有的 `escrow_input_ata` 轉帳）。SPL Token 程式會以 `owner mismatch` 拒絕。始終使 `authority` 欄位與 ATA 擁有者相符。
+
+## Remaining accounts
+
+幾個 Raydium 指令在固定帳戶之後附加了可變長度的帳戶列表——**remaining accounts**。
+
+- **CLMM `SwapV2`**：1–8 個 `TickArrayState` 帳戶，用於 swap 可能穿越的 tick 陣列，按 swap 方向排列。
+- **Farm v6 `Deposit` / `Harvest` / `Withdraw`**：`(reward_vault, user_reward_ata)` 配對，每個活躍獎勵槽一對。
+- **Token-2022 transfer-hook mints**：transfer-hook 程式加上 hook 所需的任何帳戶。
+
+Anchor CPI 助手不對 remaining accounts 進行型別檢查。透過以下方式傳遞：
+
+```rust
+let cpi_ctx = CpiContext::new_with_signer(program, accounts, signer)
+    .with_remaining_accounts(ctx.remaining_accounts.to_vec());
+```
+
+**順序很重要。** 對於 CLMM：
+
+```
+remaining = [
+    tick_array_in_direction_0,    // first one crossed
+    tick_array_in_direction_1,
+    ...,
+]
+```
+
+對於 farm v6 harvest：
+
+```
+remaining = [
+    reward_vault_0, user_reward_ata_0,
+    reward_vault_1, user_reward_ata_1,
+    // omit any slot whose reward_state is Uninitialized
+]
+```
+
+你的呼叫程式必須將從客戶端接收到的 remaining accounts 原封不動地傳遞。不要嘗試過濾或重新排序它們。
+
+## 組合呼叫的 Compute budget
+
+一個 CPI 本身花費約 1,500 CU；被呼叫方自己的 CU 使用疊加其上。每個 Raydium CPI 的大致 budget：
+
+| 呼叫 | CU（SPL Token） | CU（Token-2022） |
+|------|----------------|-----------------|
+| CPMM swap_base_input | ~150,000 | ~200,000 |
+| CLMM swap_v2（單一 tick array） | ~180,000 | ~230,000 |
+| CLMM swap_v2（跨越 2 個 tick） | ~220,000 | ~270,000 |
+| Farm v6 deposit | ~120,000 | ~150,000 |
+| Farm v6 harvest（每個獎勵槽） | +30,000 | +40,000 |
+| AMM v4 swap_base_in | ~140,000 | n/a |
+
+每個 CPI 框架加 ~1,500，你自己的程式開銷加 ~20,000。執行 `harvest → swap A → swap B → deposit LP → stake LP` 的自動複利器輕鬆達到 700k CU。
+
+請始終設定明確的 `ComputeBudgetProgram::set_compute_unit_limit`：
+
+```ts
+import { ComputeBudgetProgram } from "@solana/web3.js";
+
+const tx = new Transaction().add(
+  ComputeBudgetProgram.setComputeUnitLimit({ units: 900_000 }),
+  ComputeBudgetProgram.setComputeUnitPrice({ microLamports: priorityFeeMicroLamports }),
+  yourInstruction,
+);
+```
+
+預設的 200k CU 上限在組合呼叫完成之前就會悄無聲息地耗盡。
+
+## 錯誤傳播
+
+Raydium 的程式回傳帶有穩定錯誤代碼的 Anchor 錯誤。你的呼叫程式將其視為 `Err(ProgramError::Custom(code))`。預設向上傳播：
+
+```rust
+cpi::swap_base_input(cpi_ctx, amount_in, minimum_amount_out)?;
+```
+
+或攔截特定代碼：
+
+```rust
+use raydium_cp_swap::error::ErrorCode as CpmmErr;
+
+match cpi::swap_base_input(cpi_ctx, amount_in, minimum_amount_out) {
+    Ok(_) => {},
+    Err(err) if is_err(err, CpmmErr::ExceededSlippage) => {
+        // Your program might want to retry at a larger slippage, or unwind state.
+        return err!(YourErr::PoolTooVolatile);
+    }
+    Err(err) => return Err(err),
+}
+```
+
+錯誤代碼到含義的映射按 IDL 政策（[`sdk-api/anchor-idl`](/zh-Hant/sdk-api/anchor-idl)）保持穩定；新代碼附加在末尾，現有代碼的含義永不更改。
+
+## 完整範例：限價單托管
+
+流程：
+
+1. **`open_order`** — 使用者將 `amount_in` 的 `input_mint` 存入托管 PDA；記錄目標 `min_amount_out` 和到期時間。
+2. **`execute_order`** — 任何人（keeper）以當前池帳戶呼叫。程式檢查當前報價 ≥ `min_amount_out`，然後 CPI Raydium swap 並將輸出保留在托管中。
+3. **`claim`** — 使用者從托管中提取輸出 mint。
+
+```rust
+#[account]
+pub struct LimitOrder {
+    pub user:          Pubkey,
+    pub input_mint:    Pubkey,
+    pub output_mint:   Pubkey,
+    pub amount_in:     u64,
+    pub min_out:       u64,
+    pub expiry_unix:   i64,
+    pub state:         u8,    // 0 open, 1 filled, 2 cancelled, 3 expired
+    pub bump:          u8,
+}
+
+#[program]
+pub mod limit_orders {
+    use super::*;
+
+    pub fn execute_order(
+        ctx: Context<ExecuteOrder>,
+    ) -> Result<()> {
+        let order = &ctx.accounts.order;
+        require!(order.state == 0, OrderErr::NotOpen);
+        require!(Clock::get()?.unix_timestamp < order.expiry_unix, OrderErr::Expired);
+
+        let user_key = order.user;
+        let seeds: &[&[u8]] = &[b"order", user_key.as_ref(), &[order.bump]];
+        let signer: &[&[&[u8]]] = &[seeds];
+
+        let pre_out_balance = ctx.accounts.escrow_output_ata.amount;
+
+        let cpi_accounts = CpmmSwap {
+            payer:                ctx.accounts.keeper.to_account_info(),
+            authority:            ctx.accounts.order.to_account_info(),
+            amm_config:           ctx.accounts.amm_config.to_account_info(),
+            pool_state:           ctx.accounts.pool_state.to_account_info(),
+            input_token_account:  ctx.accounts.escrow_input_ata.to_account_info(),
+            output_token_account: ctx.accounts.escrow_output_ata.to_account_info(),
+            input_vault:          ctx.accounts.input_vault.to_account_info(),
+            output_vault:         ctx.accounts.output_vault.to_account_info(),
+            input_token_program:  ctx.accounts.token_program.to_account_info(),
+            output_token_program: ctx.accounts.token_program.to_account_info(),
+            input_token_mint:     ctx.accounts.input_mint.to_account_info(),
+            output_token_mint:    ctx.accounts.output_mint.to_account_info(),
+            observation_state:    ctx.accounts.observation_state.to_account_info(),
+        };
+
+        let cpi_ctx = CpiContext::new_with_signer(
+            ctx.accounts.cpmm_program.to_account_info(),
+            cpi_accounts,
+            signer,
+        );
+
+        // Let the escrow enforce the minimum — we trust Raydium's slippage, but we
+        // also re-check our own post-swap delta in case a future change ever relaxes it.
+        cpi::swap_base_input(cpi_ctx, order.amount_in, order.min_out)?;
+
+        ctx.accounts.escrow_output_ata.reload()?;
+        let delta = ctx.accounts.escrow_output_ata.amount
+            .checked_sub(pre_out_balance)
+            .ok_or(error!(OrderErr::AccountingError))?;
+        require!(delta >= order.min_out, OrderErr::InsufficientOutput);
+
+        let order = &mut ctx.accounts.order;
+        order.state = 1;
+        Ok(())
+    }
+}
+```
+
+Keeper 支付交易費用（他們在其他地方獲得 keeper 費用——此處未顯示）。托管 PDA 簽署 CPI。Raydium 端的滑點檢查*與*托管自身的 delta 檢查都強制執行下限——雙重保障。
+
+## 測試
+
+將 Raydium 程式引入本地驗證器進行整合測試（從 `Anchor.toml`）：
+
+```toml
+[test.validator]
+clone = [
+  { address = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK" }, # CPMM
+  { address = "CLMM...." },                                     # CLMM
+  { address = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8" }, # AMM v4
+  { address = "FarmqiPv5eAj3j1GMdMCMUGXqPUvmquZtMy86QH6rzhG" }, # Farm v6
+]
+```
+
+同時克隆池狀態帳戶，這樣你的測試才能實際執行 swap；`anchor test` 在啟動時從主網獲取它們。見 [`sdk-api/rust-cpi`](/zh-Hant/sdk-api/rust-cpi#testing-a-cpi-flow)。
+
+## 組合特有的陷阱
+
+### 重入
+
+Solana 沒有真正的重入——CPI 無法在同一次呼叫中回呼到原始程式。但你仍可能陷入邏輯重入：一個 CPI 讀取你的狀態，然後你的程式碼再次讀取它，假設 CPI 沒有改變它。對於 Raydium，CPI 不會觸及你的狀態，所以這比閃電貸款情境的關注度低。但如果你將 Raydium 與借貸協議組合，請注意這一點。
+
+### 帳戶可變性漂移
+
+如果你的程式將帳戶作為 `mut` 傳入，但 Raydium 期望其為唯讀（或反之），執行時期將以 `InvalidAccountData` 拒絕呼叫。始終在 IDL 中檢查 Raydium 指令的預期可變性；`anchor_cp_swap::cpi::accounts::Swap` 透過其欄位型別強制執行。
+
+### Token-2022 程式欄位
+
+輸入和輸出 mint 可能在不同的代幣程式下——一個 SPL Token，一個 Token-2022。CPI 有獨立的 `input_token_program` 和 `output_token_program` 欄位正是為此原因。始終檢查每個 mint 的 `owner` 欄位，並將正確的程式路由到各自的槽中。
+
+### 版本化交易
+
+包含 2 個以上 Raydium CPI 加上 ATA 建立的組合交易很少能放入舊版（v0-without-LUT）交易中。使用帶有地址查詢表的 V0；透過 `raydium.getRaydiumLutAddresses()` 獲取 Raydium 的公共 LUT。
+
+## 參考資源
+
+- [`sdk-api/rust-cpi`](/zh-Hant/sdk-api/rust-cpi) — 底層 CPI 機制。
+- [`integration-guides/priority-fee-tuning`](/zh-Hant/integration-guides/priority-fee-tuning) — 調整 compute budget。
+- [`products/cpmm/code-demos`](/zh-Hant/products/cpmm/code-demos)、[`products/clmm/code-demos`](/zh-Hant/products/clmm/code-demos)、[`products/farm-staking/code-demos`](/zh-Hant/products/farm-staking/code-demos) — 各產品 CPI 程式碼片段。
+
+來源：
+
+- [raydium-cp-swap CPI crate](https://github.com/raydium-io/raydium-cp-swap)
+- [raydium-clmm CPI crate](https://github.com/raydium-io/raydium-clmm)
+- [Anchor CPI 文件](https://www.anchor-lang.com/docs/cross-program-invocations)

@@ -1,0 +1,106 @@
+---
+title: "CLMM 概覽"
+description: "Raydium 的 CLMM 是什麼、集中流動性與恆定乘積池有何不同，以及何時應選擇它而非 CPMM 或 AMM v4。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/clmm/overview)
+</Info>
+
+## 一段話摘要
+
+CLMM — **C**oncentrated **L**iquidity **M**arket **M**aker（集中流動性做市商）— 是 Raydium 的 Uniswap v3 風格 AMM。CLMM 不將流動性提供者的存款分散到整條價格曲線上，而是讓 LP 將資金存入**特定價格區間**。在該區間內，每一美元的存款效益遠高於 CPMM 池；在區間之外，存款不賺取任何費用，並以單邊餘額的形式閒置。此程式以 **tick**（離散化的價格桶）為單位追蹤流動性，以 Q64.64 定點數表示的價格平方根（`sqrt_price_x64`）對池狀態進行定價，並為每個 LP 倉位鑄造一個 **NFT**，而非可替代的 LP 代幣。
+
+## CLMM 帶來的優勢
+
+- **資本效率。** 將流動性集中在平價附近 ±0.1% 範圍內的穩定幣對 LP，相較於同幣對的 CPMM 池，每美元 TVL 賺取的手續費可超過 100 倍。
+- **倉位層級的手續費計算。** 手續費按倉位累積，而非按 LP mint 累積。同一池中兩個倉位，依據其設定的區間及價格走過的路徑，將獲得不同的手續費收入。
+- **每對幣種可設定多個費率層級。** 一對幣種可擁有多個 CLMM 池，各自綁定不同的 `AmmConfig`，擁有獨立的交易手續費率和 tick-spacing。網頁 UI 與路由器會優先顯示當前價格下流動性最充裕的層級。
+- **可直接在池上設置激勵。** 每個池最多可附加三條獎勵代幣流；倉位根據其貢獻的「秒數 × 在範圍內流動性」按比例領取獎勵。詳見 [`products/clmm/fees`](/zh-Hant/products/clmm/fees)。
+- **NFT 倉位。** 每個倉位都是一個非同質化代幣，其 mint 等於一個確定性的 PDA。轉移 NFT 即轉移倉位；錢包和 UI 可以像顯示收藏品一樣顯示倉位。
+- **Token-2022 支援**，幣對兩側均適用，延伸功能限制與 CPMM 相同。
+
+## CLMM 不適合的情況
+
+- **不適合設定後放著不管。** 在 SOL 價格為 \$160 時設定的區間，若 SOL 跌至 \$80，除非主動調整，否則將不賺取任何費用。CLMM 適合積極管理的 LP；被動型 LP 應選擇 CPMM。
+- **開設倉位並非零成本。** 倉位跨越的每個新 tick-array 都必須初始化，需支付租金。寬幅區間成本較低；窄幅區間則不然。
+- **不是 CLOB。** 與 AMM v4 不同，CLMM 不依賴 OpenBook。所有流動性均存放於 tick map 上。
+- **不是 CPMM 的超集。** 跨越最大區間 `[tick_min, tick_max]` 的 CLMM 倉位行為*類似於* CPMM，但 gas 費用不同、手續費計算模型不同，且沒有可替代的 LP 代幣。若您需要簡單的可替代 LP 池，請使用 CPMM。
+
+## CLMM 與 CPMM 及 AMM v4 的差異
+
+| 維度 | AMM v4 | CPMM | CLMM |
+|-----------|--------|------|------|
+| 曲線 | 恆定乘積 | 恆定乘積 | 集中流動性（tick 型） |
+| LP 份額 | 可替代 LP mint | 可替代 LP mint | 每倉位 NFT |
+| 流動性分佈 | 覆蓋所有價格 | 覆蓋所有價格 | 在用戶選擇的區間內 |
+| 費率層級 | 固定 0.25% | 依 `AmmConfig`（例如 0.25%、1%） | 依 `AmmConfig` × tick-spacing |
+| 主動管理 | 不適用 | 不適用 | **必要** |
+| 手續費計算 | 池層級 | 池層級 | 倉位層級 |
+| 獎勵農場 | 獨立 Farm 程式 | 獨立 Farm 程式 | 內建（最多 3 項獎勵） |
+| Token-2022 | 否 | 是 | 是 |
+| 鏈上預言機 | 否 | `observation` 環形緩衝 | 每池 `observation` 陣列 |
+
+## 心智模型
+
+將 CLMM 池視為三個疊加的資料結構：
+
+1. **`sqrt_price` 空間中的連續曲線。** 池的價格以 `sqrt_price_x64`（Q64.64 定點數）表示。Swap 沿著此曲線行進；在 tick 邊界內，數學運算採用標準集中流動性 AMM 數學（詳見 [`algorithms/clmm-math`](/zh-Hant/algorithms/clmm-math)）。
+2. **離散 tick map。** 價格量化為 tick — `1.0001` 的整數次冪。每個 tick 有一個已知的 `sqrt_price`。倉位以整數 tick 索引作為端點參照。Tick 索引按固定大小分組為 **tick arrays** 進行存儲。
+3. **每倉位手續費與獎勵帳簿。** 每個倉位在最後一次更新時儲存全局的 `fee_growth_inside`。當 LP 操作倉位（開設、關閉、調整、領取）時，程式用當前全局值減去儲存值，計算應付金額。這是 Uniswap v3 的 `feeGrowthInside0X128 / feeGrowthInside1X128` 模式。
+
+每個用戶操作均分解為對這三個結構的狀態轉換：
+
+- **開設倉位：** 選擇 tick 區間、存入代幣、鑄造 NFT、將流動性插入區間內的 tick map、初始化任何先前為空的 tick-arrays。
+- **增加／減少流動性：** 調整 NFT 關聯倉位帳戶及 tick map 中存儲的數量；同時領取已累積的手續費。
+- **Swap：** 從當前 `sqrt_price_x64` 沿交易方向行進，消耗活躍流動性，直到輸入耗盡或到達下一個已初始化的 tick；越過 tick，在新的一側增加或移除流動性。
+- **領取手續費／獎勵：** 為每一側及每條獎勵流計算 `fee_growth_inside_now − fee_growth_inside_last` × `position_liquidity`；完成轉出。
+
+池本身對哪些倉位處於開設狀態並不在意。在相同區間內的兩個 LP 看到相同的手續費增長路徑，按各自的 `liquidity` 數量比例縮放。
+
+## 何時選擇 CLMM
+
+在以下情況選擇 CLMM：
+
+- 您正為**穩定或均值回歸幣對**（USDC/USDT、jitoSOL/SOL、wBTC/BTC）提供流動性，並希望將流動性集中在平價附近。
+- 您是**做市商**，願意監控價格並進行再平衡。
+- 您特別需要**池層級的激勵排放**，而不想另外建立獨立的農場。
+- 您需要為自己的 LP 產品（金庫、結構化產品等）進行**倉位層級的計算**。
+
+在以下情況優先選擇 [CPMM](/zh-Hant/products/cpmm)：
+
+- 您正在推出一個價格尚未確定的新代幣。
+- 您需要單一可替代的 LP 代幣，可用於質押、鎖定或組合。
+- 您希望享有被動 LP 體驗。
+
+在以下情況優先選擇 [AMM v4](/zh-Hant/products/amm-v4)：
+
+- 您特別需要 AMM v4 在 OpenBook 上提供的混合 CLOB 深度。
+- 您正在遷移現有的 AMM v4 整合，且不打開新倉位。
+
+## 倉位即 NFT
+
+CLMM 倉位在鏈上由三個帳戶表示：
+
+- 供應量為 1 的**倉位 NFT mint**。
+- 以 NFT mint 為鍵值的**個人倉位狀態**帳戶，存儲倉位的 tick、流動性及最後觀察到的手續費增長值。
+- 位於池的 `(tick_lower, tick_upper)` 桶中的**協議倉位狀態**帳戶，存儲該區間的聚合流動性及手續費／獎勵增長快照。
+
+轉移 NFT 即轉移倉位 — 個人倉位帳戶的權限屬於 NFT 所有者。這是 Uniswap v3 率先採用的模式，在 Solana 的帳戶模型中實現。詳細說明請參閱 [`products/clmm/ticks-and-positions`](/zh-Hant/products/clmm/ticks-and-positions)。
+
+## 下一步
+
+- [帳戶](/zh-Hant/products/clmm/accounts) — 池、config、tick-array 及倉位帳戶佈局。
+- [Tick 與倉位](/zh-Hant/products/clmm/ticks-and-positions) — tick map、tick-spacing、tick-array 大小、基於 NFT 的倉位。
+- [數學](/zh-Hant/products/clmm/math) — `sqrt_price_x64`、swap 逐步計算、`fee_growth_inside` 推導。
+- [指令](/zh-Hant/products/clmm/instructions) — `OpenPosition`、`IncreaseLiquidity`、`Swap`、`CollectRewards` 等。
+- [手續費與獎勵](/zh-Hant/products/clmm/fees) — 倉位層級手續費模型及三個獎勵槽位。
+- [程式碼示範](/zh-Hant/products/clmm/code-demos) — 以 TypeScript 實作開設／調整／swap／領取操作。
+
+資料來源：
+
+- [Raydium CLMM 原始碼 — `raydium-io/raydium-clmm`](https://github.com/raydium-io/raydium-clmm)
+- Uniswap v3 白皮書（"Uniswap v3 Core"），CLMM 直接繼承其數學模型
+- [`reference/program-addresses`](/zh-Hant/reference/program-addresses) 查看官方程式 ID

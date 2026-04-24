@@ -1,0 +1,194 @@
+---
+title: "Создание пула CPMM"
+description: "От двух токенов до живого пула CPMM: путь через веб-интерфейс и программный путь, включая проверку после создания."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/user-flows/create-cpmm-pool)
+</Info>
+
+<Info>
+  CPMM — правильный выбор для большинства новых пулов в 2026 году: создание обходится дешевле, чем AMM v4 (~0.15 SOL против ~0.6 SOL), поддерживает Token-2022 и является рекомендованным вариантом по умолчанию для публичных листингов. Эта страница проведёт вас от «у меня есть два токена» до «любой может делать своп в моём пуле».
+</Info>
+
+## Что потребуется
+
+- Solana-кошелёк, на котором есть:
+  - Достаточное количество каждого токена для начального пополнения ликвидности. Минимальный объём в USD формально не ограничен, но при суммарном TVL пула ниже ~\$5,000 торговля выглядит сломанной и пользователи уходят.
+  - ~0.2 SOL для оплаты ренты за создание пула + создание ATA + приоритетные комиссии.
+- Адреса минтов обоих токенов. Порядок не важен — программа канонизирует его самостоятельно.
+- Опционально: конкретный **`AmmConfig`**, если вы хотите нестандартный уровень комиссии. AmmConfig по умолчанию для CPMM — комиссия 0.25% (25 / 10,000), что подходит большинству пар.
+
+## Инструкция по UI
+
+На странице [raydium.io/liquidity/create-pool](https://raydium.io/liquidity/create-pool):
+
+1. **Выберите тип пула.** Выберите *Standard AMM (CPMM)*. Не выбирайте *Concentrated (CLMM)*, если не знаете, что такое тик-математика — CPMM является правильным значением по умолчанию.
+
+2. **Введите оба токена.** Вставьте адреса минтов или найдите по символу. Для минтов Token-2022 интерфейс помечает их чипом «2022» и предупреждает о transfer-комиссиях / transfer-хуках.
+
+3. **Установите уровень комиссии.** В выпадающем списке отображаются доступные `AmmConfig`:
+   - 0.25% (по умолчанию) — стандартные/волатильные пары общего назначения
+   - 1.0% — экзотические пары, высоковолатильные мем-токены
+   - 0.01% — пары stable-stable (в стиле USDC-USDT)
+
+   В зависимости от комбинации токенов число доступных конфигураций может быть меньше.
+
+4. **Установите начальную цену и депозит.** Введите количество токена A; интерфейс вычислит соответствующее количество токена B при указанной начальной цене. Оба количества списываются при создании пула.
+
+5. **Проверьте данные.** Панель сводки показывает:
+   - Адреса минтов пула
+   - Начальный объём LP (расчётный)
+   - Комиссии, которые будут начисляться LP
+   - Единовременная рента за создание (невозвратная)
+
+6. **Подтвердите и подпишите.** Транзакция создаёт состояние пула, LP-минт и оба vault'а за один раз, затем минтит начальные LP-токены на ваш кошелёк.
+
+7. **Подождите индексации.** Пул сразу доступен для торговли on-chain, но фронтенд Raydium забирает его за 1–5 минут (цикл индексации API-v3). Агрегаторы обычно видят пул в течение 30 секунд через сканирование on-chain.
+
+## Программная инструкция
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const connection = new Connection("https://api.mainnet-beta.solana.com", "confirmed");
+const owner      = Keypair.fromSecretKey(/* ... */);
+
+const raydium = await Raydium.load({
+  connection,
+  owner,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
+});
+
+// 1. Pick the AmmConfig. getCpmmConfigs() returns all available fee tiers.
+const feeConfigs = await raydium.api.getCpmmConfigs();
+const chosenConfig = feeConfigs.find(c => c.tradeFeeRate === 2500); // 0.25%
+if (!chosenConfig) throw new Error("Fee config not found");
+
+// 2. Token info for both mints. If one is Token-2022, the SDK detects it.
+const mintA = await raydium.token.getTokenInfo(new PublicKey("So111..."));   // WSOL
+const mintB = await raydium.token.getTokenInfo(new PublicKey("EPjFW..."));   // USDC
+
+// 3. Build and submit the create-pool transaction.
+const { execute, extInfo } = await raydium.cpmm.createPool({
+  programId:       new PublicKey("CPMMoo8L3F4NbTegBCKVNunggL7H1Zpdmwpwh8KMoZ0F"),
+  poolFeeAccount:  chosenConfig.protocolOwner,
+  mintA,
+  mintB,
+  mintAAmount: new BN(10_000_000_000),     // 10 SOL (9 decimals)
+  mintBAmount: new BN(1_000_000_000),      // 1000 USDC (6 decimals)
+  startTime:   new BN(0),                  // 0 = live immediately
+  feeConfig:   chosenConfig,
+  associatedOnly:      false,
+  ownerInfo: { useSOLBalance: true },      // wrap SOL for us
+  txVersion:           TxVersion.V0,
+  computeBudgetConfig: { units: 600_000, microLamports: 50_000 },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+
+console.log("Pool ID:   ", extInfo.address.poolId.toBase58());
+console.log("LP mint:   ", extInfo.address.lpMint.toBase58());
+console.log("Vault A:   ", extInfo.address.vaultA.toBase58());
+console.log("Vault B:   ", extInfo.address.vaultB.toBase58());
+console.log("Tx sig:    ", txId);
+```
+
+### Выбор начальной цены
+
+Начальная спот-цена пула равна `mintBAmount / mintAAmount` (с учётом десятичных знаков). Если вы вносите 10 SOL и 1000 USDC, начальная цена SOL составит \$100. Выбирайте значение, близкое к рыночному курсу — если вы зададите 10 SOL и 100 USDC (подразумевая \$10/SOL), арбитражники опустошат пул за считанные минуты, пока рынки не выровняются.
+
+### Права и порядок токенов
+
+Порядок `mintA` / `mintB` **не** произвольный — программа CPMM требует `mintA < mintB` по байтам pubkey. SDK автоматически меняет их местами, если вы передали их в неправильном порядке, и корректирует суммы депозита соответственно, но итоговое присвоение `token0/token1` в пуле следует канонному порядку, а не вашему.
+
+## Чеклист после создания
+
+1. **Пул существует on-chain.** Запросите состояние:
+   ```ts
+   const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId });
+   console.log(pool.poolInfo.price, pool.poolInfo.tvl);
+   ```
+
+2. **Тестовый своп.** Отправьте небольшой своп (например, 0.01 SOL), чтобы убедиться, что математика работает и ни одно расширение Token-2022 не блокирует перевод:
+   ```ts
+   const quote = raydium.cpmm.computeAmountOut({
+     poolInfo: pool.poolInfo,
+     amountIn: new BN(10_000_000),  // 0.01 SOL
+     mintIn:   pool.poolInfo.mintA.address,
+     mintOut:  pool.poolInfo.mintB.address,
+     slippage: 0.01,
+   });
+   console.log("Expected out:", quote.amountOut.toString());
+   ```
+
+3. **LP-токены в кошельке.** Проверьте, что у владельца есть начальный объём LP:
+   ```ts
+   const lpBalance = await connection.getTokenAccountBalance(ownerLpAta);
+   console.log(lpBalance.value.uiAmountString);
+   ```
+
+4. **Обнаруживаемость.** Подождите 5 минут, затем:
+   ```bash
+   curl "https://api-v3.raydium.io/pools/info/ids?ids=<POOL_ID>"
+   ```
+   Должен вернуться результат. Если через 30 минут ничего нет, пул, вероятно, помечен как `hide` (проверка на мошенничество); обратитесь в Telegram Raydium.
+
+## Особенности Token-2022
+
+Если у одного из минтов есть расширение **transfer fee** (Token-2022), учтите:
+
+- Каждый своп в/из пула платит transfer-комиссию эмитенту минта. Математика пула корректно учитывает это (пользователи получают чистую сумму за вычетом комиссий), но эффективные комиссии за своп равны `pool_fee + transfer_fee`. Отображаемый APR LP-провайдера должен вычитать долю transfer-комиссии.
+- Сам vault пула НЕ платит transfer-комиссии (Token-2022 освобождает внесённые в белый список аккаунты; vault'ы Raydium занесены в белый список по умолчанию).
+- Подробности математики — в [`algorithms/token-2022-transfer-fees`](/ru/algorithms/token-2022-transfer-fees).
+
+Если у одного из минтов есть расширение **transfer-hook**, ID программы хука фиксируется в состоянии пула. Каждый своп вызывает хук; если программа хука будет обновлена до чего-то вредоносного, пул становится неработоспособным для свопов. Об этом риске стоит предупреждать пользователей; интерфейс отображает ID программы хука в панели информации о пуле.
+
+Минты с флагом **non-transferable** не могут использоваться в пулах CPMM — создание пула завершится с ошибкой.
+
+## Распространённые ошибки
+
+### 1. Неверная начальная цена
+
+Слишком высокая: арбитражники опустошат ваш mintB. Слишком низкая: арбитражники опустошат ваш mintA. В любом случае вы платите за их ребалансировку. Сверьтесь с рынком перед подписанием.
+
+### 2. Отсутствие приоритетных комиссий в mainnet
+
+Без приоритетных комиссий транзакции создания пула при перегрузке сети занимали более 60 секунд и истекали. Всегда задавайте `computeBudgetConfig` с ненулевым `microLamports`.
+
+### 3. Недостаточная начальная ликвидность
+
+Начальный объём LP равен `sqrt(mintAAmount * mintBAmount)`. Если обе стороны содержат менее 10,000 наименьших единиц, LP-минт получает ничтожный объём и последующие расчёты LP страдают от округления. Вносите как минимум 10,000+ единиц с каждой стороны.
+
+### 4. Дублирующиеся пулы
+
+CPMM допускает несколько пулов для одной пары `(mintA, mintB)`, если у них разные AmmConfig. SDK предупредит, но не заблокирует создание. Дублирующиеся пулы на одном уровне комиссии дробят ликвидность; сначала проверьте существующие пулы:
+
+```ts
+const existing = await raydium.api.fetchPoolByMints({
+  mint1: mintA.address,
+  mint2: mintB.address,
+});
+```
+
+### 5. Минты с ограниченными правами
+
+Минт с `freeze_authority` может заморозить vault пула — вся ликвидность окажется заблокированной. Крупные минты (USDC и др.) могут быть заморожены эмитентом; для LP, доверяющих эмитенту, это обычно допустимо. Для неизвестных минтов убедитесь, что freeze authority равен null или является разумным мультисигом, прежде чем вносить значительную ликвидность.
+
+## Ссылки
+
+- [`products/cpmm/accounts`](/ru/products/cpmm/accounts) — структура PoolState.
+- [`products/cpmm/instructions`](/ru/products/cpmm/instructions) — инструкция `initialize`.
+- [`products/cpmm/code-demos`](/ru/products/cpmm/code-demos) — дополнительные примеры SDK.
+- [`user-flows/add-remove-liquidity`](/ru/user-flows/add-remove-liquidity) — следующий шаг после создания пула.
+
+Источники:
+
+- Хелпер `cpmm.createPool` из Raydium SDK v2.
+- Проверка после создания через эндпоинты пулов `api-v3.raydium.io`.

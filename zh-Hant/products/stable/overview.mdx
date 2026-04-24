@@ -1,0 +1,82 @@
+---
+title: "Stable AMM 概覽"
+description: "Stable AMM 以插值查找表取代常數乘積曲線，降低相關資產的滑點。使用與 AMM v4 相同的 OpenBook 整合。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/stable/overview)
+</Info>
+
+## 一段話摘要
+
+Stable AMM 是 Raydium AMM 的一種變體，以**預先填充的查找表**取代曲線公式。池子不使用 x·y=k，而是儲存一個稀疏的 (x, y, price) 點陣列，並以**二元搜尋 + 線性插值**來報價。這種設計特別適合穩定幣對及其他具有已知價格關係的資產：1 對 1 錨定代幣之間的 swap 滑點趨近於零。與 AMM v4 相同，它與 OpenBook 市場掛鉤並在那裡發布限價訂單。目前流動性較薄；大多數整合者透過 [AMM Routing 程式](/zh-Hant/products/routing) 存取 Stable 池子。
+
+## 為何使用查找表而非 xy=k
+
+常數乘積 AMM 在價格區間緊窄的交易對上會產生高滑點。USDC-USDT swap 應該幾乎不需要成本；但在常數乘積池中，k=x·y 即使面對微小交易量也會強制造成價格移動。查找表讓池子管理員能夠表達*實際*的價格關係：
+
+- 對於穩定幣：在表格的 1:1 附近增加密度，使微小 swap 的滑點趨近 ~0。
+- 對於抵押品交易對：編碼目標比率，讓網格形狀決定費用/激勵面。
+
+表格在 `UpdateModelData` 呼叫之間是靜態的（管理員在關係改變時發布），因此鏈上成本僅為插值搜尋——比重新計算公式便宜得多。
+
+## 運作方式：model-data 帳戶
+
+池子持有一個 `ModelDataInfo` 帳戶——一個包含 **50,000 個元素的陣列**，由 `DataElement` 結構組成。每個元素包含：
+
+```
+DataElement {
+  x: u64,           // table X coordinate
+  y: u64,           // table Y coordinate
+  price: u64,       // price at (x, y)
+}
+```
+
+只有前 `valid_data_count` 個元素有填充資料；其餘為零值。執行 swap 時，程式：
+
+1. **計算比率**，從當前池子儲備中計算，並使用二元搜尋找到括住該比率的兩個表格元素。
+2. **線性插值**兩個括住點之間的值，以取得報價價格。
+3. **套用費用**（與 AMM v4 相同的 0.25%）並將結果返回給使用者。
+
+表格上的 `multiplier` 欄位考慮了 x 和 y 可能以縮減比例儲存的情況（例如使用 6 位小數而非 18 位）。價格發現會相應地重新縮放。
+
+## 比較：Stable AMM vs. AMM v4 vs. CPMM
+
+| 維度 | Stable AMM | AMM v4 | CPMM |
+|-----------|-----------|--------|------|
+| 曲線 | 查找表 + 插值 | 常數乘積 (xy=k) | 常數乘積 |
+| 主要使用情境 | 穩定幣、錨定交易對 | 通用交易對、舊有深度流動性 | 通用交易對、新部署 |
+| OpenBook 依賴 | **是** | **是** | 否 |
+| Token-2022 | 否 | 否 | 是 |
+| 滑點特性 | 在 1:1 時極低 | 在緊窄比率時偏高 | 在區間內中等 |
+| 管理員可調整曲線 | 是 (`UpdateModelData`) | 否（僅 `SetParams`） | 否 |
+| 表格大小 | ~50k 元素 × 24 位元組 | N/A | N/A |
+| 每次 swap 的算力 | ~5k–15k CU（二元搜尋 + 插值） | ~150k–200k CU | ~60k–100k CU |
+| 每次 swap 的帳戶數 | ~17（AMM + OpenBook） | ~18（AMM + OpenBook） | ~11 |
+
+## 心智模型
+
+Stable AMM 池子是一個**插值查找表 AMM**，其金庫同時也托管 OpenBook 限價訂單，就像 AMM v4 一樣。關鍵差異在於價格發現曲線並非硬編碼——它是一個稀疏陣列，管理員可以填充和更新。操作與 AMM v4 類似：**直接 swap**（使用者 ↔ 池子）、**存入 / 提取**（LP 操作）、**crank**（`MonitorStep`）以及**管理員維護**（`UpdateModelData`、`SetParams`）。
+
+## Stable AMM 適合的情境
+
+- 你經營穩定幣或其他相關資產交易對，並希望獲得緊窄、可預測的定價。
+- 你對交易對的價格關係有深入了解，並希望直接將其編碼為曲線。
+- 你已有 AMM v4 的整合，只是需要不同的曲線類型。
+
+若需要全新的通用池子且無緊密相關性要求，[CPMM](/zh-Hant/products/cpmm) 是更簡單且流動性更好的預設選擇。
+
+## 下一步
+
+- [帳戶](/zh-Hant/products/stable/accounts) — `AmmInfo`、`ModelDataInfo`、`DataElement` 欄位參考。
+- [數學](/zh-Hant/products/stable/math) — 二元搜尋、插值與費用計算。
+- [指令](/zh-Hant/products/stable/instructions) — `InitModelData`、`UpdateModelData`、swap 及 LP 指令。
+- [費用](/zh-Hant/products/stable/fees) — 0.25% 分配（與 AMM v4 相同）。
+- [程式碼示範](/zh-Hant/products/stable/code-demos) — 路由與直接整合。
+
+來源：
+
+- [`reference/program-addresses`](/zh-Hant/reference/program-addresses)——正式程式 ID
+- [`products/amm-v4/overview`](/zh-Hant/products/amm-v4/overview)——OpenBook 整合詳情

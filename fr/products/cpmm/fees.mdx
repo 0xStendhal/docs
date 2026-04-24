@@ -1,0 +1,208 @@
+---
+title: "Frais CPMM"
+description: "Comment le CPMM répartit les frais de transaction entre les LPs, le trésor du protocole, le multisig du fonds et (optionnellement) le créateur de pool — et qui collecte quoi, quand."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/products/cpmm/fees)
+</Info>
+
+## Les quatre niveaux de frais
+
+Les frais de transaction CPMM sont prélevés sur le montant d'entrée de l'utilisateur et répartis vers jusqu'à quatre destinations :
+
+1. **Frais LP** — restent dans le vault et augmentent `k`. Réclamés implicitement en brûlant des tokens LP.
+2. **Frais de protocole** — cumulés dans les compteurs `PoolState.protocol_fees_token*` ; collectés par le signataire `protocol_owner` via `CollectProtocolFee`.
+3. **Frais de fonds** — cumulés dans `PoolState.fund_fees_token*` ; collectés par le signataire `fund_owner` via `CollectFundFee`.
+4. **Frais du créateur** (optionnel) — cumulés par pool ; collectés par le créateur du pool via `CollectCreatorFee`. Actifs uniquement si le pool a été initialisé avec un taux de frais créateur non nul.
+
+Trois des quatre (LP, protocole, fonds) sont régis par l'`AmmConfig` du pool. Le taux de frais du créateur est défini dans le `PoolState` lui-même et est fixé à la création du pool.
+
+## Taux et unités
+
+Les quatre taux sont des `u64` libellés en unités de `1 / FEE_RATE_DENOMINATOR` où `FEE_RATE_DENOMINATOR = 1_000_000`.
+
+- **`trade_fee_rate`** est une fraction du **volume de transaction**. `2500` ⇒ 0,25% de l'entrée de l'utilisateur.
+- **`protocol_fee_rate`**, **`fund_fee_rate`**, **`creator_fee_rate`** sont des fractions des **frais de transaction**, et non du volume. `120_000` ⇒ 12% des frais de transaction.
+
+Paramètres par défaut pour `AmmConfig[index=0]` (le pool standard à 0,25%) sur le mainnet, à titre de référence :
+
+| Champ | Valeur | Pourcentage effectif |
+|-------|--------|----------------------|
+| `trade_fee_rate` | `2500` | 0,25% du volume |
+| `protocol_fee_rate` | `120000` | 12% des frais de transaction ≈ **0,030% du volume** |
+| `fund_fee_rate` | `40000` | 4% des frais de transaction ≈ **0,010% du volume** |
+| `creator_fee_rate` | `0` (par défaut) | 0% |
+| → Frais LP effectifs | | **0,210% du volume** |
+
+Ainsi, sur un swap de \$1 000 contre `AmmConfig[0]` : \$2,50 de frais de transaction totaux, dont \$2,10 restent avec les LPs, \$0,30 vont au protocole, \$0,10 au fonds, \$0 au créateur.
+
+Vérifiez les valeurs actuelles du mainnet via `GET https://api-v3.raydium.io/main/cpmm-config` — les taux sont modifiables par l'admin et doivent être lus en temps réel plutôt que codés en dur.
+
+## La répartition, dans le code
+
+```rust
+// From raydium-cp-swap/programs/cp-swap/src/states/curve.rs, paraphrased:
+
+const FEE_RATE_DENOMINATOR_VALUE: u64 = 1_000_000;
+
+pub struct FeeBreakdown {
+    pub amount_in_after_fee: u64,
+    pub trade_fee:     u64,
+    pub protocol_fee:  u64,
+    pub fund_fee:      u64,
+    pub creator_fee:   u64,
+}
+
+fn take_fee(
+    amount: u64,
+    trade_rate: u64,
+    protocol_rate: u64,
+    fund_rate: u64,
+    creator_rate: u64,
+) -> FeeBreakdown {
+    let trade_fee =
+        ((amount as u128) * (trade_rate as u128))
+            .div_ceil(FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+
+    let protocol_fee = (trade_fee as u128 * protocol_rate as u128
+                        / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+    let fund_fee     = (trade_fee as u128 * fund_rate as u128
+                        / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+    let creator_fee  = (trade_fee as u128 * creator_rate as u128
+                        / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+
+    FeeBreakdown {
+        amount_in_after_fee: amount - trade_fee,
+        trade_fee,
+        protocol_fee,
+        fund_fee,
+        creator_fee,
+    }
+}
+```
+
+Remarques :
+
+- `trade_fee` arrondit **vers le haut** pour que le pool ne sous-facture jamais.
+- Les sous-répartitions arrondissent **vers le bas** pour que leur somme ne dépasse jamais les frais de transaction (le reste revient à la part LP).
+- `lp_fee = trade_fee − protocol_fee − fund_fee − creator_fee` est implicite — c'est la portion des frais de transaction laissée dans la courbe.
+
+## Comment les frais « accumulés » interagissent avec la courbe
+
+Un point subtil important : **les portions protocole, fonds et créateur des frais de transaction restent physiquement dans le vault** jusqu'à ce que leur instruction `Collect*` respective soit appelée. Mais elles sont exclues de la vision du vault par la courbe.
+
+Un aperçu concret après un swap :
+
+```
+raw_vault_0_balance = getTokenAccountBalance(vault_0).amount
+                    = lp_entitled + protocol_fees_token0
+                      + fund_fees_token0 + creator_fees_token0
+
+curve_x = raw_vault_0_balance − (protocol_fees_token0
+                                  + fund_fees_token0
+                                  + creator_fees_token0)
+```
+
+Le programme utilise `curve_x` (et l'analogue `curve_y`) lors de l'application de `k' ≥ k`. C'est ainsi que les frais non-LP atteignent leurs destinations **sans** gonfler la part LP du pool.
+
+Conséquences à prendre en compte dans votre conception :
+
+- **Coter sur des soldes bruts est incorrect.** Si vous construisez un quoter à partir de `getTokenAccountBalance`, vous surestimerez systématiquement le prix que le pool honorera. Soustrayez toujours les frais accumulés, ou simulez via `SwapBaseInput` / l'API.
+- **`CollectProtocolFee` ne déplace pas le prix.** Il transfère des tokens hors du vault *et* remet à zéro les compteurs `protocol_fees_token*`, donc `curve_x` et `curve_y` restent inchangés.
+- **Les frais LP ne s'accumulent pas dans un compteur.** Ils sont implicites dans le solde du vault. Le droit des LPs aux frais LP accumulés s'exerce en brûlant des tokens LP (c'est-à-dire via `Withdraw`) — il n'existe pas de `CollectLpFee`.
+
+## Interaction avec les frais de transfert Token-2022
+
+Les frais de transfert Token-2022 sont appliqués par le **mint**, et non par le CPMM. Ils s'appliquent à chaque transfert de token — swap, dépôt, retrait et les collectes `Collect*`. Le calcul des frais de transaction du CPMM est effectué sur le montant qui **a effectivement atterri dans le vault**, c'est-à-dire net des frais de transfert du mint d'entrée (le cas échéant).
+
+Dans le pire des cas, un utilisateur paie donc trois taxes distinctes sur un swap exact en entrée :
+
+1. Les frais de transfert du mint d'entrée sur `amount_in` (à l'autorité de frais du mint).
+2. Les `trade_fee` du pool sur le reste (répartis comme indiqué ci-dessus).
+3. Les frais de transfert du mint de sortie sur `amount_out` (à l'autorité de frais du mint).
+
+Le quoter du SDK tient compte des trois, de sorte que `minimum_amount_out` est libellé en ce que l'utilisateur reçoit réellement. Si vous écrivez votre propre quoter, reproduisez ce comportement, sinon vos vérifications de slippage seront systématiquement trop généreuses.
+
+Voir [`algorithms/token-2022-transfer-fees`](/fr/algorithms/token-2022-transfer-fees) pour la dérivation détaillée.
+
+## Frais du créateur
+
+Les frais du créateur sont optionnels et par pool, et non par niveau de frais :
+
+- **Activés à `Initialize`** via un indicateur dans les données de l'instruction. Le taux est défini directement dans le `PoolState`.
+- **Plafonnés** par le plafond géré par l'admin dans le programme CPMM (au moment de la rédaction, le plafond est de 10% des frais de transaction, soit `creator_fee_rate ≤ 100_000` ; vérifiez dans le code source du programme avant de définir).
+- **Collectés via `CollectCreatorFee`**, signé par `PoolState.pool_creator`.
+- **La désactivation après la création n'est pas prise en charge.** Si un créateur veut supprimer ses frais, il doit les laisser à zéro définitivement ; changer le signataire nécessite une migration admin.
+
+Les frais du créateur sont le mécanisme derrière le modèle « Burn & Earn » de Raydium : les tokens LP sont verrouillés sous le programme [LP Lock](/fr/reference/program-addresses) pour que le créateur ne puisse pas retirer de liquidité, mais peut toujours réclamer `CollectCreatorFee` indéfiniment.
+
+## Flux opérationnel de la collecte
+
+| Signataire | Instruction | Compteurs source remis à zéro | Cadence typique |
+|------------|-------------|-------------------------------|-----------------|
+| `amm_config.protocol_owner` | `CollectProtocolFee` | `protocol_fees_token{0,1}` | Hebdomadaire ou programmatique |
+| `amm_config.fund_owner` | `CollectFundFee` | `fund_fees_token{0,1}` | Hebdomadaire ou programmatique |
+| `pool_state.pool_creator` | `CollectCreatorFee` | compteurs du créateur | À tout moment |
+
+Les propriétaires de protocole et de fonds sont le multisig Raydium sur le mainnet ; voir [`security/admin-and-multisig`](/fr/security/admin-and-multisig). Le signataire créateur est le compte qui a exécuté `Initialize`.
+
+## Modifier un niveau de frais
+
+Les taux de frais peuvent être modifiés par l'admin via `UpdateAmmConfig` (voir [`products/cpmm/instructions`](/fr/products/cpmm/instructions)). Les modifications prennent effet au **prochain swap** pour chaque pool lié à cet `AmmConfig` — il n'y a pas de migration, car les pools chargent la configuration à chaque swap.
+
+Ce que l'admin ne peut pas faire :
+
+- Déplacer un pool d'un `AmmConfig` vers un autre.
+- Réévaluer rétroactivement des frais déjà accumulés.
+- Collecter des frais sans le signataire `protocol_owner` / `fund_owner`.
+
+## Lire les frais d'un pool en cours d'exécution
+
+```ts
+// Off-chain: current accrued fees
+const pool = await connection.getAccountInfo(poolStatePda);
+const decoded = PoolState.decode(pool.data);
+console.log(
+  "Protocol accrued:",
+  decoded.protocolFeesToken0.toString(),
+  decoded.protocolFeesToken1.toString(),
+);
+console.log(
+  "Fund accrued:",
+  decoded.fundFeesToken0.toString(),
+  decoded.fundFeesToken1.toString(),
+);
+
+// Off-chain: effective rates today
+const config = await fetch("https://api-v3.raydium.io/main/cpmm-config")
+  .then((r) => r.json());
+const tier = config.data.find((t) => t.index === decoded.ammConfigIndex);
+console.log(
+  "LP effective:",
+  (tier.tradeFeeRate - tier.protocolFeeRate - tier.fundFeeRate) /
+    1_000_000 *
+    100,
+  "%",
+);
+```
+
+## Comparaison avec CLMM et AMM v4
+
+Voir [`reference/fee-comparison`](/fr/reference/fee-comparison) pour une matrice comparative. Résumé :
+
+- **AMM v4** utilise des frais de transaction fixes de 0,25% avec une répartition LP/protocole différente et sans frais de fonds.
+- **CLMM** les frais sont par niveau d'espacement de tick, accumulés par position (et non par pool), et réclamés via `DecreaseLiquidity` ou `CollectFees`.
+
+## Où aller ensuite
+
+- [`products/cpmm/math`](/fr/products/cpmm/math) — où la déduction des frais de transaction s'intègre dans la courbe.
+- [`products/cpmm/instructions`](/fr/products/cpmm/instructions) — les listes de comptes des instructions `Collect*`.
+- [`algorithms/token-2022-transfer-fees`](/fr/algorithms/token-2022-transfer-fees) — comment combiner correctement les frais de transaction d'un pool avec les frais de transfert d'un mint.
+
+Sources :
+
+- [`raydium-io/raydium-cp-swap` — `states/config.rs`, `states/pool.rs`, `states/curve.rs`](https://github.com/raydium-io/raydium-cp-swap)
+- [API Raydium — `GET /main/cpmm-config`](https://api-v3.raydium.io/main/cpmm-config)

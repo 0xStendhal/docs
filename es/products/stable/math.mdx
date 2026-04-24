@@ -1,0 +1,143 @@
+---
+title: "Matemáticas del Stable AMM"
+description: "Búsqueda binaria e interpolación lineal para cotizar precios desde la tabla de búsqueda. Aplicación de comisiones idéntica al AMM v4. Integración con OpenBook y MonitorStep."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/stable/math)
+</Info>
+
+## La curva de tabla de búsqueda
+
+Stable AMM reemplaza la fórmula x·y=k con una **tabla de búsqueda dispersa** de tuplas (x, y, precio). Al cotizar un swap, el programa:
+
+1. Calcula la ratio actual del pool a partir de las reservas.
+2. **Realiza una búsqueda binaria** en la tabla para encontrar las dos entradas que enmarcan esa ratio.
+3. **Interpola linealmente** entre ellas para obtener un precio intermedio.
+4. Aplica comisiones y devuelve la cotización.
+
+Este enfoque cambia el determinismo de una fórmula por **flexibilidad administrativa** en la configuración de precios, y es lo suficientemente eficiente para ajustarse al presupuesto de cómputo de Solana.
+
+## Estructura de la tabla y búsqueda binaria
+
+El `ModelDataInfo` almacena hasta 50,000 entradas `DataElement`, indexadas por el administrador. Solo las primeras `valid_data_count` están activas. Cada entrada:
+
+```
+DataElement {
+  x: u64,      // X coordinate (coin-side amount, scaled)
+  y: u64,      // Y coordinate (pc-side amount, scaled)
+  price: u64,  // price = x/y, scaled by multiplier
+}
+```
+
+Para encontrar un precio con las reservas actuales del pool (x_real, y_real):
+
+1. Calcular la ratio: `target_ratio = (x_real * multiplier) / y_real`.
+2. Búsqueda binaria de entradas donde `(element.x * multiplier) / element.y` enmarque `target_ratio`.
+3. Cuando se encuentra un rango `[min_idx, max_idx]`, interpolar.
+
+El código de búsqueda binaria del programa abarca ~150 líneas en `state.rs::ModelDataInfo::get_mininum_range_by_xy_real`. La invariante clave: **las entradas deben estar ordenadas** (x ascendente, y descendente, precio ascendente) para que la búsqueda funcione.
+
+## Interpolación lineal
+
+Una vez que dos puntos de la tabla enmarcan la ratio, la interpolación calcula un precio y un par de reservas intermedios:
+
+```
+target = (x_real * multiplier) / y_real
+
+[x1, y1, p1] = table[min_idx]
+[x2, y2, p2] = table[max_idx]
+
+// Interpolate price
+p = p1 + (p2 - p1) * (target - ratio1) / (ratio2 - ratio1)
+
+// Interpolate reserve
+x = x1 + (x2 - x1) * (target - ratio1) / (ratio2 - ratio1)
+y = y1 + (y2 - y1) * (target - ratio1) / (ratio2 - ratio1)
+```
+
+El resultado es una curva lineal a tramos que conecta suavemente los puntos de la tabla.
+
+## Escalado: el multiplicador
+
+Las reservas del pool y los precios se almacenan en diferentes escalas. El campo `multiplier` en `ModelDataInfo` da cuenta de esto. Un patrón común:
+
+- Coin tiene 6 decimales, PC tiene 18 decimales.
+- Multiplicador = 10^6 (o similar).
+- Las entradas de la tabla se almacenan en una escala reducida para ajustarse a los límites de u64.
+
+El programa reescala en lectura/escritura mediante:
+
+```
+real_value = table_value * ratio / multiplier
+table_value = real_value * multiplier / ratio
+```
+
+## Cotización del swap: `SwapBaseIn` y `SwapBaseOut`
+
+### SwapBaseIn (entrada exacta)
+
+Dado el monto de entrada `amount_in`:
+
+1. Obtener la ratio actual de `(coin_vault, pc_vault)`.
+2. Encontrar las entradas de la tabla que enmarcan e interpolar para obtener la ratio en el espacio de la tabla.
+3. Convertir la entrada al espacio de la tabla: `dx_table = amount_in * multiplier / ratio`.
+4. Consultar la tabla en la nueva coordenada X para encontrar la nueva Y.
+5. `dy_table = y_old - y_new`.
+6. Convertir de vuelta: `dy_real = dy_table * ratio / multiplier`.
+7. Aplicar comisión de operación: `dy_output = dy_real - (dy_real * trade_fee_numerator / trade_fee_denominator)`.
+8. Devolver `dy_output`.
+
+### SwapBaseOut (salida exacta)
+
+Simétrico: dado el `amount_out` deseado, resolver el `amount_in` requerido.
+
+Ambos caminos liquidan primero las órdenes de OpenBook completadas (mediante lógica interna similar a `MonitorStep`), de modo que las reservas efectivas reflejan cualquier ejecución del bloque anterior.
+
+## Aplicación de comisiones
+
+Idéntica al AMM v4: consulta [`products/amm-v4/math`](/es/products/amm-v4/math) para la derivación completa.
+
+```
+gross_fee = amount_in * (swap_fee_numerator / swap_fee_denominator)    // e.g., 0.25%
+lp_portion = gross_fee - (gross_fee * pnl_numerator / pnl_denominator) // e.g., 0.22%
+pnl_portion = gross_fee * (pnl_numerator / pnl_denominator)            // e.g., 0.03%
+```
+
+La `pnl_portion` va a `need_take_pnl_*` y es retirada por el administrador mediante `WithdrawPnl`. La `lp_portion` permanece en el vault, inflando `k` y beneficiando a los titulares de tokens LP.
+
+## MonitorStep y OpenBook
+
+Al igual que el AMM v4, `MonitorStep` es una **instrucción de crank** que:
+
+1. Liquida las ejecuciones de órdenes de OpenBook pendientes (mueve tokens de los vaults al pool).
+2. Actualiza `AmmInfo.target_orders` con una nueva cuadrícula de slots de órdenes límite.
+3. Publica la nueva cuadrícula en OpenBook.
+
+La cuadrícula se calcula a partir de la tabla: el programa usa la tabla de búsqueda para encontrar puntos de precio y los traduce en órdenes de OpenBook.
+
+**Costo de cómputo** de `MonitorStep`: ~150k–180k CU (similar al AMM v4).
+
+## Resumen: por qué funciona
+
+El diseño de tabla de búsqueda + interpolación es **eficiente y flexible**:
+
+- **Eficiencia:** La búsqueda binaria es O(log 50,000) ≈ 16 iteraciones, cada una de ~300–500 CU. La interpolación requiere algunas multiplicaciones/divisiones. El costo total de cotización es ~5k–15k CU, mucho más barato que recalcular una fórmula en cada swap.
+- **Flexibilidad:** El administrador puede codificar cualquier curva lineal a tramos. Los pares de stablecoins obtienen alta densidad alrededor de 1:1; los pares colateralizados obtienen curvas personalizadas.
+- **Composabilidad con OpenBook:** La misma lógica de `MonitorStep` / `TargetOrders` del AMM v4 se aplica aquí. El descubrimiento de precios mediante la tabla alimenta la generación de la cuadrícula de órdenes.
+
+Para un análisis detallado de la lógica de interpolación, consulta `raydium-stable/program/src/state.rs`, métodos `get_data_by_x`, `get_data_by_y`, `get_dy_by_dx_base_in`, etc.
+
+## A dónde ir a continuación
+
+- [Cuentas](/es/products/stable/accounts) — referencia de campos de `ModelDataInfo` y `DataElement`.
+- [Instrucciones](/es/products/stable/instructions) — `InitModelData`, `UpdateModelData` para poblar la tabla.
+- [Comisiones](/es/products/stable/fees) — aplicación de comisiones y `WithdrawPnl`.
+- [`products/amm-v4/math`](/es/products/amm-v4/math) — para la lógica de cotización de órdenes con comisiones de OpenBook incluidas.
+
+Fuentes:
+
+- `raydium-stable/program/src/state.rs` (implementaciones de interpolación y búsqueda binaria)
+- `raydium-stable/program/src/math.rs` (utilidades de cálculo)

@@ -1,0 +1,256 @@
+---
+title: "CLMM 풀 생성"
+description: "집중 유동성 풀 생성 전 과정: 수수료 티어 선택, 초기 가격 설정, 첫 포지션 개설, 검증."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/user-flows/create-clmm-pool)
+</Info>
+
+<Info>
+  CLMM 풀에는 CPMM 풀에 없는 두 가지가 필요합니다: **수수료 티어** (고정 `tickSpacing`이 사전 설정된 `AmmConfig`)와 **초기 틱 / sqrt-가격**. 둘 다 영구적인 선택으로 — 생성 후에는 수수료 티어를 변경할 수 없으며, 초기 가격을 잘못 설정하면 대개 해당 풀을 폐기해야 합니다. 주의하세요.
+</Info>
+
+## 필요한 것
+
+- 다음을 보유한 지갑:
+  - 두 토큰 민트 (소량 — 포지션 규모는 별도로 설정합니다).
+  - 풀 + 포지션 생성 렌트 + 우선 수수료를 위한 ~0.3 SOL.
+- 해당 페어의 수수료 티어와 일반적인 가격 범위에 대한 명확한 이해.
+
+CLMM은 SPL Token과 Token-2022 민트를 모두 지원합니다.
+
+## 수수료 티어 (tickSpacing)
+
+각 수수료 티어는 고정된 `tickSpacing`에 대응합니다. 간격이 작을수록 = 더 세밀한 가격 단위 = 안정적인 페어에 적합; 간격이 클수록 = 더 거친 단위 = 변동성이 큰 페어에 적합.
+
+| 수수료 티어 | tickSpacing | 적합한 용도 |
+|----------|-------------|----------|
+| 0.01% | 1 | 스테이블코인–스테이블코인 (USDC/USDT 유형) |
+| 0.05% | 10 | 상관 페어 (SOL/mSOL, USDC/USDY) |
+| 0.25% | 60 | 대부분의 변동성 페어 |
+| 1% | 200 | 롱테일 / 이색 페어 |
+
+스스로에게 물어보세요: 이 페어의 가격 범위가 수 주 동안 ~1% 이내에 머무를 것인지 (→ 0.01% 티어), 아니면 하루에 50% 이상 변동할 것인지 (→ 1% 티어)? 변동성이 큰 페어에 너무 낮은 티어를 선택하면 LP가 범위 밖에 계속 머물러 아무것도 얻지 못합니다.
+
+SDK를 통해 사용 가능한 설정을 조회할 수 있습니다:
+
+```ts
+const clmmConfigs = await raydium.api.getClmmConfigs();
+// Each config: { id, index, tickSpacing, tradeFeeRate, ... }
+```
+
+## UI 안내
+
+[raydium.io/clmm/create-pool](https://raydium.io/clmm/create-pool)에서:
+
+1. **토큰 페어.** CPMM과 동일: 두 민트 주소를 붙여넣습니다.
+
+2. **수수료 티어.** 페어별 제안에서 선택합니다. UI는 유사한 페어의 과거 변동성을 기반으로 권장 티어를 강조 표시합니다.
+
+3. **초기 가격.** 시작 가격을 입력합니다. UI는 가장 가까운 유효한 틱 경계에 맞춥니다 (틱 너비 = `tickSpacing × 0.0001 × price`).
+
+   이 페어의 다른 수수료 티어에 이미 풀이 존재하는 경우, UI는 생성 시 차익거래 기회가 발생하지 않도록 해당 가격을 미리 채워줍니다.
+
+4. **첫 포지션의 범위.** 선택:
+   - 최소 가격 (tickLower)
+   - 최대 가격 (tickUpper)
+
+   UI는 일반 변동성 페어에는 ±25%, 상관 페어에는 ±5%를 제안합니다.
+
+5. **예치 금액.** 각 토큰의 수량을 입력합니다. UI는 선택한 범위에서 필요한 비율을 계산합니다 (현재 가격이 가장자리에 가까울수록 더 치우칩니다).
+
+6. **검토 및 서명.** 하나의 트랜잭션으로 풀 상태, 범위의 틱 배열, 초기 포지션 NFT가 생성되고, LP에 상응하는 유동성이 민팅됩니다.
+
+## 프로그래밍 방식 안내
+
+```ts
+import { Raydium, TxVersion, TickUtils } from "@raydium-io/raydium-sdk-v2";
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+import Decimal from "decimal.js";
+
+const raydium = await Raydium.load({
+  connection: new Connection("https://api.mainnet-beta.solana.com"),
+  owner,
+  cluster: "mainnet",
+});
+
+// 1. Pick the fee config.
+const clmmConfigs = await raydium.api.getClmmConfigs();
+const chosen = clmmConfigs.find(c => c.tradeFeeRate === 2500); // 0.25% → tickSpacing 60
+
+// 2. Token info.
+const mintA = await raydium.token.getTokenInfo("So11111111111111111111111111111111111111112");
+const mintB = await raydium.token.getTokenInfo("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+// 3. Create the pool. Note the price is in token_b-per-token_a units.
+const initialPrice = new Decimal("100.0");  // 100 USDC per SOL
+
+const { execute, extInfo } = await raydium.clmm.createPool({
+  programId:     CLMM_PROGRAM_ID,
+  mint1:         mintA,
+  mint2:         mintB,
+  ammConfig:     chosen,
+  initialPrice,
+  startTime:     new BN(0),
+  txVersion:     TxVersion.V0,
+  computeBudgetConfig: { units: 400_000, microLamports: 50_000 },
+});
+
+await execute({ sendAndConfirm: true });
+const poolId = extInfo.address.id;
+console.log("Pool created:", poolId.toBase58());
+
+// 4. Open the first position.
+const lowerTick = TickUtils.getTickWithPriceAndTickspacing(
+  new Decimal("75"),   // min price
+  chosen.tickSpacing,
+  mintA.decimals,
+  mintB.decimals,
+);
+const upperTick = TickUtils.getTickWithPriceAndTickspacing(
+  new Decimal("125"),  // max price
+  chosen.tickSpacing,
+  mintA.decimals,
+  mintB.decimals,
+);
+
+const pool = await raydium.clmm.getPoolInfoFromRpc({ poolId });
+
+const { execute: openExec } = await raydium.clmm.openPositionFromBase({
+  poolInfo:  pool.poolInfo,
+  poolKeys:  pool.poolKeys,
+  tickLower: lowerTick,
+  tickUpper: upperTick,
+  base:      "MintA",
+  baseAmount: new BN(1_000_000_000),       // 1 SOL
+  otherAmountMax: new BN(200_000_000),     // up to 200 USDC cap
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 500_000, microLamports: 50_000 },
+});
+
+await openExec({ sendAndConfirm: true });
+```
+
+### `openPositionFromBase` vs `openPositionFromLiquidity`
+
+- `openPositionFromBase` — 한 민트의 수량을 지정하면, SDK가 다른 쪽을 계산합니다.
+- `openPositionFromLiquidity` — 유동성 값 `L`을 직접 지정합니다. 기존 포지션의 형태를 맞출 때 유용합니다.
+
+사용자 대면 코드에는 `FromBase`를 사용하세요. `FromLiquidity`는 `L`을 추적하는 볼트/봇용입니다.
+
+## 초기 가격 올바르게 설정하기
+
+CLMM 프로그램은 `sqrtPriceX64 = sqrt(initialPrice) * 2^64`로 풀을 초기화하며, 가장 가까운 유효한 틱으로 반올림됩니다. 같은 페어에 다른 CLMM 풀이 존재한다면, 해당 풀의 현재 가격을 초기 가격으로 사용하세요. 없다면 CPMM 풀 가격이 있는 경우 그것을 사용하세요. 둘 다 없다면 외부 소스(CoinGecko, Pyth)의 시장 가격을 사용하세요.
+
+**초기 가격을 잘못 설정하면:** 첫 번째 거래는 저평가된 측을 소진하는 차익거래가 됩니다. 스프레드를 잃게 됩니다. "가격 재설정" 명령어는 없으며, 손실을 감수하거나 풀을 종료(현재 시점에서 전부 본인 것인 유동성을 모두 출금)해야 합니다.
+
+## 첫 포지션: 범위 선택
+
+초기 포지션은 유동성이 집중되는 구간을 정의합니다. 가이드라인:
+
+- **좁은 범위 (±2–5%)** — 상관 페어용. 자본 효율적이지만 가격이 벗어나면 리밸런싱이 필요합니다.
+- **중간 범위 (±15–30%)** — SOL/USDC 같은 일반 변동성 페어용.
+- **넓은 범위 (±50–100%)** — "설정 후 방치"할 풀용 — 자본 효율은 낮지만 능동적 관리가 덜 필요합니다.
+- **전체 범위** (`tickLower = MIN_TICK, tickUpper = MAX_TICK`) — CLMM 내에서 CPMM 동작을 시뮬레이션합니다. 하위 호환 유동성에 유용하지만 집중 유동성의 의미가 없어집니다.
+
+두 예치 토큰의 비율은 범위에 따라 결정됩니다:
+
+- `current_price == (lower + upper) / 2`인 경우: 50/50 분할.
+- `current_price`가 `lower`에 있는 경우: mintA 100%, mintB 0%.
+- `current_price`가 `upper`에 있는 경우: mintA 0%, mintB 100%.
+
+공식은 [`algorithms/clmm-math`](/ko/algorithms/clmm-math)에 있습니다.
+
+## 생성 후 체크리스트
+
+1. **풀 존재 확인.** `raydium.clmm.getPoolInfoFromRpc({ poolId })`가 성공해야 합니다.
+
+2. **틱 배열 존재 확인.** 첫 포지션 범위를 포함하는 틱 배열이 초기화되어 있어야 합니다:
+   ```ts
+   const tickArrayAddrs = TickUtils.getTickArrayAddressesForPosition({
+     poolId,
+     tickLower: lowerTick,
+     tickUpper: upperTick,
+     tickSpacing: chosen.tickSpacing,
+   });
+   for (const addr of tickArrayAddrs) {
+     const info = await connection.getAccountInfo(addr);
+     console.assert(info !== null, "Tick array missing:", addr.toBase58());
+   }
+   ```
+
+3. **지갑에 포지션 NFT 확인.**
+   ```ts
+   const positions = await raydium.clmm.getOwnerPositionInfo({ programId: CLMM_PROGRAM_ID });
+   console.log(positions.map(p => p.nftMint.toBase58()));
+   ```
+
+4. **테스트 스왑.** 범위 내 소액 스왑이 실행되어야 합니다:
+   ```ts
+   const { remainingAccounts } = PoolUtils.computeAmountOutFormat({
+     poolInfo: pool.poolInfo,
+     poolState: pool.poolState,
+     amountIn:  new BN(10_000_000),
+     tokenIn:   mintA.address,
+     slippage:  0.01,
+   });
+   // Sanity check: remainingAccounts should have at least 1 tick array.
+   ```
+
+## 주의사항
+
+### 1. 틱 배열 렌트
+
+각 틱 배열은 렌트로 ~0.06 SOL이 필요합니다. 첫 포지션이 많은 틱 배열에 걸쳐 있으면, 생성 비용이 0.3 SOL을 초과할 수 있습니다. 최악의 경우 (가장 넓은 범위, 작은 tickSpacing): ~0.5 SOL. 예산을 충분히 잡으세요.
+
+### 2. 토큰 순서
+
+CPMM과 마찬가지로 민트 순서가 중요합니다. SDK가 이를 처리하지만, 직접 작성한 코드는 프로그램 호출 전에 `mintA.pubkey < mintB.pubkey`로 정렬해야 합니다.
+
+### 3. 수수료 티어는 영구적
+
+생성 후에는 `AmmConfig`를 변경할 수 없습니다. 안정 페어에 1%를 선택했다면, 풀을 종료(유동성 전부 출금)하고 올바른 티어로 새로 생성하세요.
+
+### 4. 유동성 없는 풀
+
+포지션을 개설하지 않고 풀을 생성하면 `liquidity`가 0인 상태가 됩니다. 유동성이 0인 풀로의 스왑은 실패합니다. SDK의 `createPool`은 상태만 생성하므로, `openPosition`을 별도로 호출하거나 (UX를 위해) 하나의 트랜잭션으로 결합해야 합니다.
+
+### 5. 범위 밖 초기 포지션
+
+초기 포지션의 범위에 초기 가격이 포함되지 않으면, 해당 포지션은 "단방향"이 됩니다 — 한 민트만 예치되고 다른 쪽은 0입니다. 사용자들이 의아하게 여길 수 있습니다. 초기 가격이 선택한 `tickLower`와 `tickUpper` 사이에 있는지 확인하세요.
+
+### 6. 리워드 설정
+
+새로운 CLMM 풀에는 리워드 스트림이 없습니다. 나중에 리워드를 추가하려면 `initializeReward`를 호출하세요:
+
+```ts
+await raydium.clmm.initRewards({
+  poolInfo:    pool.poolInfo,
+  ownerInfo:   { useSOLBalance: true },
+  rewardInfos: [{
+    mint:         rewardMintInfo,
+    rewardPerSecond: new Decimal("0.001"),
+    openTime:     Math.floor(Date.now() / 1000),
+    endTime:      Math.floor(Date.now() / 1000) + 30 * 86400,  // 30 days
+  }],
+  txVersion: TxVersion.V0,
+});
+```
+
+자세한 내용은 [`products/clmm/fees`](/ko/products/clmm/fees)를 참조하세요.
+
+## 참고 링크
+
+- [`products/clmm/overview`](/ko/products/clmm/overview) — 개념적 모델.
+- [`products/clmm/accounts`](/ko/products/clmm/accounts) — PoolState 및 PersonalPositionState 레이아웃.
+- [`algorithms/clmm-math`](/ko/algorithms/clmm-math) — 틱 및 sqrt-가격 수학.
+- [`user-flows/add-remove-liquidity`](/ko/user-flows/add-remove-liquidity) — 생성 후 포지션 관리.
+
+출처:
+
+- Raydium SDK v2 `clmm.createPool` / `clmm.openPositionFromBase`.
+- [Uniswap V3 백서](https://uniswap.org/whitepaper-v3.pdf) — CLMM 수학의 기원.

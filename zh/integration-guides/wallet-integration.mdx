@@ -1,0 +1,213 @@
+---
+title: "钱包集成"
+description: "在钱包 UI 中展示 Raydium 仓位、流动性池份额、Farm 质押及待领取奖励——检测模式、交易预览模拟以及 Token-2022 显示细节。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/integration-guides/wallet-integration)
+</Info>
+
+<Info>
+  集成 Raydium 的钱包通常需要为每位用户回答四个问题：该用户在哪些流动性池中持有 LP？他们持有哪些仓位（CLMM NFT）？他们质押了哪些 Farm？这些总共价值多少？本页对每个问题进行说明。
+</Info>
+
+## 检测 Raydium 仓位
+
+### 经典 LP 代币（CPMM、AMM v4）
+
+这些代币与其他 SPL Token 并无区别：用户的 ATA 中持有余额。钱包默认将其显示为普通代币。若要将其识别为 Raydium LP 仓位：
+
+1. 枚举用户的代币账户：`connection.getParsedTokenAccountsByOwner(user, { programId: TOKEN_PROGRAM_ID })`。
+2. 对于每个 mint，查询 Raydium 的 mint 列表：`GET https://api-v3.raydium.io/pools/info/lps?lps=<LP_MINT>,...`（每次调用最多批量查询约 50 个 LP mint）。
+3. 对于匹配的 mint，API 会返回对应的池引用。利用它计算仓位的代币价值：
+
+```
+token_a_owned = user_lp_balance * poolReserves.A / lpMint.supply
+token_b_owned = user_lp_balance * poolReserves.B / lpMint.supply
+usd_value     = token_a_owned * priceA_usd + token_b_owned * priceB_usd
+```
+
+同时展示 LP 余额和拆解后的底层代币数量——用户习惯以底层代币而非 LP 单位来理解仓位。
+
+### CLMM 仓位 NFT
+
+CLMM 仓位是 NFT。每个仓位的 `PersonalPositionState` PDA 由 NFT mint 派生。检测方式：
+
+1. 枚举用户的 NFT。对于传统 Metaplex NFT：筛选供应量为 1 且精度为 0 的代币账户。
+2. 对于每个 NFT mint，尝试派生 PersonalPositionState PDA：
+
+```ts
+import { CLMM_PROGRAM_ID } from "@raydium-io/raydium-sdk-v2";
+
+const [positionPda] = PublicKey.findProgramAddressSync(
+  [Buffer.from("position"), nftMint.toBuffer()],
+  CLMM_PROGRAM_ID,
+);
+
+const accountInfo = await connection.getAccountInfo(positionPda);
+if (!accountInfo || !accountInfo.owner.equals(CLMM_PROGRAM_ID)) return null;
+// It's a Raydium CLMM position — decode.
+```
+
+3. 通过 `raydium.clmm.getPositionInfo({ positionPda })` 解码，获取：
+   - `poolId` → 拉取池信息以解析 mint
+   - `tickLower`、`tickUpper` → 显示价格范围
+   - `liquidity`、`tokensOwedA/B` → 计算仓位价值及待领取手续费
+   - `rewardInfos` → 每个奖励流的待领取奖励
+
+4. 对于通过 Token-2022 发行的仓位 NFT（`OpenPositionWithToken22Nft`），NFT mint 的程序为 Token-2022 而非 SPL Token。扫描时需同时枚举两者。
+
+### Farm 质押
+
+Farm v3 / v5 / v6 各自有一个按用户维度的账本 PDA。派生方式：
+
+```ts
+// Try all three farm versions for each of the user's potential farm interactions.
+// Cheapest approach: ask the API first, which has indexed all user positions.
+
+const r = await fetch(
+  `https://api-v3.raydium.io/positions/staking?wallet=${user.toBase58()}`
+).then(r => r.json());
+
+for (const s of r.data.stakings) {
+  // s.farmId, s.stakedAmount, s.pendingRewards[], s.poolApr, ...
+}
+```
+
+对于偏好纯链上检测的钱包：通过将用户与精选的"常见" Farm ID 列表进行哈希计算来遍历可能的 `UserLedger` PDA。穷举所有 Farm ID 并不现实（数量达数千个）；建议使用 API。
+
+## 计算仓位价值
+
+### CPMM / AMM v4 LP
+
+```ts
+const poolInfo = await raydium.<type>.getPoolInfoFromRpc({ poolId });
+const myShare  = userLpBalance / poolInfo.lpMint.supply;
+const tokensA  = BigInt(poolInfo.mintAmountA) * BigInt(userLpBalance)
+                / BigInt(poolInfo.lpMint.supply);
+const tokensB  = BigInt(poolInfo.mintAmountB) * BigInt(userLpBalance)
+                / BigInt(poolInfo.lpMint.supply);
+```
+
+然后将每种代币乘以其 USD 价格（来自 `raydium.token` 或价格预言机）。
+
+### CLMM 仓位
+
+```ts
+const position = await raydium.clmm.getPositionInfo({ positionPda });
+const pool     = await raydium.clmm.getPoolInfoFromRpc({ poolId: position.poolId });
+
+const { amountA, amountB } = PoolUtils.getAmountsFromLiquidity({
+  sqrtPriceX64:  pool.sqrtPriceX64,
+  tickLower:     position.tickLower,
+  tickUpper:     position.tickUpper,
+  liquidity:     position.liquidity,
+  slippage:      0,  // for display, no slippage
+});
+
+// Pending fees — display separately as "uncollected"
+const fees = {
+  A: position.tokenFeesOwedA,
+  B: position.tokenFeesOwedB,
+};
+
+// Pending rewards — a CLMM pool has 0–3 reward streams.
+const rewards = position.rewardInfos.map(r => ({
+  mint:          r.rewardMint,
+  rewardAmount:  r.rewardAmountOwed,
+}));
+```
+
+渲染内容包括：
+
+- 流动性价值（当前价格）
+- 未领取手续费
+- 每个奖励流的待领取奖励
+- 价格范围：`[tickLower_price, tickUpper_price]`，并通过可视化条形图显示当前价格是否在区间内
+
+### Farm 质押
+
+```ts
+// The API response already includes pending rewards; use it directly.
+const apr       = stakingFarm.apr;               // %, annualized
+const staked    = stakingFarm.stakedAmount;      // smallest units of staking mint
+const rewards   = stakingFarm.pendingRewards;    // array of { mint, amount }
+```
+
+如需链上计算，可参照 Farm 的记账逻辑：
+
+```
+pending_reward_i = user.deposited
+                 * farm.reward_per_share_x64[i] / 2^64
+                 - user.reward_debts[i]
+```
+
+计算前请确保先使用惰性更新公式（已过去时间 × 排放速率 ÷ 总质押量）刷新 `reward_per_share_x64`。
+
+## 交易模拟预览
+
+在用户签名前，钱包通常需要预览余额变化。使用 `simulateTransaction`：
+
+```ts
+const sim = await connection.simulateTransaction(tx, {
+  sigVerify: false,
+  commitment: "confirmed",
+  accounts: {
+    encoding: "base64",
+    addresses: [userTokenAtaA, userTokenAtaB, userLpAta].map(a => a.toBase58()),
+  },
+});
+
+// Decode each returned account's balance and diff against pre-tx balances.
+for (const [i, acctData] of sim.value.accounts!.entries()) {
+  const newBalance = decodeTokenAccount(acctData!.data[0]).amount;
+  // compare to pre-tx balance, show Δ
+}
+```
+
+`accounts` 参数会要求验证节点返回模拟后指定地址的账户状态。相比仅从指令结构推断余额变化，这种方式准确得多。
+
+### 模拟注意事项
+
+- **CLMM swap 需要有效的 tick 数组。** 如果用户的输入金额会跨入未初始化的 tick 数组，模拟将回滚（与实际执行相同）。请在 UI 中清晰提示。
+- **优先费用。** 模拟运行时不应用计算预算指令。对于超过默认 200k CU 的大型交易，模拟会失败，但带有明确 CU 限制的实际执行能成功。请同样在被模拟的交易中设置 CU 限制。
+- **新鲜的 blockhash。** 模拟使用当前 blockhash；若签名耗时超过 60 秒，交易将失效。如果用户迟迟未操作，请重新模拟。
+
+## Token-2022 显示
+
+Token-2022 程序下的代币应在钱包代币列表中标注，因为它们具有不同的风险特征：
+
+- **转账手续费 mint**：在余额旁显示当前 `transferFeeBasisPoints`，格式为"转账手续费：X%"。接收时发出提示——用户可能不清楚实际到账金额会少于发送方发出的金额。
+- **转账钩子 mint**：展示钩子程序 ID。恶意钩子可能会阻止转出；用户应确认钩子符合预期。
+- **不可转让 mint**：显示"不可转让"并禁用 swap/发送。这类代币通常为灵魂绑定代币或凭证。
+- **计息 mint**：从 `TokenAccount.amount` 得出的 UI 余额**不**反映已累积的利息。显示时请使用 `@solana/spl-token` 中的 `amountToUiAmount`（该函数会应用缩放因子）。
+
+## Farm APR 显示
+
+向用户展示的 APR 应汇总所有运行中的奖励流，转换为 USD 后年化计算：
+
+```ts
+let apr = 0;
+for (const r of farm.rewardInfos) {
+  if (r.rewardState !== 1) continue;   // skip not-running
+  const annualRewardTokens = Number(r.emissionPerSecond) * 86400 * 365 / 1e<decimals>;
+  const annualRewardValue  = annualRewardTokens * priceUsd(r.rewardMint);
+  const tvlValue           = Number(farm.totalStaked) * priceUsd(farm.stakingMint) / 1e<decimals>;
+  apr += annualRewardValue / tvlValue;
+}
+```
+
+显示格式为 `APR: X.Y%`。若质押 mint 为 LP 代币，还需计算底层 LP 的基础手续费 APR，并将总和标注为"总 APR"或"APR + 手续费"。
+
+## 参考链接
+
+- [`products/clmm/ticks-and-positions`](/zh/products/clmm/ticks-and-positions) — 仓位价值推导。
+- [`products/farm-staking/accounts`](/zh/products/farm-staking/accounts) — Farm 状态字段。
+- [`algorithms/token-2022-transfer-fees`](/zh/algorithms/token-2022-transfer-fees) — 转账手续费代币的显示语义。
+
+来源：
+
+- Raydium SDK v2 — 仓位/Farm 辅助工具。
+- `api-v3.raydium.io` 的用户仓位接口。

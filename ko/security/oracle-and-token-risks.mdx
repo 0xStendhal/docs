@@ -1,0 +1,174 @@
+---
+title: "오라클 및 토큰 리스크"
+description: "Raydium이 오라클 입력을 처리하는 방식과 Token-2022 확장(freeze authority, transfer hook, permanent delegate, default-frozen)이 도입하는 특정 리스크 — 프로그램이 방어하는 것과 사용자가 수용해야 하는 것 포함."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/security/oracle-and-token-risks)
+</Info>
+
+<Info>
+  Raydium의 핵심 제품은 가격 결정을 위해 외부 오라클에 의존하지 않습니다 — 풀 상태 *자체*가 오라클입니다. 단, API와 SDK는 사용자에게 표시되는 USD 가격 산정을 위해 외부 오라클을 사용하며, Token-2022 mint는 SPL Token보다 풍부한 제어 기능을 제공하는데, 그 중 일부는 풀의 신뢰 모델을 근본적으로 변경합니다. 이 페이지는 두 가지 모두를 정리합니다.
+</Info>
+
+## Raydium의 오라클
+
+### 내부: 풀이 곧 오라클
+
+AMM v4, CPMM, CLMM에서 프로토콜의 "현재 가격" 정의는 풀 상태만으로 도출됩니다:
+
+- AMM v4 / CPMM: `price = vaultB_balance / vaultA_balance` (소수 자릿수 반영).
+- CLMM: `price = (sqrtPriceX64 / 2^64)^2 × 10^(decimalsA - decimalsB)`.
+
+swap, 예치, 출금 중에 외부 오라클은 참조되지 않습니다. 이것이 AMM 설계의 "trustless" 부분입니다: 풀 수학이 올바르다면 외부 가격 피드 조작으로 인해 풀이 손상될 수 없습니다.
+
+### CLMM `ObservationState`를 TWAP 오라클로 활용
+
+CLMM 풀은 과거 `sqrt_price` 스냅샷을 기록하는 `ObservationState` 계정을 유지합니다. 다른 프로그램들은 이를 조합하여 조작에 강한 시간 가중 평균 가격(TWAP)을 도출할 수 있습니다:
+
+```rust
+// A simplified TWAP: average of (current, N slots ago).
+let obs_now  = load_observation(pool, Clock::slot());
+let obs_past = load_observation(pool, Clock::slot() - 300);  // ~2 min ago
+let twap = (obs_now.price_cumulative - obs_past.price_cumulative)
+         / (obs_now.slot - obs_past.slot);
+```
+
+이는 Uniswap V3가 사용하는 동일한 패턴입니다. 단기 가격 조작(고래가 일시적으로 풀을 밀어붙이는 경우)은 수백 개의 슬롯에 걸쳐 평균화되기 때문에 TWAP을 훼손하지 않습니다.
+
+CLMM mint에 더 안전한 가격 피드가 필요한 프로그램(청산 오라클, 옵션 가격 책정 등)은 즉시 가격 대신 ObservationState TWAP을 사용해야 합니다.
+
+**조합성을 위해 CLMM 즉시 가격을 사용하지 마십시오.** 단일 대규모 swap은 얕은 풀에서 현물 가격을 10% 이상 밀어올릴 수 있으며, TWAP은 이를 완충합니다. 데이터 레이아웃은 [`products/clmm/accounts#observation-state`](/ko/products/clmm/accounts)를 참조하십시오.
+
+### 외부: 프론트엔드/API의 USD 가격
+
+Raydium의 프론트엔드와 `api-v3.raydium.io`는 USD 값(TVL, 수수료 APR, 거래량)을 표시합니다. 이 값들은 다음에서 가져옵니다:
+
+- **Pyth** — 주요 mint의 기본 오라클.
+- **Jupiter 애그리게이터 가격** — 대체 수단.
+- **풀 파생 가격** — 외부 오라클 커버리지가 없는 롱테일 mint.
+
+USD 표시는 순전히 표시용입니다 — 온체인 작업은 Pyth를 절대 읽지 않으며, 어떤 풀 수학도 USD를 사용하지 않습니다. Pyth가 특정 mint에 대한 데이터 제공을 중단하면 UI는 "—"를 표시하며, 풀은 계속 작동합니다.
+
+### Raydium 풀에는 오라클 조작이 해당되지 않음
+
+풀 상태 자체가 오라클이기 때문에, 버그 바운티 문서에서 말하는 의미의 "오라클 공격" — 공격자가 훼손할 수 있는 외부 조작 가능한 데이터 소스 — 은 존재하지 않습니다. 풀 상태에 대한 경제적 공격(플래시 론 방식의 조작)은 [`security/attack-vectors`](/ko/security/attack-vectors)에서 다룹니다.
+
+## Token-2022 확장 리스크
+
+SPL Token-2022(일명 "Token Extensions")는 확장을 통해 mint에 구성 가능한 동작을 추가합니다. 일부 확장은 해당 확장을 포함한 풀의 신뢰 속성을 변경합니다. Raydium 프로그램은 일부를 자동으로 처리하고 나머지는 사용자 경고로 표시합니다.
+
+### Transfer fee
+
+**정의:** mint authority에게 모든 전송 시 발신자가 지불하는 구성 가능한 수수료(전송 비율, 절대 단위의 `maximum_fee` 상한까지).
+
+**리스크:** 수수료는 mint의 fee-config authority에 의해 변경될 수 있습니다. 수수료가 1%일 때 유동성을 예치했는데 authority가 50%로 올리면, 이후 swap은 예상보다 훨씬 적은 금액을 반환합니다.
+
+**Raydium의 완화:** 풀은 swap 시 현재 `transferFeeConfig`를 읽어 수학을 조정합니다. 풀 자체는 손상되지 않지만, 사용자는 더 나쁜 출력을 받습니다. fee authority는 지연된 수수료 변경을 예약할 수도 있으며, Raydium UI는 임박한 수수료 변경이 있는 풀을 표시합니다.
+
+**잔여 리스크:** 악의적인 fee authority가 진행 중인 swap 도중 수수료를 변경하면, `minimumAmountOut`이 손실을 방어합니다 — 트랜잭션이 되돌아갑니다. mint 발행자를 신뢰한다면 괜찮습니다; 그렇지 않다면 LP하지 마십시오.
+
+### Transfer hook
+
+**정의:** 전송 시 별도의 프로그램("hook")이 호출되어 커스텀 검증 또는 부작용을 실행합니다.
+
+**리스크:** hook은 swap 중 풀의 내부 전송을 포함한 모든 전송을 차단할 수 있습니다. 업그레이드 가능한 hook은 나중에 악의적으로 변할 수 있습니다 — 예치 당시에는 안전했던 것이 출금 시 불가능해질 수 있습니다.
+
+**Raydium의 완화:** Raydium은 풀 상태에 hook 프로그램 ID를 기재합니다. 통합 서비스는 사용자가 기대하는(업그레이드 불가, 감사된) 프로그램인지 확인할 수 있도록 hook 프로그램 ID를 표시해야 합니다.
+
+**잔여 리스크:** hook이 업그레이드 가능하고 해당 authority가 적대적으로 변하면 풀이 동결될 수 있습니다. Raydium은 transfer hook이 있는 풀을 차단하지는 않지만 표시합니다. hook이 안전하다고 확인된 경우에만 transfer-hook 풀에 LP하십시오.
+
+### Freeze authority
+
+**정의:** mint의 freeze authority는 해당 mint를 보유한 모든 토큰 계정을 동결하여 모든 전송을 방지할 수 있습니다.
+
+**리스크:** 풀의 vault 계정을 동결할 수 있는 freeze authority는 풀을 사실상 종료시킵니다 — 사용자는 출금할 수 없고, 거래자는 swap할 수 없습니다. 이는 SPL Token과 Token-2022 모두에 해당합니다; Token-2022에서 새롭게 도입된 것이 아니지만 여전히 리스크입니다.
+
+**Raydium의 완화:** 프로그램 수준에서는 없습니다 — SPL Token의 동결은 풀에 불투명합니다. Raydium UI는 동결 가능한 mint가 있는 풀에 경고를 표시합니다. 예치하는 사용자는 freeze authority가 null이거나 신뢰하는 multisig인지 확인해야 합니다(USDC에는 freeze authority가 있으며, 이는 발행자 Circle입니다).
+
+**잔여 리스크:** 동결 가능한 mint는 동결될 수 있음을 수용하십시오. 주요 mint(USDC, USDT, USDY)는 발행자가 보유한 freeze authority를 규제 준수 목적으로만 사용합니다; 이는 일반적으로 수용 가능합니다.
+
+### Permanent delegate
+
+**정의:** 토큰 보유자의 승인 없이 모든 보유자로부터 토큰을 전송할 수 있는 영구 위임자를 지정하는 Token-2022 확장.
+
+**리스크:** permanent delegate는 언제든지 풀의 vault를 비울 수 있습니다.
+
+**Raydium의 완화:** CPMM과 CLMM은 permanent delegate가 있는 mint로 **풀 생성을 거부합니다**. 초기화가 되돌아갑니다. 실행 중인 Raydium 풀에는 permanent-delegate mint가 없습니다.
+
+**잔여 리스크:** 없음(두 번의 감사에서 검증된 검사가 올바른 한).
+
+### Non-transferable
+
+**정의:** 보유자가 전송할 수 없는 mint.
+
+**리스크:** 풀은 사용자 ATA와 풀 vault 사이에서 토큰을 이동하기 위해 전송 가능성에 의존합니다. Non-transferable mint는 trivially하게 풀을 망가뜨립니다.
+
+**Raydium의 완화:** non-transferable mint에서는 풀 생성이 되돌아갑니다. 팜 역시 non-transferable 스테이킹 mint를 거부합니다.
+
+### Default-frozen / close-authority / interest-bearing
+
+Raydium이 처리하는 영향이 낮은 확장들:
+
+- **Default-frozen**: 새 토큰 계정은 사용 전에 해동이 필요합니다. Raydium은 ATA 생성 시 이를 투명하게 처리합니다.
+- **Close-authority**: 지정된 authority가 토큰 계정을 닫을 수 있습니다. 풀 vault는 풀의 program-derived authority가 소유하므로, *mint*의 close-authority는 vault에 적용되지 않습니다.
+- **Interest-bearing**: 표시된 잔액에 이자가 누적됩니다; `amount`는 고정되지만 `uiAmount`는 증가합니다. Raydium 풀 수학은 이자 누적이 아닌 `amount`를 사용하며, 표시는 별도로 조정됩니다.
+
+### Mint authority
+
+Token-2022 특정 리스크는 아니지만 주목할 가치가 있습니다: mint가 mint authority를 보유하고 있으면 보유자는 마음대로 공급을 늘릴 수 있습니다. 출시된 토큰의 경우 풀의 현재 가격에서 LP를 희석시킵니다. LaunchLab은 mint authority가 null이 아니면 런치 생성을 거부합니다.
+
+## UI의 리스크 레이블
+
+Raydium 프론트엔드는 각 풀에 해당 리스크 태그를 표시합니다:
+
+- **TRANSFER_FEE** — 0이 아닌 transfer fee.
+- **TRANSFER_HOOK** — transfer-hook 확장 활성화.
+- **FREEZE** — mint에 freeze authority 있음.
+- **MINT** — mint에 mint authority 있음(공급 증가 가능).
+- **CLOSE** — mint에 close authority 있음.
+
+Raydium API를 사용하는 애그리게이터는 이 레이블을 사용자에게 표시해야 합니다.
+
+## 통합자 체크리스트
+
+Raydium 풀과 조합하기 전에:
+
+- [ ] `getMint(mint, TOKEN_2022_PROGRAM_ID)`를 통해 각 mint의 확장을 확인하십시오.
+- [ ] 어느 mint에든 permanent_delegate 또는 non_transferable이 있는 풀은 건너뛰십시오(Raydium에는 존재하지 않아야 하지만, 심층 방어를 위해).
+- [ ] 두 mint 모두의 freeze authority를 확인하십시오; null 또는 신뢰할 수 있는 authority만 허용.
+- [ ] transfer-hook 풀의 경우, hook 프로그램 ID를 화이트리스트와 대조하여 확인하십시오.
+- [ ] transfer-fee 시나리오에 따른 노출을 조정하십시오(수수료가 최대가 되면 어떻게 될지?).
+- [ ] 파생상품 가격 책정에는 현물 가격 대신 CLMM TWAP(ObservationState)을 사용하십시오.
+
+## 잔여 리스크 수용 선언
+
+Raydium 프로그램은 프로그램 수준에서 적용 가능한 것을 강제합니다:
+
+- 풀 생성은 permanent-delegate / non-transferable mint를 거부합니다.
+- Swap 수학은 현재 transfer fee에 맞게 올바르게 조정됩니다.
+- ObservationState는 조작에 강한 오라클을 제공합니다.
+
+사용자가 수용해야 하는 잔여 리스크:
+
+- mint의 freeze authority가 풀을 동결할 수 있습니다.
+- mint의 fee authority가 언제든지 transfer fee를 올릴 수 있습니다(`maximum_fee` 상한까지).
+- transfer-hook 프로그램이 악의적인 코드로 업그레이드될 수 있습니다.
+- interest-bearing mint의 누적 비율이 변경될 수 있습니다.
+
+올바른 방어는 LP 전 사전 조사입니다: 신뢰하지 않는 집중된 authority가 있는 mint의 풀에는 예치하지 마십시오. Raydium은 그 신뢰를 대신 결정할 수 없으며, 관련 사실을 표시할 수 있을 뿐입니다.
+
+## 참조
+
+- [`algorithms/token-2022-transfer-fees`](/ko/algorithms/token-2022-transfer-fees) — transfer-fee mint에 대한 수학적 조정.
+- [`security/attack-vectors`](/ko/security/attack-vectors) — 이러한 리스크가 구체적인 공격으로 나타나는 방식.
+- [`integration-guides/wallet-integration`](/ko/integration-guides/wallet-integration) — Token-2022 리스크 레이블 표시.
+- [`products/clmm/accounts`](/ko/products/clmm/accounts) — ObservationState 레이아웃.
+
+출처:
+
+- [SPL Token-2022 확장 문서](https://spl.solana.com/token-2022/extensions).
+- 풀 초기화 검증 로직: `src/raydium/cpmm/instrument.ts`, `src/raydium/clmm/instrument.ts`.
+- [Pyth](https://pyth.network) — 프론트엔드에서 사용하는 외부 가격 오라클.

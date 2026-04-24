@@ -1,0 +1,104 @@
+---
+title: "Routing 账户"
+description: "AMM Routing 程序中每跳如何传递账户：每个中间代币的用户 ATA，以及路由每段对应的按池账户块。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/routing/accounts)
+</Info>
+
+## 账户布局：全程使用用户 ATA
+
+每个已启用的 swap 变体都通过**用户控制的 ATA** 路由中间代币。用户拥有输入 ATA、每个中间 ATA 以及最终输出 ATA。在活跃接口中不存在共享/路由器拥有的中间代币账户。
+
+属性：
+
+- 每个中间代币，用户拥有一个 ATA。
+- 用户在账户列表中提供每个 ATA。
+- 每个中间 ATA 必须已经存在（对于 wSOL，在路由前使用 `CreateSyncNative` 初始化；对于其他 mint，通过 SPL Associated Token Account 程序初始化）。
+- 路由器在每跳中从一个 ATA 转出，并转入下一个池的 vault。
+- 每个中间 ATA 在每次路由结束后的余额与开始时相同——路由消耗上一跳产生的数量。
+
+路由 `USDC → SOL → STEP` 的示例流程：
+
+```
+Accounts list:
+  [
+    USDC_input_ata (user, signer),
+    SOL_intermediate_ata (user),
+    STEP_output_ata (user),
+    token_program,
+
+    amm_program_1, *amm1_accounts,    // hop 1: USDC → SOL
+    amm_program_2, *amm2_accounts,    // hop 2: SOL → STEP
+  ]
+
+Hop 1: USDC_input_ata → AMM1 → SOL_intermediate_ata
+Hop 2: SOL_intermediate_ata → AMM2 → STEP_output_ata
+```
+
+## 每跳账户布局
+
+每跳的账户按顺序传递。路由器通过读取每跳块中的第一个账户（程序 ID）来识别子程序，然后分发到正确的处理程序。
+
+对于每跳，路由器期望账户按以下方式分组：
+
+```
+[
+  program_id,         // Identifies which pool program (AMM v4, CPMM, CLMM, Stable)
+  *child_accounts,    // All accounts required by that pool's swap instruction
+]
+```
+
+子账户因池类型而异：
+
+### AMM v4 跳
+
+大约 18 个账户：池、authority、vault、mint、OpenBook 市场账户（为了向后兼容保留在账户列表中，即使 AMM v4 的 OpenBook 集成已不再活跃）、token 程序。完整列表请参见 [`products/amm-v4/accounts`](/zh/products/amm-v4/accounts)。
+
+### CPMM 跳
+
+大约 11–13 个账户：池状态、authority、vault（2 个）、mint（2 个）、token 程序、system 程序、associated token 程序。参见 [`products/cpmm/accounts`](/zh/products/cpmm/accounts)。
+
+### CLMM 跳
+
+大约 15+ 个账户：池、tick 数组、vault、mint、observation 状态、签名者、token 程序。参见 [`products/clmm/accounts`](/zh/products/clmm/accounts)。
+
+### Stable 跳
+
+与 AMM v4 类似。参见 [`products/stable/accounts`](/zh/products/stable/accounts)。
+
+## 代币流转与 ATA 所有权
+
+- 调用者使用 `user_input_ata` 签名。
+- 调用者**必须拥有**所有输入、中间和输出 ATA。如果任何中间 ATA 的所有者不是签名者，路由器将拒绝该交易。
+- 调用者的 `user_input_ata` 余额必须足以满足第一跳的输入（tag 0 / 8 对应 `amount_in`，或 tag 1 / 9 对应 `maximum_amount_in`）。
+- 每个中间 ATA 必须已在链上存在。如果不存在，需提前创建——通常通过 [SPL Associated Token Account 程序](https://spl.solana.com/associated-token-account)，或对于 wSOL ATA 使用 `CreateSyncNative`（tag 5）。
+
+## CreateSyncNative 指令
+
+如果你需要通过 wrapped SOL 路由，且不想手动创建和同步 wSOL ATA，请使用 [`CreateSyncNative`](/zh/products/routing/instructions#createsyncnative-tag-5)（tag 5）：
+
+```
+CreateSyncNative(amount)
+```
+
+这会在调用者钱包下创建一个 wSOL ATA，通过 System Program 将 `amount` 数量的 SOL 转入其中，并在一条指令中完成同步。适用于在路由前初始化全新的 wSOL ATA。
+
+## CloseTokenAccount 指令
+
+路由完成后，你可能希望关闭任何中间 ATA——最常见的是 wSOL ATA——以取回租金。使用 [`CloseTokenAccount`](/zh/products/routing/instructions#closetokenaccount-tag-6)（tag 6）：
+
+```
+CloseTokenAccount
+```
+
+关闭前代币账户必须有零代币余额；路由器不会自动清空它。
+
+## 下一步
+
+- [`products/routing/instructions`](/zh/products/routing/instructions) — 每条指令的参数结构和账户列表顺序。
+- [`products/routing/code-demos`](/zh/products/routing/code-demos) — 用 TypeScript 构建路由。
+- [`reference/program-addresses`](/zh/reference/program-addresses) — 子程序 ID。

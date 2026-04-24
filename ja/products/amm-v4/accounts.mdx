@@ -1,0 +1,235 @@
+---
+title: "AMM v4 アカウント"
+description: "AMM v4 プールの全アカウント一覧 — AmmInfo、TargetOrders、OpenOrders、ボールト、LP ミント、authority — およびプールがバインドされている OpenBook アカウント。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/amm-v4/accounts)
+</Info>
+
+<Info>
+  AMM v4 は、すべての操作が OpenBook の状態に触れるため、CPMM や CLMM よりもアカウント数が大幅に多くなります。このページでは、アカウントを「プール所有」と「OpenBook 所有」のセクションに分けて、インテグレーターがどちら側のアカウントかを素早く判断できるようにしています。
+</Info>
+
+## 一覧
+
+AMM v4 プールは、作成時に必ず 1 つの OpenBook マーケットにバインドされます。全体の構成は以下のとおりです。
+
+| カテゴリ | アカウント | オーナー | 役割 |
+|----------|---------|-------|------|
+| プール | `AmmInfo` | AMM v4 プログラム | プール状態：累積手数料、ステータス、ボールトおよび OpenBook マーケットへの参照。 |
+| プール | `amm_authority` | AMM v4 プログラム | ボールト移動に署名するプログラム所有 PDA。全 AMM v4 プールで共有。 |
+| プール | `amm_open_orders` | OpenBook | このマーケット向けのプールの OpenBook `OpenOrders` アカウント。 |
+| プール | `amm_target_orders` | AMM v4 プログラム | OpenBook に投稿する目標指値注文のプール側グリッド。 |
+| プール | `pool_coin_token_account` | SPL Token | プールの coin 側ボールト（`amm_authority` の ATA）。 |
+| プール | `pool_pc_token_account` | SPL Token | プールの pc 側ボールト。 |
+| プール | `lp_mint` | SPL Token | ファンジブル LP ミント。 |
+| プール | `pool_withdraw_queue` | AMM v4 プログラム | 遅延出金用のレガシーキュー。長さゼロで維持。 |
+| プール | `pool_temp_lp` | AMM v4 プログラム | `Initialize` 時に使用される補助 LP アカウント。 |
+| マーケット（OpenBook） | `serum_market` | OpenBook | マーケット本体（base/quote ミント、ボールト署名者など）。 |
+| マーケット | `serum_bids`、`serum_asks` | OpenBook | 買い注文・売り注文キュー。 |
+| マーケット | `serum_event_queue` | OpenBook | 保留中のイベント（約定、キャンセル）。 |
+| マーケット | `serum_coin_vault`、`serum_pc_vault` | SPL Token | OpenBook のマーケットレベルボールト。 |
+| マーケット | `serum_vault_signer` | OpenBook | `serum_*_vault` の移動に署名するマーケットレベル PDA。 |
+
+注：「serum」は後方互換性のため、AMM v4 の IDL およびフィールド名のプレフィックスとして保持されています。現在は OpenBook マーケットを指します。
+
+## `AmmInfo`
+
+プールのルート状態アカウント。プールと OpenBook の両方の参照をインラインで保持するため、大きなサイズ（約 752 バイト）になっています。
+
+```rust
+// programs/amm/src/state.rs (abridged; field order / names follow the IDL)
+pub struct AmmInfo {
+    pub status: u64,           // bitmask: swap/deposit/withdraw/crank enabled
+    pub nonce:  u64,           // bump used to derive amm_authority
+    pub order_num: u64,
+    pub depth: u64,
+    pub coin_decimals: u64,
+    pub pc_decimals:   u64,
+    pub state:         u64,    // internal state machine
+    pub reset_flag:    u64,
+    pub min_size:      u64,
+    pub vol_max_cut_ratio: u64,
+    pub amount_wave: u64,
+    pub coin_lot_size: u64,    // mirrors OpenBook market
+    pub pc_lot_size:   u64,
+    pub min_price_multiplier: u64,
+    pub max_price_multiplier: u64,
+    pub sys_decimal_value: u64,
+
+    pub fees: Fees,            // trade/protocol/fund fee rates
+    pub state_data: StateData,
+
+    // Pool-owned accounts:
+    pub coin_vault: Pubkey,
+    pub pc_vault:   Pubkey,
+    pub coin_vault_mint: Pubkey,
+    pub pc_vault_mint:   Pubkey,
+    pub lp_mint:  Pubkey,
+    pub open_orders: Pubkey,   // pool's OpenOrders on OpenBook
+    pub market: Pubkey,        // OpenBook market
+    pub market_program: Pubkey, // OpenBook program ID
+    pub target_orders: Pubkey,
+    pub withdraw_queue: Pubkey,
+    pub lp_vault:       Pubkey, // = pool_temp_lp
+    pub owner: Pubkey,          // admin (multisig)
+    pub lp_reserve: u64,
+    pub padding: [u64; 3],
+}
+
+pub struct Fees {
+    pub min_separate_numerator:   u64,     // 5
+    pub min_separate_denominator: u64,     // 10_000
+    pub trade_fee_numerator:      u64,     // 25  → used by OpenBook integration
+    pub trade_fee_denominator:    u64,     // 10_000
+    pub pnl_numerator:            u64,     // 12  → protocol's share OF the swap fee
+    pub pnl_denominator:          u64,     // 100 → so 12/100 = 12% of fee, = 0.03% of volume
+    pub swap_fee_numerator:       u64,     // 25  → 0.25% gross swap fee
+    pub swap_fee_denominator:     u64,     // 10_000
+}
+
+pub struct StateData {
+    pub need_take_pnl_coin: u64,
+    pub need_take_pnl_pc:   u64,
+    pub total_pnl_pc:   u64,
+    pub total_pnl_coin: u64,
+    pub pool_open_time: u64,
+    pub punish_pc_amount: u64,
+    pub punish_coin_amount: u64,
+    pub orderbook_to_init_time: u64,
+    pub swap_coin_in_amount: u128,
+    pub swap_pc_out_amount:  u128,
+    pub swap_acc_pc_fee:    u64,
+    pub swap_pc_in_amount:  u128,
+    pub swap_coin_out_amount: u128,
+    pub swap_acc_coin_fee:  u64,
+}
+```
+
+インテグレーター向けフィールド：
+
+- **`coin_vault`**、**`pc_vault`** — プールの SPL Token ボールト。`coin` は Serum/OpenBook 規約における `token_0`（base）、`pc` は `token_1`（quote）です。
+- **`coin_decimals`**、**`pc_decimals`** — ミントのデシマルと一致します。
+- **`open_orders`**、**`target_orders`**、**`market`** — すべての swap/deposit/withdraw インストラクションに渡す必要があります。
+- **`fees.swap_fee_numerator / swap_fee_denominator`** — 合算取引手数料。デフォルト `25 / 10_000 = 0.25%`。
+- **`status`** — 操作をゲートするビットマスク。`AdminSetStatus` を通じて管理者が設定可能。
+- **`state_data.need_take_pnl_*`** — 累積総手数料と掃き出し済み額の差分。`TakePnl` でこれらはゼロになります。
+
+## OpenBook との接続
+
+<Note>
+  **現在は非アクティブです。** AMM v4 プールは OpenBook への流動性共有を行わなくなりました。指値注文グリッドは無効化されています。このセクションで説明する OpenBook アカウントは各プールの `AmmInfo` に残っており、後方互換性のために V1 swap エントリーポイント（および `Initialize`、`Deposit`、`Withdraw`）では引き続き検証されますが、実際にはそれらが参照するオンブック状態は空です。これらのアカウントを完全にスキップし、現在の標準的な実行パスとなっている **V2 swap エントリーポイント**（[`SwapBaseInV2` / `SwapBaseOutV2`](/ja/products/amm-v4/instructions)）を使用してください。
+</Note>
+
+AMM v4 プールに対して **V1** の読み取りまたは書き込みインストラクションを呼び出す場合、OpenBook アカウントを渡す必要があります。プログラムはこれらを再導出して検証するため、不一致なセットを渡すとリバートします。（V2 swap バリアントはこれらのアカウントを一切必要としません。）
+
+```ts
+const market = ...;  // OpenBook market PublicKey
+
+// Fields OpenBook exposes on its market account:
+const marketDecoded = OpenBookMarket.decode(marketAccountData);
+const {
+  bids:           serumBids,
+  asks:           serumAsks,
+  eventQueue:     serumEventQueue,
+  requestQueue:   serumRequestQueue,
+  baseVault:      serumCoinVault,
+  quoteVault:     serumPcVault,
+  vaultSignerNonce,
+} = marketDecoded;
+
+const serumVaultSigner = PublicKey.createProgramAddressSync(
+  [market.toBuffer(), u64ToBytes(vaultSignerNonce)],
+  OPENBOOK_PROGRAM_ID,
+);
+```
+
+AMM の `amm_open_orders` は OpenBook 所有のアカウントで、このマーケット上のプールの指値注文状態（アクティブな注文、決済済み残高、リファラーなど）を保持します。`amm_target_orders` は AMM 側のアカウントで、AMM の*目標*グリッド（各注文スロットの価格/数量）を保持しており、プログラムが現在投稿されているものと安価に比較して差分を発注/キャンセルできます。
+
+## Authority PDA
+
+AMM v4 プログラム全体で `amm_authority` PDA は 1 つだけ存在します。シードは単純（`["amm authority"]`）で、bump はすべての `AmmInfo` に保存されています。この authority が全 AMM v4 プールのすべてのトークン移動に署名します。
+
+```ts
+const AMM_V4_PROGRAM_ID = new PublicKey(
+  "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
+);
+const [ammAuthority] = PublicKey.findProgramAddressSync(
+  [Buffer.from("amm authority")],
+  AMM_V4_PROGRAM_ID,
+);
+```
+
+OpenBook 操作に署名するためのプール固有の authority も別途存在します（上記の `amm_authority` はこのプログラムの設計上両方をカバーしています。バージョンによって導出方法が異なるため、コード内で各プールの `AmmInfo.nonce` を確認してください）。
+
+## ボールト
+
+プールの SPL Token ボールトは、`owner` が `amm_authority` である標準トークンアカウントです。ATA ではなく、`Initialize` 時に `["amm_associated_seed", coin_mint_or_pc_mint, market, amm_id]` シードで導出された特定の PDA アドレスです。アドレスは `AmmInfo` に保存されており、導出は一度限りの参考情報です。
+
+Token-2022 は**サポートされていません**。プログラムはすべてのボールト移動に SPL Token のプログラム ID をハードコードしています。AMM v4 プールを Token-2022 ミントにバインドしようとすると、`Initialize` で失敗します。
+
+## LP ミント
+
+authority が `amm_authority` である標準 SPL Token ミントです。総供給量はプールの LP 所有権を追跡し、LP をバーンすると両方のボールトからトークンが比例して返還されます。AMM v4 は CPMM より以前に存在するため、プール状態に `lp_supply` のミラーはありません。ミントのオンチェーン供給量を直接読み取ってください。
+
+## ステータスビットマスク
+
+`AmmInfo.status` が操作をゲートします。ビット（位置はプログラムバージョンによって異なる場合があります — ソースで確認してください）：
+
+| ビット | フラグ | 効果 |
+|-----|------|--------|
+| 0 | `SWAP_DISABLED` | `Swap*` が拒否されます。 |
+| 1 | `DEPOSIT_DISABLED` | `Deposit` が拒否されます。 |
+| 2 | `WITHDRAW_DISABLED` | `Withdraw` が拒否されます。 |
+| 3 | `CLMM_LIKE_MIGRATE` | 運用で使用されるマイグレーションゲートフラグ。 |
+
+Raydium マルチシグが `AdminCancelOrders`、`AdminSetParams` などを通じてこれらを設定します。
+
+## オブザベーション / オラクル
+
+**AMM v4 には専用のオブザベーションアカウントがありません。** オンチェーン TWAP を必要とする他のプロトコルは、通常 OpenBook のブッククロッシングを間接的に利用するか、オフチェーンから読み取ります。プログラムサポート付きの Raydium TWAP が必要な場合は、CPMM または CLMM を使用してください。
+
+## プールのアカウントをゼロから導出する
+
+AMM v4 は決定論的なペアごとの PDA を想定した設計ではなかったため（Solana のその規約より前に設計されています）、標準的な `amm_id` は以下で導出される**シード付きキーペア**です：
+
+```
+ammId = createWithSeed(
+  owner: ammAuthority,
+  seed:  marketPubkey.toBase58().slice(0, 32),
+  programId: AMM_V4_PROGRAM_ID,
+)
+```
+
+同じシード付きキーのパターンが `amm_open_orders`、`amm_target_orders`、`amm_withdraw_queue`、`pool_temp_lp`、`pool_coin_token_account`、`pool_pc_token_account`、`lp_mint` にも適用されます。SDK と API はこれらを事前計算します。`raydium-sdk-v2` の `Liquidity.getAssociatedPoolKeys` を参照してください。
+
+実際には、インテグレーターはプールの全アカウントセットを `GET https://api-v3.raydium.io/pools/info/ids?ids=<POOL_ID>` または SDK から読み取ります。手動での導出が必要になることはほとんどありません。
+
+## ライフサイクルクイックリファレンス
+
+| イベント | 作成されるアカウント | 削除されるアカウント |
+|-------|------------------|---------------------|
+| `Initialize2` | `amm_info`、`amm_open_orders`、`amm_target_orders`、ボールト、`lp_mint`、`pool_withdraw_queue`、`pool_temp_lp` | — |
+| `Deposit` | —（ユーザーの LP ATA を作成する場合あり） | — |
+| `Withdraw` | — | — |
+| `SwapBaseIn` / `SwapBaseOut` | —（ユーザーの ATA を作成する場合あり） | — |
+| `TakePnl` | — | — |
+| `MonitorStep`（クランク） | — | — |
+
+プールとそのアカウントは無期限に存続します。流動性が完全に引き出された場合でも、`AmmInfo` は残ります。
+
+## 参照先
+
+- **数式と手数料の計算**: [`products/amm-v4/math`](/ja/products/amm-v4/math)。
+- **手数料の分配と CPMM/CLMM との比較**: [`products/amm-v4/fees`](/ja/products/amm-v4/fees)。
+- **インストラクションのアカウント一覧**: [`products/amm-v4/instructions`](/ja/products/amm-v4/instructions)。
+- **OpenBook アカウントの導出**: OpenBook プログラムドキュメント（[`github.com/openbook-dex/program`](https://github.com/openbook-dex/program)）。
+
+ソース：
+
+- [Raydium AMM プログラム — `raydium-io/raydium-amm`](https://github.com/raydium-io/raydium-amm)
+- 標準プログラム ID については [`reference/program-addresses`](/ja/reference/program-addresses)
+- カウンターパーティアカウントについては OpenBook / Serum プロトコル

@@ -1,0 +1,146 @@
+---
+title: "LaunchLab 概覽"
+description: "Raydium 的聯合曲線發射場如何端到端運作：畢業前對著確定性曲線進行交易、觸發畢業的資金門檻，以及自動遷移至標準 CPMM 池。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/launchlab/overview)
+</Info>
+
+## LaunchLab 解決的問題
+
+在 LaunchLab 推出之前，在 Raydium 上發射新代幣需要創建者預先為 AMM 池的兩側提供流動性——也就是說，團隊必須自掏腰包提供報價端的流動性（SOL 或 USDC）。這對資金充裕的項目有利，並將訪問發射台機制的門檻設定在初始資本上。
+
+LaunchLab 以**聯合曲線（bonding curve）**取代了這個開啟步驟：代幣以報價 mint（通常是 SOL 或 USDC）為計價單位部署在曲線上。買家透過向曲線發送報價來獲取代幣，曲線會根據曲線公式和當前供應量，以原子方式鑄造或釋放對應數量的基礎代幣。無需預先注入流動性。
+
+一旦曲線收集到足夠的報價以匹配真實 AMM 池的流動性公式，它就會**畢業（graduate）**：程式在主網上建立一個以曲線基礎儲備和報價儲備為種子的 CPMM 池，此後交易移至 AMM 進行。
+
+## 生命週期
+
+```
+             ┌───────────────────────┐
+creator  ──▶ │  Initialize (Launch)  │   ▸ mints the base token, funds the curve vaults,
+             │                        │     sets curve params and graduation threshold
+             └───────────┬────────────┘
+                         │
+                         ▼
+             ┌───────────────────────┐       repeated N times
+             │   Buy  /  Sell        │ ◀─── traders interact with the curve
+             └───────────┬────────────┘
+                         │ curve quote_reserve
+                         │ crosses threshold
+                         ▼
+             ┌───────────────────────┐   ▸ snapshots curve state
+             │      Graduate         │   ▸ deploys CPMM pool seeded with curve reserves
+             │                        │   ▸ locks / burns remaining base supply per policy
+             └───────────┬────────────┘
+                         │
+                         ▼
+             ┌───────────────────────┐
+             │   CPMM pool live      │   ▸ standard CPMM behavior going forward
+             └───────────────────────┘
+```
+
+每次發射都會恰好經歷這個序列一次。`Buy` 和 `Sell` 是中間階段唯一可供用戶調用的指令；`Graduate` 是無許可的（任何人在門檻被突破後都可以調用），但實際上 SDK 會在突破門檻的那筆交易中自動調用它。
+
+## 兩個固定方
+
+一個 LaunchLab 狀態有兩個特殊帳戶：
+
+- **基礎 mint** — 正在發射的代幣。其 mint 授權由 LaunchLab 程式持有直到畢業；畢業後，該授權被撤銷。
+- **報價 mint** — 抵押品。始終是主流 mint（SOL / USDC / RAY）。發射配置在 `Initialize` 時選擇一個；之後無法更改。
+
+加上兩個金庫：
+
+- **`base_vault`** — 持有已預鑄到曲線但尚未售出的基礎供應量部分。隨著用戶購買而減少。
+- **`quote_vault`** — 累積買家支付的報價。隨著用戶購買而增加。這是與畢業門檻進行比較的餘額。
+
+## 定價模型
+
+LaunchLab 支援多種曲線公式（參見 [`bonding-curve`](/zh-Hant/products/launchlab/bonding-curve)）。最常見的是類似 Pump.fun / Curve.fi / Bancor 系列的**二次方**聯合曲線：
+
+```
+price(s) = k × (s / S_max)²     (or similar — exact formula is curve-config dependent)
+```
+
+其中 `s` 是已售給用戶的基礎代幣數量，`S_max` 是曲線的最大供應量。價格隨每次購買單調上升，隨每次出售而下降。由於程式精確計算 AMM 積分成本，任意大小的購買都能返回正確的積分數量；除了曲線本身的自然凸性之外，不存在每筆交易的滑點。
+
+## 畢業
+
+當 `quote_vault.balance ≥ graduation_threshold` 時，發射即畢業。門檻在 `Initialize` 時設定，通常選擇使得在畢業時曲線的隱含價格與 AMM 池以所收儲備開盤時的價格相匹配。具體而言：
+
+```
+threshold ≈ S_graduate × price(S_graduate) × f
+```
+
+其中 `S_graduate` 是已售出的基礎代幣數量，`price(S_graduate)` 是曲線在該點的邊際價格，`f` 是一個用於考慮費用線的小因子（1–2%）。
+
+畢業時：
+
+1. 程式快照 `(base_vault_remaining, quote_vault)`。
+2. 以這兩個儲備呼叫 CPMM `CreatePool` CPI，將初始 LP 鑄造到程式擁有的授權地址（通常按政策燒毀 / 鎖定）。
+3. 撤銷基礎 mint 的 mint 授權（因此永遠無法再鑄造更多基礎代幣）。
+4. `LaunchState.status` 翻轉為 `Graduated`。
+
+畢業後，`Buy` 和 `Sell` 將被拒絕。交易繼續在產生的 CPMM 池上進行，該池與任何其他 Raydium CPMM 池無異。
+
+## 費用
+
+在曲線階段，每次 `Buy` 和 `Sell` 都會產生費用，分配給：
+
+- **曲線 LP 端** — 增加曲線的隱含 `k`，使後來的買家受益（價格更緊）。
+- **協議** — 累積至 LaunchLab 管理員，透過 `CollectFees` 收取。
+- **創建者** — 可選，可在 `Initialize` 時配置。部分發射會將一定比例持續分配給創建者作為收入來源。
+
+默認費率記錄在 [`bonding-curve`](/zh-Hant/products/launchlab/bonding-curve)。具體分配存儲在 `LaunchState.fees` 中，每次發射可能不同。
+
+畢業後的費用遵循創建池時的 CPMM 配置（通常為 `AmmConfig[0]`，即 0.25% 費率檔）。
+
+## 畢業後誰持有 LP？
+
+LaunchLab 支援多種畢業後 LP 政策：
+
+- **燒毀** — LP 被鑄造到一個死亡地址。池子變為永久性；沒有人可以移除流動性。
+- **鎖定** — LP 被鑄造到一個時間鎖定的託管帳戶，在歸屬期後釋放給創建者。
+- **立即給予創建者** — 僅用於有許可的發射。
+
+該政策在 `Initialize` 時設定，之後無法更改。大多數開放式發射使用**燒毀**——一旦池子存在，其流動性將永遠存在。
+
+## 重要不變量
+
+- **基礎 mint 在畢業後不存在通貨膨脹。** 其 `mint_authority` 被撤銷；`freeze_authority` 從未設置。
+- **Token-2022 透過 `initialize_with_token_2022` 得到支援。** 標準 `Initialize` / `InitializeV2` 建立 SPL Token 發射；專用的 `InitializeWithToken2022` 指令建立基礎 mint 為 Token-2022 的發射（可選 `TransferFeeConfig`）。Token-2022 發射必須畢業至 CPMM 池——它們無法畢業至僅支援 SPL Token 的 AMM v4。
+- **曲線狀態在一個方向上是單調的。** `base_sold` 在 Buy 期間只增不減，`quote_vault` 在 Buy 期間只增（在 Sell 期間減少——對稱地減少 `base_sold`）。程式永遠不會讓曲線變為負數。
+- **畢業是單向閘門。** 即使畢業後的交易將 AMM 池價格推回畢業價格以下，發射也不會回退到曲線。
+
+## 何時使用 LaunchLab
+
+- 您正在發射一個沒有先前市場的新代幣。
+- 您希望由市場決定 CPMM 的開盤價格，而不是預先聲明。
+- 您希望允許任何人——包括團隊本身——以相同的曲線定價買入，而不是以折扣價預先分配給內部人員。
+
+**不要**在以下情況使用 LaunchLab：
+
+- 有已建立市場的現有代幣（直接在 CPMM 上使用 `CreatePool`）。
+- 需要精確控制 AMM 開盤價格的發射（您可以透過精心配置曲線來近似，但機制仍然是曲線驅動的）。
+- 需要 LaunchLab 不允許的 Token-2022 擴展的代幣（發射程式拒絕 `TransferHook` 和 `PermanentDelegate` 等擴展，即使在 Token-2022 路徑上也是如此）。
+
+## 章節內容
+
+- [`bonding-curve`](/zh-Hant/products/launchlab/bonding-curve) — 曲線公式、成本和收益計算、畢業門檻推導。
+- [`accounts`](/zh-Hant/products/launchlab/accounts) — `LaunchConfig`、`LaunchState`、金庫、授權 PDA。
+- [`instructions`](/zh-Hant/products/launchlab/instructions) — `Initialize`、`Buy`、`Sell`、`Graduate`、`CollectFees`、`SetParams`。
+- [`code-demos`](/zh-Hant/products/launchlab/code-demos) — 端到端 TypeScript 範例。
+
+## 下一步
+
+- [`products/cpmm/overview`](/zh-Hant/products/cpmm/overview) — 發射畢業後會發生什麼。
+- [`user-flows/create-cpmm-pool`](/zh-Hant/user-flows/create-cpmm-pool) — 不需要曲線的代幣的替代路徑。
+- [`reference/program-addresses`](/zh-Hant/reference/program-addresses) — LaunchLab 程式 ID。
+
+資料來源：
+
+- [Raydium SDK v2 `LaunchLab` 模組](https://github.com/raydium-io/raydium-sdk-V2)（IDL 位於 `src/raydium/launchpad/`）。
+- LaunchLab 程式源碼目前未作為獨立倉庫發布。上述 SDK 內附的 IDL 是規範介面。

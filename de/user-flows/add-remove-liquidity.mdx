@@ -1,0 +1,273 @@
+---
+title: "Liquidität hinzufügen oder entfernen"
+description: "Einzahlen und Abheben von Liquidität für alle drei Raydium-Produkte — LP-Tokens für CPMM und AMM v4, Positions-NFTs für CLMM."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/user-flows/add-remove-liquidity)
+</Info>
+
+<Info>
+  Liquiditätsoperationen unterscheiden sich je nach Produkt. **CPMM und AMM v4** verwenden fungible LP-Tokens: Du zahlst beide Mints ein, erhältst LP-Tokens, die deinen Anteil repräsentieren, und verbrennst diese LP-Tokens zum Abheben. **CLMM** verwendet Positions-NFTs: Jede Position ist ein einzigartiger NFT mit eigenem Bereich, und du „erhöhst" oder „verringerst" die zugrundeliegende Liquidität, anstatt fungible Anteile zu minten.
+</Info>
+
+## Produktvergleich
+
+| | CPMM | AMM v4 | CLMM |
+|--|------|--------|------|
+| LP-Darstellung | Fungibler LP-Token (SPL Token) | Fungibler LP-Token (SPL Token) | Positions-NFT |
+| Bereich | Immer Full-Range | Immer Full-Range | Benutzerdefiniert |
+| Verhältnis bei Einzahlung | Aktuelles Verhältnis des Pools | Aktuelles Verhältnis des Pools | Abhängig von Bereich vs. aktuellem Preis |
+| Rewards | Pool-Gebühren an LP-Inhaber | Pool-Gebühren + OpenBook PnL an LP-Inhaber | Swap-Gebühren an Positionsinhaber; separate konfigurierbare Reward-Streams |
+| Nachverfolgung über | SPL-Token-Guthaben | SPL-Token-Guthaben | CLMM-Positions-PDAs |
+
+## CPMM: Einzahlen
+
+### UI
+
+1. Navigiere zur Pool-Seite.
+2. Gib den Betrag eines Mints ein — der andere wird automatisch im aktuellen Verhältnis des Pools befüllt.
+3. Überprüfe „Du erhältst X LP-Tokens" und den resultierenden Anteil am Pool.
+4. Bestätigen.
+
+### Programmatisch
+
+```ts
+const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId });
+
+const { execute, transaction } = await raydium.cpmm.addLiquidity({
+  poolInfo:  pool.poolInfo,
+  poolKeys:  pool.poolKeys,
+  inputAmount: new BN(1_000_000_000),   // 1 of mintA (9 decimals)
+  baseIn: true,                          // the amount is for mintA; mintB auto-computed
+  slippage: 0.01,                        // 1% tolerance on ratio
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+Das SDK übernimmt die ATA-Erstellung, die Token-2022-Transfergebühren-Anpassung und wickelt SOL bei Bedarf ein.
+
+## CPMM: Abheben
+
+### UI
+
+1. Pool-Seite → Tab „Entfernen".
+2. Gib den zu verbrennenden Betrag an LP-Tokens ein (oder nutze den Prozentsatz-Schieberegler).
+3. Vorschau der mintA + mintB, die du erhalten wirst.
+4. Bestätigen.
+
+### Programmatisch
+
+```ts
+const { execute } = await raydium.cpmm.withdrawLiquidity({
+  poolInfo: pool.poolInfo,
+  poolKeys: pool.poolKeys,
+  lpAmount: new BN(100_000_000),         // burn 100M LP units
+  slippage: 0.01,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+## AMM v4: Einzahlen und Abheben
+
+Identische API-Struktur wie CPMM, jedoch über `raydium.liquidity`:
+
+```ts
+const pool = await raydium.liquidity.getPoolInfoFromRpc({ poolId });
+
+// Deposit:
+await raydium.liquidity.addLiquidity({
+  poolInfo: pool.poolInfo,
+  amountInA: new BN(1_000_000_000),
+  amountInB: new BN(100_000_000),
+  // ...
+});
+
+// Withdraw:
+await raydium.liquidity.removeLiquidity({
+  poolInfo: pool.poolInfo,
+  lpAmount: new BN(50_000_000),
+  // ...
+});
+```
+
+**Unterschiede zu CPMM:**
+
+- Kein Token-2022-Support — AMM v4 akzeptiert ausschließlich SPL-Token-Mints.
+- Die Reward-Gutschrift umfasst OpenBook PnL, das über den `MonitorStep`-Crank verbucht wird. Dein LP-Anteil kann etwas größer erscheinen als erwartet, wenn PnL seit dem letzten Crank-Aufruf aufgelaufen ist.
+- Die Gebührenkonvention lautet `x/10_000` statt `x/1_000_000` (siehe [`algorithms/constant-product`](/de/algorithms/constant-product) für Details). Korrekt anzeigen.
+
+Die meisten Nutzer sollten AMM v4-Positionen zu CPMM migrieren — siehe [`user-flows/migrate-amm-v4-to-cpmm`](/de/user-flows/migrate-amm-v4-to-cpmm).
+
+## CLMM: Position öffnen / erhöhen / verringern / schließen
+
+CLMM-Positionen sind NFTs. Es gibt vier Operationen:
+
+1. **Position öffnen** — einen neuen Positions-NFT mit einem initialen Bereich und Liquidität minten.
+2. **Liquidität erhöhen** — einer bestehenden Position mehr Liquidität hinzufügen (gleicher NFT).
+3. **Liquidität verringern** — Liquidität (teilweise Abhebung) aus einer Position entfernen.
+4. **Position schließen** — auf null verringern und den NFT verbrennen.
+
+### Öffnen
+
+```ts
+const pool = await raydium.clmm.getPoolInfoFromRpc({ poolId });
+
+const { execute, extInfo } = await raydium.clmm.openPositionFromBase({
+  poolInfo:   pool.poolInfo,
+  poolKeys:   pool.poolKeys,
+  tickLower:  TickUtils.getTickWithPriceAndTickspacing(new Decimal("80"),  pool.poolInfo.config.tickSpacing, ...),
+  tickUpper:  TickUtils.getTickWithPriceAndTickspacing(new Decimal("120"), pool.poolInfo.config.tickSpacing, ...),
+  base:       "MintA",
+  baseAmount: new BN(500_000_000),       // 0.5 mintA
+  otherAmountMax: new BN(100_000_000),   // up to 100 mintB
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+console.log("Position NFT:", extInfo.nftMint.toBase58());
+```
+
+Der `baseAmount` zusammen mit dem Tick-Bereich bestimmt, wie viel des anderen Mints benötigt wird. Liegt der aktuelle Preis nahe `tickLower`, nähert sich der Bedarf an dem anderen Mint 0. Nahe `tickUpper` besteht die Position fast vollständig aus mintB.
+
+### Erhöhen
+
+```ts
+const position = await raydium.clmm.getPositionInfo({ nftMint });
+
+await raydium.clmm.increasePositionFromBase({
+  poolInfo:   pool.poolInfo,
+  positionNftMint: position.nftMint,
+  base:       "MintA",
+  baseAmount: new BN(100_000_000),
+  otherAmountMax: new BN(50_000_000),
+  txVersion: TxVersion.V0,
+});
+```
+
+### Verringern
+
+```ts
+await raydium.clmm.decreaseLiquidity({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: position.nftMint,
+  liquidity:       new BN(1_000_000_000),  // partial: burn this much liquidity
+  amountMinA:      new BN(0),
+  amountMinB:      new BN(0),
+  closePosition:   false,                   // keep the NFT
+  txVersion: TxVersion.V0,
+});
+```
+
+### Schließen
+
+Setze `closePosition: true` und `liquidity: position.liquidity`, um vollständig aufzulösen:
+
+```ts
+await raydium.clmm.decreaseLiquidity({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: position.nftMint,
+  liquidity:       position.liquidity,
+  closePosition:   true,
+  amountMinA:      new BN(0),
+  amountMinB:      new BN(0),
+  txVersion: TxVersion.V0,
+});
+```
+
+Beim Schließen werden die NFT-Miete (~0.003 SOL) und die Positions-PDA-Miete (~0.003 SOL) zurückgefordert.
+
+## CLMM: Besonderheiten beim Einzahlungsverhältnis
+
+Liegt der aktuelle Preis außerhalb des Bereichs der Position, ist die Einzahlung **einseitig** — nur ein Mint wird benötigt:
+
+- Aktueller Preis < `tickLower`: nur mintA.
+- Aktueller Preis > `tickUpper`: nur mintB.
+
+Dies ist manchmal beabsichtigt (du möchtest eine auftragsartige Position platzieren, die sich füllt, wenn der Preis in deinen Bereich einwandert) und manchmal versehentlich (dein Bereich ist falsch). Die UI warnt bei einseitigen Einzahlungen.
+
+## Nicht eingesammelte Gebühren bei CLMM
+
+CLMM-Positionen sammeln Gebühren als `tokenFeesOwedA` / `tokenFeesOwedB` an — diese werden nicht automatisch zur Liquidität der Position hinzugefügt. So kannst du sie einsammeln:
+
+```ts
+await raydium.clmm.collectFee({
+  poolInfo: pool.poolInfo,
+  positionNftMint: position.nftMint,
+  txVersion: TxVersion.V0,
+});
+```
+
+Das Verringern der Liquidität löst ebenfalls eine Gebühreneinsammlung aus, sodass Schließen + Einsammeln in einer einzigen Transaktion möglich ist.
+
+## Positions-Rewards
+
+Wenn der Pool Reward-Streams hat, diese separat einsammeln:
+
+```ts
+await raydium.clmm.collectRewards({
+  poolInfo: pool.poolInfo,
+  positionNftMint: position.nftMint,
+  txVersion: TxVersion.V0,
+});
+```
+
+Siehe [`user-flows/claim-rewards`](/de/user-flows/claim-rewards).
+
+## Überprüfung
+
+Nach Einzahlung (CPMM/AMM v4):
+
+```ts
+const lpBalance = await connection.getTokenAccountBalance(userLpAta);
+console.log("LP token balance:", lpBalance.value.uiAmountString);
+```
+
+Nach Öffnen/Erhöhen (CLMM):
+
+```ts
+const position = await raydium.clmm.getPositionInfo({ nftMint });
+console.log("Liquidity:", position.liquidity.toString());
+console.log("Range:", position.tickLower, "→", position.tickUpper);
+```
+
+## Häufige Fehler
+
+### 1. Slippage beim Einzahlungsverhältnis
+
+Das Einzahlungsverhältnis (wie viele Einheiten jedes Mints) wird zum Zeitpunkt des Quotes berechnet. Bewegt sich der Pool-Preis zwischen Quote und Ausführung, ist das Verhältnis falsch. Raydium-Programme setzen eine Slippage-Grenze durch und brechen ab, wenn diese überschritten wird. Standard 1% ist in der Regel ausreichend; für volatile Paare erhöhen.
+
+### 2. Token-2022-Transfergebühren bei der Einzahlung
+
+Beim Einzahlen eines Token-2022-Mints mit Transfergebühren: Das Pool-Vault erhält weniger als du gesendet hast. Die LP-Token-Mathematik berücksichtigt den tatsächlich erhaltenen Betrag, sodass dein Anteil kleiner als erwartet ist. Die UI sollte dies offenlegen; wenn du entwickelst, lies [`algorithms/token-2022-transfer-fees`](/de/algorithms/token-2022-transfer-fees).
+
+### 3. Dust beim Abheben
+
+Beim Abheben von CPMM/AMM v4 kann Rundung 1–2 kleinste Einheiten im Vault hinterlassen. Das ist harmlos und betrifft nur Hochpräzisions-LPs. CLMM hat das gleiche Problem — Verringern-nach-Liquidität rundet auf ganzzahlige Token-Einheiten.
+
+### 4. CLMM-Position ≠ LP-Tokens
+
+Neue CLMM-Nutzer versuchen manchmal, `getTokenAccountBalance` auf ihre „LP-Tokens" aufzurufen und sehen nichts. CLMM-Positionen sind NFTs; enumeration über `getOwnerPositionInfo`.
+
+### 5. Schließen mit nicht eingesammelten Rewards
+
+`closePosition: true` erfordert, dass die verbleibenden Accounts für den Reward-Claim vorhanden sind. Wenn du die Transaktion manuell aufgebaut und diese weggelassen hast, schlägt das Schließen fehl. Verwende `raydium.clmm.decreaseLiquidity`, das die verbleibenden Accounts automatisch verwaltet.
+
+## Weiterführende Links
+
+- [`products/cpmm/accounts`](/de/products/cpmm/accounts), [`products/clmm/accounts`](/de/products/clmm/accounts), [`products/amm-v4/accounts`](/de/products/amm-v4/accounts) — On-Chain-Status.
+- [`user-flows/claim-rewards`](/de/user-flows/claim-rewards) — Reward-Einsammlung.
+- [`integration-guides/wallet-integration`](/de/integration-guides/wallet-integration) — Positionen in einer Wallet-UI anzeigen.
+- [`algorithms/clmm-math`](/de/algorithms/clmm-math) — Bereichsverhältnisformeln.
+
+Quellen:
+
+- Raydium SDK v2 `cpmm` / `liquidity` / `clmm` Module.

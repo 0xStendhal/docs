@@ -1,0 +1,194 @@
+---
+title: "Créer un pool CPMM"
+description: "De deux tokens à un pool CPMM actif : le chemin via l'interface web et le chemin programmatique, avec vérification post-création."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/user-flows/create-cpmm-pool)
+</Info>
+
+<Info>
+  CPMM est le bon produit pour la plupart des nouveaux pools en 2026 — il est moins cher à créer que AMM v4 (~0.15 SOL contre ~0.6 SOL), prend en charge Token-2022, et est le choix recommandé par défaut pour les listings sans permission. Cette page vous guide de "j'ai deux tokens" à "n'importe qui peut effectuer un swap dans mon pool."
+</Info>
+
+## Ce dont vous avez besoin
+
+- Un portefeuille Solana contenant :
+  - Assez de chaque mint pour amorcer la liquidité initiale. La valeur USD minimale n'est pas techniquement imposée, mais les swaps semblent défaillants en dessous de ~\$5 000 de TVL totale ; les utilisateurs repartent.
+  - ~0.2 SOL pour couvrir le rent de création du pool + la création des ATA + les frais de priorité.
+- Les deux adresses de mint. Leur ordre n'a pas d'importance ; le programme les canonicalise.
+- Optionnel : un choix d'**`AmmConfig`** spécifique si vous souhaitez un niveau de frais non par défaut. L'`AmmConfig` par défaut de CPMM est de 0.25% de frais (25 / 10 000), ce qui convient à la plupart des paires.
+
+## Tutoriel via l'interface
+
+Sur [raydium.io/liquidity/create-pool](https://raydium.io/liquidity/create-pool) :
+
+1. **Sélectionnez le type de pool.** Choisissez *Standard AMM (CPMM)*. Ne choisissez pas *Concentrated (CLMM)* à moins de comprendre les mathématiques des ticks — CPMM est le bon choix par défaut.
+
+2. **Entrez les deux tokens.** Collez les adresses de mint ou recherchez par symbole. Pour les mints Token-2022, l'interface les signale avec une petite pastille "2022" et avertit des frais de transfert / hooks de transfert.
+
+3. **Définissez le niveau de frais.** Le menu déroulant affiche les `AmmConfig`s disponibles :
+   - 0.25% (par défaut) — paires générales stables/volatiles
+   - 1.0% — paires exotiques, tokens meme à haute volatilité
+   - 0.01% — paires stable-stable (style USDC-USDT)
+
+   Moins de configs peuvent s'afficher selon la combinaison de tokens.
+
+4. **Définissez le prix initial et le dépôt.** Entrez le montant du token A ; l'interface calcule le token B correspondant au prix initial spécifié. Les deux montants sont prélevés lors de la création du pool.
+
+5. **Vérifiez.** Le panneau récapitulatif affiche :
+   - Les adresses de mint du pool
+   - L'offre initiale de LP (dérivée)
+   - Les frais qui s'accumuleront pour les LP
+   - Le rent de création unique (non remboursable)
+
+6. **Confirmez et signez.** La transaction crée l'état du pool, le mint LP et les deux vaults en une seule opération, puis frappe les tokens LP initiaux dans votre portefeuille.
+
+7. **Attendez l'indexation.** Le pool est immédiatement échangeable on-chain, mais le frontend de Raydium met 1 à 5 minutes à le détecter (cycle d'indexation API-v3). Les agrégateurs le voient généralement en moins de 30 secondes via scan on-chain.
+
+## Tutoriel programmatique
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const connection = new Connection("https://api.mainnet-beta.solana.com", "confirmed");
+const owner      = Keypair.fromSecretKey(/* ... */);
+
+const raydium = await Raydium.load({
+  connection,
+  owner,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
+});
+
+// 1. Pick the AmmConfig. getCpmmConfigs() returns all available fee tiers.
+const feeConfigs = await raydium.api.getCpmmConfigs();
+const chosenConfig = feeConfigs.find(c => c.tradeFeeRate === 2500); // 0.25%
+if (!chosenConfig) throw new Error("Fee config not found");
+
+// 2. Token info for both mints. If one is Token-2022, the SDK detects it.
+const mintA = await raydium.token.getTokenInfo(new PublicKey("So111..."));   // WSOL
+const mintB = await raydium.token.getTokenInfo(new PublicKey("EPjFW..."));   // USDC
+
+// 3. Build and submit the create-pool transaction.
+const { execute, extInfo } = await raydium.cpmm.createPool({
+  programId:       new PublicKey("CPMMoo8L3F4NbTegBCKVNunggL7H1Zpdmwpwh8KMoZ0F"),
+  poolFeeAccount:  chosenConfig.protocolOwner,
+  mintA,
+  mintB,
+  mintAAmount: new BN(10_000_000_000),     // 10 SOL (9 decimals)
+  mintBAmount: new BN(1_000_000_000),      // 1000 USDC (6 decimals)
+  startTime:   new BN(0),                  // 0 = live immediately
+  feeConfig:   chosenConfig,
+  associatedOnly:      false,
+  ownerInfo: { useSOLBalance: true },      // wrap SOL for us
+  txVersion:           TxVersion.V0,
+  computeBudgetConfig: { units: 600_000, microLamports: 50_000 },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+
+console.log("Pool ID:   ", extInfo.address.poolId.toBase58());
+console.log("LP mint:   ", extInfo.address.lpMint.toBase58());
+console.log("Vault A:   ", extInfo.address.vaultA.toBase58());
+console.log("Vault B:   ", extInfo.address.vaultB.toBase58());
+console.log("Tx sig:    ", txId);
+```
+
+### Choisir le prix initial
+
+Le prix spot initial du pool est `mintBAmount / mintAAmount` (en tenant compte des décimales). Si vous déposez 10 SOL et 1000 USDC, le prix initial du SOL est \$100. Choisissez un chiffre proche du cours du marché — si vous commencez avec 10 SOL et 100 USDC (impliquant \$10/SOL), les arbitrageurs videront le pool en quelques minutes pendant que les marchés se réalignent.
+
+### Permission et ordre
+
+L'ordre `mintA` / `mintB` n'est **pas** libre — le programme CPMM impose `mintA < mintB` par octets de pubkey. Le SDK les échange automatiquement si vous les passez dans le mauvais ordre et ajuste les montants de dépôt en conséquence, mais l'affectation `token0/token1` du pool résultant suit l'ordre canonique, pas votre ordre d'entrée.
+
+## Liste de vérification post-création
+
+1. **Le pool existe on-chain.** Récupérez l'état :
+   ```ts
+   const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId });
+   console.log(pool.poolInfo.price, pool.poolInfo.tvl);
+   ```
+
+2. **Testez un swap entrant.** Envoyez un swap minimal (ex. 0.01 SOL) pour confirmer que les calculs fonctionnent et qu'aucune extension Token-2022 particulière ne bloque le transfert :
+   ```ts
+   const quote = raydium.cpmm.computeAmountOut({
+     poolInfo: pool.poolInfo,
+     amountIn: new BN(10_000_000),  // 0.01 SOL
+     mintIn:   pool.poolInfo.mintA.address,
+     mintOut:  pool.poolInfo.mintB.address,
+     slippage: 0.01,
+   });
+   console.log("Expected out:", quote.amountOut.toString());
+   ```
+
+3. **Tokens LP dans le portefeuille.** Vérifiez que le propriétaire dispose de l'offre LP initiale :
+   ```ts
+   const lpBalance = await connection.getTokenAccountBalance(ownerLpAta);
+   console.log(lpBalance.value.uiAmountString);
+   ```
+
+4. **Découvrabilité.** Attendez 5 minutes, puis :
+   ```bash
+   curl "https://api-v3.raydium.io/pools/info/ids?ids=<POOL_ID>"
+   ```
+   Doit retourner un résultat. Si ce n'est pas le cas après 30 minutes, le pool est probablement tagué `hide` (filtrage anti-spam) ; contactez le Telegram de Raydium.
+
+## Considérations Token-2022
+
+Si l'un des mints est Token-2022 avec une extension de **frais de transfert**, notez que :
+
+- Chaque swap entrant/sortant paie les frais de transfert à l'autorité du mint. Les calculs du pool tiennent compte de cela correctement (les utilisateurs reçoivent le montant net après frais), mais cela signifie que les frais de swap effectifs sont `pool_fee + transfer_fee`. Le TAP LP affiché devrait soustraire la part des frais de transfert.
+- Le vault du pool lui-même ne paie PAS de frais de transfert (Token-2022 exempte les comptes mis en liste blanche ; les vaults Raydium sont mis en liste blanche par défaut).
+- Voir [`algorithms/token-2022-transfer-fees`](/fr/algorithms/token-2022-transfer-fees) pour les détails mathématiques.
+
+Si l'un des mints possède une extension **transfer-hook**, l'ID du programme hook est capturé dans l'état du pool. Chaque swap invoque le hook ; si le programme hook est mis à jour vers quelque chose de malveillant, le pool devient non-échangeable. C'est un risque dont les utilisateurs doivent être avertis ; l'interface affiche l'ID du programme hook dans le panneau d'information du pool.
+
+Les mints **non-transférables** ne peuvent pas être utilisés dans les pools CPMM — la création du pool est annulée.
+
+## Pièges courants
+
+### 1. Prix initial incorrect
+
+Trop élevé : les arbitrageurs vident votre mintB. Trop bas : les arbitrageurs vident votre mintA. Dans les deux cas, vous payez pour leur rééquilibrage. Vérifiez par rapport au marché avant de signer.
+
+### 2. Oublier les frais de priorité sur le mainnet
+
+Sans frais de priorité, les transactions de création de pool ont mis plus de 60 secondes à passer lors de périodes de congestion et ont expiré. Définissez toujours `computeBudgetConfig` avec un `microLamports` non nul.
+
+### 3. Liquidité initiale insuffisante
+
+L'offre LP initiale est `sqrt(mintAAmount * mintBAmount)`. Si les deux côtés sont en dessous de 10 000 (unités minimales), le mint LP a une offre minuscule et les calculs LP ultérieurs deviennent sujets aux erreurs d'arrondi. Amorcez avec au moins 10 000+ de chaque côté.
+
+### 4. Pools en doublon
+
+CPMM autorise plusieurs pools pour la même paire `(mintA, mintB)` tant que leurs AmmConfigs diffèrent. Le SDK avertit mais ne bloque pas la création. Les pools en doublon au même niveau de frais fragmentent la liquidité au détriment de la TVL ; vérifiez les pools existants au préalable :
+
+```ts
+const existing = await raydium.api.fetchPoolByMints({
+  mint1: mintA.address,
+  mint2: mintB.address,
+});
+```
+
+### 5. Mints avec permissions
+
+Un mint avec une `freeze_authority` peut geler le vault du pool — tous les LP sont bloqués. Les grands mints (USDC, etc.) sont gelables par leur émetteur ; c'est généralement acceptable pour les LP qui font confiance à l'émetteur. Pour les mints inconnus, vérifiez que l'autorité de gel est nulle ou un multisig raisonnable avant de fournir une liquidité significative.
+
+## Références
+
+- [`products/cpmm/accounts`](/fr/products/cpmm/accounts) — Structure de PoolState.
+- [`products/cpmm/instructions`](/fr/products/cpmm/instructions) — l'instruction `initialize`.
+- [`products/cpmm/code-demos`](/fr/products/cpmm/code-demos) — exemples SDK supplémentaires.
+- [`user-flows/add-remove-liquidity`](/fr/user-flows/add-remove-liquidity) — étape suivante après la création du pool.
+
+Sources :
+
+- Helper `cpmm.createPool` du SDK Raydium v2.
+- Vérification post-création via les endpoints de pools `api-v3.raydium.io`.

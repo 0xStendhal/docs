@@ -1,0 +1,168 @@
+---
+title: "AI 整合"
+description: "將 Raydium 文件接入您的編程代理或 LLM 工作流程——MCP 伺服器、llms.txt 索引、單頁複製，以及預建立的上下文檔案。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/sdk-api/ai-integration)
+</Info>
+
+<Info>
+  這份文件設計為可同時供 AI 工具與人類使用。如果您正在使用編程代理（Claude Code、Cursor、Windsurf、Continue 等）進行開發，或對文件執行 RAG，以下介面讓您無需自行抓取即可接入 Raydium 文件。
+</Info>
+
+## 可用資源
+
+| 介面 | URL 模式 | 適用情境 |
+|---|---|---|
+| **MCP 伺服器** | `https://docs.raydium.io/mcp` | 您希望 AI 編輯器（Claude Code、Cursor、Windsurf 等）原生查詢並引用 Raydium 文件。 |
+| **`llms.txt` 索引** | `https://docs.raydium.io/llms.txt` | 您正在建立 RAG 管線，並需要所有頁面的平面索引。 |
+| **`llms-full.txt` 全文** | `https://docs.raydium.io/llms-full.txt` | 您希望將完整語料庫作為單一串接檔案進行離線索引。 |
+| **單頁複製選單** | 每個內容頁面頂部的 `Copy page` 按鈕 | 您要將單一頁面貼入與 LLM 的對話中。 |
+| **單頁深度連結** | `View as Markdown`、`Open in ChatGPT`、`Open in Claude`、`Open in Cursor`、`Open in VS Code` | 從文件頁面一鍵轉移至您選擇的工具。 |
+
+`Copy page` 按鈕與深度連結選單位於每個頁面的右上角（標題旁）。兩者均由文件平台的情境選單提供支援。
+
+## MCP 伺服器
+
+MCP（Model Context Protocol）伺服器讓 AI 客戶端能以工具方式查詢 Raydium 文件。設定完成後，您的代理可以詢問「搜尋 Raydium 文件中的 `addLiquidity` 參數」，並獲得有來源引用的權威答案。
+
+### Claude Code
+
+```bash
+claude mcp add --transport http raydium-docs https://docs.raydium.io/mcp
+```
+
+新增後，請 Claude Code「搜尋 Raydium 文件中的 X」，它將使用此工具。
+
+### Cursor
+
+在 Cursor 設定中新增（`Cmd/Ctrl + ,` → MCP）：
+
+```json
+{
+  "mcpServers": {
+    "raydium-docs": {
+      "url": "https://docs.raydium.io/mcp"
+    }
+  }
+}
+```
+
+### Windsurf、Continue 及通用客戶端
+
+任何相容 MCP 的客戶端均可指向 `https://docs.raydium.io/mcp`。若您的客戶端需要 manifest，其位址為 `https://docs.raydium.io/mcp/.well-known/mcp.json`。
+
+### 伺服器公開的內容
+
+Raydium 文件 MCP 伺服器公開一個主要工具：`search_docs(query: string)`，它會回傳查詢中排名最高的段落及其標準 URL。代理負責引用所使用的 URL；我們不追蹤或限制每個代理的請求頻率。
+
+## `llms.txt` 用於 RAG
+
+`llms.txt` 是一種新興的「機器可讀文件索引」標準。Raydium 發布：
+
+- `https://docs.raydium.io/llms.txt` — 每個頁面的平面清單，包含標題與一行摘要，依章節組織。
+- `https://docs.raydium.io/llms-full.txt` — 每個頁面的完整 Markdown 內文，串接在一起，頁面邊界以標題保留。
+
+`full` 版本在每次文件部署時重新生成。可按排程拉取（每日即可），或按需抓取。
+
+```bash
+# 將完整語料庫匯入您的 RAG 攝取管線。
+curl -sSL https://docs.raydium.io/llms-full.txt -o raydium-docs.md
+```
+
+## 單頁轉移選單
+
+每個內容頁面的右上角（標題旁）都有一個情境選單，提供以下一鍵操作：
+
+- **Copy** — 以純 Markdown 格式複製頁面。
+- **View as Markdown** — 在新分頁中開啟原始 `.md`，供您儲存。
+- **Open in ChatGPT / Claude / Perplexity** — 將頁面內容預先載入至指定工具的對話提示。
+- **Open in Cursor / VS Code** — 在指定編輯器中開啟含有頁面內容的緩衝區。
+
+當您想針對單一頁面向模型提問，又不想設定 MCP 時，此介面最為合適。
+
+## 編程代理的預建立上下文檔案
+
+如果您正在整合 Raydium，並希望代理從一開始就具備正確的基礎知識，請將以下檔案加入您的專案：
+
+### `.cursorrules` / `.windsurfrules` / 代理系統提示
+
+```text
+You are integrating with Raydium, a Solana DeFi protocol with five product
+surfaces: AMM v4, CPMM, CLMM, Farm, and LaunchLab. Authoritative docs live
+at docs.raydium.io. The official SDK is `@raydium-io/raydium-sdk-v2` (pin
+the version you've verified against). For server-built swaps, prefer the
+Trade API at transaction-v1.raydium.io. Always:
+
+- Pass a `Connection` and `cluster` that match.
+- Keep all amounts as `BN` instances; never call `.toNumber()` on amounts.
+- Pre-fund the user's wallet for ATA creation rent.
+- Pass an explicit `computeBudgetConfig` for any tx that may compete in
+  high-volume windows.
+- Re-fetch `poolInfo` immediately before high-value transactions; cached
+  state goes stale.
+
+When uncertain about an instruction's accounts list, defer to
+`docs.raydium.io/products/<product>/accounts` and the on-chain IDL.
+```
+
+儲存為 `.cursorrules`（Cursor）、`.windsurfrules`（Windsurf）或 `CLAUDE.md`（Claude Code），或貼入您代理的系統提示。確切的檔案名稱與位置因工具版本而異，若工具未自動偵測到檔案，請查閱您工具的設定文件。
+
+### 固定上下文清單
+
+對於接受「總是包含」頁面清單的編程代理，此清單是大多數 Raydium 整合所需的最少實用上下文：
+
+```text
+https://docs.raydium.io/sdk-api/typescript-sdk
+https://docs.raydium.io/sdk-api/trade-api
+https://docs.raydium.io/products/cpmm/instructions
+https://docs.raydium.io/products/clmm/instructions
+https://docs.raydium.io/integration-guides/priority-fee-tuning
+https://docs.raydium.io/reference/program-addresses
+https://docs.raydium.io/reference/error-codes
+```
+
+請依您正在整合的產品調整此清單。
+
+## 索引配方
+
+如果您正在建立自己的 RAG 且不想使用 `llms-full.txt`，以下是標準配方：
+
+```ts
+import { fetch } from "undici";
+
+const INDEX_URL = "https://docs.raydium.io/llms.txt";
+const BASE      = "https://docs.raydium.io";
+
+const index    = await (await fetch(INDEX_URL)).text();
+const pageUrls = [...index.matchAll(/^- \[(.+?)\]\((.+?)\)/gm)].map(m => m[2]);
+
+for (const path of pageUrls) {
+  const md = await (await fetch(`${BASE}${path}.md`)).text();
+  // ingest md into your vector store, keyed by path
+}
+```
+
+每個頁面均以其標準路徑加上 `.md` 後綴提供（例如 `/sdk-api/typescript-sdk` → `/sdk-api/typescript-sdk.md`）。
+
+## 注意事項
+
+- **請勿將私密狀態貼入提示。** MCP 伺服器只知道公開文件中的內容。錢包金鑰、RPC 憑證及類似機密絕不應進入代理上下文。
+- **AI 輸出並非權威。** 模型對程式地址、指令名稱及帳戶清單的幻覺令人擔憂。在信任代理生成的交易之前，請務必對照文件與 IDL 進行驗證。
+- **版本偏移。** SDK v2 尚未達到 1.0；以舊版本訓練的代理可能生成無法在您固定版本下編譯的程式碼。請在代理的系統提示中包含固定的 SDK 版本。
+
+## 參考連結
+
+- [`sdk-api/typescript-sdk`](/zh-Hant/sdk-api/typescript-sdk) — 主要 SDK 參考文件。
+- [`sdk-api/trade-api`](/zh-Hant/sdk-api/trade-api) — 伺服器端建立的 swap 交易，適合代理友好的整合。
+- [`reference/program-addresses`](/zh-Hant/reference/program-addresses) — 已驗證的程式 ID。
+- [Model Context Protocol](https://modelcontextprotocol.io) — 上游 MCP 規格。
+- [`llms.txt` 提案](https://llmstxt.org) — 索引標準的背景說明。
+
+來源：
+
+- [Mintlify MCP 與 llms.txt 支援](https://mintlify.com/docs/ai/llms)。
+- Raydium 文件部署。

@@ -1,0 +1,106 @@
+---
+title: "Présentation du CLMM"
+description: "Ce qu'est le CLMM de Raydium, en quoi la liquidité concentrée diffère d'un pool à produit constant, et quand le choisir plutôt que le CPMM ou l'AMM v4."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/products/clmm/overview)
+</Info>
+
+## Résumé en une phrase
+
+Le CLMM — **C**oncentrated **L**iquidity **M**arket **M**aker — est l'AMM de type Uniswap-v3 de Raydium. Au lieu de répartir le dépôt d'un fournisseur de liquidité sur toute la courbe de prix, le CLMM permet aux LPs de déposer dans une **plage de prix spécifique**. À l'intérieur de cette plage, chaque dollar déposé est bien plus productif qu'il ne le serait dans un pool CPMM ; en dehors de la plage, le dépôt ne génère aucun revenu et reste sous forme de solde unilatéral. Le programme suit la liquidité par **tick** (un compartiment de prix discrétisé), représente l'état du pool par la racine carrée du prix encodée sous la forme d'un nombre en virgule fixe Q64.64 (`sqrt_price_x64`), et émet un **NFT** pour chaque position de LP plutôt qu'un token LP fongible.
+
+## Ce que le CLMM vous apporte
+
+- **Efficacité du capital.** Un LP stablecoin/stablecoin concentrant la liquidité dans une bande de ±0,1% autour de la parité peut gagner plus de 100× les frais par dollar de TVL comparé à un pool CPMM de la même paire.
+- **Comptabilité des frais par position.** Les frais s'accumulent par position, et non par mint LP. Deux positions sur le même pool génèrent des montants de frais différents selon leurs plages et le chemin parcouru par le prix.
+- **Plusieurs niveaux de frais par paire.** Une paire peut disposer de plusieurs pools CLMM, chacun lié à une `AmmConfig` différente avec son propre taux de frais de trading et son propre tick-spacing. L'interface web et les routeurs affichent le niveau disposant de la plus grande liquidité au prix actuel.
+- **Incitations directement sur le pool.** Jusqu'à trois flux de tokens de récompense peuvent être attachés à un pool ; les positions collectent les récompenses au prorata des secondes × liquidité-dans-la-plage qu'elles contribuent. Voir [`products/clmm/fees`](/fr/products/clmm/fees).
+- **Positions NFT.** Chaque position est un token non fongible dont le mint correspond à un PDA déterministe. Transférer le NFT transfère la position ; les wallets et interfaces peuvent afficher les positions de la même manière qu'ils affichent les objets de collection.
+- **Support Token-2022** des deux côtés de la paire, avec les mêmes restrictions d'extension que le CPMM.
+
+## Ce que le CLMM n'est pas
+
+- **Pas une solution passive.** Une plage définie quand SOL est à \$160 ne générera aucun revenu si SOL descend à \$80, sauf si vous l'ajustez activement. Le CLMM récompense les LPs actifs ; les LPs passifs devraient rester sur le CPMM.
+- **Pas gratuit à l'ouverture.** Chaque nouveau tick-array traversé par la position doit être initialisé, ce qui coûte du rent. Les plages larges sont moins chères ; les étroites ne le sont pas.
+- **Pas un CLOB.** Contrairement à l'AMM v4, le CLMM n'a aucune dépendance vis-à-vis d'OpenBook. Toute la liquidité repose sur la carte des ticks.
+- **Pas un sur-ensemble du CPMM.** Une position CLMM couvrant `[tick_min, tick_max]` à la plage maximale se comporte *de façon similaire* au CPMM, mais avec des coûts en gas différents, un modèle de comptabilité des frais différent, et sans token LP fongible. Si vous souhaitez un pool LP fongible simple, utilisez le CPMM.
+
+## En quoi le CLMM diffère du CPMM et de l'AMM v4
+
+| Dimension | AMM v4 | CPMM | CLMM |
+|-----------|--------|------|------|
+| Courbe | Produit constant | Produit constant | Concentrée (basée sur les ticks) |
+| Part LP | Mint LP fongible | Mint LP fongible | NFT par position |
+| La liquidité réside… | Sur tous les prix | Sur tous les prix | Dans une plage choisie par l'utilisateur |
+| Niveaux de frais | 0,25% fixe | Par `AmmConfig` (ex. : 0,25%, 1%) | Par `AmmConfig` × tick-spacing |
+| Gestion active | Non applicable | Non applicable | **Requise** |
+| Comptabilité des frais | Au niveau du pool | Au niveau du pool | Par position |
+| Farms de récompenses | Programme Farm séparé | Programme Farm séparé | Intégrées (jusqu'à 3 récompenses) |
+| Token-2022 | Non | Oui | Oui |
+| Oracle on-chain | Non | Anneau `observation` | Tableau `observation` par pool |
+
+## Modèle mental
+
+Pensez à un pool CLMM comme à trois structures de données superposées :
+
+1. **Une courbe continue dans l'espace `sqrt_price`.** Le prix du pool est représenté par `sqrt_price_x64`, un nombre en virgule fixe Q64.64. Les swaps parcourent cette courbe ; à l'intérieur d'une limite de tick, les calculs suivent les mathématiques standard d'un AMM à liquidité concentrée (voir [`algorithms/clmm-math`](/fr/algorithms/clmm-math)).
+2. **Une carte de ticks discrète.** Les prix sont quantifiés en ticks — des puissances entières de `1.0001`. Chaque tick possède un `sqrt_price` connu. Les positions référencent leurs points d'extrémité sous forme d'indices de ticks entiers. Les indices de ticks sont regroupés en **tick arrays** de taille fixe pour le stockage.
+3. **Comptabilité des frais et récompenses par position.** Chaque position stocke la valeur globale `fee_growth_inside` au moment de sa dernière mise à jour. Quand le LP touche la position (ouverture, fermeture, ajustement, collecte), le programme soustrait la valeur stockée de la valeur globale actuelle pour calculer ce qui est dû. C'est le modèle `feeGrowthInside0X128 / feeGrowthInside1X128` de Uniswap-v3.
+
+Chaque action utilisateur se décompose en transitions d'état sur ces trois structures :
+
+- **Ouvrir une position :** choisir une plage de ticks, déposer des tokens, émettre un NFT, insérer la liquidité dans la carte des ticks dans la plage, initialiser les tick-arrays vides.
+- **Augmenter / diminuer la liquidité :** ajuster le montant stocké dans le compte de position associé au NFT et dans la carte des ticks ; collecter les frais accumulés au même moment.
+- **Swap :** parcourir depuis le `sqrt_price_x64` actuel dans le sens du trade, en consommant la liquidité active jusqu'à épuisement de l'entrée ou jusqu'au prochain tick initialisé ; franchir le tick et prendre ou déposer la liquidité du nouveau côté.
+- **Collecter les frais / récompenses :** calculer `fee_growth_inside_now − fee_growth_inside_last` × `position_liquidity` pour chaque côté et chaque flux de récompense ; transférer.
+
+Le pool est par ailleurs indifférent aux positions ouvertes. Deux LPs dans la même plage voient le même chemin de croissance des frais, proportionnel à leurs montants individuels de `liquidity`.
+
+## Quand choisir le CLMM
+
+Choisissez le CLMM lorsque :
+
+- Vous fournissez de la liquidité à une **paire stable ou à retour à la moyenne** (USDC/USDT, jitoSOL/SOL, wBTC/BTC) et souhaitez concentrer la liquidité près de la parité.
+- Vous êtes un **market maker** prêt à surveiller le prix et à rééquilibrer.
+- Vous avez spécifiquement besoin d'**émissions d'incitations par pool** sans créer une farm séparée.
+- Vous avez besoin d'une **comptabilité par position** pour votre propre produit LP (vault, produit structuré, etc.).
+
+Préférez le [CPMM](/fr/products/cpmm) lorsque :
+
+- Vous lancez un nouveau token avec une découverte de prix inconnue.
+- Vous souhaitez un token LP fongible unique que vous pouvez staker, verrouiller ou composer.
+- Vous souhaitez une expérience LP passive.
+
+Préférez l'[AMM v4](/fr/products/amm-v4) lorsque :
+
+- Vous avez spécifiquement besoin de la profondeur AMM hybride-CLOB qu'AMM v4 place sur OpenBook.
+- Vous migrez des intégrations AMM v4 existantes et n'ouvrez pas de nouvelles positions.
+
+## Les positions sont des NFTs
+
+Une position CLMM est représentée on-chain par trois comptes :
+
+- Un **mint NFT de position** avec une offre de 1.
+- Un compte d'**état de position personnelle** lié au mint NFT, contenant les ticks de la position, la liquidité et les dernières valeurs observées de fee-growth.
+- Un compte d'**état de position protocolaire** au compartiment `(tick_lower, tick_upper)` du pool, contenant la liquidité agrégée et les instantanés de croissance des frais/récompenses pour la plage.
+
+Transférer le NFT transfère la position — l'autorité du compte de position personnelle est le propriétaire du NFT. C'est le même modèle que Uniswap v3 a instauré, implémenté dans le modèle de comptes de Solana. Un traitement détaillé se trouve dans [`products/clmm/ticks-and-positions`](/fr/products/clmm/ticks-and-positions).
+
+## Par où continuer
+
+- [Comptes](/fr/products/clmm/accounts) — les structures des comptes pool, config, tick-array et position.
+- [Ticks et positions](/fr/products/clmm/ticks-and-positions) — la carte des ticks, le tick-spacing, la taille des tick-arrays, les positions basées sur des NFTs.
+- [Mathématiques](/fr/products/clmm/math) — `sqrt_price_x64`, le parcours pas-à-pas des swaps, la dérivation de `fee_growth_inside`.
+- [Instructions](/fr/products/clmm/instructions) — `OpenPosition`, `IncreaseLiquidity`, `Swap`, `CollectRewards`, etc.
+- [Frais et récompenses](/fr/products/clmm/fees) — le modèle de frais par position et les trois slots de récompense.
+- [Démonstrations de code](/fr/products/clmm/code-demos) — ouverture / ajustement / swap / collecte en TypeScript.
+
+Sources :
+
+- [Code source Raydium CLMM — `raydium-io/raydium-clmm`](https://github.com/raydium-io/raydium-clmm)
+- Livre blanc Uniswap v3 ("Uniswap v3 Core") pour les mathématiques dont le CLMM hérite directement
+- [`reference/program-addresses`](/fr/reference/program-addresses) pour les IDs de programme canoniques

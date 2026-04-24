@@ -1,0 +1,103 @@
+---
+title: "担保資産"
+description: "対応担保資産、チェーンごとのグローバル上限、ユーザーごとの入金上限、およびUSDC建て損益と非USDC担保の相互作用について。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/perps/collateral)
+</Info>
+
+<Info>
+  担保パラメータはOrderly Networkによって設定され、定期的に変更されます。以下の表はスナップショットです。見積もりやポジションサイジングの前に、必ずOrderlyのAPIからライブ値を取得してください。Orderlyの公式リファレンス: [orderly.network/docs/introduction/trade-on-orderly/multi-collateral](https://orderly.network/docs/introduction/trade-on-orderly/multi-collateral)。
+</Info>
+
+## 決済と担保
+
+- **決済通貨: USDC。** 入金した資産に関係なく、すべての損益、ファンディング支払い、清算の会計処理はUSDCで行われます。
+- **担保資産: 複数。** USDT、SOL、ETH、BNB、WBTC、YUSD、USD1（およびUSDC自体）を入金できます。非USDC担保は現在の市場価値にヘアカットを適用した上で保有され、USDC換算でマージンにカウントされます。
+
+実際の影響: SOLを入金した場合、SOL価格が半値になるとマージン比率は悪化します。**たとえパープポジションが動いていなくても**。本番環境での利用において、これはUSDCを入金した場合には存在しない重大なリスクです。
+
+## グローバル上限（全ユーザー共通）
+
+これらの制限は**プロトコル全体**に適用され、アカウントごとではありません。あるアセットのグローバル上限に達すると、他のユーザーが出金するまで、そのアセット（そのチェーン上）の新規入金は拒否されます。
+
+数量はUSDC換算ではなく、各アセット固有の単位（SOLはSOL、ETHはETH、USDTはUSDTなど）で表示されます。
+
+| 担保資産 | チェーン | 最大値（グローバル、アセット単位） |
+|---|---|---|
+| USDT | Arbitrum | 2,000,000 USDT |
+| ETH | Arbitrum | 1,000 ETH |
+| ETH | Base | 500 ETH |
+| BNB | BSC | 10,000 BNB |
+| USDT | BSC | 4,000,000 USDT |
+| USD1 | BSC | 1,000,000 USD1 |
+| YUSD | BSC | 500,000 YUSD |
+| ETH | Ethereum | 500 ETH |
+| USDT | Ethereum | 3,000,000 USDT |
+| USD1 | Ethereum | 1,000,000 USD1 |
+| YUSD | Ethereum | 500,000 YUSD |
+| WBTC | Ethereum | 80 WBTC |
+| SOL | Solana | 40,000 SOL |
+
+## ユーザーごとの上限
+
+これらの制限は**個別のウォレット / パープアカウントごと**に適用されます。
+
+| 担保資産 | アカウントごとの最大値（アセット単位） |
+|---|---|
+| USDT | 500,000 USDT |
+| ETH | 100 ETH |
+| SOL | 2,000 SOL |
+| BNB | 500 BNB |
+| YUSD | 50,000 YUSD |
+| WBTC | 5 WBTC |
+| USD1 | 500,000 USD1 |
+
+USDCは決済資産であるため、ユーザーごとの上限は記載されていません。実質的な上限は、その時点でプラットフォーム / Orderlyサイドが許可する範囲となります。
+
+## 入金と出金のフロー
+
+**入金。** ユーザーはソースチェーン上でオンチェーントランザクションに署名し、アセットをOrderlyのバルトに移動させます。Orderlyのリレイヤーが入金を確認し、Solanaのパープアカウントレジャーにクレジットされます。クロスチェーン入金（例: ArbitrumからのETH）は、リレイヤーがソースチェーンのファイナリティを待つ必要があるため、ネイティブSOL入金よりも時間がかかります。
+
+**出金。** ユーザーはオフチェーンリクエストに署名し、Orderlyはレジャーをデビットしてデスティネーションチェーン上でオンチェーン転送を発行します。**出金ごとに1 USDCの固定手数料**が適用されます（Raydiumではなく、Orderlyが設定）。出金によってマージン比率が必要閾値を下回る場合は失敗します。オープンポジションを担保している担保資産を引き出すことはできません。
+
+## マージン会計
+
+混合担保を持つクロスマージンアカウントの場合:
+
+```
+margin_usdc_equivalent
+  = sum over collateral assets (
+      asset_balance
+      × asset_price_usd
+      × (1 − haircut_fraction)
+    )
+
+free_margin  = margin_usdc_equivalent − initial_margin_used
+margin_ratio = margin_usdc_equivalent / maintenance_margin_required
+```
+
+- `asset_price_usd` はSolanaのプールからではなく、Orderlyのプライスオラクルから取得されます。
+- `haircut_fraction` は担保価格の急落から保護します。USDCは通常0%ですが、SOLやETHなどのボラティリティの高い担保にはマテリアルなヘアカットが適用されます。
+- `maintenance_margin_required` は、オープンポジションごとのメンテナンスマージン要件の合計です。
+
+## インテグレーターへの注意事項
+
+- **担保をヘアカットなしでUSDC換算としてモデル化しないでください** — 実効購買力は大幅に低くなる可能性があります。
+- **ソースチェーンの確認を監視してください。** クロスチェーン入金はOrderlyが確認するまで使用できません。EthereumからETHを入金したばかりのユーザーは、数分間「マージン不足」と表示される場合があります。
+- **ユーザーごとの上限を守ってください。** 上限を確認しない自動入金ロジックは、ユーザーが上限に近づいた際に断続的に失敗します。
+- **USDCが唯一の「フラット」担保です。** 担保と決済の間のFX的な影響を処理できないポジションサイジングシステムでは、USDC専用入金を強く推奨します。
+
+## 次のステップ
+
+- [取引の基本](/ja/products/perps/trading-basics)
+- [注文タイプ](/ja/products/perps/order-types)
+- [手数料](/ja/products/perps/fees)
+
+出典:
+
+- Orderly Networkマルチ担保リファレンス。
+- perps.raydium.ioのRaydium Perps UI担保パネル。

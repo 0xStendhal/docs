@@ -1,0 +1,407 @@
+---
+title: "Инструментарий"
+description: "Минимальный рабочий набор для чтения on-chain состояния Raydium, построения транзакций и разработки против программ. Solana CLI, Anchor, SDK на TypeScript и Python, а также советы по devnet/localnet."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/solana-fundamentals/toolchain)
+</Info>
+
+<Info>
+  Всё в этой документации предполагает наличие рабочего инструментария для разработки на Solana. На этой странице перечислены инструменты, минимальные версии, проверенные в работе с Raydium по состоянию на апрель 2026 года, и конкретные нюансы настройки. Начните отсюда, прежде чем запускать любые примеры кода из последующих глав.
+</Info>
+
+## Основные инструменты
+
+### Solana CLI
+
+Официальный интерфейс командной строки для взаимодействия с кластерами Solana — управление кошельками, RPC-вызовы, деплой программ.
+
+Установка:
+
+```bash
+sh -c "$(curl -sSfL https://release.solana.com/v1.18.22/install)"
+# Или последняя стабильная:
+sh -c "$(curl -sSfL https://release.solana.com/stable/install)"
+```
+
+Проверка:
+
+```bash
+solana --version   # → solana-cli 1.18.22 (или новее)
+```
+
+Настройка для mainnet:
+
+```bash
+solana config set --url https://api.mainnet-beta.solana.com
+solana config set --keypair ~/.config/solana/id.json
+solana-keygen new                           # создать кошелёк, если его нет
+solana address                              # ваш публичный ключ
+```
+
+Для тестирования Raydium вам почти всегда понадобится пополненный кошелёк на devnet:
+
+```bash
+solana config set --url https://api.devnet.solana.com
+solana airdrop 2                            # 2 SOL для тестирования
+```
+
+### SPL Token CLI
+
+Официальный CLI для операций с SPL Token / Token-2022 — создание минтов, выпуск токенов, переводы.
+
+Установка (входит в состав Solana CLI):
+
+```bash
+spl-token --version
+```
+
+Основные операции:
+
+```bash
+spl-token create-token                                  # создать SPL Token минт
+spl-token create-token --program-id TOKEN_2022 ...      # создать Token-2022 минт
+spl-token create-account <MINT>                         # создать ATA
+spl-token mint <MINT> 1000                              # выпустить 1000 токенов в ваш ATA
+spl-token transfer <MINT> 100 <RECIPIENT>               # перевести 100
+spl-token display <ACCOUNT_OR_MINT>                     # просмотреть
+```
+
+### Anchor CLI
+
+Необходим для получения Raydium IDL, сборки клиентов и верификации программ.
+
+Установка:
+
+```bash
+cargo install --git https://github.com/coral-xyz/anchor avm --locked
+avm install 0.30.1
+avm use 0.30.1
+anchor --version
+```
+
+Основные операции:
+
+```bash
+anchor idl fetch <PROGRAM_ID> -o program.idl.json       # получить on-chain IDL
+anchor idl init -f idl.json <PROGRAM_ID>                # загрузить IDL
+anchor build                                             # собрать программу из исходников
+```
+
+## Настройка TypeScript
+
+Основной путь интеграции для Raydium.
+
+### Пакеты
+
+```bash
+npm install \
+  @solana/web3.js \
+  @solana/spl-token \
+  @coral-xyz/anchor \
+  @raydium-io/raydium-sdk-v2 \
+  bn.js \
+  decimal.js
+```
+
+Версии, проверенные в совместной работе по состоянию на апрель 2026 года:
+
+| Пакет | Версия |
+|---------|---------|
+| `@solana/web3.js` | ≥1.95 |
+| `@solana/spl-token` | ≥0.4 |
+| `@coral-xyz/anchor` | ≥0.30 |
+| `@raydium-io/raydium-sdk-v2` | ≥0.2.41-alpha |
+
+### Минимальный скрипт
+
+```ts
+import { Connection, Keypair } from "@solana/web3.js";
+import { Raydium } from "@raydium-io/raydium-sdk-v2";
+
+const connection = new Connection("https://api.mainnet-beta.solana.com", "confirmed");
+const owner      = Keypair.fromSecretKey(/* your key */);
+
+const raydium = await Raydium.load({
+  connection,
+  owner,
+  cluster:      "mainnet",
+  disableFeatureCheck: true,
+});
+
+const poolInfo = await raydium.api.fetchPoolById({ id: "..." });
+console.log(poolInfo);
+```
+
+См. [`sdk-api/typescript-sdk`](/ru/sdk-api/typescript-sdk) для полного справочника по SDK.
+
+## Настройка Rust
+
+Для CPI-интеграции и on-chain программ.
+
+### Инструментарий
+
+```bash
+rustup install 1.76.0           # или что требует текущая версия Anchor
+rustup component add rustfmt clippy
+solana-install init 1.18.22     # BPF toolchain включён
+```
+
+### `Cargo.toml` программы для CPI-интеграции с Raydium
+
+```toml
+[dependencies]
+anchor-lang        = "0.30.1"
+anchor-spl         = "0.30.1"
+raydium-cp-swap    = { version = "0.2", features = ["cpi"] }
+raydium-clmm       = { version = "0.1", features = ["cpi"] }
+```
+
+Фича `"cpi"` импортирует модуль `cpi` с вспомогательными функциями для CPI (например, `raydium_cp_swap::cpi::swap_base_input(...)`). См. [`sdk-api/rust-cpi`](/ru/sdk-api/rust-cpi).
+
+## Настройка Python
+
+Дополнительный путь интеграции — распространён среди разработчиков ботов.
+
+### Пакеты
+
+```bash
+pip install solders solana-py anchorpy
+pip install raydium-py    # community Raydium SDK (не официальный)
+```
+
+Версии:
+
+| Пакет | Версия |
+|---------|---------|
+| `solders` | ≥0.21 |
+| `solana-py` | ≥0.34 |
+| `anchorpy` | ≥0.21 |
+| `raydium-py` | ≥0.2.1 |
+
+### Минимальный скрипт
+
+```python
+from solana.rpc.async_api import AsyncClient
+from solders.keypair import Keypair
+from anchorpy import Provider, Wallet, Program
+
+async def main():
+    conn = AsyncClient("https://api.mainnet-beta.solana.com")
+    owner = Keypair()
+    wallet = Wallet(owner)
+    provider = Provider(conn, wallet)
+
+    # Load IDL and program
+    with open("cpmm.idl.json") as f:
+        idl = json.load(f)
+    program = Program(idl, CPMM_PROGRAM_ID, provider)
+
+    pool = await program.account["PoolState"].fetch(pool_id)
+    print(pool)
+```
+
+См. [`sdk-api/python-integration`](/ru/sdk-api/python-integration).
+
+## RPC-эндпоинты
+
+Публичный mainnet RPC (`api.mainnet-beta.solana.com`) имеет строгие ограничения частоты запросов и начинает троттлить при любой нагрузке. Для нетривиального использования получите приватный эндпоинт:
+
+| Провайдер | Примечания |
+|----------|-------|
+| Helius | Наиболее популярный; щедрый бесплатный уровень. |
+| Triton | Enterprise; премиальные цены, стабильный. |
+| QuickNode | Надёжный; задержка на уровне долей секунды. |
+| Собственная RPC-нода | Стоит ~\$500/мес в железе; полный контроль. |
+
+Настройка:
+
+```ts
+const connection = new Connection("https://mainnet.helius-rpc.com/?api-key=...");
+```
+
+Некоторые RPC-операции требуют расширенных возможностей:
+
+- `getProgramAccounts` — неограниченное сканирование дорого; некоторые провайдеры ограничивают или взимают плату за каждое сканирование.
+- `getPriorityFeeEstimate` — эндпоинт, специфичный для Helius; у других есть аналоги.
+- `geyser` / WebSocket-стриминг — необходим для ботов с низкой задержкой; доступен не у всех провайдеров.
+
+## Devnet и localnet
+
+### Devnet
+
+Публичный тестовый кластер Solana. У Raydium есть частичное развёртывание на devnet:
+
+- Несколько CPMM пулов существует для тестирования.
+- AMM v4 имеет исторические devnet-пулы.
+- CLMM имеет несколько демо-пулов.
+- Farm v6 развёрнут.
+
+```bash
+solana config set --url https://api.devnet.solana.com
+solana airdrop 2
+```
+
+SDK поддерживает devnet через `cluster: "devnet"`:
+
+```ts
+const raydium = await Raydium.load({ connection, owner, cluster: "devnet" });
+```
+
+**Предупреждение**: у devnet-пулов тонкая ликвидность и возможно устаревшее состояние. Не рассчитывайте на devnet для price discovery; используйте его только для построения и тестирования потоков инструкций.
+
+### Localnet с форком mainnet-состояния
+
+Для реалистичного тестирования сделайте форк mainnet-состояния в локальный валидатор:
+
+```bash
+solana-test-validator \
+  --url https://api.mainnet-beta.solana.com \
+  --clone CPMMoo8L3F4NbTegBCKVNunggL7H1Zpdmwpwh8KMoZ0F \
+  --clone CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK \
+  --clone <SOME_POOL_ID> \
+  --clone <SOME_MINT_ID>
+```
+
+Это клонирует состояние конкретных программ/аккаунтов на localhost, где можно свободно проводить транзакции. Идеально подходит для:
+
+- Юнит-тестирования CPI-интеграции против реальной программы Raydium.
+- Воспроизведения транзакции с изменённым параметром для отладки.
+- Нагрузочного тестирования с большими синтетическими объёмами.
+
+Команда Raydium активно использует форкнутый localnet для регрессионного тестирования перед деплоем на mainnet.
+
+## Шаблоны проектов
+
+### Стартер для TypeScript-интеграции
+
+```
+my-raydium-app/
+├── package.json
+├── tsconfig.json
+├── src/
+│   ├── swap.ts           # swap example
+│   ├── add-liquidity.ts
+│   └── read-pool.ts
+└── .env                  # RPC URL, wallet path
+```
+
+Минимальный `package.json`:
+
+```json
+{
+  "name": "my-raydium-app",
+  "type": "module",
+  "scripts": { "swap": "tsx src/swap.ts" },
+  "dependencies": {
+    "@raydium-io/raydium-sdk-v2": "^0.2.41-alpha",
+    "@solana/web3.js": "^1.95",
+    "@solana/spl-token": "^0.4"
+  },
+  "devDependencies": {
+    "@types/node": "^20",
+    "tsx": "^4",
+    "typescript": "^5"
+  }
+}
+```
+
+### Стартер для Anchor CPI-программы
+
+```
+my-raydium-cpi/
+├── Anchor.toml
+├── Cargo.toml
+├── programs/
+│   └── my-cpi/
+│       ├── Cargo.toml
+│       └── src/lib.rs
+└── tests/
+    └── my-cpi.ts
+```
+
+С Anchor 0.30:
+
+```bash
+anchor init my-raydium-cpi
+cd my-raydium-cpi
+# add raydium-cp-swap to Cargo.toml with features = ["cpi"]
+anchor build
+anchor test
+```
+
+## Полезные CLI-утилиты
+
+### `solana-keygen`
+
+```bash
+solana-keygen new --outfile ./wallet.json          # сгенерировать ключ
+solana-keygen pubkey ./wallet.json                 # показать публичный ключ
+```
+
+### Чтение любого аккаунта
+
+```bash
+solana account <ADDRESS> --output json-compact
+```
+
+Удобно для беглого просмотра состояния пула без декодера.
+
+### Логи программы
+
+```bash
+solana logs | grep CPMMoo8                         # следить за логами CPMM-транзакций
+```
+
+### Инспекция транзакций
+
+```bash
+solana confirm <TX_SIGNATURE> -v                   # выводит логи в удобном виде
+```
+
+Или через [explorer](https://explorer.solana.com) — вставьте сигнатуру и посмотрите вкладку «Program Logs».
+
+## Гигиена окружения
+
+### Отдельные кошельки для разных целей
+
+- **Кошелёк для разработки**: содержит testnet SOL, используется для сборки.
+- **Производственный кошелёк**: содержит реальный SOL, используется только для деплоя / отправки multisig.
+- **Горячий кошелёк для ботов**: небольшой баланс, ограниченные разрешения.
+
+Ключи никогда не должны быть вшиты в код. Используйте переменные окружения или менеджеры секретов.
+
+### Паттерн `.env`
+
+```
+# .env (не коммитить)
+SOLANA_RPC_URL=https://mainnet.helius-rpc.com/?api-key=...
+WALLET_PATH=/Users/you/.config/solana/id.json
+```
+
+```ts
+import { config } from "dotenv";
+config();
+
+const connection = new Connection(process.env.SOLANA_RPC_URL!);
+```
+
+### Фиксация версий
+
+Закрепляйте все зависимости экосистемы Solana. Экосистема развивается быстро; минорный апдейт `@solana/web3.js` ранее уже вносил ломающие изменения. Строго используйте `package-lock.json` / `Cargo.lock`.
+
+## Ссылки
+
+- [`sdk-api/typescript-sdk`](/ru/sdk-api/typescript-sdk) — справочник по TypeScript SDK.
+- [`sdk-api/rust-cpi`](/ru/sdk-api/rust-cpi) — использование Rust CPI.
+- [`sdk-api/python-integration`](/ru/sdk-api/python-integration) — настройка Python.
+- [`solana-fundamentals/programs-and-anchor`](/ru/solana-fundamentals/programs-and-anchor) — введение в Anchor.
+
+Источники:
+
+- [Документация по установке Solana](https://docs.solana.com/cli/install-solana-cli-tools).
+- [Anchor book: начало работы](https://book.anchor-lang.com/getting_started/installation.html).
+- [Репозиторий Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2).

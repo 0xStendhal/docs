@@ -1,0 +1,269 @@
+---
+title: "ルーティング命令"
+description: "メインネットで有効化された AMM ルーティング命令のリファレンス — 正確な入力/出力スワップと wSOL ユーティリティをカバーする6つのバリアント。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/routing/instructions)
+</Info>
+
+<Info>
+  このページは AMM ルーティングプログラムの命令リファレンスです。コード例については [`products/routing/code-demos`](/ja/products/routing/code-demos) を、エラーの意味については [`reference/error-codes`](/ja/reference/error-codes) を参照してください。
+</Info>
+
+## 命令一覧
+
+| タグ | 識別子 | 固定量 | バリアント |
+|-----|---------------|-------|---------|
+| 0 | `SwapBaseInWithUserAccount` | 入力 | レガシー |
+| 1 | `SwapBaseOutWithUserAccount` | 出力 | レガシー |
+| 5 | `CreateSyncNative` | — | ユーティリティ |
+| 6 | `CloseTokenAccount` | — | ユーティリティ |
+| 8 | `SwapBaseIn` | 入力 | 現行 |
+| 9 | `SwapBaseOut` | 出力 | 現行 |
+
+**凡例:**
+
+- **固定量:** 呼び出し元が固定する量（入力 = 正確な入力 `amount_in`；出力 = 正確な出力 `amount_out`）。
+- **バリアント:** レガシー命令は、ルートに CLMM ホップが含まれない場合でも空でない `limit_prices` デキューが必要です。現行命令（8 / 9）は空の `limit_prices` を「チェックなし」として扱い、新しいコードには推奨されるパスです。
+
+すべてのスワップバリアントは、中間トークンを**ユーザー管理の ATA** を通じてルーティングします — ユーザーは入力 ATA、すべての中間 ATA、および出力 ATA を所有します。新しいインテグレーションには、レガシーバリアントを呼び出す特定の理由がない限り、**タグ 8 (`SwapBaseIn`)** または **タグ 9 (`SwapBaseOut`)** を使用してください。
+
+## 現行スワップ命令（推奨）
+
+新しいコードが使用すべきエントリポイントです。引数の構造はレガシーバリアントと同じですが、`limit_prices` は空にできます。
+
+### `SwapBaseIn` (タグ 8)
+
+正確な入力マルチホップスワップ。呼び出し元が `amount_in` を固定し、ルーターがホップごとに実行して最終的な金額が `minimum_amount_out` 以上であることを確認します。
+
+**引数**
+
+```
+amount_in:            u64
+minimum_amount_out:   u64
+limit_prices:         VecDeque<u128>  // optional; empty deque means no per-hop CLMM price check
+```
+
+**アカウント**
+
+```
+[
+  <user_input_ata> W S,         // signer; balance >= amount_in
+  <user_intermediate_ata_1> W,  // one per intermediate hop
+  ... <user_intermediate_ata_N> W,
+  <user_output_ata> W,
+  <token_program>,
+
+  <pool_program_hop_1>,         // identifies which AMM family hop 1 is
+  <pool_state_hop_1> W,
+  ... <other accounts required by hop 1's program>,
+
+  <pool_program_hop_2>,
+  <pool_state_hop_2> W,
+  ... <hop 2 accounts>,
+
+  ... [repeat per hop]
+]
+```
+
+ホップごとの正確なアカウントリストは、基盤となる AMM プログラム（AMM v4 / CPMM / CLMM / Stable）によって異なります。ルーターは各プログラムに順番に CPI し、プログラム ID がサポートされている4つのプログラムのいずれかと一致することを検証します。
+
+**事前条件**
+
+- 呼び出し元が `user_input_ata` で署名する。
+- `user_input_ata.amount >= amount_in`。
+- 各中間ユーザー ATA が存在し、呼び出し元が所有している。
+- いずれかのホップが CLMM であり価格境界の強制が必要な場合、CLMM ホップごとに1つの `limit_prices` エントリを指定する。
+
+**事後条件**
+
+- `user_input_ata` の残高が `amount_in` だけ減少する。
+- `user_output_ata` の残高が `minimum_amount_out` 以上増加する。
+- 各中間 ATA の正味変化はゼロになる（ルートは1ホップ前に生産したものを消費する）。
+
+**一般的なエラー**
+
+- `ExceededSlippage` — 最終出力が `minimum_amount_out` を下回る。
+- `InvalidInput` — 空のルート、不正なアカウント、またはサポートされていない `pool_program`。
+- `SqrtPriceX64` — CLMM ホップの価格が指定された `limit_prices` 境界の外に移動した（`limit_prices` が空でない場合のみ）。
+
+---
+
+### `SwapBaseOut` (タグ 9)
+
+正確な出力マルチホップスワップ。呼び出し元が `amount_out` を固定し、ルーターが実際の入力が `maximum_amount_in` を超えないことを確認します。
+
+**引数**
+
+```
+maximum_amount_in:   u64
+amount_out:          u64
+limit_prices:        VecDeque<u128>  // optional; empty deque means no per-hop CLMM price check
+```
+
+**アカウント** — タグ 8 と同じ構造。
+
+**事前条件**
+
+- 呼び出し元が `user_input_ata` で署名する；残高 `>= maximum_amount_in`（最悪のケース）。
+- 各中間および出力 ATA が存在する。
+
+**事後条件**
+
+- `user_input_ata` が実際に必要な量だけ減少する（≤ `maximum_amount_in`）。
+- `user_output_ata` が正確に `amount_out` だけ増加する。
+
+**一般的なエラー**
+
+- `ExceededSlippage` — 必要な入力が `maximum_amount_in` を超える。
+- `InvalidInput`、`SqrtPriceX64` — タグ 8 と同様。
+
+---
+
+## レガシースワップ命令
+
+これらの旧バリアントは現在のプログラムでも呼び出し可能であり、完全性のためにここに記載します。新しいコードにはタグ 8 / タグ 9 を優先してください；以下の両方のレガシーバリアントは、CLMM ホップが含まれない場合でも空でない `limit_prices` デキューが必要であり、使用が煩雑です。
+
+### `SwapBaseInWithUserAccount` (タグ 0)
+
+正確な入力マルチホップスワップ。タグ 8 と形状は同一ですが、`limit_prices` の要件がより厳格です。
+
+**引数**
+
+```
+amount_in:           u64
+minimum_amount_out:  u64
+limit_prices:        VecDeque<u128>  // required, non-empty
+```
+
+**アカウント** — `SwapBaseIn`（タグ 8）と同じ形状。すべての中間スロットは呼び出し元が所有する ATA である必要があります。
+
+**事前条件**
+
+- 呼び出し元が `user_input_ata` で署名する。
+- `user_input_ata.amount >= amount_in`。
+- すべての中間ユーザー ATA が存在し、呼び出し元が所有している。
+- `limit_prices` が空でない（CLMM ホップごとに1エントリ；CLMM ホップがない場合はプレースホルダー値でパディングする）。
+
+**事後条件**
+
+- `user_input_ata` の残高が `amount_in` だけ減少する。
+- `user_output_ata` の残高が `minimum_amount_out` 以上増加する。
+
+**一般的なエラー**
+
+- `ExceededSlippage`。
+- `InvalidInput` — このレガシーバリアントでは空の `limit_prices` は拒否される。
+- `SqrtPriceX64`。
+
+---
+
+### `SwapBaseOutWithUserAccount` (タグ 1)
+
+正確な出力スワップ。`SwapBaseOut`（タグ 9）のレガシー版。
+
+**引数**
+
+```
+maximum_amount_in:   u64
+amount_out:          u64
+limit_prices:        VecDeque<u128>  // required, non-empty
+```
+
+**アカウント** — タグ 0 / タグ 9 と同じ形状。
+
+**事前条件**
+
+- 呼び出し元が `user_input_ata` で署名する。
+- `user_input_ata.amount >= maximum_amount_in`。
+- すべての中間ユーザー ATA が存在し、呼び出し元が所有している。
+- `limit_prices` が空でない。
+
+**事後条件**
+
+- `user_input_ata` が実際に必要な量だけ減少する（≤ `maximum_amount_in`）。
+- `user_output_ata` が正確に `amount_out` だけ増加する。
+
+**一般的なエラー**
+
+- `ExceededSlippage`。
+- `InvalidInput`。
+- `SqrtPriceX64`。
+
+---
+
+## ユーティリティ命令
+
+### `CreateSyncNative` (タグ 5)
+
+wSOL ATA を1ステップで作成（存在しない場合）してシンクします。スワップと並行してインラインで SOL をラップする際に便利です。
+
+**引数**
+
+```
+amount: u64    // SOL to wrap (lamports)
+```
+
+**アカウント**
+
+```
+[
+  <user_wsol_ata> W,            // ATA for wSOL; created if missing
+  <user_native_account> W S,    // signer; SOL is debited from here
+  <wsol_mint>,
+  <system_program>,
+  <token_program>,
+  <associated_token_program>,
+]
+```
+
+**効果**
+
+- `user_wsol_ata` が存在しない場合に作成する。
+- 署名者のネイティブ SOL 残高から ATA に `amount` ラムポートを転送する。
+- ATA 上で `SyncNative` を呼び出し、トークン残高が新しいラムポートを反映するようにする。
+
+**一般的なエラー**
+
+- `InvalidOwner` — `user_wsol_ata` の所有者が署名者ではない。
+
+---
+
+### `CloseTokenAccount` (タグ 6)
+
+トークンアカウントを閉じ、その家賃を宛先ウォレットに返します。`CreateSyncNative` と対になります：wSOL レッグのスワップ後、`CloseTokenAccount` を呼び出して wSOL ATA を支えていた家賃を回収します。
+
+**引数** — なし。
+
+**アカウント**
+
+```
+[
+  <token_account_to_close> W,
+  <destination_for_rent> W,
+  <owner> S,
+  <token_program>,
+]
+```
+
+**効果**
+
+- `token_account_to_close` を閉じる。
+- 家賃免除ラムポート残高（メインネットの標準 SPL Token アカウントで約 0.00203928 SOL）を `destination_for_rent` に転送する。
+- トークンアカウントのトークン残高はゼロである必要があります。
+
+**一般的なエラー**
+
+- `InvalidOwner` — 呼び出し元が ATA の所有者ではない。
+- トークンアカウントの残高がゼロでない。
+
+---
+
+## 次のステップ
+
+- [`products/routing/code-demos`](/ja/products/routing/code-demos) — TypeScript でこれらの各命令を構築する。
+- [`products/routing/accounts`](/ja/products/routing/accounts) — AMM ごとのディスパッチキーとホップごとのアカウントレイアウト。
+- [`reference/error-codes`](/ja/reference/error-codes) — 完全な `RouteError` リスト。

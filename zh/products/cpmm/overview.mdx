@@ -1,0 +1,88 @@
+---
+title: "CPMM 概览"
+description: "Raydium 的 CPMM（标准 AMM）是什么，与 AMM v4 有何不同，以及何时选择它。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/cpmm/overview)
+</Info>
+
+## 一段话概要
+
+CPMM — **C**onstant **P**roduct **M**arket **M**aker（常数乘积做市商），在 Raydium 界面中官方称为"标准 AMM" — 是经典 `x · y = k` AMM 的原生 Solana 实现。无需 OpenBook 订单簿，无 Serum 历史遗留，除 SPL Token 和 Token-2022 外无任何外部依赖。每个池由（两个代币 vault、一个 LP mint）三元组构成，由程序拥有的 authority PDA 管理，价格由 vault 余额之积决定。这是 Raydium 为所有新的常数乘积池推荐的 AMM，也是 `/pools/create` 端点和网页 UI"创建池"流程默认使用的目标。
+
+## CPMM 的功能
+
+- **Token-2022 原生支持。** 转账费用、永久委托、转账钩子、默认账户状态和计息扩展均已处理。转账费用尤其影响 swap 计算，并应用于交易的正确一侧 — 详见 [`algorithms/token-2022-transfer-fees`](/zh/algorithms/token-2022-transfer-fees)。
+- **四档可预测费率。** 每个池在创建时引用一个 `AmmConfig`。该配置包含交易费率、协议费分成、基金费分成，以及（可选的）创建者费分成。默认值和完整分成计算在 [`products/cpmm/fees`](/zh/products/cpmm/fees) 中。
+- **基于观测环形缓冲区的链上 TWAP。** 每次 swap 都会更新一个 `observation` 账户。外部合约可读取累计价格观测值来计算 TWAP，无需自定义预言机。
+- **扁平账户布局。** 一个池完全由六个 PDA（authority、pool state、LP mint、两个 vault、observation）描述。无每市场 OpenBook 账户，无事件队列，无请求队列。在计算量和账户数量上，交易成本均低于 AMM v4。
+- **兼容燃烧并赚取。** LP 代币可锁定在 [LP Lock](/zh/reference/program-addresses) 程序下，使池创建者能够持续领取费用，而无需保留提取流动性的权利。用于"永久"流动性发行。
+
+## CPMM 不适用的场景
+
+- **不支持集中流动性。** 流动性均匀分布在整个价格区间，类似 Uniswap v2。如果你需要资本效率更高的做市 — 即将流动性集中在当前价格附近 — 请使用 [CLMM](/zh/products/clmm)。
+- **不是混合模式。** 与 [AMM v4](/zh/products/amm-v4) 不同，CPMM 池不在 OpenBook 市场上挂单。通过 CPMM 池的路由通过 [AMM Routing](/zh/reference/program-addresses) 程序完成，而非通过 CLOB。
+- **不支持任意曲线发行。** 曲线硬编码为常数乘积。如果你想为代币发行设计联合曲线，请使用 [LaunchLab](/zh/products/launchlab)，它在满额后会毕业为 CPMM 池。
+
+## CPMM 与 AMM v4 的区别
+
+| 维度 | AMM v4 | CPMM |
+|-----------|--------|------|
+| 曲线 | 常数乘积 | 常数乘积 |
+| OpenBook 依赖 | 惰性（最初在 OpenBook 市场挂单；集成已停用） | 无 |
+| Token-2022 支持 | 无（仅 SPL Token） | **有**（包括转账费用） |
+| V2 swap 账户数量 | ~9 | ~11 |
+| 每次 swap 计算单元 | ~80k–120k（V2 路径） | ~60k–100k |
+| TWAP 预言机 | 无原生预言机账户 | `observation` 环形缓冲区 |
+| 当前新池创建 | 非默认（程序仍接受） | 默认 |
+| 状态 | 完全可用 | 活跃，推荐使用 |
+
+迁移历史的深入说明在 [`protocol-overview/versions-and-migration`](/zh/protocol-overview/versions-and-migration) 中。
+
+## 心智模型
+
+CPMM 池是一个程序拥有的对象，持有三个余额：`vault0`（token0）、`vault1`（token1）以及 LP mint 的供应量。LP mint 的供应量追踪存款人对池的索取权；代币 vault 持有实际资产。其他一切 — authority PDA、observation 账户、费用配置指针 — 都是为了使这三变量关系可交易、可收费、可观测而设的账簿记录。
+
+每个面向用户的操作都归结为一个明确的状态转换：
+
+- **存款（Deposit）：** 转入 token0 和 token1，向用户铸造 LP，价格不变。
+- **提款（Withdraw）：** 销毁用户的 LP，按池当前比例转出 token0 和 token1，价格不变。
+- **Swap：** 转入一种代币，转出另一种代币；比例沿 `x · y = k` 曲线移动（扣除费用）；observation 账户记录新价格。
+
+费用收取（`CollectProtocolFee`、`CollectFundFee`）是由相应权限方签署的独立交易，不会在每次 swap 时发生。数学计算详见 [`products/cpmm/math`](/zh/products/cpmm/math)，指令集详见 [`products/cpmm/instructions`](/zh/products/cpmm/instructions)。
+
+## 何时选择 CPMM
+
+在以下情况选择 CPMM：
+
+- 你正在发行新代币或新交易对，对哪个价格区间会产生交易量没有明确判断。
+- 一个或两个代币使用了 Token-2022 扩展。
+- 你希望使用简单的每笔交易手续费模型，而非基于动态 tick 的模型。
+- 你正在集成并希望通过 Raydium 路由，而无需承担 CLMM 仓位的复杂性。
+
+在以下情况优先选择 [CLMM](/zh/products/clmm)：
+
+- 该交易对是稳定型或高度相关型（稳定币-稳定币、LST-SOL），你希望将流动性集中在平价附近。
+- 你是做市团队，愿意主动管理区间以获得更高的每美元 TVL 费用 APR。
+
+在以下情况优先选择 [AMM v4](/zh/products/amm-v4)：
+
+- 你正在迁移现有的 AMM v4 工具，而非创建新池。
+
+（注意：AMM v4 的 OpenBook 混合模式已不再活跃 — 这不再是选择 AMM v4 的理由。）
+
+## 下一步
+
+- [账户](/zh/products/cpmm/accounts) — CPMM 池的六个 PDA 及其推导方式。
+- [数学](/zh/products/cpmm/math) — `SwapBaseInput` 与 `SwapBaseOutput`、Token-2022 转账费处理、observation 更新。
+- [指令](/zh/products/cpmm/instructions) — 包含账户列表的完整指令接口。
+- [费用](/zh/products/cpmm/fees) — 四方费用分成及收取方式。
+- [代码示例](/zh/products/cpmm/code-demos) — 用于创建/swap/存款/提款的可运行 TypeScript 代码片段。
+
+来源：
+
+- [Raydium CP-Swap 源码 — `raydium-io/raydium-cp-swap`](https://github.com/raydium-io/raydium-cp-swap)
+- [`reference/program-addresses`](/zh/reference/program-addresses) 获取规范程序 ID

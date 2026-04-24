@@ -1,0 +1,280 @@
+---
+title: "交易与手续费"
+description: "Solana 交易的结构、运行限制，以及一笔典型 swap 所需支付的两类手续费——Solana 网络费用与 Raydium 协议费用。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/solana-fundamentals/transactions-and-fees)
+</Info>
+
+<Info>
+  Solana 交易是一组原子执行的指令列表。理解交易结构——指令、账户、签名者、计算预算——是构建、调试或优化任何 Raydium 功能的前提。本页涵盖该结构、约束它的限制，以及两类费用（Solana 网络费用、Raydium 协议费用）在实际 swap 中如何叠加。
+</Info>
+
+## 交易结构
+
+一笔 Solana 交易由三个核心组件构成：
+
+- **Message**：按顺序排列的指令列表、这些指令引用的账户，以及最近的 blockhash。
+- **Signatures**：每个签名者提供一个签名，证明交易已获授权。
+- **Recent blockhash**：证明交易是最近发起的；包含过期 blockhash（超过 150 个 slot）的交易会被拒绝。
+
+### 指令
+
+一条指令需指定：
+
+- `program_id` — 要调用的程序。
+- `accounts` — 程序可操作的账户（及其可写/签名者标志）。
+- `data` — 程序解读的不透明字节。
+
+一笔交易可以包含多条指令，按顺序执行；若任意一条失败，所有先前的指令均会回滚（原子性）。
+
+一笔典型的 Raydium swap 交易包括：
+
+1. `ComputeBudget::SetComputeUnitLimit` — 提高默认 CU 限制。
+2. `ComputeBudget::SetComputeUnitPrice` — 设置优先费。
+3. 可选的 `CreateAssociatedTokenAccount` — 若用户没有输出代币的 ATA，则创建。
+4. `Raydium::SwapBaseInput` — 执行 swap。
+5. 可选的 `CloseAccount` — 关闭 wrapped-SOL ATA。
+
+SDK 通过 `raydium.trade.swap()` 自动打包这些指令。
+
+## 交易中的账户
+
+交易中任何指令涉及的每个账户，都必须列入交易的账户键列表。每个账户都有标志：
+
+- **签名者 / 非签名者**：账户所有者是否需要签名？
+- **可写 / 只读**：交易是否可以修改该账户？
+
+运行时会强制执行这些标志：若程序尝试写入非可写账户，则会失败；缺少必要签名者的交易也会被拒绝。
+
+对于 CPMM swap，账户列表约有 13 条（参见 [`solana-fundamentals/account-model`](/zh/solana-fundamentals/account-model)）。涉及多个 tick array 跨越的 CLMM swap 可能超过 20 条。
+
+## 交易大小限制
+
+Solana 将交易限制在 **1232 字节**以内，包括签名、消息和头部。这是复杂交易最常见的瓶颈——Raydium 的 CLMM 在多跳路由时经常接近此限制。
+
+一笔典型约 1000 字节的 Raydium swap 分解如下：
+
+| 组件 | 大小 |
+|------|------|
+| 签名 | 64 B |
+| 签名数量 | 1 B |
+| 消息头 | 3 B |
+| Blockhash | 32 B |
+| 账户键（13 × 32 B） | 416 B |
+| 指令（4 × ~100-150 B） | 400–600 B |
+| **合计** | ~900–1100 B |
+
+### 地址查找表（ALTs）
+
+ALT 允许交易通过一个已发布表中的 1 字节索引来引用账户，而非完整的 32 字节公钥，从而大幅压缩交易体积：
+
+- 直接引用 20 个账户的交易：约 640 B 的公钥。
+- 使用 ALT 的同一笔交易：约 20 B 的索引 + ALT 引用。
+
+Raydium 在主网为 CPMM/CLMM swap 路径维护 ALT，SDK 会自动使用它们。构建多跳路由的聚合器对其依赖程度很高。
+
+```ts
+import { VersionedTransaction } from "@solana/web3.js";
+
+// SDK builds a v0 (versioned) tx with ALT references
+const { transaction } = await raydium.trade.swap({ /* ... */ });
+// transaction is a VersionedTransaction, not a legacy Transaction.
+```
+
+## 计算预算
+
+每笔交易都有一个**计算单元（CU）预算**，超出则终止执行并导致交易失败。
+
+- **默认值**：每笔交易 200,000 CU。
+- **最大值**：每笔交易 1,400,000 CU（通过 `ComputeBudget::SetComputeUnitLimit` 提高）。
+- **每区块上限**：每区块 4800 万 CU（协议层面）。
+
+典型的 Raydium CU 消耗（完整表格请参见 [`integration-guides/priority-fee-tuning`](/zh/integration-guides/priority-fee-tuning)）：
+
+| 指令 | CU |
+|------|-----|
+| CPMM swap | ~140,000 |
+| CLMM swap（无 tick 跨越） | ~170,000 |
+| CLMM swap（4 次 tick 跨越） | ~320,000 |
+| Farm v6 质押 | ~130,000 |
+| CPMM 池创建 | ~250,000 |
+
+务必通过 `ComputeBudget` 显式设置 CU 限制；否则将使用默认的 20 万，对大多数 Raydium 指令而言过低。
+
+```ts
+import { ComputeBudgetProgram } from "@solana/web3.js";
+
+tx.add(
+  ComputeBudgetProgram.setComputeUnitLimit({ units: 300_000 }),
+);
+```
+
+若 CU 限制设置过低，交易在达到上限时会失败；设置过高则在网络拥堵时可能被降低优先级（并且，根据定价模型，您可能为未使用的计算付费）。
+
+## 优先费
+
+除基础交易费（每个签名 5000 lamports）外，验证者越来越倾向于优先处理支付**优先费**的交易：一种以 microlamports 计价的每 CU 小费。
+
+```
+priority_fee = compute_unit_price（micro-lamports）× compute_unit_limit
+```
+
+示例：10,000 µL/CU × 300,000 CU = 3,000,000 µL = 0.003 SOL。
+
+优先费是局部的——它只影响区块内的排序，并不提高交易被纳入区块的概率。在网络拥堵时设置合理的优先费至关重要。
+
+```ts
+tx.add(
+  ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 10_000 }),
+);
+```
+
+动态调整方法请参见 [`integration-guides/priority-fee-tuning`](/zh/integration-guides/priority-fee-tuning)。
+
+## 指令数量与账户数量限制
+
+除 1232 字节总限制外：
+
+- **每笔交易最多账户数**：128 个。
+- **每条指令最多账户数（CPI）**：64 个。
+- **每笔交易最多指令数**：无硬性限制，仅受大小限制约束。
+- **最大 CPI 深度**：4（一个程序可调用另一个，最多嵌套 4 层）。
+
+跨越多个 tick array 的 Raydium CLMM swap 可能会逼近账户限制——单笔 swap 会涉及池账户、输入/输出 vault、输入/输出 ATA、多个 tick array、可能的 transfer-hook 程序额外账户，以及必需的计算预算/系统/代币程序引用。通过 CPI 组合 Raydium 的设计（如自动复投合约）需要将此纳入考量。
+
+## Raydium swap 中的费用类别
+
+用户的 swap 交易支付两类费用：
+
+### Solana 网络费用
+
+以 SOL 支付给验证者。
+
+- **基础签名费**：每个签名 5000 lamports。通常为 1 个签名 = 0.000005 SOL。
+- **优先费**：CU 价格 × CU 限制（以 microlamports 计）。随网络拥堵程度变化，参见 [`integration-guides/priority-fee-tuning`](/zh/integration-guides/priority-fee-tuning)。
+
+这些费用归验证者所有，与 Raydium 无关，即使交易失败也会收取（某些优先费边缘情况除外）。
+
+### Raydium 协议费用
+
+从 swap 金额中扣除。
+
+- **Swap 手续费**：按输入金额的百分比收取（CPMM 通常为 0.25%，CLMM 按档位为 0.01%–1%）。在 LP 和协议之间分配。参见 [`operations/fee-parameters`](/zh/operations/fee-parameters)。
+
+这些费用属于 Raydium 内部计账——用户体验为输出金额少于零手续费池所能提供的金额。
+
+### 示例：通过 CPMM 0.25% 档位将 \$1000 USDC 兑换为 SOL
+
+| 费用类别 | 金额 | 归属 |
+|----------|------|------|
+| 基础签名费 | 0.000005 SOL（约 \$0.0007） | 验证者 |
+| 优先费（10k µL × 300k CU） | 0.003 SOL（约 \$0.45） | 验证者 |
+| CPMM swap 手续费（0.25%） | \$2.50 | LP + 协议 |
+| **用户总成本** | 约 \$2.95 | |
+
+滑点（价格影响 + 市场波动）不属于手续费，但同样影响最终收益。
+
+## 版本化交易
+
+Solana 有两种交易格式：
+
+- **Legacy（传统）**：原始格式，不支持 ALT。
+- **v0（版本化）**：支持 ALT，可扩展至未来版本。
+
+所有现代 Solana 工具均使用 v0。Raydium SDK 默认生成 v0 交易。
+
+```ts
+// Building a v0 tx directly
+import { VersionedTransaction, TransactionMessage } from "@solana/web3.js";
+
+const msg = new TransactionMessage({
+  payerKey:        owner.publicKey,
+  recentBlockhash: blockhash,
+  instructions:    [ /* ... */ ],
+}).compileToV0Message([lookupTableAccount]);
+
+const tx = new VersionedTransaction(msg);
+tx.sign([owner]);
+```
+
+## Blockhash 有效期
+
+交易必须包含最近约 150 个 slot（约 60 秒）内的 blockhash，超出此窗口的交易会被验证者拒绝。
+
+在重试循环中，每次重试都应获取新的 blockhash：
+
+```ts
+async function sendWithRetry(tx, maxRetries = 3) {
+  for (let i = 0; i < maxRetries; i++) {
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash();
+    tx.message.recentBlockhash = blockhash;
+    tx.sign([owner]);
+    try {
+      return await connection.sendRawTransaction(tx.serialize());
+    } catch (e) {
+      if (i === maxRetries - 1) throw e;
+    }
+  }
+}
+```
+
+完整的逐步提高费用重试模式请参见 [`integration-guides/priority-fee-tuning`](/zh/integration-guides/priority-fee-tuning)。
+
+## 并行执行
+
+Solana 在多核验证者上并行执行无冲突的交易。若两笔交易都写入同一账户，则产生冲突。
+
+对 Raydium 的影响：
+
+- 同一池上的两笔 swap 无法并行执行——两者都会写入池状态。
+- Pool A 上的 swap 与 Pool B 上的 swap 若账户列表不重叠，则可并行执行。
+- 只读交易永远不会阻塞同一账户上的写入操作（只读操作之间并发，但与写入不并发）。
+
+这正是 Solana 尽管存在单池串行化，仍能维持高 DEX 吞吐量的原因。
+
+## 交易确认级别
+
+提交交易时需选择确认级别：
+
+| 级别 | 等待时间 | 最终性 |
+|------|----------|--------|
+| `processed` | ~400 ms | 未最终确认，可能回滚 |
+| `confirmed` | ~1 s | 超级多数投票通过 |
+| `finalized` | ~13 s | 超级多数已 root |
+
+对于 swap 用户体验，`confirmed` 是标准选择。对于处理大额资金的操作（池创建、奖励补充），`finalized` 更安全。
+
+```ts
+await connection.sendAndConfirmTransaction(tx, [owner], {
+  commitment: "confirmed",
+});
+```
+
+## 模拟
+
+Solana 支持在提交交易前进行模拟：
+
+```ts
+const sim = await connection.simulateTransaction(tx);
+console.log(sim.value.logs);
+console.log(sim.value.unitsConsumed);
+```
+
+Raydium SDK 在计算 `getBestSwapInfo` 时内部使用模拟，以验证所选路由实际可行。模拟并非免费——它会消耗 RPC 容量——但能在付费之前捕获错误。
+
+## 参考链接
+
+- [`solana-fundamentals/account-model`](/zh/solana-fundamentals/account-model) — 交易中的账户。
+- [`solana-fundamentals/pdas-and-cpis`](/zh/solana-fundamentals/pdas-and-cpis) — 程序之间如何相互调用。
+- [`integration-guides/priority-fee-tuning`](/zh/integration-guides/priority-fee-tuning) — 调整 CU 限制与优先费。
+- [`operations/fee-parameters`](/zh/operations/fee-parameters) — Raydium 协议费用结构。
+
+参考资料：
+
+- [Solana 交易文档](https://docs.solana.com/developing/programming-model/transactions)。
+- [地址查找表提案](https://docs.solana.com/developing/lookup-tables)。
+- [计算预算文档](https://docs.solana.com/developing/programming-model/runtime)。

@@ -1,0 +1,158 @@
+---
+title: "슬리피지와 가격 영향"
+description: "슬리피지 대 가격 영향의 정확한 정의, Raydium SDK가 minAmountOut과 maxAmountIn을 산정하는 방식, AMM 유형별 차이, 그리고 프로덕션 라우팅을 위한 MEV 고려 사항."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/algorithms/slippage-and-price-impact)
+</Info>
+
+## 두 가지 다른 개념
+
+**가격 영향(Price impact)**과 **슬리피지(Slippage)**는 UI에서 자주 혼용되지만 서로 다른 개념을 가리킵니다.
+
+- **가격 영향**은 특정 풀 상태에 대한 거래의 결정론적 속성입니다. `(Δin, reserves)`가 주어지면, 가격 영향은 거래 제출 전에 완전히 계산할 수 있습니다.
+
+- **슬리피지**는 쿼트 시점에 *예상했던* 가격과 실행 시점에 *실제로 받은* 가격 사이의 실현된 차이입니다. 이는 지연 시간, 동시 트랜잭션, 블록 포함 순서의 함수이며, 풀 수학의 함수가 아닙니다.
+
+유휴 상태의 풀에 대한 1% 쿼트가 다음 블록에 포함되면 슬리피지는 0%입니다; 1%는 가격 영향이었습니다. 동일한 쿼트가 다른 거래가 먼저 풀에 들어오면 0.2% 더 나쁘게 체결됩니다 — 추가적인 0.2%가 슬리피지입니다.
+
+## 공식 정의
+
+### 가격 영향
+
+```
+p_before = pool.spot_price()
+p_after  = pool.spot_price_if_trade(Δin) applied
+impact   = (p_before − p_after) / p_before       // can be signed
+```
+
+CPMM의 경우: 소규모 거래에서 `impact ≈ 2 · Δin / reserve_in`. CLMM의 경우: 거래가 몇 개의 틱을 넘는지에 따라 달라지며, 현재 틱 범위 내에서는 종종 일정하고 각 틱 교차 시 점프합니다.
+
+### 실현된 슬리피지
+
+```
+quoted_out = amount_out computed at quote time
+actual_out = amount_out observed on-chain
+slippage   = (quoted_out − actual_out) / quoted_out
+```
+
+슬리피지는 항상 0 이상이며 (쿼트가 정직했다고 가정), 음수 값은 쿼트와 실행 사이에 풀 상태가 유리하게 변동되어 쿼트보다 *더 많이* 받았음을 의미할 수 있습니다.
+
+## `minAmountOut` 및 `maxAmountIn` 산정
+
+모든 Raydium 스왑은 슬리피지 보호 경계를 사용합니다:
+
+- `SwapBaseInput(amount_in, min_amount_out)` — 정확한 입력, 출력의 하한을 설정.
+- `SwapBaseOutput(max_amount_in, amount_out)` — 정확한 출력, 입력의 상한을 설정.
+
+SDK는 다음과 같이 계산합니다:
+
+```ts
+const computed = raydium.<pool_type>.computeAmountOut({
+  poolInfo,
+  amountIn,
+  mintIn,
+  mintOut,
+  slippage: 0.005,     // 0.5% tolerance
+});
+
+// computed.amountOut         — the "expected" quote
+// computed.minAmountOut      — amountOut × (1 − slippage), used as the on-chain bound
+// computed.priceImpact       — deterministic, pool-state-only
+// computed.fee               — total fee charged (all components summed)
+```
+
+슬리피지 허용치는 가격 영향 자체가 아니라 **가격 영향에 대한 버퍼**입니다. 0.5% 허용치는 "내 쿼트보다 최대 0.5% 더 나쁘게 허용"을 의미하며, 가격 영향이 0.01%(소규모 거래)이든 2%(대규모 거래)이든 무관합니다. 가격 영향 2%, 허용치 0.5%인 거래의 경우, `minAmountOut`은 사전 거래 스팟 가격보다 `2.5%` 낮습니다 — 기본적으로 영향과 허용치의 합입니다.
+
+## 권장 슬리피지 허용치
+
+단일 정답은 없으며, 적절한 경계는 다음에 따라 달라집니다:
+
+1. **페어 안정성.** 스테이블코인-스테이블코인 풀은 0.1%를 안전하게 사용할 수 있습니다. 변동성 높은 밈 페어 풀은 안정적으로 체결되려면 3–5%가 필요한 경우가 많습니다.
+2. **거래 규모.** 거래 규모가 클수록 가격 영향이 크므로, 되돌림(reversion)을 피하기 위해 허용치도 함께 조정해야 합니다. SDK의 자동 슬리피지는 이러한 이유로 `max(0.5%, 2 × price_impact)` 주변을 기본값으로 합니다.
+3. **블록 포함 지연.** 여러 블록 동안 멤풀에 머무는 트랜잭션은 더 많은 동시 거래에 노출됩니다. Jito 번들과 우선 수수료가 이를 줄여줍니다.
+
+경험적 기준 (Raydium UI 기본값):
+
+| 페어 유형 | 기본 허용치 |
+|-----------|-------------------|
+| 스테이블-스테이블 (USDC-USDT, USDC-USDS) | 0.1% |
+| 스테이블-메이저 (USDC-SOL, USDC-BTC) | 0.5% |
+| 메이저-메이저 (SOL-BTC, SOL-ETH) | 1% |
+| 변동성 높음 (밈 토큰, 유동성 낮은 롱테일) | 3–5% |
+
+## AMM 유형별 차이
+
+### CPMM
+
+가격 영향은 매끄럽고 연속적입니다 (폐쇄형 `2 · Δin / reserve_in`). 슬리피지 허용치는 거래 규모에 선형적으로 비례합니다.
+
+### AMM v4
+
+CPMM과 동일한 커브 수학을 사용하지만, "유효 준비금"에는 풀의 OpenBook 포스팅 지정가 주문이 포함됩니다. 실제로는:
+
+- 원시 볼트 잔액만으로 쿼트하면 준비금을 *과소평가*하여 영향을 과대평가합니다.
+- SDK는 `AmmInfo`를 가져와 `vault + on_book.free + on_book.locked`를 합산하여 올바른 수치를 구합니다.
+- 오래된 OpenBook 상태(크랭크 차단)는 쿼트된 영향과 온체인 실제 값이 벌어지게 만들 수 있습니다. 애그리게이터는 대규모 AMM v4 거래 전에 정기적으로 사전 크랭크(퍼미션리스 `MonitorStep`)를 수행합니다.
+
+### CLMM
+
+가격 영향은 **구간별(piecewise)**입니다. 현재 틱 범위 내에서는 `Δin / L`에 대해 대략 선형입니다. 틱 경계를 넘으면 `L`이 불연속적으로 변하여 한계 가격이 갑자기 점프할 수 있습니다. 드문드문 인구된 여러 틱을 넘는 거래는 `2 · Δin / reserve` 경험 법칙이 시사하는 것보다 훨씬 높은 영향을 가질 수 있습니다.
+
+SDK의 CLMM 쿼트는 스왑 단계를 결정론적으로 반복하여 정확한 예상 `amountOut`을 반환하므로, `minAmountOut = amountOut · (1 − slippage)`는 정확합니다. 그러나 **priceImpact** 반환값은 "사전 거래 스팟과 사후 거래 스팟 사이의 스프레드"로 해석해야 하며, CLMM에서는 `amount_out`만을 신경 쓰는 사용자의 스왑 유효 슬리피지보다 훨씬 클 수 있습니다.
+
+### LaunchLab 커브
+
+CPMM과 유사하지만 비대칭 커브(이차 또는 가상 준비금)를 사용합니다. 커브가 졸업(graduation)을 향해 가파르게 변함에 따라 후기 구매자일수록 영향이 더 빠르게 증가합니다. 구매자 UI는 한 트랜잭션에서 `quote_reserve_target`의 ~5% 이상 커브를 밀어올릴 것으로 예상될 때 경고를 표시해야 합니다.
+
+## MEV 고려 사항
+
+Solana에서 스왑에 대한 MEV 추출은 주로 **샌드위치 공격** 형태를 취합니다: 봇이 동일한 슬롯에서 귀하의 거래 뒤에 백런 트랜잭션과 앞에 프론트런을 배치합니다. 귀하의 거래는 샌드위치가 없었을 때보다 더 나쁜 가격에 체결되고, 백런이 그 차이를 포착합니다.
+
+완화 방법:
+
+1. **타이트한 `minAmountOut`.** 공격적인 슬리피지 경계는 샌드위치가 심할 경우 피해자 트랜잭션을 되돌려 자금을 보호합니다(하지만 가스를 낭비). Solana에서는 이것이 표준 관행입니다 — 거절 비용이 저렴합니다.
+2. **Jito 번들.** Jito를 통해 번들 팁과 함께 제출하면 중간자가 귀하의 트랜잭션을 재정렬할 수 없습니다. 번들은 원자적 블록으로 체결됩니다.
+3. **우선 수수료.** 높은 우선 수수료는 샌드위처가 반응하기 전에 귀하의 거래가 현재 리더의 블록에 포함될 가능성을 높입니다. 번들보다는 덜 강력하지만 더 표준적입니다.
+4. **프라이빗 RPC.** 프라이빗 RPC(또는 검증자의 직접 엔드포인트)를 통해 제출하면 멤풀 샌드위처가 귀하의 트랜잭션을 관찰할 수 있는 시간이 줄어듭니다.
+
+Raydium의 SDK는 번들을 제공하지 않으며, 통합자들은 일반적으로 Jito를 상위에 레이어링합니다. 패턴은 [`integration-guides/routing-and-mev`](/ko/integration-guides/routing-and-mev)를 참조하세요.
+
+## 멀티홉 라우트의 슬리피지
+
+스왑이 여러 풀을 통해 라우팅될 때(예: `USDC → SOL → RAY`), 슬리피지 허용치는 엔드-투-엔드가 아니라 홉별로 적용해야 합니다:
+
+```ts
+// Bad: 0.5% applied at the end only, so any intermediate hop sliding fails the second hop.
+const finalMin = finalAmount * (1 - 0.005);
+
+// Better: each hop enforces its own bound.
+const hop1Min  = hop1Amount * (1 - 0.005);
+const hop2Min  = hop2Amount * (1 - 0.005);
+// End-to-end this is tighter (compound), but atomic — if either hop degrades, the tx reverts early.
+```
+
+SDK의 라우터는 `raydium.trade.swap`을 호출할 때 홉별 경계를 자동으로 적용합니다. 커스텀 라우터의 경우 동일한 패턴을 적용하세요.
+
+## 사용자에게 표시하기
+
+좋은 스왑 UI를 위한 경험적 기준:
+
+- 예상 가격 영향과 슬리피지 허용치를 **모두** 별도로 표시하세요.
+- 가격 영향이 ~2%를 초과할 때 강조 표시 — "높은 영향" 경고.
+- 가격 영향이 허용치를 초과할 때 강조 표시 — 트랜잭션이 거의 확실히 되돌아갑니다.
+- 변동성 높은 페어의 경우, 경계를 완화하고 더 강한 경고를 표시하는 "높은 슬리피지 모드"를 제공하세요.
+
+## 참고 자료
+
+- [`products/cpmm/math`](/ko/products/cpmm/math), [`products/amm-v4/math`](/ko/products/amm-v4/math), [`products/clmm/math`](/ko/products/clmm/math) — 풀 유형별 영향 도출.
+- [`integration-guides/routing-and-mev`](/ko/integration-guides/routing-and-mev) — 멀티홉 라우팅 + MEV 방어.
+- [`integration-guides/priority-fee-tuning`](/ko/integration-guides/priority-fee-tuning) — 슬리피지 감소를 위한 우선 수수료 산정.
+
+출처:
+
+- Raydium SDK v2 슬리피지 / 영향 구현.
+- Solana의 Flashbots / Jito MEV.

@@ -1,0 +1,268 @@
+---
+title: "Интеграция с Python"
+description: "Создание ботов и серверных приложений для Raydium на Python с помощью solders, solana-py и anchorpy — настройка окружения, чтение состояния пулов, отправка свапов и типичная архитектура бота."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/sdk-api/python-integration)
+</Info>
+
+<Info>
+  Raydium не публикует официальный Python SDK. Паттерны здесь объединяют три хорошо поддерживаемые библиотеки сообщества: **`solders`** (Rust-привязки примитивов Solana), **`solana-py`** (RPC-клиент) и **`anchorpy`** (построитель инструкций в стиле Anchor из IDL). Эта комбинация покрывает всё, что делает TS SDK, но менее отполирована.
+</Info>
+
+## Окружение
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+
+pip install solders solana anchorpy construct base58
+```
+
+Версии, совместимые друг с другом на момент написания:
+
+```
+solders == 0.21.*
+solana  == 0.34.*
+anchorpy == 0.20.*
+```
+
+`anchorpy` периодически отстаёт от версии `anchor-lang`; для недавно задеплоенной программы Raydium убедитесь, что IDL компилируется под вашей закреплённой версией `anchorpy` перед коммитом.
+
+## Подключение и keypair
+
+```python
+from solana.rpc.async_api import AsyncClient
+from solders.keypair import Keypair
+
+client = AsyncClient("https://api.mainnet-beta.solana.com", commitment="confirmed")
+owner  = Keypair.from_bytes(bytes(open("keypair.json", "rb").read()))
+```
+
+`AsyncClient` — это `async`-вариант; синхронный `Client` доступен для быстрых скриптов, но async предпочтителен для всего, что отправляет несколько запросов.
+
+## Чтение состояния пула
+
+Большинство производственных решений читают декодированное состояние пула из REST API Raydium (см. [`sdk-api/rest-api`](/ru/sdk-api/rest-api)), а не декодируют on-chain данные вручную — это проще, а задержка приемлема для большинства сценариев.
+
+```python
+import httpx
+
+async def get_pool(pool_id: str) -> dict:
+    async with httpx.AsyncClient() as http:
+        r = await http.get(
+            "https://api-v3.raydium.io/pools/info/ids",
+            params={"ids": pool_id},
+        )
+        r.raise_for_status()
+        data = r.json()
+        if not data["success"]:
+            raise RuntimeError(data["error"]["message"])
+        return data["data"][0]
+
+pool = await get_pool("58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2")
+print(pool["price"], pool["day"]["volume"])
+```
+
+Для ботов, которым нужна минимально возможная задержка, декодируйте on-chain байты напрямую:
+
+```python
+from construct import Struct, Int64ul, Int128ul, Bytes, this
+
+# Частичная раскладка CPMM PoolState (первые несколько полей)
+POOL_STATE_LAYOUT = Struct(
+    "discriminator"     / Bytes(8),
+    "amm_config"        / Bytes(32),
+    "pool_creator"      / Bytes(32),
+    "token_0_vault"     / Bytes(32),
+    "token_1_vault"     / Bytes(32),
+    "lp_mint"           / Bytes(32),
+    "token_0_mint"      / Bytes(32),
+    "token_1_mint"      / Bytes(32),
+    # ...
+)
+
+from solders.pubkey import Pubkey
+
+async def decode_pool(pool_id: Pubkey) -> dict:
+    resp = await client.get_account_info(pool_id)
+    data = resp.value.data
+    return POOL_STATE_LAYOUT.parse(data)
+```
+
+Полная раскладка находится в `src/raydium/cpmm/layout.ts` (исходник TS); перенесите её в `construct` по мере необходимости. `anchorpy` может сделать это автоматически при наличии IDL — см. ниже.
+
+## Построение и отправка свапа
+
+Для простоты используйте эндпоинт Raydium **server-built-transaction**. Сервер возвращает готовую к подписанию транзакцию; вам нужно только добавить свою подпись:
+
+```python
+import httpx
+import base64
+from solders.transaction import VersionedTransaction
+from solana.rpc.types import TxOpts
+
+async def swap(pool_id: str, amount_in: int, slippage_bps: int):
+    async with httpx.AsyncClient() as http:
+        r = await http.get(
+            "https://api-v3.raydium.io/transaction/swap-base-in",
+            params={
+                "poolId":       pool_id,
+                "amount":       amount_in,
+                "inputMint":    "So11111111111111111111111111111111111111112",  # WSOL
+                "outputMint":   "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",  # USDC
+                "slippageBps":  slippage_bps,
+                "wallet":       str(owner.pubkey()),
+                "txVersion":    "V0",
+                "computeUnitPriceMicroLamports": 50_000,
+            },
+        )
+        r.raise_for_status()
+        data = r.json()["data"]
+
+    # Декодируем предварительно собранную tx, подписываем своим keypair, отправляем.
+    raw  = base64.b64decode(data["tx"]["transaction"])
+    tx   = VersionedTransaction.from_bytes(raw)
+    tx.sign([owner])
+
+    sig = await client.send_transaction(tx, opts=TxOpts(skip_preflight=False))
+    await client.confirm_transaction(sig.value, commitment="confirmed")
+    return sig.value, data["swapResponse"]
+```
+
+Это самый быстрый путь к работающему боту. Котировка сервера истекает быстро (≈30s); не кэшируйте её.
+
+## Построение свапа на стороне клиента (через `anchorpy`)
+
+Для снижения задержки или когда вы не можете обратиться к API Raydium (санкционированные регионы, изолированные установки):
+
+```python
+from anchorpy import Program, Provider, Wallet, Context
+from solana.rpc.async_api import AsyncClient
+from solders.pubkey import Pubkey
+import json
+
+idl = json.load(open("cpmm.json"))  # из raydium-sdk-v2
+provider = Provider(client, Wallet(owner))
+program  = Program(idl, Pubkey.from_string(CPMM_PROGRAM_ID), provider)
+
+# Вызов swap_base_input:
+tx_sig = await program.rpc["swap_base_input"](
+    amount_in,
+    minimum_amount_out,
+    ctx=Context(
+        accounts={
+            "payer":                owner.pubkey(),
+            "authority":            owner.pubkey(),
+            "amm_config":           amm_config_pk,
+            "pool_state":           pool_state_pk,
+            "input_token_account":  user_input_ata,
+            "output_token_account": user_output_ata,
+            "input_vault":          input_vault_pk,
+            "output_vault":         output_vault_pk,
+            "input_token_program":  TOKEN_PROGRAM_ID,
+            "output_token_program": TOKEN_PROGRAM_ID,
+            "input_token_mint":     input_mint,
+            "output_token_mint":    output_mint,
+            "observation_state":    observation_state_pk,
+        },
+    ),
+)
+```
+
+Деривации PDA (observation state, pool authority) следуют тем же формулам, что и в главе о CPMM. `anchorpy` не выводит их автоматически.
+
+## Типичная архитектура бота
+
+Распространённая структура Python-бота для Raydium:
+
+```
+┌──────────────────┐
+│ Scheduler        │  cron / asyncio / redis queue
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Price poller     │  httpx + Raydium REST API
+│  (per pool)      │  or WebSocket RPC sub
+└──────────┬───────┘
+           │ event
+           ▼
+┌──────────────────┐
+│ Strategy engine  │  compute signal, decide trade params
+└──────────┬───────┘
+           │ trade params
+           ▼
+┌──────────────────┐
+│ TX builder       │  Raydium REST server-built-tx or anchorpy
+│ + signer         │  solders.Keypair
+└──────────┬───────┘
+           │ VersionedTransaction
+           ▼
+┌──────────────────┐
+│ RPC sender       │  solana-py AsyncClient + Jito RPC
+│ (retry + monitor)│  priority-fee logic
+└──────────┬───────┘
+           │ sig
+           ▼
+┌──────────────────┐
+│ Ledger store     │  Postgres for positions, pending txs, PnL
+└──────────────────┘
+```
+
+Ключевые решения для продакшена:
+
+- **RPC-провайдер.** Публичные mainnet RPC жёстко ограничивают частоту запросов. Используйте выделенного провайдера (Helius, QuickNode, Triton) для стабильного трафика.
+- **WebSocket для состояния пула.** `client.account_subscribe(pool_id)` отправляет обновления при каждом изменении состояния. Значительно быстрее, чем поллинг.
+- **Провайдер приоритетной комиссии.** У Helius есть эндпоинт `getPriorityFeeEstimate`; у Triton — свой собственный. Устанавливайте комиссию на основе 75-го процентиля недавних комиссий для целевой программы.
+- **Бандлы для MEV-чувствительных сделок.** Маршрутизируйте через движок блоков Jito, если вы не можете позволить себе риск сэндвич-атаки. Python-библиотеки: `jito-sdk-python` (сторонняя, качество варьируется).
+
+## Чтение состояния фарма
+
+```python
+FARM_V6_ID = Pubkey.from_string("...")
+
+async def get_farm_v6(farm_id: Pubkey):
+    resp = await client.get_account_info(farm_id)
+    return farm_v6_idl_program.account["FarmState"].decode(resp.value.data)
+
+farm = await get_farm_v6(farm_id)
+print(farm.total_staked, farm.reward_info_count)
+for r in farm.reward_infos[:farm.reward_info_count]:
+    print(r.reward_mint, r.emission_per_second_x64)
+```
+
+`.account["X"].decode(bytes)` из `anchorpy` возвращает нативный Python-объект, соответствующий структуре IDL.
+
+## Подводные камни
+
+### 1. Работа с десятичными числами
+
+Нативный `float` Python — это число двойной точности IEEE-754; суммы в минтах с 9 знаками (1 SOL = 1e9 единиц) остаются точными, но соотношения и произведения теряют точность. Используйте `int` (`solders` возвращает `int` для всех полей сумм) и `decimal.Decimal` для любой арифметики с ценами.
+
+### 2. Рассуждения на основе слотов vs временных меток
+
+Некоторые версии фармов используют счётчики слотов; LaunchLab использует временные метки. `solana-py` возвращает `slot` в ответах RPC, но преобразование slot → timestamp неточно (зависит от расписания лидеров). Если вам нужно реальное время, явно вызывайте `get_block_time(slot)`.
+
+### 3. Исчерпание пула соединений
+
+`AsyncClient` по умолчанию открывает одно HTTP-соединение на запрос. При высокой нагрузке переиспользуйте сессии `httpx.AsyncClient` и установите соответствующий лимит `limits=httpx.Limits(max_connections=100)`.
+
+### 4. Ограничения размера транзакции
+
+Транзакции, собранные на Python, не меньше собранных на TS — лимит в 1232 байта применяется одинаково. Используйте транзакции V0 (таблицы поиска адресов) для всего, что маршрутизируется через более чем ~2 пула.
+
+## Ссылки
+
+- [`sdk-api/rest-api`](/ru/sdk-api/rest-api) — HTTP-эндпоинты, использованные выше.
+- [`sdk-api/anchor-idl`](/ru/sdk-api/anchor-idl) — где получить IDL для `anchorpy`.
+- [`integration-guides/routing-and-mev`](/ru/integration-guides/routing-and-mev) — паттерны Jito-бандлов.
+
+Источники:
+
+- [solders](https://github.com/kevinheavey/solders)
+- [solana-py](https://github.com/michaelhly/solana-py)
+- [anchorpy](https://github.com/kevinheavey/anchorpy)

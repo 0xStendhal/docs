@@ -1,0 +1,258 @@
+---
+title: "Eine Farm erstellen"
+description: "Eine Raydium-Farm deployen, um LP-Holder zu incentivieren: Versionswahl, Reward-Zeitplan, Vault-Finanzierung und Monitoring."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/user-flows/create-farm)
+</Info>
+
+<Info>
+  Eine Farm verteilt einen Reward-Mint an Nutzer, die einen bestimmten Staking-Mint einsetzen (in der Regel ein LP-Token). Diese Seite führt Schritt für Schritt durch das Deployen einer Farm: die Wahl der richtigen Farm-Version, die Gestaltung des Reward-Zeitplans, die Finanzierung von Vaults und das Monitoring nach dem Launch. Farm v6 ist die aktuelle Generation und die einzige, die neue Farm-Erstellungen akzeptiert.
+</Info>
+
+## Wann eine Farm erstellen
+
+Farms sind ein Incentive-Tool. Du deployest eine, wenn:
+
+- Du Liquidität hast, die in einen bestimmten Pool gelenkt werden soll (z. B. hast du ein Token mit einem CPMM-Pool gelauncht und möchtest TVL aufbauen).
+- Du LPs über die nativen Swap-Gebühren des Pools hinaus belohnen möchtest.
+- Du eine DAO bist, die Treasury-Token an protokollkonforme Nutzer verteilt.
+
+Eine Farm ist überdimensioniert, wenn die Swap-Gebühren des Pools bereits für sich genommen eine attraktive APR bieten. In diesem Fall lass den Pool für sich stehen — zusätzliche Incentives transferieren nur Wert aus deinem Treasury an Söldner-Liquidität.
+
+## Was du brauchst
+
+- **Staking-Mint**: das LP-Token eines bestehenden CPMM/AMM v4-Pools, ein CLMM-Position-NFT-Programm oder ein beliebiger anderer SPL-Mint, den Nutzer staken sollen.
+- **Reward-Mint(s)**: 1–5 Mints zum Verteilen. Oft dein Projekt-Token; kann auch Partner-Projekt-Token oder Stablecoins umfassen.
+- **Reward-Budget**: Menge × Dauer. Eine 30-tägige Farm, die 100.000 Token bei ~3.333 pro Tag verteilt, benötigt diese Token vorab in deiner Wallet.
+- **Wallet**: ~0,1 SOL für Farm-Erstellungs-Rent + ATA-Erstellung + Priority-Fees.
+
+Farm v6 unterstützt Token-2022-Mints (sowohl Staking als auch Reward). Farm v3/v5 nicht.
+
+## Farm-Versionswahl
+
+| Version | Status | Verwendung |
+|---------|--------|------------|
+| v3 | Legacy | Keine neuen Farms; bestehende Farms laufen noch für Harvest/Withdraw |
+| v5 | Legacy | Keine neuen Farms; bestehende Farms laufen noch |
+| v6 | Aktuell | Alle neuen Farms |
+
+**Verwende immer v6.** Die UI erstellt nur v6; SDK-Erstellungshilfen verwenden standardmäßig v6.
+
+## Den Reward-Zeitplan gestalten
+
+Für jeden Reward-Mint:
+
+- **Emissionsrate** (Reward pro Sekunde). Richtet sich nach dem gesamten erwarteten Stake und der gewünschten APR.
+- **Startzeit**: Unix-Sekunden; kann „jetzt" oder geplant sein.
+- **Endzeit**: Start + Dauer. Typisch: 30–90 Tage. Kurze Laufzeiten (1 Woche) wirken wenig überzeugend; lange Laufzeiten (1 Jahr) binden Kapital.
+- **Reward-Menge**: `Emissionsrate × Dauer`.
+
+### APR-Sizing
+
+Ziel-APR = `annualisierter Reward-Wert / erwarteter TVL`. Rückwärts berechnet:
+
+```
+Expected TVL:        $1,000,000
+Target APR:          20%
+Annual reward value: $200,000
+Farm duration:       60 days
+60-day reward value: $200,000 × 60/365 = $32,877
+At reward mint price $0.50, that's 65,753 tokens over 60 days.
+Emission rate:       65,753 / (60 × 86400) ≈ 0.0127 tokens/sec
+```
+
+Wenn der erwartete TVL falsch ist (zu hoch oder zu niedrig), weicht die tatsächliche APR ab. Die meisten Farm-Launches überschätzen den TVL und erzielen eine höhere APR als geplant — nicht immer schlecht, aber budgetkostspielig.
+
+### Mehrere Reward-Streams
+
+Farm v6 unterstützt bis zu 5 gleichzeitige Reward-Streams pro Farm. Nützlich für:
+
+- **Dual-Incentives** (dein Token + ein Partner-Token): Jeder hat seine eigene Emissionsrate, Start/Ende und Mint.
+- **Phasenweise Incentives**: Ein Stream, der später startet, um die Farm zu verlängern, ohne die aktuelle APR zu erhöhen.
+
+Jeder Stream ist unabhängig — Start-/Endzeiten müssen nicht übereinstimmen.
+
+## UI-Walkthrough
+
+Auf [raydium.io/farms/create](https://raydium.io/farms/create/):
+
+1. **Staking-Mint wählen.** LP-Mint-Adresse einfügen; die UI sucht automatisch den zugehörigen Pool.
+2. **Reward-Mint(s).** 1–5 hinzufügen. Jeder benötigt Adresse, Gesamtbetrag, Startzeit und Endzeit.
+3. **Überprüfen.** Die UI zeigt die geschätzte APR basierend auf dem aktuellen TVL, das Gesamtbudget und die Aufschlüsselung pro Reward.
+4. **Bestätigen.** Unterschreibt zwei Transaktionen: Eine erstellt die Farm und Reward-Vaults; die zweite finanziert die Vaults aus deiner Wallet.
+5. **Indexierung.** Die Farm erscheint innerhalb von 5 Minuten auf der Raydium-Farm-Seite.
+
+## Programmtechnischer Walkthrough
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({ connection, owner, cluster: "mainnet" });
+
+// 1. The staking mint — an LP token, for example.
+const stakingMint = new PublicKey("FbJpd8yhrGGayv73jg2JcfnfE6fVwhZ2g4PQEjVUXdxF");
+
+// 2. Reward configurations.
+const rewardMint1 = await raydium.token.getTokenInfo("4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R"); // RAY
+const rewardMint2 = await raydium.token.getTokenInfo("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"); // USDC
+
+const now     = Math.floor(Date.now() / 1000);
+const oneDay  = 86400;
+
+const rewardInfos = [
+  {
+    mint:          rewardMint1,
+    openTime:      new BN(now + 60),                  // start in 1 min
+    endTime:       new BN(now + 30 * oneDay),         // 30 days
+    perSecond:     new BN("10000"),                   // 0.00001 RAY/sec (assuming 9 decimals)
+  },
+  {
+    mint:          rewardMint2,
+    openTime:      new BN(now + 60),
+    endTime:       new BN(now + 60 * oneDay),         // 60 days
+    perSecond:     new BN("100"),                     // 0.0001 USDC/sec (6 decimals)
+  },
+];
+
+// 3. Create farm.
+const { execute, extInfo } = await raydium.farm.create({
+  poolInfo:       { lpMint: { address: stakingMint.toBase58(), decimals: 6 } } as any,
+  rewardInfos,
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 600_000, microLamports: 50_000 },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Farm ID:", extInfo.farmId.toBase58());
+```
+
+Das SDK übernimmt:
+
+- Erstellen der FarmState-PDA
+- Ableiten der Reward-Vault-PDAs
+- Erstellen der Vaults und Einzahlen der Reward-Token (finanziert aus deiner Wallet)
+- Setzen des `reward_per_share`-Status auf null
+
+## Farm monitoren
+
+### Stake-Fortschritt
+
+```ts
+const farm = await raydium.farm.fetchFarmInfo({ farmId });
+console.log("Total staked:",     farm.totalStaked.toString());
+console.log("Live rewards:");
+for (const r of farm.rewardInfos) {
+  if (r.rewardState !== 1) continue;
+  const remainingSec = Number(r.endTime) - Math.floor(Date.now() / 1000);
+  console.log("  ", r.rewardMint.toBase58(), "ends in", remainingSec, "s");
+}
+```
+
+### Realisierte APR
+
+```ts
+const stakeTvl = Number(farm.totalStaked) * lpPriceUsd / 1e<decimals>;
+let apr = 0;
+for (const r of farm.rewardInfos) {
+  if (r.rewardState !== 1) continue;
+  const annualRewardTokens = Number(r.perSecond) * 365 * 86400 / 1e<decimals>;
+  const annualRewardUsd    = annualRewardTokens * rewardPriceUsd(r.rewardMint);
+  apr += annualRewardUsd / stakeTvl;
+}
+console.log("Current APR:", (apr * 100).toFixed(2), "%");
+```
+
+### Verbleibendes Reward-Guthaben
+
+```ts
+const rewardVault = farm.rewardInfos[0].rewardVault;
+const balance     = await connection.getTokenAccountBalance(rewardVault);
+console.log("Rewards remaining:", balance.value.uiAmountString);
+```
+
+## Aufstockung und Verlängerung
+
+Wenn du eine laufende Farm verlängern möchtest:
+
+```ts
+await raydium.farm.addReward({
+  farmId,
+  rewardMint: mint1,
+  extraAmount: new BN(1_000_000_000),   // 1 reward token
+  newEndTime: new BN(currentEndTime + 30 * oneDay),  // extend 30 days
+  txVersion: TxVersion.V0,
+});
+```
+
+Dies erhöht das Vault-Guthaben und verlängert die Endzeit. Die Emission pro Sekunde bleibt gleich, sofern du sie nicht explizit über `setRewards` änderst.
+
+Wenn eine Farm **beendet** ist (alle Reward-Streams haben ihre Endzeit überschritten), verwende `restartRewards`:
+
+```ts
+await raydium.farm.restartRewards({
+  farmId,
+  newRewardInfos: [
+    { mint: mint1, openTime: ..., endTime: ..., perSecond: ... },
+    // ...
+  ],
+  txVersion: TxVersion.V0,
+});
+```
+
+## Nicht verwendete Rewards zurückfordern
+
+Wenn du den Vault mit mehr finanziert hast, als tatsächlich emittiert wurde (z. B. weil die Farm früh endete, weil alle Stakes abgezogen wurden), kannst du den Rest zurückfordern:
+
+```ts
+await raydium.farm.withdrawReward({
+  farmId,
+  rewardMint: mint1,
+  txVersion:  TxVersion.V0,
+});
+```
+
+Nur vom Farm-Admin (der Wallet, die sie erstellt hat) aufrufbar. Wird nur nach der `endTime` des Reward-Streams ausgeführt.
+
+## Fallstricke
+
+### 1. Nicht ausreichend finanzierter Vault
+
+Wenn `perSecond × Dauer > Vault-Guthaben`, läuft die Farm vor der Endzeit leer. Die On-Chain-Abrechnung läuft weiter (zeigt theoretische ausstehende Rewards), aber die Harvests der Nutzer schlagen fehl, weil der Vault leer ist. Finanziere den Vault immer vollständig mit dem gesamten Budget im Voraus.
+
+### 2. Falscher Staking-Mint
+
+Eine Farm gegen den falschen LP-Mint zu erstellen ist irreversibel, ohne die Farm zu schließen. Prüfe sorgfältig: Der Staking-Mint sollte das LP-Token aus dem Pool sein, den du incentivieren möchtest.
+
+### 3. Eine Farm ist kein Pool
+
+Neue Farm-Ersteller denken manchmal, dass die Farm auch Liquidität bereitstellt. Das tut sie nicht — die Farm verteilt nur Rewards an Nutzer, die *bereits* gestakt haben. Der Staking-Mint muss auf einen externen Pool verweisen.
+
+### 4. Zeitbasiert, nicht blockbasiert
+
+Farm v6 verwendet zeitstempelbasierte Abrechnung. Die Emission ist `Token/Sekunde`; blockbasierte Überlegungen sind irrelevant. Ein 24-Stunden-Tag entspricht exakt 86.400 Sekunden an Emissionen.
+
+### 5. Token mit Transfer-Fees
+
+Wenn dein Reward-Mint eine Transfer-Fee hat, zahlt jeder Harvest die Gebühr. Die effektive APR für Nutzer ist `APR × (1 - transferFee)`. Weise in der Farm-Beschreibung darauf hin; Nutzer sind oft überrascht.
+
+### 6. CLMM-Positionen verwenden keine Farms
+
+CLMM hat seinen eigenen eingebauten Reward-Mechanismus (siehe [`products/clmm/fees`](/de/products/clmm/fees)). Erstelle keine v6-Farm gegen einen CLMM-Position-NFT-Mint — das funktioniert nicht wie erwartet. Für CLMM-Incentives verwende `raydium.clmm.initRewards`.
+
+## Weiterführende Links
+
+- [`products/farm-staking/overview`](/de/products/farm-staking/overview) — Farm-Konzept.
+- [`products/farm-staking/instructions`](/de/products/farm-staking/instructions) — Instruktionsreferenz.
+- [`user-flows/claim-rewards`](/de/user-flows/claim-rewards) — Nutzer-seitiger Harvest-Flow.
+- [`algorithms/constant-product`](/de/algorithms/constant-product) — LP-Share-Ökonomie (für APR-Sizing).
+
+Quellen:
+
+- Raydium SDK v2 `farm.create`.
+- Farm-Listing über `api-v3.raydium.io`-Endpunkte.

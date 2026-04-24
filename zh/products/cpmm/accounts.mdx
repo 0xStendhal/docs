@@ -1,0 +1,288 @@
+---
+title: "CPMM 账户"
+description: "CPMM 池所涉及的每个 PDA 和共享账户：PoolState、AmmConfig、authority、LP mint、token vaults 以及观测环形缓冲区。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/cpmm/accounts)
+</Info>
+
+<Info>
+  CPMM 的程序 ID 和 PDA seeds 在 [`reference/program-addresses`](/zh/reference/program-addresses) 中有权威列表。本页重点介绍**每个账户的用途及其维护的不变量**，而非硬编码地址。
+</Info>
+
+## CPMM 池的六个账户
+
+每个 CPMM 池由 CPMM 程序下的六个程序派生地址（PDA）完整描述，外加一个它所引用的共享 `AmmConfig` 账户。只要拥有两个 mint 地址，就可以确定性地推导出所有内容，无需访问网络。
+
+| 账户 | Seed(s) | 所有者 | 用途 |
+|---------|---------|-------|---------|
+| `authority` | `"vault_and_lp_mint_auth_seed"` | CPMM | 每次 vault 操作和 LP mint/burn 的签名者。在**所有** CPMM 池之间共享。 |
+| `poolState` | `"pool"`, `ammConfig`, `token0Mint`, `token1Mint` | CPMM | 池的状态结构体——mint 对、vault 余额、LP 供应量、费用累计、观测指针。 |
+| `lpMint` | `"pool_lp_mint"`, `poolState` | SPL Token | 池的 LP token。供应量 = 总流通 LP 数量。Mint authority = CPMM authority PDA。 |
+| `vault0` | `"pool_vault"`, `poolState`, `token0Mint` | SPL Token / Token-2022 | 持有池中 token0 的余额。由 authority PDA 拥有。 |
+| `vault1` | `"pool_vault"`, `poolState`, `token1Mint` | SPL Token / Token-2022 | 持有池中 token1 的余额。由 authority PDA 拥有。 |
+| `observation` | `"observation"`, `poolState` | CPMM | 用于 TWAP 的价格样本环形缓冲区。在每次 swap 时写入。 |
+
+以及共享配置：
+
+| 账户 | Seed(s) | 所有者 | 用途 |
+|---------|---------|-------|---------|
+| `ammConfig` | `"amm_config"`, `index: u16` | CPMM | 持有交易/协议/基金/创建者费率及管理员密钥。每个"费率档位"对应一个。PoolState 在创建时绑定到某个配置，之后无法更改。 |
+
+## 仅凭两个 mint 地址推导池
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const CPMM_PROGRAM_ID = new PublicKey(
+  "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
+); // mainnet — see reference/program-addresses
+
+function u16ToBytes(n: number): Buffer {
+  const b = Buffer.alloc(2);
+  b.writeUInt16BE(n);
+  return b;
+}
+
+// token0 < token1 by byte order. Getting this wrong yields a valid PDA
+// that points at a nonexistent pool.
+function sortMints(a: PublicKey, b: PublicKey): [PublicKey, PublicKey] {
+  return Buffer.compare(a.toBuffer(), b.toBuffer()) < 0 ? [a, b] : [b, a];
+}
+
+export function deriveCpmmAccounts(
+  mintA: PublicKey,
+  mintB: PublicKey,
+  ammConfigIndex = 0,
+) {
+  const [token0Mint, token1Mint] = sortMints(mintA, mintB);
+
+  const [ammConfig] = PublicKey.findProgramAddressSync(
+    [Buffer.from("amm_config"), u16ToBytes(ammConfigIndex)],
+    CPMM_PROGRAM_ID,
+  );
+  const [authority] = PublicKey.findProgramAddressSync(
+    [Buffer.from("vault_and_lp_mint_auth_seed")],
+    CPMM_PROGRAM_ID,
+  );
+  const [poolState] = PublicKey.findProgramAddressSync(
+    [
+      Buffer.from("pool"),
+      ammConfig.toBuffer(),
+      token0Mint.toBuffer(),
+      token1Mint.toBuffer(),
+    ],
+    CPMM_PROGRAM_ID,
+  );
+  const [lpMint] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_lp_mint"), poolState.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+  const [vault0] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_vault"), poolState.toBuffer(), token0Mint.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+  const [vault1] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_vault"), poolState.toBuffer(), token1Mint.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+  const [observation] = PublicKey.findProgramAddressSync(
+    [Buffer.from("observation"), poolState.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+
+  return {
+    ammConfig,
+    authority,
+    poolState,
+    lpMint,
+    token0Mint,
+    token1Mint,
+    vault0,
+    vault1,
+    observation,
+  };
+}
+```
+
+<Tip>
+  **在推导池 PDA 之前，务必对 mint 进行排序。** Seed 按字节顺序对两个 mint 进行哈希，而非用户指定的顺序。`(A, B)` 和 `(B, A)` 两个池会在链上发生碰撞——排序是程序使映射规范化的方式。
+</Tip>
+
+## 账户布局
+
+完整的 Rust 定义位于 [`raydium-cp-swap`](https://github.com/raydium-io/raydium-cp-swap) 源码中。以下字段是集成时你需要读取的内容。
+
+### `PoolState`
+
+```rust
+// programs/cp-swap/src/states/pool.rs
+pub struct PoolState {
+    pub amm_config: Pubkey,               // binds this pool to an AmmConfig
+    pub pool_creator: Pubkey,             // who ran initialize
+    pub token_0_vault: Pubkey,            // == vault0 PDA
+    pub token_1_vault: Pubkey,            // == vault1 PDA
+
+    pub lp_mint: Pubkey,
+    pub token_0_mint: Pubkey,
+    pub token_1_mint: Pubkey,
+
+    pub token_0_program: Pubkey,          // SPL Token or Token-2022 program
+    pub token_1_program: Pubkey,
+
+    pub observation_key: Pubkey,          // == observation PDA
+    pub auth_bump: u8,
+    pub status: u8,                       // bitmask: deposit | withdraw | swap
+    pub lp_mint_decimals: u8,
+    pub mint_0_decimals: u8,
+    pub mint_1_decimals: u8,
+
+    pub lp_supply: u64,                   // mirrors lp_mint supply
+    pub protocol_fees_token_0: u64,
+    pub protocol_fees_token_1: u64,
+    pub fund_fees_token_0: u64,
+    pub fund_fees_token_1: u64,
+
+    pub open_time: u64,                   // unix; swaps rejected before this
+    pub recent_epoch: u64,
+
+    // Creator-fee state (added after the original layout):
+    pub creator_fee_on: u8,               // 0=BothToken, 1=OnlyToken0, 2=OnlyToken1
+    pub enable_creator_fee: bool,
+    pub padding1: [u8; 6],
+    pub creator_fees_token_0: u64,
+    pub creator_fees_token_1: u64,
+
+    pub padding: [u64; 28],
+}
+```
+
+实际需要读取的字段：
+
+- **`lp_supply`** — 池内部对 LP mint 总供应量的镜像值。用于 LP 份额计算；该值应与链上 mint 的供应量一致，但从 `PoolState` 读取可避免额外的账户获取。
+- **`protocol_fees_token{0,1}`**、**`fund_fees_token{0,1}`** — 尚未提取的*累计*费用。这些不影响 swap 定价；它们存放在 vaults 中，直到调用 `CollectProtocolFee` / `CollectFundFee` 时才被清出。
+- **`status`** — 控制是否允许 `Swap`、`Deposit`、`Withdraw` 的位掩码。由管理员通过 `UpdatePoolStatus` 更新。SDK 在构建交易前会检查此项；如果你直接使用 CPI，需自行检查。
+- **`token0_program` / `token1_program`** — 对每个 vault 进行 CPI 时使用的 token 程序。一个可以是经典 SPL Token，另一个可以是 Token-2022；它们是独立的。
+- **`open_time`** — Unix 时间戳。在此时间之前的 swap 会失败。在 `open_time` 之前允许存款，以便池可以被初始化注入流动性。
+- **`creator_fee_on` / `enable_creator_fee`** — 共同控制该池的可选创建者费用是否激活，以及从 swap 的哪一侧收取。`enable_creator_fee == false` 完全禁用创建者费用路径。启用时，`creator_fee_on` 选择：`0` = 从 swap 输入的 token 中收取费用（`BothToken`）；`1` = 仅从 `token_0` 收取（跳过 `token_1 → token_0` 的 swap）；`2` = 仅从 `token_1` 收取。在池创建时通过 `InitializeWithPermission` 设置；之后无法更改。
+- **`creator_fees_token_{0,1}`** — 累计的创建者费用，由 `CollectCreatorFee` 提取。
+
+### `AmmConfig`
+
+```rust
+pub struct AmmConfig {
+    pub bump: u8,
+    pub disable_create_pool: bool,
+    pub index: u16,                       // matches the seed
+    pub trade_fee_rate: u64,              // e.g., 2500 = 0.25%
+    pub protocol_fee_rate: u64,           // fraction of trade fee to protocol
+    pub fund_fee_rate: u64,               // fraction of trade fee to fund
+    pub create_pool_fee: u64,             // paid once at init (in SOL or token)
+    pub protocol_owner: Pubkey,           // can call CollectProtocolFee
+    pub fund_owner: Pubkey,               // can call CollectFundFee
+    pub creator_fee_rate: u64,            // optional pool-creator fee rate (1/1_000_000 of volume)
+    pub padding: [u64; 15],
+}
+```
+
+三点注意事项：
+
+1. **`trade_fee_rate` 以 `1/1_000_000` 为单位**，因此 `2500` 表示 0.25%。其他所有费率均以**交易费**的 `1/1_000_000`（而非交易量的比例）为单位。完整计算公式见 [`products/cpmm/fees`](/zh/products/cpmm/fees)。
+2. **`index` 是 `u16`**，因此 seed 哈希使用大端序的 2 个字节。字节顺序的偏差是常见的集成错误。
+3. **`AmmConfig` 在池层面是不可变的。** 池在创建时指向某个 `AmmConfig`，之后不会切换。费用变更会生效，因为池在每次 swap 时都会读取配置——但池无法在费率档位之间切换。
+
+关于创建者费用的说明：CPMM 还支持存储在 `PoolState`（而非 `AmmConfig`）上的可选的每池创建者费用。这由创建者在池初始化时启用，并通过 `CollectCreatorFee` 支付给他们。分配机制详见 [`products/cpmm/fees`](/zh/products/cpmm/fees)。
+
+### `Permission`
+
+`InitializeWithPermission` 使用的一个小型访问控制账户。CPMM 程序支持带权限的池创建路径，使其他程序（例如将 token 毕业到 CPMM 的 LaunchLab）能够证明它们有权针对给定的 `AmmConfig` 创建池。
+
+```rust
+pub struct Permission {
+    pub authority: Pubkey,    // who is allowed to call InitializeWithPermission
+    pub padding: [u64; 8],
+}
+```
+
+Permission PDA 由 CPMM 管理员通过 `CreatePermissionPda` 创建，并通过 `ClosePermissionPda` 撤销。终端用户不直接与此账户交互——它是跨程序流程的底层管道。
+
+### Vaults 与 Token-2022
+
+`vault0` 和 `vault1` 由 CPMM authority PDA 拥有，其 token 程序所有者（`token_program`）为 SPL Token 或 Token-2022，由池创建时 mint 的程序决定。池透明地处理这两种情况——你在 `Swap` / `Deposit` / `Withdraw` 指令账户中为每侧传入正确的 token 程序 ID 即可。
+
+对 CPMM 有影响的 Token-2022 扩展：
+
+- **转账费用。** 由 mint 在每次转账时应用。对于 `SwapBaseInput` 存款，池处于接收方；对于提款，池处于发送方。程序计算存入 vault 的**净**金额并据此设置曲线参数。详见 [`algorithms/token-2022-transfer-fees`](/zh/algorithms/token-2022-transfer-fees)。
+- **永久委托。** 委托人可以从池 vaults 中转出 token。这是对 mint authority 的信任假设，而非对池本身。需向 LP 明确说明。
+- **转账钩子。** 支持；钩子的额外账户必须包含在指令的账户列表中。SDK 会从 mint 中解析它们。
+- **默认账户状态 = 冻结。** 除非用户的 ATA 已被显式解冻，否则 LP 创建会失败。
+
+CPMM 程序在池创建时拒绝的扩展（以确保曲线数学安全）：
+
+- **不可转让。**
+- **保密转账。**
+- **Group/Group-member。**
+
+经过审核的扩展完整列表位于 CP-Swap 源码的 `utils/token.rs` 中，并可能随时间收紧。
+
+### Observation
+
+observation 账户是 `ObservationState` 条目的环形缓冲区，每个条目存储一个 `block_timestamp` 和一个**累计价格**。每次 swap 时，如果距上次观测已过去足够长的时间，程序会追加一条新的观测。TWAP 通过读取两条观测并计算 `Δcumulative / Δtime` 得出。
+
+```rust
+// OBSERVATION_NUM is hardcoded in the program to 100.
+pub const OBSERVATION_NUM: usize = 100;
+
+pub struct Observation {
+    pub block_timestamp:              u64,
+    pub cumulative_token_0_price_x32: u128,   // Q32.32, top 64 bits left for overflow
+    pub cumulative_token_1_price_x32: u128,
+}
+
+pub struct ObservationState {
+    pub initialized:           bool,
+    pub observation_index:     u16,                            // circular index
+    pub pool_id:               Pubkey,
+    pub observations:          [Observation; OBSERVATION_NUM], // 100 entries
+    pub last_update_timestamp: u64,                            // timestamp of the most recent append
+    pub padding:               [u64; 3],
+}
+```
+
+环形缓冲区大小为 **100 条观测**。每条观测占 40 字节，因此数组本身为 4,000 字节；完整的 `ObservationState` PDA 在加上周围字段和 discriminator 后约为 4,100 字节。
+
+两条消费规则：
+
+- **不要将单条观测用作价格。** 它是*累计值*，而非即时价格。使用两条观测来计算 TWAP。
+- **选择至少相隔一个区块的观测。** 同一区块内的 swap 可能不会产生新的观测；连续读取可能返回同一条记录。
+
+更多数学内容见 [`products/clmm/accounts`](/zh/products/clmm/accounts)。
+
+## 账户生命周期
+
+| 事件 | 创建的账户 | 销毁的账户 |
+|-------|------------------|---------------------|
+| `Initialize` | `poolState`、`lpMint`、`vault0`、`vault1`、`observation` | — |
+| `Deposit` | —（可能创建用户 LP ATA） | — |
+| `Withdraw` | — | — |
+| `Swap` | —（可能创建用户目标 ATA） | — |
+| `CollectProtocolFee` | — | — |
+| `CollectFundFee` | — | — |
+| `UpdatePoolStatus` | — | — |
+
+CPMM 池及其 PDA **永远不会被关闭**。即使流动性为零，`poolState` 仍然保留。这是有意为之：之后重新注入同一池可以保留其历史观测缓冲区，且其 PDA 推导保持稳定。
+
+## 各信息的查阅位置
+
+- **指令账户列表**（每条指令中哪些账户可写/为签名者）：[`products/cpmm/instructions`](/zh/products/cpmm/instructions)。
+- **费用累计语义**：[`products/cpmm/fees`](/zh/products/cpmm/fees)。
+- **Swap 数学 / 观测更新规则**：[`products/cpmm/math`](/zh/products/cpmm/math)。
+- **规范 seeds / 程序 ID**：[`reference/program-addresses`](/zh/reference/program-addresses)。
+
+来源：
+
+- [`raydium-io/raydium-cp-swap` — PoolState, AmmConfig, ObservationState](https://github.com/raydium-io/raydium-cp-swap)

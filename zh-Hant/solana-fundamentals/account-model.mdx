@@ -1,0 +1,216 @@
+---
+title: "帳戶模型"
+description: "Solana 以帳戶為核心的架構——帳戶儲存狀態，程式是無狀態的程式碼，對帳戶進行操作。Rent、所有權、程式帳戶與資料帳戶的區別，以及在閱讀 Raydium 池子狀態時這一切代表的意義。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/solana-fundamentals/account-model)
+</Info>
+
+<Info>
+  Solana 的帳戶模型是閱讀 Raydium 程式碼之前最重要的概念。與 Ethereum 不同——在 Ethereum 中狀態與合約程式碼共存——Solana 程式是完全無狀態的：所有狀態都存放在程式所操作的獨立「帳戶」中。每一個 Raydium 的池子、倉位和 vault 都是一個帳戶——理解這些帳戶的運作方式，才能讓文件的其餘部分變得有意義。
+</Info>
+
+## 基本區分：程式 vs 帳戶
+
+### 程式
+
+Solana 上的**程式**是可執行程式碼——從檔案載入的已編譯二進位檔，部署到一個 `Pubkey`，並可透過交易呼叫。程式沒有關聯的狀態；它們只包含邏輯。
+
+Raydium 的程式：
+
+- CPMM: `CPMMoo8L3F4NbTegBCKVNunggL7H1Zpdmwpwh8KMoZ0F`
+- CLMM: `CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK`
+- AMM v4: `675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8`
+
+每個都是固定的二進位檔。程式在呼叫之間不會「記憶」任何東西。
+
+### 帳戶
+
+**帳戶**是鏈上的一筆資料記錄。每個帳戶包含：
+
+- `pubkey` — 其地址。
+- `owner` — 擁有它的程式（控制寫入）。
+- `data` — 原始位元組。
+- `lamports` — SOL 餘額（1 SOL = 1,000,000,000 lamports）。
+- `rent_epoch` — 舊版租金收取欄位（自 rent-exemption 成為強制要求後已忽略）。
+
+當你查詢一個 Raydium 池子時，你在讀取一個或多個帳戶。當 swap 執行時，CPMM 程式會讀寫多個帳戶——池子狀態、vault、觀察狀態，以及用戶的 token 帳戶。
+
+## 所有權
+
+每個帳戶恰好由一個程式所擁有。只有該程式的程式碼才能修改帳戶的 `data` 欄位。用戶可以在自己能簽署的帳戶上修改 `lamports`（傳送/接收 SOL），但修改 `data` 需要 owner 程式代為執行。
+
+範例：
+
+- 你的用戶錢包：由 System Program 擁有。Lamports 存放於此；你簽署以進行轉帳。
+- 你的 USDC token 帳戶：由 SPL Token Program 擁有。Token 程式的 `transfer` 指令更新餘額。
+- Raydium 池子狀態帳戶：由 CPMM 程式擁有。只有 CPMM 的指令才能修改儲備、手續費等。
+- Raydium 倉位 NFT 的 `PersonalPositionState`：由 CLMM 程式擁有。
+
+「由…擁有」是嚴格的：如果程式 A 寫入由程式 B 擁有的帳戶，Solana 執行環境會拒絕該交易。
+
+## Rent 與 rent-exemption
+
+建立帳戶會消耗儲存空間。Solana 對該空間收取 rent，但自 2020 年起，所有新帳戶必須達到 **rent-exempt** 狀態——意即持有足夠的 lamports，預付其 2 年應繳的 rent。實際上：
+
+- Rent-exempt 帳戶永久存活。
+- 關閉帳戶會將 lamports 退還給關閉的簽署者。
+
+對於 165 位元組的帳戶（例如 SPL Token 帳戶），rent-exemption 約為 0.00204 SOL。對於 1,440 位元組的 Raydium CPMM 池子狀態，約為 0.011 SOL。
+
+### Raydium 的 rent 費用
+
+| 帳戶 | 大小 | Rent |
+|---------|------|------|
+| CPMM PoolState | ~1,440 B | ~0.011 SOL |
+| CLMM PoolState | ~1,500 B | ~0.012 SOL |
+| CLMM TickArray | ~9,000 B | ~0.063 SOL |
+| CLMM PersonalPositionState | ~280 B | ~0.003 SOL |
+| ATA | 165 B | ~0.002 SOL |
+| Vault（Token 帳戶）| 165 B | ~0.002 SOL |
+
+建立池子時需要一次性為多個帳戶支付 rent——這就是為什麼建立 CPMM 池子的總費用約為 0.15 SOL。
+
+## 資料帳戶 vs 可執行帳戶
+
+帳戶有兩種類型：
+
+### 資料帳戶
+
+儲存狀態（池子儲備、token 餘額、用戶倉位）。`executable = false`。這是絕大多數的帳戶類型。
+
+### 可執行帳戶
+
+儲存程式位元組碼。`executable = true`。這些就是程式（CPMM、CLMM 等）。程式除了位元組碼之外沒有任何資料。
+
+### 程式衍生帳戶（PDA）
+
+PDA 是一種資料帳戶，其地址由程式和某些種子*確定性地衍生*而來——此地址不存在私鑰。只有衍生程式可以透過 `invoke_signed` 代表 PDA 簽署。
+
+Raydium 廣泛使用 PDA：
+
+- 池子狀態 PDA：從 `[poolTypeDiscriminator, mintA, mintB, ammConfig]` 衍生。
+- Vault PDA：從 `[pool, mint]` 衍生。
+- 觀察狀態 PDA：從 `[observationSeed, pool]` 衍生。
+
+PDA 讓 Raydium 無需管理金鑰即可在可預測的地址建立帳戶。任何人都可以根據種子計算已知池子的 PDA 地址。
+
+參見 [`solana-fundamentals/pdas-and-cpis`](/zh-Hant/solana-fundamentals/pdas-and-cpis)。
+
+## 交易與帳戶引用
+
+每筆 Solana 交易都包含一個明確的帳戶清單，列出它將讀取或寫入的帳戶。執行環境強制執行：
+
+- 列出的帳戶可被讀取或寫入（依其 `is_writable` 旗標）。
+- 未列出的帳戶不可被存取。
+
+對於 Raydium swap，交易的帳戶清單包含：
+
+```
+[readonly] CPMM program
+[writable] pool state
+[readonly] amm config
+[readonly] pool authority (PDA)
+[writable] input vault
+[writable] output vault
+[writable] user input ATA
+[writable] user output ATA
+[readonly] input mint
+[readonly] output mint
+[readonly] input token program
+[readonly] output token program
+[writable] observation state
+[signer,writable] user
+```
+
+這種明確的列舉方式正是 Solana 交易快速且可平行化的原因——執行環境可以預先判斷哪些交易不會相互衝突。
+
+## 帳戶大小與資料佈局
+
+每個 Raydium 帳戶都有固定或有界的大小。佈局在程式碼中定義（Rust 結構體加上 `#[repr(C)]`），並記錄於 [`sdk-api/anchor-idl`](/zh-Hant/sdk-api/anchor-idl)。
+
+Anchor 程式會在它建立的每個帳戶前加上 8 位元組的**鑑別符（discriminator）**，衍生自 `hash("account:<StructName>")[0..8]`。這讓客戶端只需讀取前 8 個位元組即可識別帳戶類型——對於使用 `getProgramAccounts` 掃描列舉某類型所有帳戶至關重要。
+
+### 讀取 Raydium 池子狀態
+
+透過 SDK：
+
+```ts
+const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId });
+console.log(pool.poolInfo);
+```
+
+透過原始 RPC + 佈局：
+
+```ts
+const accountInfo = await connection.getAccountInfo(poolId);
+const data = accountInfo.data;
+// Skip first 8 bytes (discriminator), then parse according to struct layout.
+const poolState = CpmmPoolStateLayout.decode(data.slice(8));
+```
+
+佈局位於 SDK 原始碼的 `src/raydium/cpmm/layout.ts`。
+
+## 實際範例：讀取 token 帳戶
+
+讓我們讀取用戶的 USDC 餘額。
+
+```ts
+import { Connection, PublicKey } from "@solana/web3.js";
+import { getAssociatedTokenAddressSync, AccountLayout } from "@solana/spl-token";
+
+const connection = new Connection("https://api.mainnet-beta.solana.com");
+const user       = new PublicKey("YourUserWallet...");
+const usdcMint   = new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+// 1. Compute the ATA address (PDA-style derivation).
+const ata = getAssociatedTokenAddressSync(usdcMint, user);
+
+// 2. Read the account.
+const accountInfo = await connection.getAccountInfo(ata);
+if (!accountInfo) {
+  console.log("ATA doesn't exist yet (user has never held USDC).");
+  return;
+}
+
+// 3. Verify owner is SPL Token program.
+console.assert(accountInfo.owner.toBase58() === "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+
+// 4. Decode the data.
+const parsed = AccountLayout.decode(accountInfo.data);
+console.log("Balance (smallest units):", parsed.amount.toString());
+console.log("Mint:",                     new PublicKey(parsed.mint).toBase58());
+console.log("Owner:",                    new PublicKey(parsed.owner).toBase58());
+```
+
+這個模式——衍生地址、取得帳戶、驗證 owner、解碼——適用於每一次鏈上讀取，包括 Raydium 池子。
+
+## 這對 Raydium 的意義
+
+帳戶模型塑造了 Raydium 的設計：
+
+- **池子狀態是單一帳戶** — 池子的所有資訊（mints、儲備、手續費、管理員）都存放在一個由池子程式擁有的帳戶中。
+- **LP token 是標準 SPL token 帳戶** — Raydium 將代幣化委託給 SPL Token 程式。
+- **Tick array 是分塊的** — CLMM 無法使用單一可增長的 tick 陣列，因為帳戶有固定的分配大小；因此它使用分塊的 `TickArray` PDA。
+- **倉位 NFT 是 Metaplex NFT** — CLMM 倉位是符合 Metaplex 標準的 NFT；倉位狀態是一個獨立的 PDA。
+
+理解這些可以讓你正確回答「X 在哪裡？」的問題：
+
+- 「池子儲備在哪裡？」→ 兩個 vault 帳戶（token 帳戶），由 SPL Token 程式擁有，授權委託給池子程式的 PDA。
+- 「CLMM 的 tick 資料在哪裡？」→ 一系列 TickArray PDA，每個覆蓋 60 個連續的 tick。
+- 「我的 farm 質押在哪裡？」→ 一個從 `[user, farmId]` 衍生的 `UserLedger` PDA，由 farm 程式擁有。
+
+## 延伸閱讀
+
+- [`solana-fundamentals/programs-and-anchor`](/zh-Hant/solana-fundamentals/programs-and-anchor) — 程式如何處理帳戶。
+- [`solana-fundamentals/pdas-and-cpis`](/zh-Hant/solana-fundamentals/pdas-and-cpis) — PDA 衍生與 CPI。
+- [`solana-fundamentals/transactions-and-fees`](/zh-Hant/solana-fundamentals/transactions-and-fees) — 帳戶如何在交易中被引用。
+- [`sdk-api/anchor-idl`](/zh-Hant/sdk-api/anchor-idl) — Raydium 程式的帳戶佈局。
+
+資料來源：
+
+- [Solana 帳戶文件](https://docs.solana.com/developing/programming-model/accounts)。
+- [SPL Token 程式](https://spl.solana.com/token) — token 帳戶所在之處。

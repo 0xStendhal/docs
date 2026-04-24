@@ -1,0 +1,159 @@
+---
+title: "Ticks 与 Positions"
+description: "CLMM 如何将价格离散化为 tick、tick 数组如何压缩存储，以及 position 可存在位置的规则。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/clmm/ticks-and-positions)
+</Info>
+
+## 为什么需要 tick
+
+CLMM 的流动性集中于特定价格区间。为使区间在链上可处理，价格被量化为整数 **tick**，每个 tick 是上一个的固定倍数：
+
+$$
+\text{price}(i) = 1.0001^{\,i}
+$$
+
+一个 tick 对应 0.01% 的价格变动，约 1 个基点。映射关系如下：
+
+| Tick 索引 `i` | 价格倍数 |
+|---|---|
+| `0` | `1.0000` |
+| `100` | `1.0100`（≈ +1.00%） |
+| `-100` | `0.9900`（≈ −0.99%） |
+| `10000` | `2.7181`（≈ e） |
+| `MAX_TICK = 443636` | ≈ `1.84e19` |
+| `MIN_TICK = -443636` | ≈ `5.42e-20` |
+
+`MIN_TICK` 和 `MAX_TICK` 的设定确保 `sqrt_price_x64` 在两端均可放入 `u128`。每个 pool 都强制要求 `tick_lower >= MIN_TICK` 且 `tick_upper <= MAX_TICK`。实际上，Web UI 会将范围收窄很多，以防用户将流动性锁入无法触达的 tick。
+
+## Tick 间距
+
+Pool 的 `AmmConfig` 固定了一个 **tick spacing**——position 允许使用的端点只能是该间距的倍数。若 `tick_spacing = 60`，则只有 `…, −120, −60, 0, 60, 120, …` 这些 tick 有效。若尝试以端点 `31` 开仓，将回滚并报 `InvalidTickIndex`。
+
+常用的已发布间距：
+
+| 费率档位 | `trade_fee_rate` | Tick spacing | 每个 tick position 最粗粒度价格步长 |
+|----------|------------------|--------------|--------------------------------------|
+| 0.01% | `100` | 1 | 0.01% |
+| 0.05% | `500` | 10 | 0.10% |
+| 0.25% | `2500` | 60 | 0.60% |
+| 1.00% | `10000` | 200 | 2.02% |
+
+间距越粗，需要初始化的 tick 数组越少，开宽幅 position 的成本越低，价格边界也越模糊。波动性大的交易对通常使用 200 间距档；稳定币对通常使用 1 间距档。
+
+## Tick 数组
+
+Pool 不会在独立账户中存储每个 tick 的状态。取而代之，`TICK_ARRAY_SIZE` 个相邻 tick（当前 Raydium CLMM 中为 60 个）被打包进一个 `TickArrayState`。数组的第一个 tick 为 `start_tick_index`，它精确覆盖 `TICK_ARRAY_SIZE * tick_spacing` 个整数 tick 单位。
+
+对于 `tick_spacing = 60` 且 `TICK_ARRAY_SIZE = 60`：
+
+- 每个 tick 数组跨越 `60 × 60 = 3600` 个整数 tick。
+- `start_tick_index` 是 3600 的倍数：`…, -7200, -3600, 0, 3600, 7200, …`。
+
+在 `tick_spacing = 60` 下，端点 `t = 2040` 的 position 位于 `start_tick_index = 0` 的 tick 数组中；端点 `t = 4200` 的 position 位于 `start_tick_index = 3600` 的数组中。
+
+### 数组何时创建
+
+Tick 数组是惰性的：**第一个**引用其中任意 tick 的 position 会初始化该数组，并支付租金。Swap 不会初始化 tick 数组——它们使用 bitmap 跳过未初始化的数组。SDK 的开仓流程会检查所选区间，计算其触及的 tick 数组列表，并在 `OpenPosition` 的同一笔交易中添加缺失的 `init_tick_array` 指令。
+
+### 数组何时关闭
+
+当 `initialized_tick_count == 0` 时，数组可被关闭。关闭操作会将租金退还给执行关闭的账户。通常由 UI 的"清理"操作处理，而非用户直接操作。
+
+### Bitmap
+
+快速找到"当前 tick 左/右侧下一个已初始化的 tick"至关重要——一次 swap 可能跨越多个 tick。Pool 在 `PoolState` 中内联存储一个每个 tick 数组占 1 位的 bitmap，覆盖 tick 0 周围 ±1,024 个数组的范围。超出该范围（全范围 position、特殊配置）时，`TickArrayBitmapExtension` 提供溢出支持。
+
+Swap 遍历 bitmap：`lowest_set_bit_above(tick_current_array_index)` 给出 swap 方向上下一个含已初始化 tick 的数组。在该数组内，类似的位扫描定位下一个已初始化 tick。
+
+## `liquidity_gross` 与 `liquidity_net`
+
+每个**已初始化**的 tick 存储两个流动性值：
+
+- **`liquidity_gross`**——所有以该 tick 为任一端点的 position 的 `L` 之和。当 `liquidity_gross` 降至零时，该 tick 变为未初始化状态，可从 bitmap 中移除。
+- **`liquidity_net`**——价格**向上穿越**该 tick（在 tick 空间中从左向右）时，pool 级别 `liquidity` 的*带符号*变化量。若该 tick 是规模为 `L` 的 position 的下界，贡献 `+L`；若为上界，贡献 `−L`。
+
+示例：同一 pool 上的两个 position。
+
+- Position A：`tick_lower = -120`，`tick_upper = 0`，流动性 `L_A = 100`。
+- Position B：`tick_lower = -60`，`tick_upper = 60`，流动性 `L_B = 50`。
+
+逐 tick 状态：
+
+| Tick | 涉及 | `liquidity_gross` | `liquidity_net` |
+|------|------|-------------------|-----------------|
+| `-120` | A 下界 | 100 | +100 |
+| `-60` | B 下界 | 50 | +50 |
+| `0` | A 上界 | 100 | −100 |
+| `60` | B 上界 | 50 | −50 |
+
+不同 `tick_current` 值下 pool 级别的 `liquidity`：
+
+- `tick_current = -180`：`liquidity = 0`（所有 position 之前）
+- `tick_current = -90`：`liquidity = 100`（仅在 A 内）
+- `tick_current = -30`：`liquidity = 150`（在 A 和 B 内）
+- `tick_current = 30`：`liquidity = 50`（仅在 B 内）
+- `tick_current = 90`：`liquidity = 0`（超过两者）
+
+在 swap 期间每次穿越 tick 时，程序将 `liquidity_net`（可能为负）加到 `PoolState.liquidity`。这与 Uniswap v3 的机制完全一致。
+
+## Position 作为 NFT
+
+Raydium CLMM 的 position 是 NFT。开仓时会向调用者钱包铸造一个全新的供应量为 1 的 mint，且该 mint 的权限归属于 CLMM 程序。程序以**在 CPI 时刻持有该 mint 的 ATA 中余额的账户**作为 position 所有权的依据。
+
+影响：
+
+- **Position 可转让。** 钱包可通过转移 NFT 来出售或空投 position。新持有者可调用 `CollectRewards`、`IncreaseLiquidity` 等指令。
+- **Position 在 CLMM 之外也可寻址。** 交易市场和钱包像展示其他 NFT 一样展示 position。SDK 会在 mint 元数据上设置合理的 `name`/`symbol`。
+- **Position 的 PDA 由 NFT mint 派生。** 无需知道当前持有者即可找到 `PersonalPositionState`。
+
+### Token-2022 Positions
+
+较新的 CLMM pool 可在 Token-2022 下而非经典 SPL Token 下铸造 position。程序提供两个并行的开仓指令——`OpenPosition` 和 `OpenPositionWithToken22Nft`——语义完全相同，区别仅在于哪个 token 程序拥有 NFT mint。钱包和交易市场的兼容性有所不同；Raydium 的 UI 同时支持两者。
+
+## 允许范围规则
+
+在 `OpenPosition` 时，程序执行以下检查：
+
+1. `tick_lower < tick_upper`。
+2. `tick_lower % tick_spacing == 0` 且 `tick_upper % tick_spacing == 0`。
+3. `MIN_TICK <= tick_lower` 且 `tick_upper <= MAX_TICK`。
+4. 调用者已提供包含 `tick_lower` 和 `tick_upper` 的 tick 数组——无论是已初始化的，还是通过同一笔交易中的 `init_tick_array` 初始化的。
+5. 若该 position 延伸至扩展范围，则需要 bitmap 扩展账户。
+
+若任一检查失败，指令将回滚，根据违反的约束报 `InvalidTickIndex`、`NotApproved` 或 `InsufficientLiquidity`。参见 [`reference/error-codes`](/zh/reference/error-codes)。
+
+## "在范围内"与"在范围外"
+
+当 `tick_lower <= tick_current < tick_upper` 时，position **在范围内**。只有在范围内的 position 才会贡献到 `PoolState.liquidity`，因此只有它们才能赚取 swap 手续费。
+
+范围外的 position：
+
+- 持有 100% 的*某一种*代币（价格已走过其范围的那种）。具体来说，若 `tick_current < tick_lower`，position 仅持有 token1（价格已远离，该 position 已被"卖入"）；若 `tick_current >= tick_upper`，则仅持有 token0。
+- **不**赚取 swap 手续费。
+- 若 pool 的奖励流向范围外流动性，**会**继续累积奖励——但 Raydium 的默认行为是"仅向范围内流动性发放"，与 Uniswap v3 惯例一致。参见 [`products/clmm/fees`](/zh/products/clmm/fees)。
+
+管理 CLMM position 的 LP 大部分精力都花在随价格变动保持 position 在范围内。
+
+## 常见集成陷阱
+
+- **端点不对齐间距。** 从目标价格计算 tick 的代码在传入 `OpenPosition` 之前必须对齐到 `tick_spacing` 的倍数。SDK 辅助函数（`TickUtils.getTickWithPriceAndTickspacing`）会处理此问题；自行实现的数学逻辑通常不会。
+- **缺少 tick 数组。** 开宽幅 position 可能需要初始化多个 tick 数组；忘记将其作为可写账户传入会导致回滚。SDK 的 `openPositionFromBase` 会为你返回所需列表。
+- **Swap 后 tick 过时。** 一次 swap 中 `tick_current` 可能跨越多个 tick。若你的 UX 从一次 RPC 调用获取"当前 tick"后再在另一次调用中开仓，相对于实时价格的 position 可能偏差数十个 tick。签名前请重新获取。
+- **带有额外元数据的 Position NFT。** 若你构建能识别 Raydium position 的钱包，请通过 mint authority（= CLMM 程序的 PDA）来检测，而非通过硬编码的元数据字段。
+
+## 下一步
+
+- [数学原理](/zh/products/clmm/math)——参与 tick 边界的 swap 逐步推导及手续费增长推导。
+- [账户](/zh/products/clmm/accounts)——`TickArrayState` 和 `PositionState` 的数据布局。
+- [手续费与奖励](/zh/products/clmm/fees)——在范围内的条件如何控制手续费累积。
+- [`algorithms/clmm-math`](/zh/algorithms/clmm-math)——集中流动性公式的共享推导。
+
+来源：
+
+- [`raydium-io/raydium-clmm` — `tick_array`、`tick`、`position` 模块](https://github.com/raydium-io/raydium-clmm)
+- "Uniswap v3 Core" 白皮书，§6（ticks），§7（fee growth）

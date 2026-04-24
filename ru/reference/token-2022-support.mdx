@@ -1,0 +1,257 @@
+---
+title: "Матрица поддержки Token-2022"
+description: "Какие программы Raydium поддерживают Token-2022, явный список разрешённых расширений, применяемый каждой программой при создании пула, и пути обхода (статический белый список минтов, реестр на уровне минта, обнаружение токенов Superstate), позволяющие принять минты, которые иначе были бы отклонены."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/reference/token-2022-support)
+</Info>
+
+<Info>
+  Raydium **не** принимает произвольные минты Token-2022. CPMM и CLMM работают в строгом **режиме белого списка расширений**: по умолчанию проходит лишь небольшой набор расширений; всё остальное отклоняется при создании пула. Несколько доверенных минтов принимаются по захардкоженному адресу; CLMM дополнительно поддерживает управляемый администратором реестр на уровне минта и обнаружение токенов Superstate во время выполнения. Эта страница является единственным справочником по тому, что и где применяется, со ссылками на исходники программ с указанием файлов и строк.
+</Info>
+
+## Поддержка на уровне программ
+
+| Программа | Минты base/quote в Token-2022? | Режим |
+|---|---|---|
+| **CPMM** | Да — с ограничениями | Строгий белый список расширений + статический белый список из 4 минтов. |
+| **CLMM** | Да — с ограничениями | Строгий белый список расширений + статический белый список из 6 минтов + реестр на уровне минта от администратора + обнаружение Superstate. |
+| **AMM v4** | Нет | Программа создана до Token-2022; оба минта должны быть классическим SPL Token. |
+| **Stable AMM** | Нет | Те же ограничения, что и в AMM v4. |
+| **Farm v6** | Да, частично | Минт вознаграждения может быть Token-2022 (с учётом того же белого списка при оборачивании LP-токена CPMM/CLMM); LP-минты для стейкинга пользователей наследуются от обёрнутого пула. |
+| **LaunchLab** | Да, управляется программой | Базовый минт может быть Token-2022, но только через выделенную инструкцию `initialize_with_token_2022`; программа сама создаёт минт с `MetadataPointer` (всегда) и опционально `TransferFeeConfig` (ставка ≤ 5%). Уже существующие минты Token-2022 с произвольными расширениями не могут использоваться в качестве базового. |
+| **Burn & Earn** | Зеркалирует программу пула | Наследует ограничения CPMM / CLMM. |
+
+Проверки белого списка находятся в:
+
+- **CPMM**: `is_supported_mint` в [`raydium-cp-swap/programs/cp-swap/src/utils/token.rs:178`](https://github.com/raydium-io/raydium-cp-swap), вызывается из `Initialize`.
+- **CLMM**: `is_supported_mint` в [`raydium-clmm/programs/amm/src/util/token.rs:280`](https://github.com/raydium-io/raydium-clmm), вызывается из `CreatePool`.
+- **LaunchLab**: `initialize_with_token_2022` в [`raydium-launchpad/programs/launchpad/src/instructions/initialize_with_token_2022.rs:148`](https://github.com/raydium-io/raydium-launchpad).
+
+Проверка минта **не** выполняется во время swap в CPMM или CLMM — шлюз срабатывает только при создании пула. После создания пула свапы просто полагаются на то, что минты не изменились, что корректно для неизменяемых частей состояния минта Token-2022.
+
+## Белый список расширений CPMM и CLMM
+
+После короткого замыкания на статическом белом списке (описано ниже) программа перебирает расширения минта и отклоняет его, если он содержит **любое** расширение, кроме этих пяти:
+
+| Расширение | Причина, по которой разрешено |
+|---|---|
+| `TransferFeeConfig` | Математика пула вычитает входящую комиссию; программа Token-2022 обрабатывает исходящую комиссию. См. [`algorithms/token-2022-transfer-fees`](/ru/algorithms/token-2022-transfer-fees). |
+| `MetadataPointer` | Декоративное — указывает на метаданные в сети. |
+| `TokenMetadata` | Декоративное — встроенные метаданные. |
+| `InterestBearingConfig` | Пул видит основную сумму; UI-мультипликатор является только декоративным, а базовый баланс сохраняется. |
+| `ScaledUiAmount` | Та же форма, что и interest-bearing — коэффициент масштабирования применяется только к отображению в UI. |
+
+Всё, чего нет в этом списке — `TransferHook`, `NonTransferable`, `ConfidentialTransferMint`, `PermanentDelegate`, `MintCloseAuthority`, `DefaultAccountState`, `GroupPointer`, `GroupMemberPointer`, `MemberPointer`, `Pausable` и т.д. — заставляет `is_supported_mint` вернуть `false`, а создание пула — откатиться.
+
+Соответствующие строки (CPMM, идентичная структура в CLMM):
+
+```rust
+for e in extensions {
+    if e != ExtensionType::TransferFeeConfig
+        && e != ExtensionType::MetadataPointer
+        && e != ExtensionType::TokenMetadata
+        && e != ExtensionType::InterestBearingConfig
+        && e != ExtensionType::ScaledUiAmount
+    {
+        return Ok(false);
+    }
+}
+Ok(true)
+```
+
+— [`cp-swap/src/utils/token.rs:190–200`](https://github.com/raydium-io/raydium-cp-swap)
+
+## Пути обхода
+
+Минт Token-2022, не соответствующий белому списку, может быть принят через один из трёх явных путей обхода. Они проверяются по порядку, до запуска итерации по расширениям.
+
+### 1. Статический белый список минтов
+
+В каждой программе захардкожен константный массив `MINT_WHITELIST` из строк base58. Если адрес минта совпадает, функция немедленно возвращает `true` и проверка расширений не выполняется.
+
+| Программа | Минты из белого списка |
+|---|---|
+| CPMM | `HVbpJAQGNpkgBaYBZQBR1t7yFdvaYVp2vCQQfKKEN4tM`, `Crn4x1Y2HUKko7ox2EZMT6N2t2ZyH7eKtwkBGVnhEq1g`, `FrBfWJ4qE5sCzKm3k3JaAtqZcXUh4LvJygDeketsrsH4`, `2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo` |
+| CLMM | Те же четыре, плюс `DAUcJBg4jSpVoEzASxYzdqHMUN8vuTpQyG2TvDcCHfZg`, `AUSD1jCcCyPLybk1YnvPWsHQSrZ46dxwoMniN4N2UEB9` |
+
+Эти адреса встроены в программу; обновление списка требует апгрейда программы через мультисиг апгрейда 3/4.
+
+### 2. Реестр на уровне минта — только CLMM
+
+CLMM дополнительно обращается к PDA `SupportMintAssociated` с seed `[b"support_mint", mint]`. Если этот PDA существует для данного минта, он принимается независимо от набора расширений.
+
+PDA создаётся инструкцией `CreateSupportMintAssociated` ([`admin/create_support_mint_associated.rs`](https://github.com/raydium-io/raydium-clmm)). Инструкция требует одного из двух подписантов:
+
+- `crate::admin::ID` — стандартный авторитет администратора Raydium.
+- `crate::create_support_mint_associated_owner::ID` — выделенный авторитет для этой цели: `RayVyjyJQz9vAi126A4sGexKnSU1XeZaHTRcM1mZMPY` (mainnet), `rayf3nEbb3bnfN6RDGFpqPbjc5uUa3tRUzu6UVYrRx5` (devnet).
+
+Результат: команда CLMM может добавить конкретный минт Token-2022 в список допустимых для создания пула без апгрейда программы. В CPMM аналога нет — его белый список строго зашит в исходный код.
+
+### 3. Обнаружение Superstate — только CLMM
+
+CLMM имеет третий путь специально для токенизированных активов Superstate, которые используют расширение `ScaledUiConfig`, которое версия `spl-token-2022`, слинкованная в программу CLMM, не может распаковать. Вместо обновления зависимости CLMM определяет токены Superstate по форме их авторитета:
+
+```rust
+superstate_allowlist::ID == freeze_authority
+    && *mint_account_info.owner == spl_token_2022::ID
+    && default_account_state_freeze
+    && maybe_permanent_delegate
+```
+
+— [`raydium-clmm/programs/amm/src/util/token.rs:485`](https://github.com/raydium-io/raydium-clmm)
+
+Минт проходит эту ветку, если **все четыре** условия выполнены:
+
+- Владеющая программа — программа Token-2022.
+- Freeze authority равна `superstate_allowlist::ID`. Mainnet: `2Yq4T3mPNfjtEyTxSbRjRKqLf1pwbTasuCQrWe6QpM7x`. Devnet: `3TRuL3MFvzHaUfQAb6EsSAbQhWdhmYrKxEiViVkdQfXu`.
+- Расширение `DefaultAccountState` установлено в `Frozen`.
+- Permanent delegate также равен `superstate_allowlist::ID`.
+
+Это эвристика, а не реестр — любой будущий минт, выпущенный Superstate с той же формой авторитета, будет принят автоматически.
+
+## Что пути обхода не отменяют
+
+Пути обхода пропускают белый список расширений, но программа всё равно обеспечивает:
+
+- Минт принадлежит либо `Token`, либо `Token-2022`. Кастомная программа токенов отклоняется на более раннем этапе.
+- Вaults пула создаются с правильными расширениями ATA для пулов Token-2022 (`ImmutableOwner` и т.д.).
+- Все переводы проходят через `transfer_checked` — минты с комиссией зачисляют правильную сумму в vault.
+
+Внесённый в белый список или зарегистрированный через PDA минт, который, например, впоследствии добавит `TransferHook`, не получит проверки во время swap; хук просто будет запускаться при каждом переводе и может сломать свапы. Поэтому добавление в белый список — действие, требующее высокого доверия.
+
+## Семантика «заблокировано»
+
+Когда `is_supported_mint` возвращает `false`, создание пула откатывается с `ErrorCode::NotSupportMint` (CPMM) / `ErrorCode::NotSupportMint` (CLMM). Числовые коды см. в [`reference/error-codes`](/ru/reference/error-codes).
+
+Существующие пулы не могут ретроактивно не пройти эту проверку — шлюз срабатывает только при создании. Расширения минта неизменяемы для тех категорий, которые Raydium отклоняет (transfer hook, non-transferable, confidential transfer нельзя добавить после создания), поэтому статической проверки достаточно.
+
+## Почему каждое исключённое расширение исключено
+
+- **TransferHook** — вызывает кастомную программу при каждом переводе с произвольным потреблением CU, произвольными условиями сбоя и возможностью повторного входа в вызывающую программу. Безопасной изолированной среды не существует. Некоторые DEX поддерживают белые списки хуков; Raydium — нет.
+- **NonTransferable** — `Transfer` всегда завершается ошибкой. Пул не может взять на хранение.
+- **ConfidentialTransfer** — суммы переводов зашифрованы; кривая не может рассчитать цену свапа.
+- **PermanentDelegate** — держатель делегата может опустошить любой токен-аккаунт, включая vault пула. Разрешено только через статический белый список для доверенных эмитентов (например, регулируемых стейблкоинов).
+- **MintCloseAuthority** — минт может быть закрыт; существующие пулы становятся непригодными для использования. По умолчанию запрещено.
+- **DefaultAccountState (Frozen)** — ATA пула окажутся в состоянии `Frozen` и потребуют размораживания для каждого аккаунта. Разрешено только через обнаружение Superstate, которое предполагает, что эмитент размораживает институциональные аккаунты при регистрации.
+- **Group/Member pointers** — не являются активно вредоносными, но не прошли проверку. По умолчанию запрещены, чтобы сохранить узкую поверхность атаки.
+
+## Учёт комиссии за перевод
+
+Для минтов с `TransferFeeConfig` каждый swap, депозит и вывод перемещает меньше, чем номинальная сумма. SDK предоставляет обе части расчёта:
+
+```ts
+const { amountIn, amountOut, feeAmount, token2022FeeIn, token2022FeeOut } =
+  await raydium.cpmm.computeSwapAmount({ ... });
+```
+
+Корректный UI отображает:
+
+- `amountIn + token2022FeeIn` как «вы отправляете»
+- `amountOut - token2022FeeOut` как «вы получаете»
+- `feeAmount` как комиссию пула (LP + протокол), которая отдельна от комиссии за перевод Token-2022
+
+Наивный UI, показывающий только `amountIn → amountOut`, занижает затраты.
+
+### Ограничение `maximumFee`
+
+Комиссии за перевод Token-2022 ограничены за один перевод. Для минта с 1% и ограничением в 10 000 токенов перевод 100 000 000 токенов платит только 10 000 в виде комиссии. `computeSwapAmount` SDK применяет ограничение; прямые вызывающие программы должны реализовать его самостоятельно.
+
+### Переход эпохи
+
+Авторитет минта может запланировать изменение ставки комиссии, которое активируется в следующей эпохе. В переходном окне на минте одновременно присутствуют два конфига (`older`, `newer`), и `TransferChecked` выбирает по текущей эпохе. CPMM `SwapV2` и CLMM `SwapV2` оба передают полный аккаунт минта в `accounts`, поэтому программа читает правильный конфиг без дополнительного поиска.
+
+Если вы получаете котировку более чем на одну эпоху вперёд через Trade API или SDK, исполненная комиссия может отличаться от котируемой — ограниченной `maximum_fee_basis_points` более старого конфига.
+
+## Interest-bearing и ScaledUiAmount
+
+Пул хранит основную сумму; «сумма UI» — это основная сумма, умноженная на зависящий от времени или задаваемый администратором коэффициент масштабирования. Математика свапа оперирует основной суммой:
+
+```
+principal_in = ui_amount_in / ui_multiplier(now)
+```
+
+SDK конвертирует автоматически. Прямые читатели RPC должны воспринимать `pool.token0Vault.amount` как основную сумму.
+
+## Определение «пула Token-2022»
+
+Пул является пулом Token-2022, если **хотя бы один** минт имеет `programId == TokenzQdB...`. API предоставляет это:
+
+```
+GET /pools/info/ids?ids=<POOL_ID>
+```
+
+```json
+{
+  "data": [{
+    "mintA": { "programId": "TokenzQdB...", "hasTransferFee": true, ... },
+    "mintB": { "programId": "Tokenkeg...", ... }
+  }]
+}
+```
+
+Используйте `programId` для диспетчеризации и `hasTransferFee` для отображения предупреждения в UI.
+
+## Вспомогательные функции SDK
+
+```ts
+import { Raydium, TOKEN_2022_PROGRAM_ID } from "@raydium-io/raydium-sdk-v2";
+import { ExtensionType, getExtensionTypes, unpackMint } from "@solana/spl-token";
+
+const raydium = await Raydium.load({ owner, connection });
+
+const acct = await connection.getAccountInfo(mintPubkey);
+if (!acct) throw new Error("mint not found");
+const mint = unpackMint(mintPubkey, acct, acct.owner);
+
+if (acct.owner.equals(TOKEN_2022_PROGRAM_ID)) {
+  const extensions = getExtensionTypes(mint.tlvData);
+  const accepted = new Set([
+    ExtensionType.TransferFeeConfig,
+    ExtensionType.MetadataPointer,
+    ExtensionType.TokenMetadata,
+    ExtensionType.InterestBearingConfig,
+    ExtensionType.ScaledUiAmount,
+  ]);
+  const rejecting = extensions.filter(e => !accepted.has(e));
+  if (rejecting.length) {
+    console.warn("Pool creation will revert unless this mint is whitelisted:", rejecting);
+  }
+}
+```
+
+## Распространённые ошибки интеграции
+
+- **Предварительная проверка только program ID.** Минт может быть Token-2022 *и* при этом не поддерживаться. Проверяйте список расширений по белому списку (и статическому белому списку) перед тем, как разрешить создание пула.
+- **Доверие котировке SDK, когда минт вообще не принимается.** API котировок не отказывает в котировке — откатывается именно создание пула. Подтвердите семантику `is_supported_mint` вне сети, прежде чем показывать создание пула в UI.
+- **Котировка без учёта скидки за комиссию перевода.** Минт с 1% комиссией за перевод с обеих сторон пула CPMM с 0.25% имеет эффективную комиссию около 2.25%, а не 0.25%. Используйте котировку SDK или Trade API — никогда не вычисляйте комиссию вручную только из тарифа комиссии пула.
+- **Вызов устаревшей инструкции `Swap` для пула Token-2022.** `Swap` создан до Token-2022. Используйте `SwapV2`, когда любой из минтов является Token-2022.
+- **Автоматическое добавление новых минтов Token-2022 в листинг.** Кошельки и агрегаторы должны проверять наличие `TransferHook` и `NonTransferable` перед показом минта пользователям; оба несовместимы с Raydium.
+
+## Будущие работы
+
+Элементы дорожной карты экосистемы Solana и протокола, которые изменят эту матрицу:
+
+- Белые списки программ transfer-hook на уровне Solana (экосистемная конвенция развивается).
+- AMM с поддержкой confidential transfer (стадия исследований).
+- Более широкий реестр минтов на уровне CPMM (паритет с CLMM).
+- Обновление зависимости для корректной декодировки `ScaledUiConfig` в CLMM без эвристики Superstate.
+
+Эта страница будет обновлена, когда что-либо из перечисленного будет реализовано.
+
+## Ссылки
+
+- [`algorithms/token-2022-transfer-fees`](/ru/algorithms/token-2022-transfer-fees) — математика комиссий в свапах.
+- [`products/cpmm/instructions`](/ru/products/cpmm/instructions) — `SwapV2`, `Initialize`.
+- [`products/clmm/instructions`](/ru/products/clmm/instructions) — `SwapV2`, `CreatePool`, `CreateSupportMintAssociated`.
+- [`reference/error-codes`](/ru/reference/error-codes) — числовые коды `NotSupportMint` для каждой программы.
+
+Источники:
+
+- `raydium-cp-swap/programs/cp-swap/src/utils/token.rs` — `MINT_WHITELIST`, `is_supported_mint`.
+- `raydium-clmm/programs/amm/src/util/token.rs` — `MINT_WHITELIST`, `superstate_allowlist`, `is_superstate_token`, `is_supported_mint`.
+- `raydium-clmm/programs/amm/src/instructions/admin/create_support_mint_associated.rs` — инструкция реестра на уровне минта.
+- `raydium-launchpad/programs/launchpad/src/instructions/initialize_with_token_2022.rs` — создание базового минта Token-2022 в LaunchLab.

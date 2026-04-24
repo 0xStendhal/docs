@@ -1,0 +1,238 @@
+---
+title: "Trade API"
+description: "Raydium 服务器端 swap 交易接口：询价、构建、签名、发送。适用于希望使用 Raydium 路由而无需集成 SDK 的应用的集成模式——返回内容、与 SDK 的区别以及聚合器如何使用它。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/sdk-api/trade-api)
+</Info>
+
+<Info>
+  **Trade API** 是部署在 `transaction-v1.raydium.io`（以及 `api-v3.raydium.io` 上的一些镜像路径）上的一组精简接口，用于对 swap 进行询价、构建一笔可签名的 Solana 交易，并在一次往返中返回结果。它与 Raydium UI 使用的接口完全相同。当你希望在不打包 TS SDK 的情况下使用 Raydium 路由时，请使用它——适用于后端服务、Blinks 处理器、Telegram 机器人、第三方应用等。
+</Info>
+
+## 何时使用 Trade API vs SDK
+
+| 你的需求 | 使用 |
+|---|---|
+| 将 swap 集成到无法打包 npm 包的后端（如 Python 机器人、Go 服务、Rust 服务） | **Trade API** |
+| 在社交帖子中渲染 swap Blink | **Trade API** |
+| 构建对体积敏感的浏览器应用 | **Trade API** |
+| 在另一个 Solana 程序内嵌入路由逻辑（CPI） | 两者都不——使用 [`sdk-api/rust-cpi`](/zh/sdk-api/rust-cpi) |
+| 构建带有自定义路由预览、图表叠加、优先费用启发式的完整类 DEX 客户端 | **TS SDK** |
+| 无需网络往返即可进行确定性离线询价 | **TS SDK**（使用本地 pool 状态） |
+
+SDK 功能更丰富；Trade API 更简单。两者都封装了相同的底层 CPMM/CLMM/AMM v4 程序，因此最终的链上 swap 结果完全相同。
+
+## 三个接口
+
+### 1. `GET /compute/swap-base-in`
+
+给定输入数量，选择路由并返回报价。
+
+```
+GET https://transaction-v1.raydium.io/compute/swap-base-in
+  ?inputMint=So11111111111111111111111111111111111111112
+  &outputMint=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v
+  &amount=1000000000
+  &slippageBps=50
+  &txVersion=V0
+```
+
+响应：
+
+```json
+{
+  "id": "b2e4...",
+  "success": true,
+  "version": "V1",
+  "data": {
+    "swapType": "BaseIn",
+    "inputMint":  "So11111111111111111111111111111111111111112",
+    "inputAmount":  "1000000000",
+    "outputMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "outputAmount": "165234567",
+    "otherAmountThreshold": "164408394",
+    "slippageBps": 50,
+    "priceImpactPct": 0.0012,
+    "referrerAmount": "0",
+    "routePlan": [
+      { "poolId": "58oQ...", "inputMint": "So11...", "outputMint": "USDC...", "feeAmount": "2500000", "feeMint": "So11..." }
+    ]
+  }
+}
+```
+
+`id` 字段是一个不透明的报价句柄，将传递给下一个接口。报价在约 30 秒内有效；超过后需重新询价。
+
+### 2. `GET /compute/swap-base-out`
+
+反向形式："我想恰好收到 N 个输出代币；请告诉我所需的输入数量。"
+
+```
+GET /compute/swap-base-out
+  ?inputMint=<MINT_IN>
+  &outputMint=<MINT_OUT>
+  &amount=<DESIRED_OUTPUT_AMOUNT>
+  &slippageBps=50
+  &txVersion=V0
+```
+
+响应结构与 `swap-base-in` 对称；`amount` 字段的语义互换。
+
+### 3. `POST /transaction/swap-base-in` 和 `/transaction/swap-base-out`
+
+接受第 1 步的报价并返回可签名的版本化交易：
+
+```
+POST https://transaction-v1.raydium.io/transaction/swap-base-in
+Content-Type: application/json
+
+{
+  "computeUnitPriceMicroLamports": "50000",
+  "swapResponse": { ... paste the data object from swap-base-in ... },
+  "txVersion": "V0",
+  "wallet": "<user_pubkey>",
+  "wrapSol": true,
+  "unwrapSol": false,
+  "inputAccount": "<optional_token_account>",
+  "outputAccount": "<optional_token_account>"
+}
+```
+
+响应：
+
+```json
+{
+  "id": "9f1c...",
+  "success": true,
+  "version": "V1",
+  "data": [
+    { "transaction": "<base64-encoded-versioned-transaction>" }
+  ]
+}
+```
+
+如果 swap 需要前置操作（例如创建 ATA、包装 SOL），可能会返回多笔交易。请按顺序签名并发送。
+
+## 最简端到端示例（Python）
+
+```python
+import base64, requests
+from solders.transaction import VersionedTransaction
+from solders.keypair import Keypair
+from solana.rpc.api import Client
+
+rpc = Client("https://api.mainnet-beta.solana.com")
+kp = Keypair.from_bytes(bytes([...]))    # your signer
+
+SOL  = "So11111111111111111111111111111111111111112"
+USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+
+quote = requests.get(
+    "https://transaction-v1.raydium.io/compute/swap-base-in",
+    params={
+        "inputMint": SOL, "outputMint": USDC,
+        "amount": 1_000_000_000, "slippageBps": 50, "txVersion": "V0",
+    },
+).json()
+
+built = requests.post(
+    "https://transaction-v1.raydium.io/transaction/swap-base-in",
+    json={
+        "computeUnitPriceMicroLamports": "50000",
+        "swapResponse": quote,
+        "txVersion": "V0",
+        "wallet": str(kp.pubkey()),
+        "wrapSol": True,
+        "unwrapSol": False,
+    },
+).json()
+
+for entry in built["data"]:
+    raw = base64.b64decode(entry["transaction"])
+    tx = VersionedTransaction.from_bytes(raw)
+    tx.sign([kp])
+    sig = rpc.send_raw_transaction(bytes(tx)).value
+    print(f"Sent: {sig}")
+```
+
+这只有约 20 行代码。使用 TS SDK 的等效实现约 30 行，但提供更丰富的控制（自定义路由选择器、每个 pool 的计算单元预算、详细的错误元数据）。
+
+## 路由与 pool 选择
+
+Trade API 跨**所有** Raydium 程序（CPMM、CLMM、AMM v4）进行路由，并针对报价规模选择最优执行方案。特点如下：
+
+- **支持多跳路由。** SOL→USDC 的 swap 可以通过 wSOL→JUP→USDC 路由，只要该路径更划算。
+- **不支持同程序多 pool 拆分。** 单次报价走一条路径；如需在多个 pool 间拆分规模，请在客户端处理（两次报价，两笔交易）。
+- **稳定型 vs 集中流动性。** 路由器在 CLMM 范围内流动性充足时优先使用 CLMM，对长尾交易对则回退到 CPMM。
+- **AMM v4 纳入路由。** AMM v4 pool 已纳入路由，但仅在提供优于 CPMM/CLMM 替代方案的定价时才会被选中。
+
+如需强制通过特定 pool 路由，请改用 SDK——Trade API 不提供 pool 固定参数。
+
+## Referrer 参数
+
+在 compute 接口后附加 `&referrer=<wallet_pubkey>` 可对 swap 收取 1% 的推荐佣金。语义详见 [`user-flows/referrals-and-blinks`](/zh/user-flows/referrals-and-blinks)。启用后：
+
+- 报价响应中的 `referrerAmount` 是将路由给推荐人的绝对数量（以输入 mint 计）。
+- 最终交易包含一笔额外的 SPL 代币转账至推荐人的 ATA。
+
+## 优先费用
+
+构建请求中的 `computeUnitPriceMicroLamports` 用于设置返回交易的优先费用。经验法则：
+
+- `50_000`（0.00005 lamports/CU × 200k CU ≈ 0.00001 SOL）：最低档，适用于网络不拥堵时。
+- `200_000`：中等拥堵。
+- `1_000_000`：严重拥堵。
+
+如需自适应调节，请先在 RPC 上调用 `getRecentPrioritizationFees` 并传入中位数。详见 [`integration-guides/priority-fee-tuning`](/zh/integration-guides/priority-fee-tuning)。
+
+## 交易版本
+
+- `"V0"` 返回带有常用账户查找表的版本化（`MessageV0`）交易。体积更小、速度更快。**推荐使用。**
+- `"LEGACY"` 返回旧版交易。体积较大；仅在你的钱包/基础设施不支持 V0 时使用。
+
+## 错误格式
+
+API 对逻辑错误返回 HTTP 200 且 `success: false`，对传输/基础设施错误返回 HTTP 4xx/5xx。
+
+常见逻辑错误：
+
+- `"No route found"` — 在此规模下两个 mint 之间无路径。减小 `amount` 或重新考虑交易对。
+- `"Insufficient liquidity"` — 路由存在但会超过 `slippageBps`。放宽滑点。
+- `"Quote expired"` — `swapResponse` 已超过 30 秒。重新询价。
+- `"Unsupported mint"` — mint 不在 Raydium 的范围内（未上架，或位于已废弃的程序上）。
+
+## 速率限制
+
+- **报价接口：** 每 IP 每分钟 120 次请求。
+- **构建接口：** 每 IP 每分钟 60 次请求（服务器端成本更高）。
+- 超出限制将返回 HTTP 429 并附带 `Retry-After` 响应头。
+
+如需更高吞吐量，请联系 Raydium 开发者关系团队；聚合器级别的访问密钥可供申请。
+
+## 集成方的架构模式
+
+```
+┌─────────────┐   quote   ┌───────────────┐   build   ┌───────────────┐   sign/send   ┌──────────┐
+│ Your front  │──────────►│ Trade API     │──────────►│ Trade API     │──────────────►│ Solana   │
+│   end       │◄──────────│ /compute/...  │◄──────────│ /transaction/ │               │   RPC    │
+└─────────────┘           └───────────────┘           └───────────────┘               └──────────┘
+                              (stateless)                 (stateless)
+```
+
+整个流程是无状态的——在报价调用和构建调用之间唯一需要传递的就是报价响应体本身。
+
+## 下一步
+
+- [`sdk-api/typescript-sdk`](/zh/sdk-api/typescript-sdk) — 基于相同底层程序的更丰富编程接口。
+- [`sdk-api/rest-api`](/zh/sdk-api/rest-api) — 读取侧接口（pool 信息、mint 信息），补充 Trade API 的写入侧。
+- [`user-flows/swap`](/zh/user-flows/swap) — 端到端 UI swap 流程。
+- [`integration-guides/aggregator`](/zh/integration-guides/aggregator) — 跨多个 DEX 路由的聚合器模式。
+
+来源：
+
+- `transaction-v1.raydium.io` 线上接口。
+- Raydium UI 网络请求抓包（相同接口调用）。

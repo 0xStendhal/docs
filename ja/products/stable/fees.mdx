@@ -1,0 +1,101 @@
+---
+title: "Stable AMM 手数料"
+description: "AMM v4 と同一：取引手数料 0.25%、LP 0.22% / プロトコル 0.03% の分配。ファンド手数料・クリエイター手数料なし。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/stable/fees)
+</Info>
+
+## 手数料モデル
+
+Stable AMM は **AMM v4 と同じ手数料構造** を使用します。プール毎に手数料ティアは 1 つのみ（初期化時に設定）で、後から変更することはできません。
+
+| フィールド | デフォルト | 意味 |
+|-------|---------|---------|
+| `swap_fee_numerator / swap_fee_denominator` | `25 / 10_000` | **総取引手数料：入力量の 0.25%**。 |
+| `trade_fee_numerator / trade_fee_denominator` | `25 / 10_000` | 同じ 0.25%。OpenBook インテグレーションの注文価格付けに使用。 |
+| `pnl_numerator / pnl_denominator` | `12 / 100` | **手数料のプロトコル取り分：12%** — すなわち `0.25% × 12% = 0.03%` の出来高。 |
+| `min_separate_numerator / min_separate_denominator` | `4 / 10_000` | 内部丸め処理の下限。 |
+
+**ファンド手数料** も **クリエイター手数料** も存在しません。これらは AMM v4 以降に導入された概念（CPMM/CLMM）であり、Stable AMM はその慣例より以前に作られたものです。
+
+## 分配の計算方法
+
+各スワップにおいて：
+
+```
+gross_fee = ceil(amount_in * (swap_fee_numerator / swap_fee_denominator))    // e.g., 0.25% of amount_in
+pnl_portion = gross_fee * (pnl_numerator / pnl_denominator)                  // 12% of gross_fee
+lp_portion = gross_fee − pnl_portion                                          // 88% of gross_fee
+```
+
+- **`lp_portion`** はバルトに残り、`k` を増大させ、LP が引き出す際に利益をもたらします。
+- **`pnl_portion`** は入力トークンに応じて `AmmInfo.out_put.need_take_pnl_coin` または `need_take_pnl_pc` をインクリメントし、`WithdrawPnl` によって回収されます。
+
+CPMM と同じ **インバリアント保持の仕組み**：PnL 額はバルト内に物理的に存在しますが、カーブ計算に使われる「実効リザーブ」からは差し引かれるため、引き出しても価格が変化しません。
+
+## OpenBook からの PnL（AMM v4 と同様）
+
+プールの OpenBook 上の指値注文が約定した場合、テイカー側になってマーケットメイカー/テイカーのスプレッドを得たり失ったりすることがあります。これらの約定は `MonitorStep` 中に決済され、プールリザーブに加算・減算されます。プログラムはこれらを `out_put.total_pnl_{coin,pc}` カウンターで追跡しています。
+
+この **OpenBook PnL は 0.03% のプロトコル手数料とは別物** です。プールリザーブを膨らませ、LP とプロトコルに比例して利益をもたらします。OpenBook との運用上の連携は、新規プールのデフォルトとして CPMM（オーダーブック非依存）が採用されるようになった理由の一つです。
+
+## 回収
+
+Raydium マルチシグ（または `amm_admin` を管理する者）が `WithdrawPnl` を呼び出して回収します：
+
+1. 最初に保留中の OpenBook 約定を決済する（内部クランクロジック経由）。
+2. バルトから管理者指定のアカウントへ `need_take_pnl_coin` と `need_take_pnl_pc` を送金する。
+3. カウンターをゼロリセットする。
+
+この操作はカーブを移動させません。LP は価格変化を受けません。
+
+## LP 手数料の実現
+
+専用の「手数料回収」インストラクションはありません。LP 手数料はバルト内に蓄積し、リザーブを膨らませます。LP は `Withdraw` で LP トークンをバーンすることで手数料を実現します。リザーブが増えるにつれ LP トークンの価値が上昇します。
+
+## 可視化：\$1,000 の出来高の行き先
+
+デフォルトパラメーターの Stable プールに対する USDC 主体の \$1,000 の `Swap` の場合：
+
+```
+Gross trade fee (0.25%):     $2.50
+  LP share   (0.22%):         $2.20  → stays in pool, raises k
+  PnL share  (0.03%):         $0.30  → need_take_pnl_pc, swept by WithdrawPnl
+User receives (minus curve):  $997.50
+```
+
+AMM v4（同一）および CPMM（0.25% ティア、クリエイター手数料なし）と比較すると：CPMM は LP に \$2.10、プロトコルに \$0.30、ファンドに \$0.10 を配分します。
+
+## 比較表
+
+| | Stable AMM | AMM v4 | CPMM `index=0` |
+|---|---|---|---|
+| 取引手数料 | 0.25% | 0.25% | 0.25% |
+| LP | 0.22% | 0.22% | 0.21% |
+| プロトコル | 0.03% | 0.03% | 0.03% |
+| ファンド | なし | なし | 0.01% |
+| クリエイター | なし | なし | デフォルト 0 |
+
+全体の比較表：[`reference/fee-comparison`](/ja/reference/fee-comparison)。
+
+## インテグレーター向け注意事項
+
+- **クォート：** 常にチェーン上の `AmmInfo` を読み取ってください。手数料をハードコードしないでください。原則として `SetParams` で変更可能ですが、マルチシグはデフォルト値を変更していません。
+- **カーブと手数料：** 0.25% の手数料は、カーブが数式（AMM v4 の x·y=k）かルックアップテーブル（Stable）かに関係なく独立しています。どちらも入力量に対して同じ 0.25% を適用します。
+- **リワードなし：** Stable プールはオンプール報酬エミッションをサポートしていません。エコシステムファーム（Farm v3/v5/v6）が別途ステーキングを処理します。
+
+## 次のステップ
+
+- [`products/stable/math`](/ja/products/stable/math) — スワップ計算における手数料の適用。
+- [`products/stable/instructions`](/ja/products/stable/instructions) — `WithdrawPnl` のアカウント一覧。
+- [`products/amm-v4/fees`](/ja/products/amm-v4/fees) — OpenBook パスの詳細な手数料導出。
+- [`reference/fee-comparison`](/ja/reference/fee-comparison) — 全プロダクトの横断比較。
+
+参照元：
+
+- `raydium-stable/program/src/state.rs` （`Fees` 構造体）
+- メインネットの稼働中プールにおけるオンチェーン `AmmInfo.fees` フィールド

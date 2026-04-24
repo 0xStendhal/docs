@@ -1,0 +1,78 @@
+---
+title: "Descripción general del Routing"
+description: "Qué hace el programa AMM Routing, por qué existe como programa separado y cuándo usarlo en lugar de ensamblar instrucciones en el cliente."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/routing/overview)
+</Info>
+
+## Resumen en un párrafo
+
+El programa AMM Routing agrupa swaps de múltiples saltos en una sola transacción on-chain que encadena liquidez a través de pools. Tú proporcionas una ruta (una lista de pools y mints intermedios) y una instrucción con parámetros de slippage; el router ejecuta los N saltos en orden, moviendo la salida de un pool hacia la entrada del siguiente. No se necesita lógica de router on-chain separada para el cálculo de precios—la comisión y la curva de cada salto son manejadas por su propio programa de pool mediante CPI—pero el router orquesta el paso de cuentas y el movimiento de tokens.
+
+## ¿Por qué un programa de router separado?
+
+Los clientes y agregadores de Raydium siempre pueden ensamblar swaps de múltiples saltos en el cliente sin usar el router: construir N instrucciones de swap (una por pool) y enviarlas en una sola transacción. ¿Por qué, entonces, tener un programa de router dedicado?
+
+### Razones para usar el router
+
+1. **CPI desde otros programas.** Si tu propio programa necesita invocar una ruta como parte de una transacción más amplia (p. ej., un gestor de liquidez que intercambia comisiones por un token objetivo), hacer CPI al router es más limpio que agrupar N CPIs secundarios y gestionar todas sus cuentas en tu contrato.
+
+2. **Estado atómico de cuentas.** La lista de cuentas de cada salto se valida en un único contexto de instrucción. Si el estado de un pool intermedio está corrupto o falla una aserción de precio límite, toda la ruta falla atómicamente sin liquidaciones parciales.
+
+3. **Composición de instrucción única.** Los SDKs y frontends pueden representar una ruta de múltiples saltos como una sola operación lógica, no como N instrucciones separadas que coinciden ser consecutivas.
+
+### El ensamblado en el cliente sigue siendo la opción predeterminada
+
+Para la mayoría de las aplicaciones, construir instrucciones `Swap` separadas para cada pool y enviarlas en orden es más simple, más componible e igualmente válido. El `Trade.makeSwapTransaction` del SDK de Raydium y flujos similares hacen exactamente esto para la mayoría de las rutas.
+
+El router es una alternativa, no un reemplazo. Úsalo cuando:
+- Estás implementando un programa que necesita enrutar como parte de una operación atómica más amplia.
+- Estás construyendo un agregador que desea una sola operación de "enviar esta ruta".
+
+## Cómo funciona
+
+Una instrucción de router lleva:
+
+- **Args de swap**: entrada exacta (`amount_in`, `minimum_amount_out`) o salida exacta (`maximum_amount_in`, `amount_out`).
+- **Especificación de ruta**: una lista de `program_id` + cuentas del programa hijo para cada salto, en orden. El router lee la primera cuenta en cada grupo de salto para determinar qué programa invocar.
+- **Precios límite** (para CLMM): un `VecDeque<u128>` de límites `sqrt_price_x64`. Solo se usa para saltos hacia pools CLMM; una deque vacía es un error para variantes de instrucción más antiguas.
+
+El router entonces:
+
+1. **Ejecuta el primer salto:** transfiere `amount_in` (o calcula la entrada requerida para salida exacta) al vault de entrada del primer pool, invoca el swap de ese pool y recoge la salida.
+2. **Encadena los saltos siguientes:** para cada salto N, usa la salida del salto N−1 como entrada para el salto N.
+3. **Aplica slippage:** en cada salto CLMM, comprueba `sqrt_price` contra el `limit_price` correspondiente; en el salto final, comprueba la salida total contra el `minimum_amount_out` global.
+
+Los tokens intermedios pueden fluir ya sea a través de **ATAs controladas por el usuario** (una por salto, más lento pero transparente) o a través de una **cuenta derivada de PDA compartida** (una dirección para todos los saltos, más rápida, opaca).
+
+## Delegación de precios y comisiones
+
+El router **no calcula precios por sí mismo**. Cada salto delega a la curva del programa hijo:
+
+- **AMM v4**: usa la fórmula de producto constante con precios híbridos de OpenBook.
+- **CPMM**: usa la fórmula de producto constante con el nivel de comisión configurado.
+- **CLMM**: usa las matemáticas de liquidez concentrada con precios basados en ticks.
+- **Stable**: usa la curva de stable-swap para tokens de tipo similar.
+
+Las comisiones son cobradas por cada pool según su propia configuración. El router no cobra ninguna comisión propia.
+
+## Cuándo evitar el router
+
+- **Pocos saltos (1–2 saltos).** El overhead de paso de cuentas es mínimo; simplemente usa dos instrucciones de swap separadas.
+- **Pools que no son de Raydium.** El router solo conoce los cuatro tipos de pools de Raydium. Para rutas que cruzan programas externos, ensambla las instrucciones en tu cliente.
+- **Enrutamiento condicional.** Si necesitas bifurcar según precios o estados de pools a mitad de ruta, el enrutamiento on-chain es menos flexible que la composición en el cliente.
+
+## Modelo mental
+
+Piensa en el router como una **utilidad de empaquetado de transacciones**. Toma tu especificación de ruta y la empaqueta en una instrucción, una transacción, un presupuesto de cómputo. Cada salto internamente hace CPI a su programa de pool y maneja las matemáticas de la curva allí. El trabajo del router es pasar cuentas correctamente, mover tokens entre saltos y verificar el slippage.
+
+## Dónde ir a continuación
+
+- [`products/routing/accounts`](/es/products/routing/accounts) — el PDA de autoridad de ruta y el patrón de cuenta compartida.
+- [`products/routing/instructions`](/es/products/routing/instructions) — la API completa de instrucciones (las 10 variantes).
+- [`products/routing/code-demos`](/es/products/routing/code-demos) — ejemplos de construcción de rutas en TypeScript y Rust puro.
+- [`integration-guides/routing-and-mev`](/es/integration-guides/routing-and-mev) — estrategia más amplia para enrutamiento de múltiples saltos.

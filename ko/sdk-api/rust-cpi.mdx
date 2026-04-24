@@ -1,0 +1,260 @@
+---
+title: "Rust CPI"
+description: "다른 Solana 프로그램에서 Raydium 프로그램 호출 — CPMM, CLMM, farm v6, LaunchLab를 위한 계정 목록 구성, signer seeds, compute budget, 오류 전파 패턴. AMM v4는 Anchor crate가 없으므로 별도로 다룹니다."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/sdk-api/rust-cpi)
+</Info>
+
+<Info>
+  CPI("cross-program invocation")는 하나의 Solana 프로그램이 다른 프로그램을 호출하는 메커니즘입니다. Raydium의 Anchor 프로그램은 호출 지점이 타입이 지정된 함수 호출처럼 보이도록 CPI 래퍼 crate를 제공합니다 — 검증된 필드 이름이 있는 계정 구조체와 `cpi::<ix>()` 헬퍼. 이 페이지는 일반적인 패턴을 설명하며, 제품별 코드 예시는 각 제품 챕터의 code-demos 페이지를 참조하세요.
+</Info>
+
+## Cargo 의존성
+
+```toml
+[dependencies]
+anchor-lang            = "0.29"
+anchor-spl             = "0.29"
+raydium_cp_swap        = { git = "https://github.com/raydium-io/raydium-cp-swap", features = ["cpi"] }
+raydium_amm_v3         = { git = "https://github.com/raydium-io/raydium-clmm",    features = ["cpi"] }
+# AMM v4 and farm v6: no published Anchor CPI crate. See "AMM v4 / farm v6" below.
+```
+
+`cpi` feature 플래그는 crate를 전체 프로그램이 아닌 CPI 인터페이스(계정 구조체 + 인보커)만 컴파일하도록 하여 바이너리 크기를 작게 유지합니다.
+
+계정 구조체를 end-to-end로 연결하는 동작하는 CPI 예시는 [`raydium-io/raydium-cpi-example`](https://github.com/raydium-io/raydium-cpi-example)을 참조하세요 (AMM v4, CPMM, CLMM 포함).
+
+## 계정 목록 구성
+
+모든 Raydium CPI는 호출 프로그램에 `Accounts` 구조체가 필요합니다. 필드는 프로그램의 명령어 계정 순서와 1:1로 일치하며, 필드 레벨 검증자가 있습니다:
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_spl::token::{Token, TokenAccount, Mint};
+
+#[derive(Accounts)]
+pub struct MyProxySwap<'info> {
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    /// CHECK: validated by CPMM
+    #[account(mut)]
+    pub pool_state: UncheckedAccount<'info>,
+
+    /// CHECK: ditto
+    pub amm_config: UncheckedAccount<'info>,
+
+    /// CHECK: ditto
+    pub pool_authority: UncheckedAccount<'info>,
+
+    #[account(mut)]
+    pub input_vault: Account<'info, TokenAccount>,
+    #[account(mut)]
+    pub output_vault: Account<'info, TokenAccount>,
+
+    pub input_mint: Account<'info, Mint>,
+    pub output_mint: Account<'info, Mint>,
+
+    #[account(mut)]
+    pub user_input_ata:  Account<'info, TokenAccount>,
+    #[account(mut)]
+    pub user_output_ata: Account<'info, TokenAccount>,
+
+    pub cpmm_program: Program<'info, raydium_cp_swap::program::RaydiumCpSwap>,
+    pub token_program: Program<'info, Token>,
+    pub token_program_2022: Program<'info, anchor_spl::token_2022::Token2022>,
+    /// CHECK: observation PDA
+    #[account(mut)]
+    pub observation_state: UncheckedAccount<'info>,
+}
+```
+
+Raydium 측 계정 대부분은 `UncheckedAccount`입니다. 이는 피호출자(Raydium)가 검증을 담당하기 때문입니다. 호출 프로그램은 *자신이* 소유한 계정 — 사용자 ATA, 자신의 PDA — 만 엄격하게 검증합니다. `/// CHECK:` 문서 주석은 누락된 검사에 대한 Anchor의 경고를 억제합니다.
+
+## CPI 호출 구성
+
+Anchor는 명령어당 하나의 헬퍼를 생성합니다:
+
+```rust
+use raydium_cp_swap::cpi::{self, accounts::Swap as CpmmSwap};
+
+pub fn my_proxy_swap(
+    ctx: Context<MyProxySwap>,
+    amount_in: u64,
+    minimum_amount_out: u64,
+) -> Result<()> {
+    let cpi_accounts = CpmmSwap {
+        payer:                ctx.accounts.user.to_account_info(),
+        authority:            ctx.accounts.user.to_account_info(),
+        amm_config:           ctx.accounts.amm_config.to_account_info(),
+        pool_state:           ctx.accounts.pool_state.to_account_info(),
+        input_token_account:  ctx.accounts.user_input_ata.to_account_info(),
+        output_token_account: ctx.accounts.user_output_ata.to_account_info(),
+        input_vault:          ctx.accounts.input_vault.to_account_info(),
+        output_vault:         ctx.accounts.output_vault.to_account_info(),
+        input_token_program:  ctx.accounts.token_program.to_account_info(),
+        output_token_program: ctx.accounts.token_program.to_account_info(),
+        input_token_mint:     ctx.accounts.input_mint.to_account_info(),
+        output_token_mint:    ctx.accounts.output_mint.to_account_info(),
+        observation_state:    ctx.accounts.observation_state.to_account_info(),
+    };
+    let cpi_ctx = CpiContext::new(
+        ctx.accounts.cpmm_program.to_account_info(),
+        cpi_accounts,
+    );
+
+    cpi::swap_base_input(cpi_ctx, amount_in, minimum_amount_out)?;
+    Ok(())
+}
+```
+
+`cpi::swap_base_input`은 IDL에서 생성되며, 인수 목록은 Anchor 명령어의 인수 목록을 그대로 반영합니다.
+
+## Signer seeds (PDA 서명 CPI)
+
+프로그램이 PDA를 대신하여 CPI에 서명하는 경우(vault, escrow 등에서 일반적), `CpiContext::new_with_signer`를 사용하세요:
+
+```rust
+let bump         = ctx.accounts.my_authority_bump;
+let signer_seeds: &[&[&[u8]]] = &[&[b"my_authority", &[bump]]];
+
+let cpi_ctx = CpiContext::new_with_signer(
+    ctx.accounts.cpmm_program.to_account_info(),
+    cpi_accounts,
+    signer_seeds,
+);
+
+cpi::swap_base_input(cpi_ctx, amount_in, minimum_amount_out)?;
+```
+
+Signer seeds는 PDA의 파생과 일치해야 합니다. `authority`(또는 유사한 서명자 역할)로 전달된 계정에 대해 Solana 런타임은 PDA가 이 seeds를 통해 서명하는지 확인합니다.
+
+## Remaining accounts
+
+일부 Raydium 명령어는 **remaining accounts** — 고정 계정 뒤에 추가되는 가변 길이 목록 — 을 받습니다. 대표적인 예:
+
+- **CLMM `SwapV2`**: swap이 통과할 수 있는 tick array에 해당하는 1~8개의 `TickArrayState` 계정을 추가합니다.
+- **Farm v6 `Deposit`**: 각 활성 보상 스트림에 대해 `(reward_vault, user_reward_ata)` 쌍을 추가합니다.
+
+Anchor의 CPI 헬퍼는 remaining accounts를 타입 검사하지 않습니다. `.with_remaining_accounts(...)`를 통해 전달하세요:
+
+```rust
+let cpi_ctx = CpiContext::new(program, accounts)
+    .with_remaining_accounts(ctx.remaining_accounts.to_vec());
+```
+
+순서가 중요합니다: 수신 프로그램은 전달한 순서대로 remaining accounts를 반복합니다. CLMM의 경우 tick array는 방향 순으로 정렬되어야 합니다(swap 방향의 첫 번째 array가 먼저). Farm v6의 경우 보상 슬롯은 슬롯 인덱스 순서로 배치합니다.
+
+## 오류 전파
+
+Raydium의 프로그램은 자체 오류 enum을 반환합니다. Anchor가 이를 래핑하며, 호출 프로그램에는 `Err(ProgramError::Custom(code))`로 표시됩니다. 특정 오류를 처리하려면:
+
+```rust
+use raydium_cp_swap::error::ErrorCode as CpmmErr;
+
+match cpi::swap_base_input(cpi_ctx, amount_in, minimum_amount_out) {
+    Ok(_) => Ok(()),
+    Err(e) => {
+        msg!("CPMM swap failed: {:?}", e);
+        // Re-raise, or convert to your own error type.
+        Err(e)
+    }
+}
+```
+
+오류 코드 번호는 IDL 정책([`sdk-api/anchor-idl`](/ko/sdk-api/anchor-idl))에 따라 안정적입니다. 숫자 값과 비교하여 특정 코드를 테스트할 수 있습니다.
+
+## 복합 CPI에서의 Compute budget
+
+각 CPI 프레임에는 오버헤드(호출 자체에 ~1,500 CU)가 있으며, 피호출자의 CU 소비량이 귀하의 것 위에 쌓입니다. 프로그램 내부에서 CPMM swap을 호출하는 트랜잭션은 다음을 소비합니다:
+
+```
+your_program_cu
++ ~1_500       (CPI overhead)
++ ~150_000     (CPMM swap, SPL-token variant)
++ ~200_000     (if Token-2022 with transfer fee)
++ ~10_000      (observation update)
+```
+
+스택 라우팅(귀하의 프로그램 → 애그리게이터 → CPMM + CLMM + farm harvest)의 경우 ≥500k CU를 예산으로 잡으세요. 트랜잭션에 항상 명시적인 `ComputeBudgetProgram::set_compute_unit_limit(...)` 명령어를 설정하세요 — 기본 200k CU 한도는 소리 없이 소진됩니다.
+
+## AMM v4 — 수동 Instruction 구성
+
+AMM v4에는 Anchor crate가 없습니다. `Instruction`을 직접 구성하세요:
+
+```rust
+use anchor_lang::solana_program::program::invoke_signed;
+use anchor_lang::solana_program::instruction::{Instruction, AccountMeta};
+
+const AMM_V4_PROGRAM_ID: Pubkey = pubkey!("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8");
+
+// SwapBaseIn discriminator is 9.
+let mut data = vec![9u8];
+data.extend_from_slice(&amount_in.to_le_bytes());
+data.extend_from_slice(&minimum_amount_out.to_le_bytes());
+
+let ix = Instruction {
+    program_id: AMM_V4_PROGRAM_ID,
+    accounts: vec![
+        AccountMeta::new_readonly(token_program_id, false),
+        AccountMeta::new(amm_id, false),
+        AccountMeta::new_readonly(amm_authority, false),
+        // ... remaining accounts per products/amm-v4/instructions ...
+    ],
+    data,
+};
+invoke_signed(&ix, &account_infos, signer_seeds)?;
+```
+
+전체 계정 목록은 [`products/amm-v4/code-demos`](/ko/products/amm-v4/code-demos)를 참조하세요.
+
+## Farm v6 — reward-pair remaining accounts
+
+Farm v6의 `Deposit` / `Withdraw` / `Harvest`는 remaining accounts에서 `(reward_vault_i, user_reward_ata_i)` 쌍 패턴을 사용합니다. 정확한 순서:
+
+```
+remaining_accounts = [
+    reward_vault_0, user_reward_ata_0,
+    reward_vault_1, user_reward_ata_1,
+    ...
+]
+```
+
+**활성**(실행 중이거나 종료됐지만 미청구) 보상 슬롯당 하나의 쌍입니다. 미사용 슬롯은 생략하세요; 프로그램은 `farm_state.reward_infos[i].reward_state`를 기반으로 디스패치합니다.
+
+## CPI 흐름 테스트
+
+로컬 개발에는 Raydium 프로그램을 테스트 validator에서 사용할 수 있어야 합니다. 옵션:
+
+1. **프로그램 클론이 있는 `anchor test`** — `Anchor.toml`에서:
+
+   ```toml
+   [test.validator]
+   clone = [
+     { address = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK" },  # CPMM
+     { address = "CLMM...program-id..." },                          # CLMM
+     { address = "farm-v6-program-id..." },                         # farm v6
+   ]
+   ```
+
+   이렇게 하면 mainnet에서 배포된 바이트코드를 로컬 validator로 가져옵니다.
+
+2. **Devnet** — Raydium은 mainnet과 동일한 프로그램 ID로 devnet에 모든 프로그램을 배포합니다. `anchor test --provider.cluster devnet`을 실행하여 라이브 코드를 사용하세요.
+
+3. **로컬 배포** — Raydium 저장소를 클론하고 로컬 validator에 `anchor deploy`합니다. 테스트 주기 오버헤드가 추가되지만 디버깅을 위해 피호출자를 수정할 수 있습니다.
+
+## 참고 자료
+
+- [`products/cpmm/code-demos`](/ko/products/cpmm/code-demos), [`products/clmm/code-demos`](/ko/products/clmm/code-demos), [`products/amm-v4/code-demos`](/ko/products/amm-v4/code-demos), [`products/farm-staking/code-demos`](/ko/products/farm-staking/code-demos) — 제품별 CPI 예시.
+- [`sdk-api/anchor-idl`](/ko/sdk-api/anchor-idl) — IDL 검색 및 클라이언트 재생성.
+- [`integration-guides/cpi-integration`](/ko/integration-guides/cpi-integration) — 상위 레벨 패턴: escrow, vault, 애그리게이터 조합.
+
+출처:
+
+- [raydium-cp-swap](https://github.com/raydium-io/raydium-cp-swap)
+- [raydium-clmm](https://github.com/raydium-io/raydium-clmm)
+- [Anchor CPI 문서](https://www.anchor-lang.com/docs/cross-program-invocations)

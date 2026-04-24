@@ -1,0 +1,312 @@
+---
+title: "Perps 程式碼範例"
+description: "透過 Orderly Network 的 API 以程式化方式存取 Raydium Perps：存入 USDC、註冊交易帳戶、下單 / 取消 / 修改訂單、查詢倉位、訂閱市場 WebSocket，以及提款。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/perps/code-demos)
+</Info>
+
+<Info>
+  **Raydium Perps 是部署在 Orderly Network 上的白標產品。** 訂單簿、撮合引擎與帳戶狀態均運行於 Orderly。Raydium SDK v2（`@raydium-io/raydium-sdk-v2`）**不**涵蓋永續合約——如需程式化存取，請直接使用 Orderly 的 REST + WebSocket API。以下程式碼片段展示最常見的流程；正式參考文件請見 [orderly.network/docs](https://orderly.network/docs/build-on-omnichain/evm-api/introduction)。
+</Info>
+
+<Info>
+  **版本資訊**
+
+  - 後端：Orderly Network REST + WebSocket API
+  - 程式碼片段結構已於 2026-04 依據 Orderly API 驗證
+  - 鏈上存款的 Solana 叢集：`mainnet-beta`
+  - 簽名方式：以 Solana ed25519 簽署 Orderly EIP-712 風格的酬載（Orderly 對非 EVM 鏈也使用 EIP-712 結構；最新欄位清單請參閱 Orderly 文件）
+
+  Orderly 的 API 持續演進；在將這些程式碼片段複製到生產環境前，請先確認 [orderly.network/docs](https://orderly.network/docs/build-on-omnichain/evm-api/introduction)。
+</Info>
+
+## 本頁內容
+
+以下流程涵蓋整合方相關的完整生命週期：
+
+1. 帳戶設定——存入 USDC 並向 Orderly 註冊帳戶。
+2. 已驗證的 REST 呼叫——用於下單、取消及帳戶查詢的請求簽名。
+3. 交易——下市價 / 限價訂單、取消訂單、查詢倉位與成交紀錄。
+4. 市場資料——訂閱訂單簿與成交 WebSocket。
+5. 提款——發起提款至錢包。
+
+以下程式碼片段以 Node.js + TypeScript 為目標，使用 `@solana/web3.js` 與 `tweetnacl` 進行 Ed25519 簽名。這些僅為**起點**——Orderly 的 API 範圍廣泛且更新頻繁，在發布生產程式碼前請務必查閱 Orderly 的最新文件。
+
+## 環境設定
+
+```ts
+import { Connection, Keypair, PublicKey, clusterApiUrl } from "@solana/web3.js";
+import nacl from "tweetnacl";
+import bs58 from "bs58";
+import fs from "node:fs";
+
+// 1. Solana wallet — owns USDC, signs deposit/withdrawal transactions.
+const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-beta"));
+const owner = Keypair.fromSecretKey(
+  new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
+);
+
+// 2. Orderly trading key — separate Ed25519 keypair used to sign API requests.
+//    NOT the Solana wallet. Generate once, keep secret, reuse across sessions.
+const orderlyKey = nacl.sign.keyPair();   // ed25519
+const orderlyPubB58 = "ed25519:" + bs58.encode(orderlyKey.publicKey);
+
+// 3. Orderly base URL. Raydium uses Orderly's mainnet host.
+const ORDERLY_BASE = "https://api.orderly.org";
+const BROKER_ID    = "raydium";   // Raydium's broker namespace on Orderly
+const CHAIN_ID     = "solana";    // for cross-chain account registration
+```
+
+Orderly 交易密鑰**並非**您的錢包金鑰對。它是一個請求簽名密鑰，首次使用時需與您的錢包綁定註冊；您可以在不影響資金的情況下更換它。請將其視為一個工作階段憑證。
+
+## 帳戶註冊
+
+在下任何訂單之前，請先向 Orderly 註冊錢包：
+
+```ts
+import { encodeUserSettlement } from "./eip712-helpers"; // see Orderly docs for the exact payload
+
+// 1. Request a registration nonce from Orderly.
+const nonceResp = await fetch(`${ORDERLY_BASE}/v1/registration_nonce`).then(r => r.json());
+const registrationNonce = nonceResp.data.registration_nonce;
+
+// 2. Sign a registration payload with the Solana wallet (EIP-712-style on Solana
+//    is implemented as a structured message; Orderly's SDK provides the encoder).
+const payload = encodeUserSettlement({
+  brokerId: BROKER_ID,
+  chainId: CHAIN_ID,
+  registrationNonce,
+  timestamp: Date.now(),
+});
+const walletSig = nacl.sign.detached(Buffer.from(payload), owner.secretKey);
+
+// 3. Register, including the Orderly Ed25519 trading key.
+const reg = await fetch(`${ORDERLY_BASE}/v1/register_account`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    message: payload,
+    signature: bs58.encode(walletSig),
+    userAddress: owner.publicKey.toBase58(),
+    orderlyKey: orderlyPubB58,
+  }),
+}).then(r => r.json());
+
+console.log("Account ID:", reg.data.account_id);
+```
+
+帳戶 ID 由 `(broker_id, wallet_address)` 對唯一決定——註冊為冪等操作。若錢包已向 Raydium 的 broker 完成過註冊，呼叫將返回相同的帳戶 ID，不會建立新帳戶。
+
+## 存入 USDC
+
+存款將 USDC 從錢包的 ATA 移動至 Orderly 的結算金庫，這是鏈上的 Solana 交易：
+
+```ts
+// Build the deposit ix using Orderly's Solana program (vault program ID is
+// published in their docs; pull it dynamically rather than hard-coding).
+const vaultProgramId = new PublicKey("<orderly_solana_vault_program_id>");
+
+const depositIx = await buildOrderlyDepositIx({
+  vaultProgramId,
+  user: owner.publicKey,
+  brokerId: BROKER_ID,
+  amountUsdc: BigInt(100_000_000),    // 100 USDC (6 decimals)
+});
+
+const tx = new Transaction().add(depositIx);
+const sig = await connection.sendTransaction(tx, [owner]);
+await connection.confirmTransaction(sig, "confirmed");
+console.log("Deposit tx:", sig);
+```
+
+約 30 秒後，Orderly 的中繼器會索引該存款，餘額將顯示在帳戶的可用保證金中。查詢 `/v1/client/holding` 進行確認：
+
+```ts
+const holdingResp = await orderlyAuthGet("/v1/client/holding");
+console.log("Balances:", holdingResp.data.holding);
+```
+
+（`orderlyAuthGet` 定義於下方——所有已驗證的呼叫均通過它執行。）
+
+## 請求簽名輔助函式
+
+每個向 Orderly 發出的已驗證 REST 呼叫都攜帶一個 Ed25519 簽名，內容為 `(timestamp + method + path + body)`：
+
+```ts
+async function orderlyAuthRequest(
+  method: "GET" | "POST" | "PUT" | "DELETE",
+  path: string,
+  body?: unknown,
+): Promise<any> {
+  const ts   = Date.now().toString();
+  const json = body ? JSON.stringify(body) : "";
+  const msg  = `${ts}${method}${path}${json}`;
+  const sig  = nacl.sign.detached(Buffer.from(msg), orderlyKey.secretKey);
+
+  const resp = await fetch(ORDERLY_BASE + path, {
+    method,
+    headers: {
+      "Content-Type": "application/json",
+      "orderly-account-id":  /* the registered account_id */ "",
+      "orderly-key":         orderlyPubB58,
+      "orderly-signature":   bs58.encode(sig),
+      "orderly-timestamp":   ts,
+    },
+    body: json || undefined,
+  });
+  return resp.json();
+}
+
+const orderlyAuthGet  = (p: string)            => orderlyAuthRequest("GET",  p);
+const orderlyAuthPost = (p: string, b: object) => orderlyAuthRequest("POST", p, b);
+const orderlyAuthDel  = (p: string)            => orderlyAuthRequest("DELETE", p);
+```
+
+重放保護：`timestamp` 與伺服器時鐘相差超過 5 秒的請求將被拒絕。請同步您的時鐘（NTP），並避免提前簽名請求。
+
+## 下市價單
+
+```ts
+const marketResp = await orderlyAuthPost("/v1/order", {
+  symbol:        "PERP_SOL_USDC",
+  order_type:    "MARKET",
+  side:          "BUY",
+  order_quantity: 1.0,        // 1 SOL of position
+  reduce_only:    false,
+});
+
+if (marketResp.success) {
+  console.log("Order ID:", marketResp.data.order_id);
+} else {
+  console.error("Reject:", marketResp.message);
+}
+```
+
+市價單立即執行。回應返回結果的 `order_id` 及狀態。成交資訊透過 WebSocket 傳送（見下方）；REST 回應本身不會等到完全成交後才返回。
+
+## 下 Post-Only 限價單
+
+```ts
+const limitResp = await orderlyAuthPost("/v1/order", {
+  symbol:         "PERP_SOL_USDC",
+  order_type:     "LIMIT",
+  side:           "SELL",
+  order_quantity: 0.5,
+  order_price:    140.50,
+  // flag combinations:
+  // post_only: true makes this a maker-only order — cancels if it would cross.
+  // reduce_only / time_in_force are independently settable.
+  post_only:      true,
+});
+console.log(limitResp);
+```
+
+對於 `IOC` / `FOK`，請設定 `time_in_force: "IOC"` 或 `"FOK"`。各標誌的語義請參閱 [`products/perps/order-types`](/zh-Hant/products/perps/order-types)。
+
+## 取消訂單
+
+```ts
+// By order ID
+await orderlyAuthDel(`/v1/order?order_id=${orderId}&symbol=PERP_SOL_USDC`);
+
+// Cancel ALL orders on a symbol
+await orderlyAuthDel(`/v1/orders?symbol=PERP_SOL_USDC`);
+```
+
+取消操作會同步確認，但實際取消可能與成交產生競爭條件。請務必透過輪詢 `/v1/orders` 或監聽 WebSocket 來進行核對——在未收到確認的情況下假設取消成功，可能導致重複或非預期的倉位。
+
+## 查詢未平倉倉位
+
+```ts
+const posResp = await orderlyAuthGet("/v1/positions");
+for (const p of posResp.data.rows) {
+  console.log(
+    p.symbol,
+    "size:",  p.position_qty,
+    "entry:", p.average_open_price,
+    "unrealized:", p.unsettled_pnl,
+  );
+}
+```
+
+`position_qty` 為負數表示空倉，正數表示多倉。`position_qty == 0` 表示倉位已關閉，但在下次清理之前該列可能仍會顯示。
+
+## 查詢成交歷史
+
+```ts
+const fills = await orderlyAuthGet(
+  "/v1/trades?symbol=PERP_SOL_USDC&start_t=" + (Date.now() - 86_400_000)
+);
+for (const t of fills.data.rows) {
+  console.log(t.executed_timestamp, t.side, t.executed_quantity, "@", t.executed_price);
+}
+```
+
+時間參數為毫秒級 Unix 時間戳。預設每頁顯示 25 筆；使用 `page` 與 `size` 查詢參數進行分頁。
+
+## WebSocket：市場資料
+
+```ts
+import WebSocket from "ws";
+
+const ws = new WebSocket(`wss://ws.orderly.org/ws/stream/${accountId}`);
+
+ws.on("open", () => {
+  // Public market data: orderbook deltas + trades for one symbol
+  ws.send(JSON.stringify({ id: "ob1", topic: "orderbook@PERP_SOL_USDC" }));
+  ws.send(JSON.stringify({ id: "tr1", topic: "trade@PERP_SOL_USDC" }));
+});
+
+ws.on("message", (raw) => {
+  const msg = JSON.parse(raw.toString());
+  if (msg.topic?.startsWith("orderbook@")) {
+    // depth diff: { bids: [[price, qty], ...], asks: [[price, qty], ...] }
+    applyOrderbookDelta(msg.data);
+  } else if (msg.topic?.startsWith("trade@")) {
+    console.log("trade:", msg.data);
+  }
+});
+```
+
+對於**私有**串流（您的成交、倉位更新、餘額變化），WebSocket 需要進行身份驗證。請傳送一個與 REST 請求相同方式簽名、且限定於您帳戶 ID 的 `subscribe` 酬載。Orderly 的文件有確切的酬載格式；由於此格式偶爾會變動，請勿在此硬編碼特定結構。
+
+## 提取 USDC
+
+```ts
+// 1. Request a withdrawal.
+const wRes = await orderlyAuthPost("/v1/withdraw_request", {
+  token:  "USDC",
+  chain_id: CHAIN_ID,
+  amount: 50.0,                          // human units
+  receiver: owner.publicKey.toBase58(),
+});
+
+console.log("Withdrawal request id:", wRes.data.withdraw_id);
+```
+
+Orderly 會將提款中繼至接收地址的鏈上交易。提款手續費固定為 **1 USDC**（請見 [`products/perps/fees`](/zh-Hant/products/perps/fees)）。在正常情況下，鏈上轉帳在 1–2 分鐘內完成；網路擁塞時請預期更長的等待時間。
+
+## 常見陷阱
+
+- **不要在不同環境中重複使用交易密鑰。** 向您錢包註冊的單一 Orderly 交易密鑰與一個 Solana 主網帳戶綁定。若您同時需要 devnet 或 staging 環境，請為每個環境生成獨立的密鑰。
+- **時鐘同步。** Orderly 的時鐘偏差容忍度很嚴格（±5 秒）。在長時間運行的服務中，NTP 漂移最終會破壞簽名。請定期重新同步。
+- **WebSocket 重新連接。** 公開 WS 在 Orderly 升級期間偶爾會斷線。請實作指數退避並在重新連接後重新訂閱。
+- **速率限制。** REST 呼叫依帳戶進行分層速率限制。當需要取消超過 5 個訂單時，請使用 `cancel_all` 批量取消，而非逐一循環呼叫取消。
+- **倉位方向是隱式的。** 在 `PERP_SOL_USDC` 上的 `BUY` 訂單會開立或擴大多倉；`SELL` 訂單會開立或擴大空倉——但如果您已持有多倉，`SELL` 會*減少*（甚至翻轉）倉位，因為 Raydium Perps 採用單向模式。如果方向很重要，在下單前請務必先確認當前倉位。
+- **資金費率與強制平倉獨立於訂單流程。** 資金費率支付與強制平倉事件以獨立的事件串流呈現；它們並非「訂單」。如需觀察這些事件，請訂閱相關的私有 WS 主題。
+
+## 下一步
+
+- [`products/perps/trading-basics`](/zh-Hant/products/perps/trading-basics)——永續合約機制的概念入門。
+- [`products/perps/order-types`](/zh-Hant/products/perps/order-types)——各訂單類型與標誌的語義說明。
+- [`products/perps/collateral`](/zh-Hant/products/perps/collateral)——支援的抵押品資產與各鏈限額。
+- [`products/perps/fees`](/zh-Hant/products/perps/fees)——Maker/Taker 費率表與提款手續費。
+
+資料來源：
+
+- [Orderly Network 開發者文件](https://orderly.network/docs/build-on-omnichain/evm-api/introduction)——上述所使用 API 的正式參考。Raydium Perps 直接使用此 API。
+- [Orderly TypeScript SDK](https://github.com/OrderlyNetwork/orderly-sdk-js)——以類型化輔助函式封裝相同的 REST/WebSocket 層；如果您想跳過自行撰寫簽名層，可參考使用。

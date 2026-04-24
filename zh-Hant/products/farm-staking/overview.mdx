@@ -1,0 +1,109 @@
+---
+title: "Farm / Staking 概覽"
+description: "Raydium 的 farm 程式如何將獎勵代幣分發給質押者——包括每股計算方式、Farm 版本世代（v3、v5、v6），以及 Farm 與 AMM / CLMM 流動池的關係與區別。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/farm-staking/overview)
+</Info>
+
+## Farm 是什麼
+
+**Farm** 是一個獨立的鏈上程式，負責將一種或多種**獎勵代幣（reward mints）**分發給質押**質押代幣（staking mint）**的帳戶。質押代幣幾乎都是由 CPMM、AMM v4 或舊版配對池發行的 LP 代幣，但也支援單一資產 Farm（直接質押 SOL、RAY 或治理代幣），並用於少數長期運行的程式。
+
+主要特性：
+
+- **基於排放，而非手續費。** 與 CLMM 內建的獎勵流不同，Farm 獎勵與交易量或流動池活動無關。Farm 的預算由創建者預先存入，並以固定的每秒速率持續釋放，直到耗盡為止。
+- **獨立於流動池。** 流動池不知道 Farm 的存在。在錢包之間移動 LP 不會通知 Farm；用戶必須先主動從 Farm `Withdraw`。同樣地，從流動池 `Withdraw` 並不會從 Farm 中提款。
+- **每用戶、每獎勵的帳本。** 每個質押者在每個 Farm 中都有一個 `UserStake`（或稱「Ledger」）帳戶，追蹤其質押數量以及對應 Farm 每個獎勵流的每股獎勵計數器快照。
+- **多獎勵。** Farm v5 最多支援 2 種獎勵；v6 最多支援 5 種。每種獎勵都有自己的金庫、每秒速率、開始時間和結束時間。
+
+## 三個現行版本
+
+Raydium 已推出三個 Farm 程式版本，全部仍在運行，每個版本都有其自己的 PDA 方案與指令集。整合者應將其視為三個概念模型相同但各自獨立的程式。
+
+| 版本 | 程式 ID 位置 | 最多獎勵數 | 主要差異 |
+|---------|---------------------|-------------|----------------------|
+| **v3** | 請參閱 [`reference/program-addresses`](/zh-Hant/reference/program-addresses) | 1 | 最早的方案。最舊的 Farm（RAY-USDC、SOL-USDC）仍透過此版本運行。 |
+| **v5** | 請參閱 [`reference/program-addresses`](/zh-Hant/reference/program-addresses) | 2 | 新增第二個獎勵插槽與 `AddReward` 式補充功能。 |
+| **v6** | 請參閱 [`reference/program-addresses`](/zh-Hant/reference/program-addresses) | 5 | 當前版本。擴充插槽數量、管理更簡潔，透過 v6 專屬轉接器支援 CLMM 倉位耕作（實際上較為少見）。 |
+
+SDK 將 `raydium.farm` 作為單一門面公開——版本根據 Farm 帳戶的擁有者推斷。在建構鏈上整合時，你必須手動進行調度。
+
+## 每股獎勵計算
+
+Farm 程式使用 DeFi 收益合約中常見的標準「master-chef」模式：
+
+```
+reward_per_share := total_rewards_distributed_by_stream / total_staked
+pending(user)    := user.staked × (reward_per_share − user.reward_debt)
+```
+
+- **`reward_per_share`** 以固定點計數器的形式儲存在 Farm 帳戶中（v5+ 使用 Q64.64，v3 使用 Q56.8）。只會增加，不會減少。
+- **`user.reward_debt`** 是用戶上次互動時 `reward_per_share` 的快照。這不是用戶所欠的債務；它是用於計算未來應計的偏移量。
+- 在 `Deposit` 和 `Withdraw` 時，Farm 首先結算待領獎勵（根據版本不同，將金額記入 `user.pending_reward` 或直接發送至用戶的 ATA），然後將 `user.reward_debt` 更新為當前計數器值。
+- 在 `Harvest` 時，Farm 支付 `pending_reward` 並再次快照 `reward_debt`。
+
+每秒排放速率透過懶更新方式進入計算：
+
+```
+elapsed        := min(now, reward.end_time) − reward.last_update_time
+new_emissions  := reward.per_second × elapsed
+if total_staked > 0:
+    reward_per_share += new_emissions / total_staked
+reward.last_update_time := now
+```
+
+懶更新：「每秒」並不會發出任何指令。計數器在每次有人與 Farm 互動時更新（`Deposit`、`Withdraw`、`Harvest`、管理員更新）。沒有活動的 Farm 會累積一個不斷增長的差距，並在下次互動時補齊。
+
+## 質押代幣與獎勵代幣
+
+**質押代幣以托管方式保存，不會被銷毀。** 當用戶質押 100 LP 時，Farm 會將 100 LP 從用戶的 ATA 移入 Farm 的質押金庫。在 `Withdraw` 時，Farm 將 100 LP 移回。Farm 永遠不會呼叫流動池。
+
+**獎勵代幣從創建者預先充值的金庫中支付。** 當創建者啟動 Farm 時，他們將完整的獎勵預算（例如 1,000,000 RAY + 500,000 USDC）存入兩個獎勵金庫。Farm 程式不會鑄造新代幣；它只是在流的持續時間內分發金庫中的代幣。如果金庫在 `end_time` 之前耗盡，排放將停止。
+
+## 排放計劃
+
+每個獎勵流有三個時間參數：
+
+- **`start_time`** — 開始排放的 UNIX 時間戳。在此之前，不會累計。
+- **`end_time`** — 停止排放的時間戳。在此之後，`reward_per_share` 不再從此流增長。
+- **`per_second`** — 在 `start_time ≤ now < end_time` 期間的排放速率。
+
+獎勵可以透過 v5 / v6 上的 `AddReward` / `SetRewards` 進行延長（將 `end_time` 往後推、補充金庫）。在 `end_time` 之後可以透過 `RestartRewards` 重新啟動。未經管理員配合，無法縮短。
+
+## Farm 不是什麼
+
+- **不是手續費分配器。** CPMM 和 CLMM 直接將交易手續費收集到流動池狀態中。Farm 不涉及流動池手續費。從流動池手續費到代幣持有者的唯一路徑是 LP 贖回或 CLMM 的 `CollectFee`。
+- **不是自動的。** LP 必須明確質押才能獲得 Farm 獎勵。將代幣留在錢包中的 LP 持有者不會從 Farm 中獲得任何收益。
+- **不可轉讓。** 每個 `UserStake` 帳戶與一個 `(farm, user)` 對綁定。你無法在不先解除質押的情況下將你的質押轉移到另一個錢包。
+- **不直接相容 CLMM 倉位。** Farm v6 引入了 CLMM 轉接器，但實際上 CLMM 流動池使用其自身的內建獎勵流（參見 [`products/clmm/fees`](/zh-Hant/products/clmm/fees)），而非 Farm 排放。
+
+## Farm 適用的場景
+
+在以下情況下使用 Farm：
+
+- 用外部代幣（你的治理代幣、合作夥伴的代幣等）激勵你專案的 CPMM 或 AMM v4 流動池的 LP。
+- 在單一資產代幣上運行質押程式（經典的「質押 RAY，賺取 RAY」），無需部署自己的合約。
+- 在不需要流動池管理員存取權限的情況下，在現有流動池之上疊加額外獎勵。
+
+如果你的流動池是 CLMM，請改用 CLMM 的內建獎勵流。它們的經濟模型相同，但參與倉位的費用增長內部計算（在範圍內的倉位按比例獲得，範圍外的倉位不獲得），且不需要用戶移動其倉位 NFT。
+
+## 本章目錄
+
+- [`accounts`](/zh-Hant/products/farm-staking/accounts) — 各版本的完整鏈上狀態佈局。
+- [`instructions`](/zh-Hant/products/farm-staking/instructions) — 每個 Farm 指令及其帳戶列表與前後置條件。
+- [`code-demos`](/zh-Hant/products/farm-staking/code-demos) — 質押、收割及建立新 Farm 的 TypeScript 範例。
+
+## 下一步
+
+- [`products/clmm/fees`](/zh-Hant/products/clmm/fees) — 比較 Farm 排放與 CLMM 內建獎勵模型。
+- [`reference/program-addresses`](/zh-Hant/reference/program-addresses) — 三個 Farm 程式 ID。
+- [`protocol-overview/versions-and-migration`](/zh-Hant/protocol-overview/versions-and-migration) — 何時使用各個 Farm 版本。
+
+資料來源：
+
+- SDK 中內建的 Farm v6 IDL：[`raydium-io/raydium-sdk-V2`](https://github.com/raydium-io/raydium-sdk-V2)，位於 `src/raydium/farm/`。
+- [Raydium SDK v2 `Farm` 模組](https://github.com/raydium-io/raydium-sdk-V2)

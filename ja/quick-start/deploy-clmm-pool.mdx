@@ -1,0 +1,195 @@
+---
+title: "CLMM プールをデプロイする"
+description: "新しい CLMM プールを作成し、初期の集中流動性ポジションを開く、コピー＆実行できる Node スクリプト。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/quick-start/deploy-clmm-pool)
+</Info>
+
+<Info>
+  **このスクリプトの動作。** 任意の手数料ティアで新しい CLMM プールを作成し、現在の価格を中心に ±20% をカバーする単一の集中ポジションを開きます。2 つの操作、1 つのスクリプト。
+</Info>
+
+## セットアップ
+
+[クイックスタートの前提条件](/ja/quick-start) を確認し、`RPC_URL`、`KEYPAIR`、および依存パッケージをインストール済みであることを確認してください。
+
+CLMM プールには一回限りの作成手数料（mainnet で約 0.15 SOL）があります。ウォレットには両方のシード mint が必要です。
+
+## スクリプト
+
+`create-clmm.mjs` として保存してください：
+
+```ts
+// create-clmm.mjs
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+import Decimal from "decimal.js";
+import fs from "node:fs";
+
+// ── Config from env ──────────────────────────────────────────────
+const RPC_URL    = process.env.RPC_URL    ?? "https://api.mainnet-beta.solana.com";
+const KEYPAIR    = process.env.KEYPAIR    ?? `${process.env.HOME}/.config/solana/id.json`;
+const MINT_A     = process.env.MINT_A;     // required
+const MINT_B     = process.env.MINT_B;     // required
+const INIT_PRICE = process.env.INIT_PRICE; // required, decimal price of B per A (e.g. "160" for 160 USDC/SOL)
+const AMOUNT_A   = process.env.AMOUNT_A;   // required, raw units of mint A to deposit
+const FEE_TIER   = process.env.FEE_TIER ?? "0.0025"; // 0.0001 / 0.0005 / 0.0025 / 0.01
+
+if (!MINT_A || !MINT_B || !INIT_PRICE || !AMOUNT_A) {
+  console.error("Set MINT_A, MINT_B, INIT_PRICE, AMOUNT_A env vars.");
+  process.exit(1);
+}
+
+// ── Setup ────────────────────────────────────────────────────────
+const connection = new Connection(RPC_URL, "confirmed");
+const owner = Keypair.fromSecretKey(
+  new Uint8Array(JSON.parse(fs.readFileSync(KEYPAIR, "utf8"))),
+);
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: false,
+  blockhashCommitment: "finalized",
+});
+
+// ── Pick the matching fee tier ──────────────────────────────────
+const ammConfigs = await raydium.api.getClmmConfigs();
+const ammConfig  = ammConfigs.find(
+  (c) => Math.abs(c.tradeFeeRate / 1e6 - parseFloat(FEE_TIER)) < 1e-9,
+);
+if (!ammConfig) throw new Error(`No CLMM config for fee tier ${FEE_TIER}`);
+
+// ── Resolve mints ───────────────────────────────────────────────
+const mintA = await raydium.token.getTokenInfo(new PublicKey(MINT_A));
+const mintB = await raydium.token.getTokenInfo(new PublicKey(MINT_B));
+
+// ── Create pool ─────────────────────────────────────────────────
+const { execute: executeCreate, extInfo } = await raydium.clmm.createPool({
+  mint1:           mintA,
+  mint2:           mintB,
+  ammConfig,
+  initialPrice:    new Decimal(INIT_PRICE),
+  startTime:       new BN(0),
+  txVersion:       TxVersion.V0,
+});
+
+const { txId: createTxId } = await executeCreate({ sendAndConfirm: true });
+const poolId = extInfo.address.id;
+
+console.log(`Pool ID:    ${poolId.toBase58()}`);
+console.log(`Create tx:  https://solscan.io/tx/${createTxId}`);
+
+// ── Open initial position: ±20% around current price ────────────
+const { poolInfo, poolKeys } = await raydium.clmm.getPoolInfoFromRpc(poolId);
+
+const currentPrice = new Decimal(poolInfo.price);
+const lowerPrice   = currentPrice.mul(0.8);
+const upperPrice   = currentPrice.mul(1.2);
+
+const { tickLower, tickUpper } = raydium.clmm.getPriceAndTick({
+  poolInfo,
+  baseIn: true,
+  price: lowerPrice,
+});
+const { tickLower: _t, tickUpper: tickUpperFromUpper } = raydium.clmm.getPriceAndTick({
+  poolInfo,
+  baseIn: true,
+  price: upperPrice,
+});
+
+const { execute: executePosition, extInfo: posInfo } =
+  await raydium.clmm.openPositionFromBase({
+    poolInfo,
+    poolKeys,
+    tickLower,
+    tickUpper: tickUpperFromUpper,
+    base:     "MintA",
+    baseAmount: new BN(AMOUNT_A),
+    otherAmountMax: new BN("18446744073709551615"), // u64::MAX as cap
+    txVersion: TxVersion.V0,
+  });
+
+const { txId: posTxId } = await executePosition({ sendAndConfirm: true });
+
+console.log(`Position NFT: ${posInfo.nftMint.toBase58()}`);
+console.log(`Position tx:  https://solscan.io/tx/${posTxId}`);
+```
+
+## 実行方法
+
+例：0.25% 手数料、初期価格 160 USDC/SOL で SOL/USDC CLMM プールを作成し、1 SOL 分のポジション流動性を預け入れる：
+
+```bash
+export MINT_A="So11111111111111111111111111111111111111112"
+export MINT_B="EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+export INIT_PRICE="160"
+export AMOUNT_A="1000000000"   # 1 SOL
+export FEE_TIER="0.0025"       # 0.25%
+
+node create-clmm.mjs
+```
+
+期待される出力：
+
+```
+Pool ID:      Bz1k...4Mqr
+Create tx:    https://solscan.io/tx/7Yp...
+Position NFT: 9Hc2...vY3X
+Position tx:  https://solscan.io/tx/2Jw...
+```
+
+## 何が起きたか
+
+スクリプトは 2 つのトランザクションを順番に実行しました：
+
+**トランザクション 1 — `createPool`** が初期化したもの：
+- `(mintA, mintB, ammConfig)` に対する正規 PDA にプールステートアカウント、
+- 両方の mint 用の vault アカウント、
+- tick 配列のビットマップ、
+- 価格オラクル、
+
+そして `INIT_PRICE` から初期 sqrt-price を設定しました。
+
+**トランザクション 2 — `openPositionFromBase`** が開いた集中ポジション：
+- ウォレットに Position NFT を mint（NFT そのものがポジションであり、NFT を転送するとポジションも転送される）、
+- 下限と上限の tick 配列を割り当て（その範囲で最初のポジションの場合は一回限りのレント）、
+- mint A の `AMOUNT_A` と、SDK が価格範囲と現在価格から計算した対応する mint B の金額を預け入れ、
+- 範囲の幅に比例した流動性をポジションにクレジット。
+
+範囲が狭いほど資本効率が高くなります。トレードオフはインパーマネントロスです。範囲が狭いほど、価格が範囲外に移動したときの損失が大きくなります。現在価格を中心に ±20% は、SOL/USDC のような安定-ボラタイルペアの合理的な出発点です。ボラティリティに応じて調整してください。
+
+## 手数料ティアの選び方
+
+| `FEE_TIER` | 推奨ケース |
+|---|---|
+| `0.0001` (1bp) | ステーブル/ステーブル、インパーマネントロスがほぼ発生しない場合 |
+| `0.0005` (5bp) | 高い相関資産（例：リキッドステーキングトークンとその原資産） |
+| `0.0025` (25bp) | 標準トークンペア、ブルーチップ + ステーブル |
+| `0.01` (1%) | IL リスクが高いボラタイルまたは流動性の薄いペア |
+
+完全な判断マトリックスは [`user-flows/choosing-a-pool-type`](/ja/user-flows/choosing-a-pool-type) を参照してください。
+
+## よくあるエラー
+
+- **`Pool already exists for this config`** — この `(mintA, mintB, fee_tier)` の組み合わせに対して CLMM プールがすでに存在します。既存のプールを検索してください。
+- **`Insufficient funds for amount B`** — ウォレットに要求した mint A の量はあるが、対応する mint B が不足しています。CLMM では、価格が範囲内にある場合にポジションを開くには両サイドが必要です。
+- **`Tick out of range`** — `lowerPrice` または `upperPrice` が CLMM の表現可能な価格範囲（sqrt-price 境界）を超えています。現在価格に対してより合理的な範囲を使用してください。
+
+## 注意事項
+
+- **Position NFT だけがポジションへのアクセス手段です。** NFT を失う（または転送する）と、ポジションへのアクセスも失います。鍵と同じように扱ってください。
+- **範囲外のポジションは手数料を獲得しません。** 価格が `[lowerPrice, upperPrice]` の範囲外に移動すると、ポジションは値下がりした資産のみで保有され、リバランスするまで何も稼ぎません。
+- **tick 配列のレント。** 未使用の tick 配列への最初のポジションは、その配列に対して約 0.005 SOL のレントを支払います。このレントは配列アカウントに送られ、Raydium には送られません。
+
+## 次のステップ
+
+- [`products/clmm/overview`](/ja/products/clmm/overview) — CLMM の完全なメカニズム。
+- [`products/clmm/ticks-and-positions`](/ja/products/clmm/ticks-and-positions) — tick の背後にある数学。
+- [`algorithms/impermanent-loss`](/ja/algorithms/impermanent-loss) — CLMM の IL 増幅を定量化する。
+- [`user-flows/create-clmm-pool`](/ja/user-flows/create-clmm-pool) — Raydium UI を使った同じフロー。

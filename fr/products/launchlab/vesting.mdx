@@ -1,0 +1,241 @@
+---
+title: "LaunchLab vesting"
+description: "Tokens verrouillés, calendrier de cliff et de déblocage linéaire, compte VestingRecord par bénéficiaire, et les instructions create / claim que les créateurs et plateformes utilisent pour distribuer l'offre réservée après la graduation."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/products/launchlab/vesting)
+</Info>
+
+<Info>
+  Le vesting est **facultatif** sur un lancement LaunchLab. Définissez `vesting_param.total_locked_amount = 0` lors de l'`Initialize` et la section ci-dessous ne s'applique pas. Une fois activé, le calendrier est fixé pour toute la durée du lancement ; les périodes de cliff et de déblocage ne peuvent pas être modifiées rétroactivement.
+</Info>
+
+## Pourquoi le vesting
+
+La courbe de liaison vend `base_supply_graduation` tokens pendant la collecte de fonds et alimente le pool post-graduation avec le reste. Le vesting extrait une tranche supplémentaire de l'offre, la verrouille pendant un cliff configurable, puis la libère linéairement à un ou plusieurs bénéficiaires — généralement l'équipe du créateur, des conseillers ou des partenaires de plateforme.
+
+Cas d'usage pratiques :
+
+- **Allocation équipe.** Un créateur réserve, par exemple, 5 % de l'offre pour l'équipe fondatrice, verrouillée pendant 6 mois et se débloquant linéairement sur les 12 mois suivants.
+- **Allocation plateforme.** Une plateforme de lancement reçoit une tranche de chaque token qu'elle liste, selon le même calendrier, via `CreatePlatformVestingAccount`.
+- **Dotations conseillers / contributeurs.** Plusieurs bénéficiaires avec leurs propres comptes `VestingRecord`, chacun suivant indépendamment son propre montant réclamé.
+
+Les tokens verrouillés n'entrent jamais dans la courbe et ne font pas partie du LP de graduation. Ils restent dormants dans le `base_vault` du pool jusqu'à ce que chaque bénéficiaire appelle `ClaimVestedToken`.
+
+## Structure du calendrier
+
+Le vesting d'un lancement est décrit par trois nombres, enregistrés une seule fois au moment de l'`Initialize` :
+
+| Champ | Type | Signification |
+|-------|------|---------------|
+| `total_locked_amount` | `u64` | Somme de tous les tokens de base verrouillés pour l'ensemble des bénéficiaires (créateur + plateforme). Doit satisfaire `total_locked_amount <= supply * max_lock_rate / 1_000_000` selon le `GlobalConfig` de référence. |
+| `cliff_period` | `u64` (secondes) | Temps d'attente après la fin de la collecte avant tout déblocage de tokens. |
+| `unlock_period` | `u64` (secondes) | Durée de la fenêtre de déblocage linéaire après le cliff. `0` signifie que tout se débloque instantanément à la fin du cliff. |
+
+Ces trois valeurs résident dans `PoolState.vesting_schedule` (une struct `VestingSchedule`) ainsi que le `start_time` on-chain, que le programme enregistre comme `block_time + cliff_period` au moment où la collecte de fonds se termine avec succès (lorsque les conditions de graduation sont atteintes pour la première fois).
+
+```rust
+// states/pool.rs
+pub struct VestingSchedule {
+    pub total_locked_amount:     u64,
+    pub cliff_period:            u64,
+    pub unlock_period:           u64,
+    pub start_time:              u64,   // set by the program at fundraising end
+    pub allocated_share_amount:  u64,   // running sum of allocations to vesting records
+}
+```
+
+`allocated_share_amount` est le montant total déjà assigné aux comptes `VestingRecord` via `CreateVestingAccount` / `CreatePlatformVestingAccount`. Il ne doit jamais dépasser `total_locked_amount`. Si un créateur sur-alloue, le prochain appel `CreateVestingAccount` échoue avec `InvalidTotalLockedAmount`.
+
+## Formule de déblocage linéaire
+
+Après la fin de la collecte de fonds, le programme calcule le montant cumulatif débloqué pour chaque `VestingRecord` comme suit :
+
+```
+elapsed         = min(now, start_time + unlock_period) − start_time
+unlocked_amount = token_share_amount × elapsed / unlock_period
+```
+
+Si `unlock_period == 0`, l'intégralité du `token_share_amount` devient réclamable en une seule étape à `start_time`. Sinon la courbe est une droite de 0 à `start_time` jusqu'à `token_share_amount` à `start_time + unlock_period`, plafonnée à `token_share_amount` au-delà.
+
+Le montant transféré à chaque appel `ClaimVestedToken` est le delta entre le montant cumulatif débloqué fraîchement recalculé et le champ `claimed_amount` en cours sur l'enregistrement.
+
+```
+delta_amount    = unlocked_amount − vesting_record.claimed_amount
+vesting_record.claimed_amount = unlocked_amount
+```
+
+Une réclamation avant `start_time` échoue avec `VestingNotStarted`. Une réclamation après `start_time + unlock_period` solde l'intégralité du reste.
+
+## Structures des comptes
+
+### `VestingSchedule`
+
+Réside en ligne sur `PoolState`. Voir [`accounts`](/fr/products/launchlab/accounts).
+
+### `VestingRecord`
+
+Enregistrement par bénéficiaire. PDA dérivé comme suit :
+
+```
+seeds = [
+  b"pool_vesting",
+  pool_state.key(),
+  beneficiary.key(),
+]
+program = LaunchLab program
+```
+
+```rust
+// states/vesting.rs
+#[account]
+pub struct VestingRecord {
+    pub epoch:               u64,         // recent_epoch tracker
+    pub pool:                Pubkey,      // back-pointer to PoolState
+    pub beneficiary:         Pubkey,      // who can call ClaimVestedToken
+    pub claimed_amount:      u64,         // cumulative claimed
+    pub token_share_amount:  u64,         // total allocated to this beneficiary
+    pub padding:             [u64; 8],
+}
+```
+
+Un bénéficiaire ne peut avoir qu'**un seul** `VestingRecord` par lancement. Allouer à nouveau au même bénéficiaire sur le même lancement échoue car le PDA existe déjà.
+
+## Instructions
+
+### `CreateVestingAccount`
+
+Réservé au créateur. Alloue une tranche du `total_locked_amount` du pool à un nouveau bénéficiaire en initialisant un nouveau PDA `VestingRecord`.
+
+**Arguments**
+
+```
+share_amount: u64    // tokens to assign to this beneficiary
+```
+
+**Comptes**
+
+| # | Nom | W | S | Notes |
+|---|-----|---|---|-------|
+| 1 | `creator` | W | S | Doit être égal à `pool_state.creator` ; paie le loyer pour le nouveau compte. |
+| 2 | `beneficiary` | W |   | Reçoit les tokens débloqués ultérieurement. La pubkey est figée ici — elle ne peut pas être modifiée. |
+| 3 | `pool_state` | W |   | Muté pour incrémenter `vesting_schedule.allocated_share_amount`. |
+| 4 | `vesting_record` | W |   | `init` ; PDA `[b"pool_vesting", pool_state, beneficiary]`. |
+| 5 | `system_program` |   |   | Requis pour la création du compte. |
+
+**Prérequis**
+
+- `share_amount > 0`.
+- `pool_state.vesting_schedule.allocated_share_amount + share_amount <= total_locked_amount`.
+- La pubkey `beneficiary` n'a pas de `VestingRecord` existant pour ce pool.
+
+**Postconditions**
+
+- `vesting_record` initialisé avec `token_share_amount = share_amount`, `claimed_amount = 0`.
+- `pool_state.vesting_schedule.allocated_share_amount += share_amount`.
+
+**Erreurs courantes** — `InvalidTotalLockedAmount`, `InvalidInput`.
+
+### `CreatePlatformVestingAccount`
+
+Variante admin-plateforme de `CreateVestingAccount`. Le portefeuille de vesting de la plateforme (stocké dans `PlatformConfig.platform_vesting_wallet`) est le bénéficiaire, et la part est bornée par `PlatformConfig.platform_vesting_scale`.
+
+Le signataire doit être égal à `platform_config.platform_vesting_wallet`. Les autres comptes reprennent ceux de `CreateVestingAccount`. Utilisez ceci lorsqu'une plateforme s'engage à recevoir une part de vesting fixe sur chaque lancement qu'elle liste.
+
+### `ClaimVestedToken`
+
+Réservé au bénéficiaire. Transfère les tokens nouvellement débloqués depuis le `base_vault` du pool vers l'ATA du bénéficiaire.
+
+**Arguments**
+
+Aucun (le programme calcule le montant de la réclamation à partir du calendrier).
+
+**Comptes**
+
+| # | Nom | W | S | Notes |
+|---|-----|---|---|-------|
+| 1 | `beneficiary` | W | S | Doit être égal à `vesting_record.beneficiary`. |
+| 2 | `authority` |   |   | PDA `[b"vault_auth_seed"]` ; signe le transfert depuis le vault. |
+| 3 | `pool_state` | W |   | Muté uniquement si le calendrier doit être revalidé. |
+| 4 | `vesting_record` | W |   | `claimed_amount` est mis à jour. |
+| 5 | `base_vault` | W |   | Vault du token de base du pool ; débité. |
+| 6 | `beneficiary_ata` | W |   | Reçoit les tokens débloqués ; `init_if_needed`. |
+| 7 | `base_mint` |   |   | Mint de base du pool. |
+| 8 | `token_program` |   |   | Programme SPL Token ou Token-2022. |
+| 9 | `associated_token_program` |   |   | Pour la création de l'ATA si nécessaire. |
+| 10 | `system_program` |   |   | Requis pour la création du compte. |
+
+**Prérequis**
+
+- `block_time >= pool_state.vesting_schedule.start_time` (sinon `VestingNotStarted`).
+- `pool_state.status == PoolStatus::Migrated` — la graduation doit avoir déjà eu lieu. Un appel avant la graduation échoue.
+- Le delta de montant débloqué est supérieur à zéro. Un appel sans effet (delta calculé à 0) échoue.
+
+**Postconditions**
+
+- `vesting_record.claimed_amount` avance jusqu'au nouveau montant cumulatif débloqué.
+- `delta_amount` de token de base est transféré vers `beneficiary_ata`.
+
+**Erreurs courantes** — `VestingNotStarted`, `NoAssetsToCollect`, `MathOverflow`.
+
+## Exemple concret
+
+Un lancement définit :
+
+- `supply = 1_000_000_000`
+- `total_locked_amount = 100_000_000` (10 % de l'offre)
+- `cliff_period = 180 * 86400` (180 jours)
+- `unlock_period = 365 * 86400` (1 an de déblocage linéaire après le cliff)
+
+Le créateur alloue deux comptes `VestingRecord` immédiatement après l'`Initialize` :
+
+- Bénéficiaire A (équipe) : `share_amount = 70_000_000`
+- Bénéficiaire B (conseiller) : `share_amount = 30_000_000`
+
+`allocated_share_amount = 100_000_000`, égal à `total_locked_amount` — aucune allocation supplémentaire n'est possible.
+
+La collecte de fonds se termine le `2027-01-01T00:00Z`. Le programme définit `start_time = 2027-01-01 + 180 jours = 2027-06-30`.
+
+Le `2027-09-30` (90 jours après `start_time`), le Bénéficiaire A appelle `ClaimVestedToken` :
+
+```
+elapsed         = min(now, start_time + 365·86400) − start_time
+                = 90 · 86400
+unlocked_amount = 70_000_000 × (90 / 365) ≈ 17_260_274
+delta_amount    = 17_260_274 − 0 = 17_260_274
+```
+
+Le portefeuille de A reçoit 17,26 M de tokens de base. `vesting_record.claimed_amount` avance à 17_260_274.
+
+Six mois plus tard (`2028-03-31`, 270 jours après `start_time`), A réclame à nouveau :
+
+```
+unlocked_amount = 70_000_000 × (270 / 365) ≈ 51_780_822
+delta_amount    = 51_780_822 − 17_260_274 = 34_520_548
+```
+
+A reçoit 34,52 M de tokens supplémentaires. Après le `2028-06-30` (fin de l'`unlock_period`), la prochaine réclamation transfère les ~18,22 M restants et laisse `claimed_amount == token_share_amount`.
+
+## Cas limites
+
+- **Le bénéficiaire perd sa clé.** La pubkey sur `VestingRecord.beneficiary` est le seul signataire pouvant appeler `ClaimVestedToken`. Il n'existe pas de chemin de récupération. Définissez le bénéficiaire sur un multisig si la récupération est importante.
+- **Frais de transfert Token-2022.** Si le mint de base est un mint Token-2022 avec une extension de frais de transfert, le bénéficiaire reçoit `delta_amount − transfer_fee`, et non le delta complet. Le vault du pool enregistre toujours le montant brut comme transféré — la différence s'accumule dans le compte de frais retenus du mint.
+- **Pool non graduée.** Appeler `ClaimVestedToken` avant la graduation échoue. L'horloge de vesting ne démarre qu'au moment où la collecte de fonds se termine effectivement ; un lancement abandonné (qui ne définit jamais `start_time`) laisse les tokens verrouillés inaccessibles dans le vault.
+- **Tentatives de sur-allocation.** Le programme impose `allocated_share_amount <= total_locked_amount` à chaque `CreateVestingAccount`. Le reste (éventuel) de `total_locked_amount` laissé non alloué est **perdu** — ces tokens restent dans le vault pour toujours une fois le lancement graduée. Allouez le montant total à moins que ce soit intentionnel.
+
+## Références
+
+- [`products/launchlab/accounts`](/fr/products/launchlab/accounts) — mise en page complète de `PoolState` incluant `VestingSchedule`.
+- [`products/launchlab/instructions`](/fr/products/launchlab/instructions) — cycle de vie de la graduation.
+- [`products/launchlab/platform-config`](/fr/products/launchlab/platform-config) — sémantique de `platform_vesting_scale` pour les allocations de plateforme.
+- [`products/launchlab/global-config`](/fr/products/launchlab/global-config) — plafond `max_lock_rate` qui borne `total_locked_amount`.
+
+Sources :
+
+- `raydium-launch/programs/launchpad/src/states/vesting.rs` — `VestingRecord`.
+- `raydium-launch/programs/launchpad/src/states/pool.rs` — `VestingSchedule`, `VestingParams`, `is_vesting_started`, `vesting_end_time`.
+- `raydium-launch/programs/launchpad/src/instructions/create_vesting_account.rs`.
+- `raydium-launch/programs/launchpad/src/instructions/claim_vested_token.rs`.

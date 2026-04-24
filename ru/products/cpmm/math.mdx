@@ -1,0 +1,234 @@
+---
+title: "Математика CPMM"
+description: "Инвариант постоянного произведения, SwapBaseInput vs SwapBaseOutput, обработка комиссий за перевод Token-2022 и обновление аккаунта наблюдений."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/products/cpmm/math)
+</Info>
+
+## Инвариант
+
+CPMM поддерживает классический инвариант постоянного произведения на двух хранилищах (vault):
+
+$$
+x \cdot y = k
+$$
+
+где `x` — баланс vault0 **после** вычета любых комиссий за перевод Token-2022 при получении, и аналогично для `y`. Каждый своп должен оставить `k' ≥ k` после учёта торговых комиссий, зачисленных LP (доли протокола/фонда/создателя *не* возвращаются в хранилища — см. [Комиссии на кривой](#fees-on-the-curve) ниже). Таким образом, `k` монотонно растёт со временем по мере начисления комиссий LP.
+
+Доли LP оцениваются по резервам пула, а не по `k`:
+
+$$
+\text{LP price in token0} = \frac{x}{\text{lpSupply}}, \qquad \text{LP price in token1} = \frac{y}{\text{lpSupply}}
+$$
+
+Сжигание `ΔLP` LP-токенов возвращает ровно `ΔLP × x / lpSupply` token0 и `ΔLP × y / lpSupply` token1. Ни кривая, ни `k` не изменяются при депозите или снятии — только свопы меняют цену.
+
+## Модель комиссий на пути свопа
+
+CPMM применяет **одну торговую комиссию за своп**. Комиссия вычитается из входной суммы пользователя; сумма *после комиссии* поступает на кривую. Торговая комиссия затем делится на доли протокола, фонда и (опционально) создателя — эти доли **извлекаются из учёта хранилища** и не вносят вклад в `k`. Только доля LP остаётся в хранилище и увеличивает `k`.
+
+Обозначения:
+
+- `FEE_RATE_DENOMINATOR = 1_000_000`
+- `trade_fee_rate` — из `AmmConfig`, например `2500` = 0.25%
+- `protocol_fee_rate`, `fund_fee_rate`, `creator_fee_rate` — все выражены в единицах `1/FEE_RATE_DENOMINATOR` **от торговой комиссии**, а не от объёма
+
+Разбивка на каждый своп:
+
+```
+trade_fee      = ceil(gross_amount * trade_fee_rate / FEE_RATE_DENOMINATOR)
+protocol_fee   = floor(trade_fee * protocol_fee_rate / FEE_RATE_DENOMINATOR)
+fund_fee       = floor(trade_fee * fund_fee_rate     / FEE_RATE_DENOMINATOR)
+creator_fee    = floor(trade_fee * creator_fee_rate  / FEE_RATE_DENOMINATOR)   // 0 if disabled
+lp_fee         = trade_fee - protocol_fee - fund_fee - creator_fee
+```
+
+Часть `protocol_fee + fund_fee + creator_fee` добавляется в хранилище, но отслеживается отдельно в состоянии пула (`protocol_fees_token*`, `fund_fees_token*` и счётчик комиссии создателя). Когда инвариант постоянного произведения проверяет `k' ≥ k`, он использует балансы хранилища **за вычетом** этих начисленных, но ещё не собранных комиссий — таким образом, LP получают только `lp_fee`.
+
+См. [`products/cpmm/fees`](/ru/products/cpmm/fees) для инструкций по сбору комиссий.
+
+## SwapBaseInput (точный вход)
+
+«Пользователь передаёт ровно `amount_in` входного токена и получает не менее `minimum_amount_out` выходного токена.»
+
+Игнорируя Token-2022 на мгновение:
+
+```
+amount_in_after_trade_fee = amount_in - trade_fee
+amount_out                = y − (x * y) / (x + amount_in_after_trade_fee)
+```
+
+Алгебраически:
+
+$$
+\text{amount\_out} = \frac{y \cdot \Delta x_{\text{net}}}{x + \Delta x_{\text{net}}}
+$$
+
+где `Δx_net = amount_in_after_trade_fee`.
+
+Программа затем обновляет учёт хранилища таким образом, что часть `trade_fee`, причитающаяся протоколу/фонду/создателю, находится в «начисленных» ячейках (не включена в `x` кривой при следующем свопе), тогда как доля LP присоединяется к `x` для следующего свопа.
+
+### Token-2022 на входной стороне
+
+Если у входного токена есть расширение transfer-fee, **токен** удерживает свою комиссию при переводе от пользователя в хранилище. Таким образом, хранилище фактически получает `amount_in − transfer_fee_in`. Программа CPMM поэтому вычисляет:
+
+```
+amount_actually_received = amount_in − transfer_fee_in(amount_in)
+trade_fee                = ceil(amount_actually_received * trade_fee_rate / FEE_RATE_DENOMINATOR)
+amount_in_after_trade_fee = amount_actually_received − trade_fee
+```
+
+и запускает кривую относительно `amount_in_after_trade_fee`. Это важно, потому что **цена на кривой вычисляется из чистой суммы, поступившей в хранилище**, а не из заявленной суммы пользователя.
+
+### Token-2022 на выходной стороне
+
+Если у выходного токена есть комиссия за перевод, пул отправляет `amount_out` из своего хранилища пользователю. **Токен** удержит свою комиссию при выходе, поэтому пользователь получит `amount_out − transfer_fee_out(amount_out)`. Программа вычисляет `amount_out` из кривой как обычно, но ответственность интегратора — преобразовать число «отправлено из хранилища» в число «получено пользователем» при отображении котировок.
+
+### Проверка слиппейджа
+
+После вычисления `amount_out`:
+
+```
+require(amount_out >= minimum_amount_out, "AmountSpecifiedLessThanMinimum")
+```
+
+Если у выходного токена есть комиссия за перевод, SDK применяет её *до* установки `minimum_amount_out`, чтобы константа слиппейджа была выражена в том, что пользователь фактически получит, а не в том, что отправляет хранилище.
+
+## SwapBaseOutput (точный выход)
+
+«Пользователь получит ровно `amount_out` выходного токена и готов заплатить не более `maximum_amount_in` входного токена.»
+
+Инвертируя кривую для `Δx_net`:
+
+$$
+\Delta x_{\text{net}} = \left\lceil \frac{x \cdot \text{amount\_out}}{y - \text{amount\_out}} \right\rceil
+$$
+
+Потолочное округление важно — оно гарантирует `k' ≥ k` после целочисленного усечения. Затем:
+
+```
+// Work backwards from the net in to the gross in.
+// fee is applied on the gross, so:
+//   net = gross − ceil(gross * rate / D)
+//       ≈ gross * (D − rate) / D
+// inverting with ceiling in the right places:
+gross_needed = ceil(Δx_net * D / (D − trade_fee_rate))
+```
+
+Для входа Token-2022 оборачиваем:
+
+```
+gross_needed_before_mint_fee
+  = inflate_for_transfer_fee(gross_needed, input_mint)
+```
+
+чтобы пользователь заплатил достаточно, чтобы после вычета комиссии за перевод токена пул всё равно получил `gross_needed`.
+
+### Проверка слиппейджа
+
+```
+require(gross_needed_before_mint_fee <= maximum_amount_in, "AmountSpecifiedExceedsMaximum")
+```
+
+## Пример расчёта
+
+Состояние пула без учёта Token-2022:
+
+- `x = 1_000_000_000_000` (1,000,000.000000 token0, 6 знаков после запятой)
+- `y = 2_000_000_000_000` (2,000,000.000000 token1, 6 знаков после запятой)
+- `AmmConfig`: `trade_fee_rate = 2500`, `protocol_fee_rate = 120_000`, `fund_fee_rate = 40_000`, `creator_fee_rate = 0`
+
+Пользователь: `SwapBaseInput` с `amount_in = 1_000_000_000` (1,000.000000 token0).
+
+```
+trade_fee                = ceil(1_000_000_000 * 2500 / 1_000_000)       = 2_500_000
+  protocol_fee           = floor(2_500_000 * 120_000 / 1_000_000)       = 300_000
+  fund_fee               = floor(2_500_000 *  40_000 / 1_000_000)       = 100_000
+  lp_fee                 = 2_500_000 − 300_000 − 100_000 − 0            = 2_100_000
+
+amount_in_after_trade_fee = 1_000_000_000 − 2_500_000                    = 997_500_000
+
+amount_out = y − (x * y) / (x + Δx_net)
+           = 2_000_000_000_000
+             − (1_000_000_000_000 * 2_000_000_000_000)
+               / (1_000_000_000_000 + 997_500_000)
+           ≈ 1_995_015_009
+
+new_vault0_raw   = x + amount_in                                        = 1_001_000_000_000
+new_vault1       = y − amount_out                                       ≈ 1_998_004_984_991
+
+// Of the 1_000_000_000 received in vault0, 400_000 is "accrued fee"
+// (protocol + fund) that the curve should exclude:
+curve_x          = new_vault0_raw − (protocol_fees_token0 + fund_fees_token0)
+                 = 1_001_000_000_000 − 400_000
+                 = 1_000_999_600_000
+
+k' = curve_x * new_vault1 ≈ 2.000_002_501_E24  ≥  k = 2.0E24   ✓
+```
+
+Если у входного токена есть комиссия за перевод Token-2022 в 1%, хранилище получает `990_000_000` токенов вместо `1_000_000_000`, и все последующие вычисления используют эту чистую сумму.
+
+## Правило обновления наблюдений
+
+При каждом свопе программа оценивает, нужно ли добавить новое наблюдение в кольцевой буфер:
+
+```
+let since_last = now − observations[head].block_timestamp;
+if since_last >= MIN_OBSERVATION_INTERVAL {
+    let price0 = (vault1 << 32) / vault0;            // Q32.32-ish
+    let price1 = (vault0 << 32) / vault1;
+    let head' = (head + 1) % OBSERVATION_NUM;
+    observations[head'] = Observation {
+        block_timestamp: now,
+        cumulative_token0_price_x32:
+            observations[head].cumulative_token0_price_x32 + price0 * since_last,
+        cumulative_token1_price_x32:
+            observations[head].cumulative_token1_price_x32 + price1 * since_last,
+    };
+    head = head';
+}
+```
+
+Два свойства:
+
+- **Накопленная цена, а не спотовая.** Одно наблюдение само по себе не является ценой. Чтобы получить TWAP за период от `t0` до `t1`, прочитайте наблюдения, ближайшие к каждому концу, и вычислите `(cumulative(t1) − cumulative(t0)) / (t1 − t0)`.
+- **Выборки ограничены по частоте.** Последовательные свопы в одном слоте могут разделять одно наблюдение. Чтение наблюдения сразу после свопа поэтому может выглядеть устаревшим на один слот — это нормально.
+
+Подробнее в [`products/clmm/accounts`](/ru/products/clmm/accounts).
+
+## Комиссии на кривой
+
+Это тонкий момент, заслуживающий отдельного внимания. Арифметика кривой работает с **чистыми** балансами хранилища — то есть с реальным балансом SPL за вычетом начисленных комиссий протокола/фонда/создателя. Конкретная картина:
+
+```
+raw_vault_balance   = what an RPC getTokenAccountBalance returns
+accrued_fees        = protocol_fees_token{0,1} + fund_fees_token{0,1} + creator_fees
+curve_balance       = raw_vault_balance − accrued_fees
+invariant           = curve_balance0 * curve_balance1
+```
+
+Последствия для интеграторов:
+
+- **Не рассчитывайте котировки по реальным балансам.** Сначала вычтите поля начисленных комиссий, или вызовите `SwapBaseInput` в режиме симуляции и используйте его результат.
+- **`CollectProtocolFee` перемещает токены из хранилища.** После сбора `raw_vault_balance` уменьшается, но `curve_balance` остаётся неизменным; цена пула не меняется. Это сделано намеренно.
+
+## Точность и переполнение
+
+- Все вычисления на кривой используют промежуточные значения `u128` для предотвращения переполнения при `x * y`.
+- Деление округляется к нулю, за исключением `Δx_net` в `SwapBaseOutput`, который округляется вверх, и вычисления комиссий, где `trade_fee` округляется вверх, а подразделения — вниз. Такие направления округления выбраны, чтобы инвариант никогда не убывал из-за целочисленного усечения.
+- Пулы с экстремальным соотношением хранилищ (миллиарды к 1) могут достигать порогов точности на малых сделках; в этом случае программа возвращает `ZeroTradingTokens`. См. [`reference/error-codes`](/ru/reference/error-codes).
+
+## Что изучить далее
+
+- [`products/cpmm/fees`](/ru/products/cpmm/fees) — полная семантика уровней комиссий и их сбора.
+- [`products/cpmm/instructions`](/ru/products/cpmm/instructions) — инструкции, которые вызывают эту математику.
+- [`algorithms/constant-product`](/ru/algorithms/constant-product) — вывод и граничные случаи `x · y = k`, общие для AMM v4 и CPMM.
+
+Источники:
+
+- [`raydium-io/raydium-cp-swap` — математика свопа в `states/curve.rs`](https://github.com/raydium-io/raydium-cp-swap)
+- Отчёты об аудите Raydium по ссылке в [`security/audits`](/ru/security/audits)

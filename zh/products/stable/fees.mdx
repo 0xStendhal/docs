@@ -1,0 +1,101 @@
+---
+title: "Stable AMM 费用"
+description: "与 AMM v4 相同：0.25% 交易费用，0.22% LP / 0.03% 协议分成。无资金费用，无创建者费用。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/stable/fees)
+</Info>
+
+## 费用模型
+
+Stable AMM 使用**与 AMM v4 相同的费用结构**。每个池只有一个费用等级（在初始化时设置）；池无法重新配置为更高等级。
+
+| 字段 | 默认值 | 含义 |
+|-------|---------|---------|
+| `swap_fee_numerator / swap_fee_denominator` | `25 / 10_000` | **总交易费用：0.25%** 的输入量。 |
+| `trade_fee_numerator / trade_fee_denominator` | `25 / 10_000` | 同样的 0.25%，用于 OpenBook 集成的订单定价。 |
+| `pnl_numerator / pnl_denominator` | `12 / 100` | **协议费用份额：12%** — 即 `0.25% × 12% = 0.03%` 的交易量。 |
+| `min_separate_numerator / min_separate_denominator` | `4 / 10_000` | 内部舍入下限。 |
+
+这里**没有资金费用**和**创建者费用**条目 — 这些是 AMM v4 之后的发明（CPMM/CLMM）。Stable AMM 早于该惯例。
+
+## 分成的计算方式
+
+每次 swap 时：
+
+```
+gross_fee = ceil(amount_in * (swap_fee_numerator / swap_fee_denominator))    // e.g., 0.25% of amount_in
+pnl_portion = gross_fee * (pnl_numerator / pnl_denominator)                  // 12% of gross_fee
+lp_portion = gross_fee − pnl_portion                                          // 88% of gross_fee
+```
+
+- **`lp_portion`** 留在金库中，增大 `k`，LP 在赎回时受益。
+- **`pnl_portion`** 递增 `AmmInfo.out_put.need_take_pnl_coin` 或 `need_take_pnl_pc`（取决于输入代币），并由 `WithdrawPnl` 提取。
+
+与 CPMM 相同的**不变量保持技巧**：PnL 金额物理上存放在金库中，但从曲线数学使用的"有效储备"中减去，因此移除它不会移动价格。
+
+## 来自 OpenBook 的 PnL（与 AMM v4 相同）
+
+当池在 OpenBook 上的限价订单被成交时，它可能作为吃单方赚取或损失做市商/吃单方价差。这些成交在 `MonitorStep` 期间结算，并贷记/借记池储备。程序在 `out_put.total_pnl_{coin,pc}` 计数器中跟踪这些数据以供分析。
+
+**OpenBook PnL 与 0.03% 协议费用不同**。它增大池储备，按比例使 LP 和协议受益。与 OpenBook 的运营耦合是 CPMM（独立于订单簿）现在成为新池默认选项的原因之一。
+
+## 收取
+
+Raydium 多签（或控制 `amm_admin` 的任何人）调用 `WithdrawPnl` 来提取：
+
+1. 首先结算任何待处理的 OpenBook 成交（通过内部 crank 逻辑）。
+2. 将 `need_take_pnl_coin` 和 `need_take_pnl_pc` 从金库转移到管理员指定账户。
+3. 将计数器清零。
+
+该操作不会移动曲线。LP 不会看到价格变化。
+
+## LP 费用赎回
+
+没有专用的"收取费用"指令。LP 费用在金库中积累，增大储备。LP 通过 `Withdraw` 燃烧 LP 来实现费用。LP 代币的价值随储备增长而增长。
+
+## 可视化：\$1,000 交易量的去向
+
+对默认参数 Stable 池进行 \$1,000 的 USDC 为主的 `Swap`：
+
+```
+Gross trade fee (0.25%):     $2.50
+  LP share   (0.22%):         $2.20  → stays in pool, raises k
+  PnL share  (0.03%):         $0.30  → need_take_pnl_pc, swept by WithdrawPnl
+User receives (minus curve):  $997.50
+```
+
+与 AMM v4（相同）和 CPMM（0.25% 等级，无创建者费用）相比：CPMM 给 LP \$2.10，协议 \$0.30，基金 \$0.10。
+
+## 对比表
+
+| | Stable AMM | AMM v4 | CPMM `index=0` |
+|---|---|---|---|
+| 交易费用 | 0.25% | 0.25% | 0.25% |
+| LP | 0.22% | 0.22% | 0.21% |
+| 协议 | 0.03% | 0.03% | 0.03% |
+| 基金 | 无 | 无 | 0.01% |
+| 创建者 | 无 | 无 | 默认为 0 |
+
+完整矩阵：[`reference/fee-comparison`](/zh/reference/fee-comparison)。
+
+## 集成者注意事项
+
+- **报价：** 始终从链上读取 `AmmInfo`；不要硬编码费用。原则上 `SetParams` 可以更改它们，尽管多签尚未更改默认值。
+- **曲线与费用：** 0.25% 费用与曲线是公式（AMM v4 中的 x·y=k）还是查找表（Stable）无关。两者都对输入金额应用相同的 0.25%。
+- **无奖励：** Stable 池不支持链上奖励排放。生态系统农场（Farm v3/v5/v6）在其他地方处理质押。
+
+## 下一步
+
+- [`products/stable/math`](/zh/products/stable/math) — 费用在 swap 数学中的应用。
+- [`products/stable/instructions`](/zh/products/stable/instructions) — `WithdrawPnl` 账户列表。
+- [`products/amm-v4/fees`](/zh/products/amm-v4/fees) — OpenBook 路径的更深层费用推导。
+- [`reference/fee-comparison`](/zh/reference/fee-comparison) — 所有产品的并排对比。
+
+来源：
+
+- `raydium-stable/program/src/state.rs`（`Fees` 结构体）
+- 主网实时池上的链上 `AmmInfo.fees` 字段

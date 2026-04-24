@@ -1,0 +1,181 @@
+---
+title: "Комиссии и вознаграждения CLMM"
+description: "Как CLMM распределяет торговую комиссию между LP, протоколом и фондом; как система вознаграждений с тремя слотами начисляет выплаты позициям в диапазоне; и как всё это отражается в балансах отдельных позиций."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/products/clmm/fees)
+</Info>
+
+## Уровни комиссий
+
+При создании пул CLMM привязывается к `AmmConfig`; конфигурация определяет ставку торговой комиссии, доли протокола и фонда, а также **шаг тика** (см. [`products/clmm/ticks-and-positions`](/ru/products/clmm/ticks-and-positions)). Типичные опубликованные уровни (актуальные значения проверяйте через `GET https://api-v3.raydium.io/main/clmm-config`):
+
+| Индекс `AmmConfig` | `trade_fee_rate` | Шаг тика | Типичное применение |
+|---|---|---|---|
+| 0 | `100` (0.01%) | 1 | Стабильные пары |
+| 1 | `500` (0.05%) | 10 | Коррелированные blue-chip активы |
+| 2 | `2_500` (0.25%) | 60 | Стандартные пары |
+| 3 | `10_000` (1.00%) | 200 | Волатильные или низколиквидные |
+
+Ставка торговой комиссии выражена в единицах `1/FEE_RATE_DENOMINATOR = 1/1_000_000` от объёма. Ставки протокола и фонда используют тот же знаменатель, но применяются к **торговой комиссии**, а не к объёму — та же convention, что и в CPMM.
+
+## Разделение комиссии на каждом свопе
+
+На каждом шаге свопа (см. [`products/clmm/math`](/ru/products/clmm/math)):
+
+```
+step_trade_fee   = ceil(step_input * trade_fee_rate / 1_000_000)
+step_protocol    = floor(step_trade_fee * protocol_fee_rate / 1_000_000)
+step_fund        = floor(step_trade_fee * fund_fee_rate     / 1_000_000)
+step_lp          = step_trade_fee - step_protocol - step_fund
+```
+
+- `step_lp` поступает в `fee_growth_global_{input_side}_x64`, масштабируясь на текущую активную ликвидность: `fee_growth_global += step_lp × 2^64 / pool.liquidity`.
+- `step_protocol` накапливается в `PoolState.protocol_fees_token_{input_side}` — выводится инструкцией `CollectProtocolFee`.
+- `step_fund` накапливается в `PoolState.fund_fees_token_{input_side}` — выводится инструкцией `CollectFundFee`.
+
+Как и в CPMM, доли протокола и фонда находятся в хранилищах, но **исключены из представления ликвидности кривой**: математика свопа читает `pool.liquidity`, которая не раздута накопленными, но ещё не выведенными комиссиями.
+
+## Почему комиссии начисляются раздельно по сторонам
+
+В отличие от CPMM (где комиссия за своп всегда взимается во входящем токене, а другая сторона пула не получает начислений протокола/фонда за данный своп), в CLMM то же правило применяется на каждом шаге: **комиссии начисляются в том токене, который является входящим на данном шаге**. Поскольку многотиковый своп имеет постоянное направление, все шаги взимают комиссию в одном токене — на практике комиссии с любого отдельного свопа идут *в одну* сторону.
+
+Если пользователь меняет token0 → token1, растёт `fee_growth_global_0_x64`; `fee_growth_global_1_x64` не изменяется. Позиции зарабатывают комиссии в token0 на этом свопе. Следующий своп может пойти в обратном направлении и начислить уже `fee_growth_global_1_x64`. Со временем сбалансированный пул накапливает комиссии с обеих сторон.
+
+## Учёт комиссий на уровне позиции
+
+Каждая позиция хранит на момент последнего обращения:
+
+- `fee_growth_inside_0_last_x64` и `fee_growth_inside_1_last_x64` — рост комиссии внутри диапазона на момент снимка.
+
+При каждом последующем обращении (`IncreaseLiquidity`, `DecreaseLiquidity`, а также при любом переходе состояния, обновляющем рост комиссии у граничных тиков):
+
+1. Программа пересчитывает `fee_growth_inside_{0,1}_x64` из **глобального** роста комиссии и снимков `fee_growth_outside_*` двух граничных тиков.
+2. Δ добавляется к `tokens_fees_owed_{0,1}` с весом, пропорциональным ликвидности позиции:
+
+   ```
+   Δ_fee_growth_inside_0 = fee_growth_inside_now_0 - fee_growth_inside_last_0
+   tokens_fees_owed_0  += Δ_fee_growth_inside_0 * position.liquidity / 2^64
+   ```
+
+3. Обновляется `fee_growth_inside_{0,1}_last_x64`.
+
+Физическое перемещение токенов происходит только при `DecreaseLiquidity` или через специальный путь `CollectFees` (в текущем наборе инструкций Raydium комиссии выводятся в рамках `DecreaseLiquidity`). Передача `liquidity = 0` в вызове `DecreaseLiquidity` — это канонический способ «только собрать комиссии».
+
+### Позиции вне диапазона ничего не зарабатывают
+
+Если диапазон позиции не содержит `tick_current`, вычисленный для неё `fee_growth_inside` **ограничен сверху** и не растёт, пока цена находится за пределами диапазона. Позиция перестаёт накапливать комиссии, пока цена не вернётся в её диапазон. Это особенность, а не баг — именно так концентрированная ликвидность концентрирует не только капитал, но и *доходность от комиссий*.
+
+## Потоки вознаграждений
+
+В пуле CLMM может быть одновременно до **трёх** активных потоков вознаграждений. Каждый поток — это кортеж (mint вознаграждения, скорость эмиссии, время начала, время окончания), хранящийся в `PoolState.reward_infos[i]`.
+
+```rust
+pub struct RewardInfo {
+    pub reward_state: u8,               // Uninitialized | Initialized | Open | Ended
+    pub open_time: u64,
+    pub end_time: u64,
+    pub last_update_time: u64,
+    pub emissions_per_second_x64: u128, // Q64.64 reward tokens per second
+    pub reward_total_emissioned: u64,
+    pub reward_claimed: u64,
+    pub token_mint:    Pubkey,
+    pub token_vault:   Pubkey,
+    pub authority:     Pubkey,           // who can SetRewardParams / fund
+    pub reward_growth_global_x64: u128,  // accumulator, Q64.64
+}
+```
+
+### Цикл расчёта
+
+Каждая инструкция, затрагивающая ликвидность (а также `UpdateRewardInfos` как самостоятельная инструкция), продвигает все активные потоки до момента `now`:
+
+```
+for each reward_info with state in {Open, Ended within grace}:
+    elapsed         = min(now, end_time) − last_update_time
+    if elapsed > 0 && pool.liquidity > 0:
+        reward_growth_global_x64 += emissions_per_second_x64 × elapsed × 2^64 / pool.liquidity
+        reward_total_emissioned  += emissions_per_second × elapsed
+    last_update_time = min(now, end_time)
+```
+
+Если `pool.liquidity == 0` на каком-то интервале, эмиссия за этот интервал **не распределяется** (это невозможно: нет ликвидности в диапазоне, которой можно заплатить). Оставшийся бюджет остаётся в хранилище вознаграждений. Протоколы, запустившие поток и забывшие о нём, могут пополнить бюджет или завершить поток через `SetRewardParams`.
+
+### Накопление вознаграждений на уровне позиции
+
+Аналогично комиссиям, с дополнительным измерением для каждого потока:
+
+```
+for each stream i:
+    reward_growth_inside_now_i   = compute_inside_i(pool, tick_lower, tick_upper)
+    Δ_i = reward_growth_inside_now_i - personal_position.reward_infos[i].growth_inside_last_x64
+    personal_position.reward_infos[i].reward_amount_owed += Δ_i * personal_position.liquidity / 2^64
+    personal_position.reward_infos[i].growth_inside_last_x64 = reward_growth_inside_now_i
+```
+
+Пользователи получают вознаграждения через `CollectReward`, которая переводит `reward_amount_owed` из хранилища потока пользователю и обнуляет счётчик.
+
+### Вознаграждения получают только позиции в диапазоне
+
+`reward_growth_inside` использует ту же формулу, что и `fee_growth_inside` — через аккумуляторы тиков снаружи диапазона — поэтому позиции за пределами текущего ценового диапазона не накапливают вознаграждения. Это отражает проектное решение Uniswap v3 «инcentives достаются активной ликвидности» и согласовывает интересы LP с покрытием спот-цены.
+
+### Финансирование и завершение потоков
+
+Поток создаётся через `InitializeReward`, которая заранее вносит весь бюджет (`emissions_per_second × (end_time − open_time)`) в хранилище вознаграждений потока. Программа отклоняет `InitializeReward`, если баланса финансирующего недостаточно. `SetRewardParams` позволяет продлить `end_time` или увеличить скорость эмиссии; уменьшение любого из этих параметров заблокировано, чтобы исключить «rug» уже обещанных LP эмиссий.
+
+Когда `now > end_time`, поток переходит в состояние `Ended`, но его `reward_growth_global_x64` продолжает читаться — LP могут вызывать `CollectReward` для исторически заработанных сумм ещё долго после прекращения эмиссии.
+
+## Административный сбор комиссий
+
+| Подписант | Инструкция | Эффект |
+|--------|-------------|--------|
+| `amm_config.owner` | `CollectProtocolFee` | Вывод `protocol_fees_token_{0,1}` получателю. |
+| `amm_config.fund_owner` | `CollectFundFee` | Вывод `fund_fees_token_{0,1}` получателю. |
+
+Ни одна из них не затрагивает кривую — накопленные суммы уже находятся за пределами `pool.liquidity`. См. [`security/admin-and-multisig`](/ru/security/admin-and-multisig) о том, кто держит эти подписанты в основной сети.
+
+## Взаимодействие с Token-2022
+
+Комиссии и вознаграждения деноминированы в одном из токенов пула или потока. Расширения Token-2022 ведут себя так же, как и в CPMM:
+
+- **Transfer fee на входящем mint свопа.** Пул получает `amount_in − mint_transfer_fee`. Входящий параметр шага программы CLMM вычисляется по нетто-сумме, поэтому аккумуляторы комиссий пула отражают реально поступившие в хранилище токены.
+- **Transfer fee на исходящем mint.** Пул отправляет `amount_out`; пользователь получает `amount_out − mint_transfer_fee`. Проверки на slippage следует выполнять относительно суммы, получаемой пользователем.
+- **Transfer fee на mint вознаграждения.** Эмиссия деноминирована в единицах «в хранилище» на момент `InitializeReward` (финансирующий платит mint transfer fee при внесении в хранилище). При выводе через `CollectReward` снова начисляется mint transfer fee; LP должны ожидать небольшого haircut по токенам вознаграждений с transfer fee.
+- **Non-transferable / confidential / group-member mints.** Отклоняются при `CreatePool` / `InitializeReward`.
+
+Совокупный эффект на многоходовом свопе с transfer fee может быть существенным. Квоутеры, которые его игнорируют, будут завышать обещанные суммы; см. [`algorithms/token-2022-transfer-fees`](/ru/algorithms/token-2022-transfer-fees) для эталонного расчёта.
+
+## Чтение комиссий и вознаграждений вне сети
+
+```ts
+const pool = await raydium.clmm.getPoolInfoFromRpc(poolId);
+const position = await raydium.clmm.getOwnerPositionInfo({
+  wallet: owner.publicKey,
+});
+
+for (const p of position) {
+  console.log("Position", p.nftMint.toBase58(),
+              "range", p.tickLower, "→", p.tickUpper,
+              "L", p.liquidity.toString(),
+              "fees owed:", p.tokenFeesOwed0.toString(),
+              p.tokenFeesOwed1.toString(),
+              "rewards owed:", p.rewardInfos.map(r => r.rewardAmountOwed.toString()));
+}
+```
+
+`tokenFeesOwed*` и `rewardAmountOwed` — снимки состояния на момент последнего обращения к позиции. Чтобы получить **текущие** значения (с учётом роста с тех пор), вызовите `IncreaseLiquidity` с нулевой ликвидностью в симуляции или пересчитайте вручную, используя глобальные `fee_growth_*` и снимки двух тиков снаружи диапазона.
+
+## Что читать дальше
+
+- [`products/clmm/math`](/ru/products/clmm/math) — полный вывод формулы `fee_growth_inside`.
+- [`products/clmm/instructions`](/ru/products/clmm/instructions) — списки аккаунтов для `CollectReward`, `InitializeReward`, `SetRewardParams`.
+- [`algorithms/token-2022-transfer-fees`](/ru/algorithms/token-2022-transfer-fees) — квотирование с mint-ами с transfer fee.
+- [`reference/fee-comparison`](/ru/reference/fee-comparison) — сравнительная матрица комиссий CLMM/CPMM/AMM-v4.
+
+Источники:
+
+- [`raydium-io/raydium-clmm` — `states/pool.rs`, `libraries/fixed_point_64.rs`](https://github.com/raydium-io/raydium-clmm)
+- «Uniswap v3 Core» whitepaper, §7 (fee growth)

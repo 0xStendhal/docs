@@ -1,0 +1,237 @@
+---
+title: "LaunchLab PlatformConfig"
+description: "Plattformspezifische Konfiguration, die Branding, Gebührenaufteilung, NFT-Migrationsanteile, Vesting-Zuteilung und die Whitelist erlaubter Kurvenformen für jeden über diese Plattform abgewickelten Launch anpasst."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/products/launchlab/platform-config)
+</Info>
+
+<Info>
+  `PlatformConfig` ist das **plattformweite** Overlay, das auf [`GlobalConfig`](/de/products/launchlab/global-config) aufsetzt. Während `GlobalConfig` die protokollweiten Regeln definiert ("Handelsgebühr beträgt 1 %, Supply muss mindestens 10M betragen, nur dieses Wallet kann graduieren"), nutzt jede Launch-Plattform — pump.fun, Raydiums eigene UI, Drittanbieter-Launchpads — `PlatformConfig`, um ihre eigene Gebühr hinzuzufügen, ihren Anteil am post-Graduierungs-LP zu beanspruchen, erlaubte Kurvenformen einzuschränken und ihr Branding (Name, Website, Bild) on-chain zu hinterlegen.
+</Info>
+
+## Was es ist
+
+Ein `PlatformConfig`-Account verwaltet vier übergreifende Belange für eine Plattform:
+
+1. **Branding** — Name, Website, Bild-Link, alles inline gespeichert, sodass jeder Explorer oder Aggregator die Plattform anzeigen kann, die einen Token gestartet hat.
+2. **Plattformgebühr** — eine zusätzliche Handelsgebühr (`fee_rate`) on top der protokollweiten `trade_fee_rate`. Wird dem `platform_fee_wallet` der Plattform gutgeschrieben. Durch `GlobalConfig.max_share_fee_rate` auf 100 bps gedeckelt.
+3. **NFT-Migrations-Split** — drei Integer (`platform_scale`, `creator_scale`, `burn_scale`), die in der Summe `RATE_DENOMINATOR_VALUE = 1_000_000` ergeben und den post-Graduierungs-LP aufteilen: ein Teil wird zum Plattform-NFT-Wallet geminted, ein Teil zum Creator-NFT-Wallet, und ein Teil wird geburnt (Burn & Earn). Nur relevant, wenn die Graduierung CPMM ansteuert (`migrate_type = 1`).
+4. **Kurvenparameter-Whitelist** — ein `Vec<PlatformCurveParam>`, der genau auflistet, welche `(supply, total_base_sell, total_quote_fund_raising, migrate_type, migrate_cpmm_fee_on, vesting_params...)`-Kombinationen auf dieser Plattform erlaubt sind. Ist der Vektor leer oder alle Einträge ungültig, ist **jede** Kombination erlaubt; andernfalls müssen Launches exakt einem Eintrag entsprechen.
+
+PDA-Ableitung:
+
+```ts
+const [platformConfigPda] = PublicKey.findProgramAddressSync(
+  [
+    Buffer.from("platform_config"),
+    platformAdmin.toBuffer(),       // platform's owning pubkey
+  ],
+  LAUNCHLAB_PROGRAM_ID,
+);
+```
+
+(Siehe `create_platform_config` im Quellcode für die kanonische Seed-Liste.)
+
+## Layout
+
+```rust
+// states/platform_config.rs
+pub const PLATFORM_CONFIG_SEED: &str = "platform_config";
+pub const NAME_SIZE: usize = 64;
+pub const WEB_SIZE:  usize = 256;
+pub const IMG_SIZE:  usize = 256;
+pub const MAX_CREATOR_FEE_RATE: u64 = 5000;       // 50 bps (denominator 1_000_000)
+pub const MAX_TRANSFER_FEE_RATE: u16 = 500;       // 5%   (denominator 10_000)
+pub const MAX_CURVE_PARAMS: usize = 10;
+
+#[account]
+pub struct PlatformConfig {
+    pub epoch:                       u64,
+    pub platform_fee_wallet:         Pubkey,            // signs ClaimPlatformFee
+    pub platform_nft_wallet:         Pubkey,            // receives the platform NFT slice at CPMM graduation
+    pub platform_scale:              u64,               // share of LP minted to platform NFT
+    pub creator_scale:               u64,               // share of LP minted to creator NFT
+    pub burn_scale:                  u64,               // share of LP burned via Burn & Earn
+    pub fee_rate:                    u64,               // platform's trade fee (1/1_000_000)
+    pub name:                        [u8; 64],          // utf-8 padded with zeros
+    pub web:                         [u8; 256],
+    pub img:                         [u8; 256],
+    pub cpswap_config:               Pubkey,            // CPMM AmmConfig that the post-grad pool will bind to
+    pub creator_fee_rate:            u64,               // creator-side fee taken pre-graduation
+    pub transfer_fee_extension_auth: Pubkey,            // for Token-2022 launches: who inherits transfer-fee authorities post-graduation
+    pub platform_vesting_wallet:     Pubkey,
+    pub platform_vesting_scale:      u64,               // platform's slice of total_locked_amount
+    pub platform_cp_creator:         Pubkey,            // optional creator-of-record on the post-graduation CPMM pool
+    pub padding:                     [u8; 108],
+    pub curve_params:                Vec<PlatformCurveParam>, // whitelist of permitted curve shapes
+}
+```
+
+`platform_scale + creator_scale + burn_scale` muss `1_000_000` ergeben (validiert durch `MigrateNftInfo::check`). Häufig in der Praxis verwendete Splits:
+
+- `(0, 100_000, 900_000)` — 90 % LP geburnt, 10 % an Creator. Standard-Pump-artiger Fair Launch.
+- `(50_000, 100_000, 850_000)` — kleiner Plattformanteil (5 %), 10 % Creator, 85 % Burn.
+- `(0, 0, 1_000_000)` — vollständiger Burn, keine NFT-Mints. Strenge „No Insiders"-Launches.
+
+## Branding-Felder
+
+`name`, `web` und `img` sind inline gespeicherte Byte-Arrays, die bis zu ihren Größenkonstanten mit Nullen aufgefüllt werden. Um sie als Strings zu lesen, wird bis zum ersten `\0` geschnitten:
+
+```ts
+function readString(bytes: Uint8Array): string {
+  const end = bytes.indexOf(0);
+  return Buffer.from(end === -1 ? bytes : bytes.subarray(0, end)).toString("utf-8");
+}
+```
+
+Die Konstanten sind bewusst großzügig gewählt (`name: 64`, `web: 256`, `img: 256`), sodass Plattformen genug Metadaten für Explorer und Aggregatoren hinterlegen können, ohne Off-Chain-Speicher zu benötigen. Alles, was diese Größen überschreitet, wird bei `CreatePlatformConfig` mit `InvalidInput` abgelehnt.
+
+## Gebührenmechanik
+
+Ein Swap auf einer Kurve, die an eine `PlatformConfig` gebunden ist, berechnet drei gestaffelte Gebühren:
+
+```
+trade_fee     = amount_in × global_config.trade_fee_rate    / 1_000_000
+platform_fee  = amount_in × platform_config.fee_rate        / 1_000_000
+creator_fee   = amount_in × platform_config.creator_fee_rate / 1_000_000
+
+amount_after_fee = amount_in − trade_fee − platform_fee − creator_fee
+```
+
+- `trade_fee` wird dem `protocol_fee_owner` des Protokolls gutgeschrieben (beansprucht über `CollectFee`).
+- `platform_fee` wird einem pro-Plattform-Vault gutgeschrieben (beansprucht über `ClaimPlatformFee` oder `ClaimPlatformFeeFromVault`; siehe [`instructions`](/de/products/launchlab/instructions)).
+- `creator_fee` wird einem pro-Creator-Vault gutgeschrieben, dessen Schlüssel aus dem Creator-Pubkey + Quote-Mint besteht (beansprucht über `ClaimCreatorFee`).
+
+`creator_fee_rate` ist durch `MAX_CREATOR_FEE_RATE = 5000` (50 bps) gedeckelt. `fee_rate` (die Plattformgebühr) ist durch `GlobalConfig.max_share_fee_rate` auf `10000` (100 bps) begrenzt.
+
+## NFT-Migrations-Split (nur CPMM)
+
+Wenn ein Launch zu CPMM graduiert (`migrate_type = 1`, signiert von `migrate_to_cpswap_wallet`), teilt die Migrations-Instruction die durch `CPMM::InitializeWithPermission` geminteten LP-Token auf drei Wege auf:
+
+```
+lp_to_platform = lp_total × platform_scale / 1_000_000   → platform_nft_wallet
+lp_to_creator  = lp_total × creator_scale  / 1_000_000   → creator NFT (Fee Key)
+lp_to_burn     = lp_total × burn_scale     / 1_000_000   → Burn & Earn lock program
+```
+
+Die Plattform- und Creator-Anteile werden vom LP-Lock-Programm (`LockrWmn6K5twhz3y9w1dQERbmgSaRkfnTeTKbpofwE`) als **NFTs** verpackt — der Inhaber des NFT ist berechtigt, aufgelaufene CPMM-Gebühren auf unbestimmte Zeit zu beanspruchen, ohne die zugrunde liegende Liquidität abheben zu können. Siehe [`products/launchlab/creator-fees`](/de/products/launchlab/creator-fees) für den post-Graduierungs-Fee-Key-Flow.
+
+Der Burn-Anteil wird mit `is_burn = true` an das Lock-Programm gesendet, sodass die LP-Token dauerhaft unzugänglich sind — sie sichern den Preisboden des Pools, ohne jemandem Gebühren auszuzahlen.
+
+Bei `migrate_type = 0` (Graduierung zu AMM v4) werden die NFT-Split-Felder ignoriert, und der gesamte LP wird gemäß einem separaten AMM-v4-seitigen Flow gesperrt / geburnt.
+
+## Kurvenparameter-Whitelist
+
+`curve_params: Vec<PlatformCurveParam>` ist der Mechanismus der Plattform, um einzuschränken, welche Kurvenformen ihre Launches wählen können. Ist der Vektor nicht leer und mindestens ein Eintrag gültig, erzwingt das Programm bei `Initialize`, dass die Parameter des Launches exakt einem Eintrag entsprechen.
+
+```rust
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub struct PlatformCurveParam {
+    pub epoch:                u64,
+    pub index:                u8,           // ordinal within this platform's whitelist
+    pub global_config:        Pubkey,       // which GlobalConfig this entry applies to
+    pub bonding_curve_param:  BondingCurveParam,
+    pub padding:              [u64; 50],
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub struct BondingCurveParam {
+    pub migrate_type:               u8,    // 0 = AMM v4, 1 = CPMM. u8::MAX = wildcard
+    pub migrate_cpmm_fee_on:        u8,    // 0 = quote-only, 1 = both. u8::MAX = wildcard
+    pub supply:                     u64,   // 0 = wildcard
+    pub total_base_sell:            u64,   // 0 = wildcard
+    pub total_quote_fund_raising:   u64,   // 0 = wildcard
+    pub total_locked_amount:        u64,   // u64::MAX = wildcard
+    pub cliff_period:               u64,   // u64::MAX = wildcard
+    pub unlock_period:              u64,   // u64::MAX = wildcard
+}
+```
+
+Jedes Feld hat einen Sentinel-Wert, der **Wildcard** bedeutet (jeder Wert passt): `u64::MAX` für die `u64`-Felder, `u8::MAX` für die `u8`-Felder, `0` für die Supply-/Sell-/Fundraising-Felder. Ein `BondingCurveParam` mit ausschließlich Sentinels ist „alles erlaubt" — äquivalent zum Verhalten bei leerer Whitelist.
+
+Der Matching-Algorithmus bei `Initialize`:
+
+1. `curve_params` nach Einträgen filtern, deren `global_config` zur gewählten `GlobalConfig` des Launches passt.
+2. Ist die gefilterte Liste leer, sind beliebige Parameter erlaubt (die Plattform hat für diese `GlobalConfig` keine Whitelist definiert).
+3. Haben alle Einträge in der gefilterten Liste `all_is_invalid()` (jedes Feld ist Wildcard), sind beliebige Parameter erlaubt.
+4. Andernfalls die Einträge durchlaufen; für jeden Eintrag werden die Parameter des Launches gegen jedes Nicht-Wildcard-Feld geprüft. Stimmen alle Nicht-Wildcard-Felder überein, wird der Launch akzeptiert und zurückgegeben.
+5. Hat kein Eintrag gepasst, wird mit `InvalidInput` abgebrochen.
+
+So kann eine Plattform festlegen: „Wir erlauben nur die Standard-1B-Supply / 800M-Sell / 30k-USDC-Raise / kein-Vesting-Form", indem ein einzelner Eintrag mit konkreten Werten für diese vier Felder und Wildcards überall sonst hinterlegt wird. Eine strengere Plattform könnte drei oder vier diskrete Formen auflisten — eine je unterstütztem Launch-Tier.
+
+`MAX_CURVE_PARAMS = 10` begrenzt die Whitelist-Größe.
+
+## `PlatformGlobalAccess` — Autorisierung einer Plattform
+
+Wenn eine `GlobalConfig` `requires_platform_auth = 1` hat, muss jedes `Initialize` dagegen eine `PlatformGlobalAccess`-PDA enthalten, die belegt, dass die Plattform vorautorisiert wurde:
+
+```rust
+// states/platform_global_access.rs
+pub const PLATFORM_GLOBAL_ACCESS_SEED: &str = "platform_global_access";
+
+#[account]
+pub struct PlatformGlobalAccess {
+    pub bump:            u8,
+    pub global_config:   Pubkey,
+    pub platform_config: Pubkey,
+    pub padding:         [u64; 8],
+}
+```
+
+PDA-Seeds: `[b"platform_global_access", global_config, platform_config]`.
+
+Der Protokoll-Admin erstellt für jedes `(GlobalConfig, PlatformConfig)`-Paar einen solchen Account via `CreatePlatformGlobalAccess` und widerruft ihn via `ClosePlatformGlobalAccess`. Ohne diesen Account kann ein Launch von der gesperrten Plattform nicht an diese `GlobalConfig` gebunden werden.
+
+## Lesepfad
+
+```ts
+const platformConfig = await raydium.launchpad.getPlatformConfig(platformConfigPda);
+
+console.log("Platform:", readString(platformConfig.name));
+console.log("Fee rate:", platformConfig.feeRate, "(/1M)");
+console.log("NFT split:",
+  platformConfig.platformScale,
+  platformConfig.creatorScale,
+  platformConfig.burnScale,
+);
+console.log("Curve whitelist size:", platformConfig.curveParams.length);
+```
+
+Für eine UI, die anzeigt, „von wo wurde dieser Token gestartet", verweist `PoolState.platform_config` direkt auf die zugehörige `PlatformConfig` — einmal abrufen und das Branding cachen.
+
+## Aktualisierungspfad
+
+| Instruction | Wer signiert | Was sich ändert |
+|-------------|--------------|-----------------|
+| `CreatePlatformConfig` | Plattform-Admin (einmalig) | Initialisiert den Account mit `PlatformParams`. |
+| `UpdatePlatformConfig` | Plattform-Admin | Generischer Dispatch per `param: u8`; ändert ein Feld pro Aufruf. Branding-Felder, Gebührenraten, Vesting-Wallet und die verschiedenen Wallets sind darüber alle setzbar. |
+| `UpdatePlatformCurveParam` | Plattform-Admin | Fügt einen `PlatformCurveParam`-Eintrag hinzu oder ersetzt ihn per `(global_config, index)`. |
+| `RemovePlatformCurveParam` | Plattform-Admin | Löscht einen Eintrag (setzt ihn auf All-Sentinel = Wildcard). |
+| `ClaimPlatformFee` | `platform_fee_wallet` | Holt die pro-Pool-Plattformgebühr aus `PoolState.quote_vault`. |
+| `ClaimPlatformFeeFromVault` | `platform_fee_wallet` | Holt den pro-Plattform-Gebühren-Vault (PDA bei `[platform_config, quote_mint]`). |
+
+Wallet-Rotationen (`platform_fee_wallet`, `platform_nft_wallet`, `platform_vesting_wallet`, `platform_cp_creator`, `transfer_fee_extension_auth`, `cpswap_config`) laufen alle über `UpdatePlatformConfig`. Die genauen `param`-Codes sind der `update_platform_config`-Dispatch-Tabelle im Quellcode zu entnehmen.
+
+## Häufige Fallstricke
+
+- **Whitelist-Sentinels falsch gesetzt.** Ein `BondingCurveParam` mit `total_locked_amount = 0` ist *kein* Wildcard — er passt auf Launches, die explizit auf Vesting verzichten. Der Wildcard für dieses Feld ist `u64::MAX`. Die gleiche Falle besteht für `cliff_period` und `unlock_period`. Verwende `clear()` (das das Programm bereitstellt), um Sentinels korrekt zu setzen.
+- **NFT-Split-Rundung.** Die drei Skalen müssen genau `1_000_000` ergeben. Off-by-One-Fehler bei `CreatePlatformConfig` führen zu einem Revert; Off-by-One zur Laufzeit würde eine extra LP-Einheit minten oder burnen, was die Gleichheitsprüfung verhindern soll.
+- **Plattform-Vesting-Doppelzuteilung.** Wenn `platform_vesting_scale > 0`, muss die Plattform nach Abschluss des Fundraisings des Launches einmal `CreatePlatformVestingAccount` aufrufen; vergisst sie das, bleibt dieser Anteil für immer unzugeteilt und inaktiv (das `total_locked_amount`-Budget des Launches wird verbraucht, aber die Plattform beansprucht ihn nie).
+- **`platform_cp_creator`-Ambiguität.** Bei `Pubkey::default()` wird der Launch-Creator als `pool_creator` des post-Graduierungs-CPMM-Pools eingetragen; bei einem echten Key wird stattdessen dieser Key eingetragen. Das beeinflusst, wer später `CPMM::CollectCreatorFee` aufrufen kann. Entscheide zum Zeitpunkt der Plattform-Config-Erstellung, welches Modell du möchtest.
+
+## Weiterführende Links
+
+- [`products/launchlab/global-config`](/de/products/launchlab/global-config) — protokollseitige Regeln, die ein Launch erfüllen muss.
+- [`products/launchlab/vesting`](/de/products/launchlab/vesting) — `platform_vesting_scale`-Mechanik.
+- [`products/launchlab/creator-fees`](/de/products/launchlab/creator-fees) — Fee Key NFT, Burn & Earn.
+- [`products/launchlab/platforms`](/de/products/launchlab/platforms) — Anleitung für Plattform-Integratoren.
+
+Quellen:
+
+- `raydium-launch/programs/launchpad/src/states/platform_config.rs` — `PlatformConfig`, `PlatformParams`, `MigrateNftInfo`, `PlatformCurveParam`, `BondingCurveParam`, `is_valid_curve_param`.
+- `raydium-launch/programs/launchpad/src/states/platform_global_access.rs` — `PlatformGlobalAccess`.
+- `raydium-launch/programs/launchpad/src/lib.rs` — `create_platform_config`, `update_platform_config`, `update_platform_curve_param`, `remove_platform_curve_param`, `create_platform_global_access`, `close_platform_global_access`, `claim_platform_fee`, `claim_platform_fee_from_vault`.

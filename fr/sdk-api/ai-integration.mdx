@@ -1,0 +1,168 @@
+---
+title: "Intégration IA"
+description: "Connectez les docs Raydium à votre agent de codage ou à votre workflow LLM — serveur MCP, index llms.txt, copie par page et fichiers de contexte prêts à l'emploi."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/sdk-api/ai-integration)
+</Info>
+
+<Info>
+  Ces docs sont conçues pour être consommées aussi bien par des outils IA que par des humains. Si vous développez avec un agent de codage (Claude Code, Cursor, Windsurf, Continue, etc.) ou que vous exécutez du RAG sur des docs, les surfaces ci-dessous vous permettent d'intégrer la documentation Raydium sans aucun scraping personnalisé.
+</Info>
+
+## Ce qui est disponible
+
+| Surface | Schéma d'URL | À utiliser quand |
+|---|---|---|
+| **Serveur MCP** | `https://docs.raydium.io/mcp` | Vous souhaitez que votre éditeur IA (Claude Code, Cursor, Windsurf, etc.) interroge et cite les docs Raydium nativement. |
+| **Index `llms.txt`** | `https://docs.raydium.io/llms.txt` | Vous construisez un pipeline RAG et avez besoin d'un index plat de chaque page. |
+| **Corps `llms-full.txt`** | `https://docs.raydium.io/llms-full.txt` | Vous souhaitez l'intégralité du corpus dans un seul fichier concaténé pour une indexation hors ligne. |
+| **Menu de copie par page** | Le bouton `Copy page` en haut de chaque page | Vous collez une page dans un chat avec un LLM. |
+| **Liens profonds par page** | `View as Markdown`, `Open in ChatGPT`, `Open in Claude`, `Open in Cursor`, `Open in VS Code` | Transfert en un clic depuis une page de doc vers votre outil préféré. |
+
+Le bouton `Copy page` et le menu de liens profonds se trouvent en haut à droite de chaque page (à côté du titre). Les deux sont alimentés par le menu contextuel de la plateforme de documentation.
+
+## Serveur MCP
+
+Le serveur MCP (Model Context Protocol) permet aux clients IA d'interroger les docs Raydium comme un outil. Une fois configuré, votre agent peut demander « rechercher dans les docs Raydium les paramètres de `addLiquidity` » et obtenir des réponses faisant autorité avec leurs sources.
+
+### Claude Code
+
+```bash
+claude mcp add --transport http raydium-docs https://docs.raydium.io/mcp
+```
+
+Après l'ajout, demandez à Claude Code de « rechercher dans les docs Raydium X » et il utilisera l'outil.
+
+### Cursor
+
+Ajoutez à vos paramètres Cursor (`Cmd/Ctrl + ,` → MCP) :
+
+```json
+{
+  "mcpServers": {
+    "raydium-docs": {
+      "url": "https://docs.raydium.io/mcp"
+    }
+  }
+}
+```
+
+### Windsurf, Continue, clients génériques
+
+Tout client compatible MCP peut pointer vers `https://docs.raydium.io/mcp`. Si votre client nécessite un manifeste, il se trouve à `https://docs.raydium.io/mcp/.well-known/mcp.json`.
+
+### Ce que le serveur expose
+
+Le serveur MCP des docs Raydium expose un outil principal, `search_docs(query: string)`, qui retourne les passages les mieux classés pour la requête ainsi que leurs URLs canoniques. L'agent est responsable de citer l'URL utilisée ; nous ne suivons pas et ne limitons pas le débit par agent.
+
+## `llms.txt` pour le RAG
+
+`llms.txt` est un standard émergent pour « l'index de docs lisible par machine ». Raydium publie :
+
+- `https://docs.raydium.io/llms.txt` — une liste plate de chaque page avec titre et résumé en une ligne, organisée par chapitre.
+- `https://docs.raydium.io/llms-full.txt` — le corps Markdown complet de chaque page, concaténé, avec les limites de page préservées sous forme d'en-têtes.
+
+La variante `full` est régénérée à chaque déploiement des docs. Récupérez-la selon un calendrier (quotidien est amplement suffisant) ou à la demande.
+
+```bash
+# Injectez le corpus complet dans votre pipeline d'ingestion RAG.
+curl -sSL https://docs.raydium.io/llms-full.txt -o raydium-docs.md
+```
+
+## Menu de transfert par page
+
+Chaque page a un menu contextuel (en haut à droite, à côté du titre) avec ces actions en un clic :
+
+- **Copy** — copier la page en Markdown brut.
+- **View as Markdown** — ouvrir le fichier `.md` source dans un nouvel onglet pour pouvoir l'enregistrer.
+- **Open in ChatGPT / Claude / Perplexity** — précharger le contenu de la page dans un prompt de chat pour l'outil nommé.
+- **Open in Cursor / VS Code** — ouvrir un buffer dans l'éditeur nommé avec le contenu de la page.
+
+C'est la bonne surface quand vous voulez poser à un modèle une question sur une seule page sans configurer MCP.
+
+## Fichiers de contexte prêts à l'emploi pour les agents de codage
+
+Si vous intégrez Raydium et souhaitez que votre agent dispose des connaissances de base appropriées dès le départ, déposez ces fichiers dans votre projet :
+
+### `.cursorrules` / `.windsurfrules` / prompt système de l'agent
+
+```text
+You are integrating with Raydium, a Solana DeFi protocol with five product
+surfaces: AMM v4, CPMM, CLMM, Farm, and LaunchLab. Authoritative docs live
+at docs.raydium.io. The official SDK is `@raydium-io/raydium-sdk-v2` (pin
+the version you've verified against). For server-built swaps, prefer the
+Trade API at transaction-v1.raydium.io. Always:
+
+- Pass a `Connection` and `cluster` that match.
+- Keep all amounts as `BN` instances; never call `.toNumber()` on amounts.
+- Pre-fund the user's wallet for ATA creation rent.
+- Pass an explicit `computeBudgetConfig` for any tx that may compete in
+  high-volume windows.
+- Re-fetch `poolInfo` immediately before high-value transactions; cached
+  state goes stale.
+
+When uncertain about an instruction's accounts list, defer to
+`docs.raydium.io/products/<product>/accounts` and the on-chain IDL.
+```
+
+Enregistrez sous `.cursorrules` (Cursor), `.windsurfrules` (Windsurf), ou `CLAUDE.md` (Claude Code) — ou collez dans le prompt système de votre agent. Le nom exact du fichier et son emplacement varient selon la version de l'outil, vérifiez donc les docs de paramètres de votre outil s'il ne le détecte pas automatiquement.
+
+### Liste de contexte épinglé
+
+Pour les agents de codage qui acceptent une liste de pages « toujours inclure », cette liste constitue le contexte utile minimum pour la plupart des intégrations Raydium :
+
+```text
+https://docs.raydium.io/sdk-api/typescript-sdk
+https://docs.raydium.io/sdk-api/trade-api
+https://docs.raydium.io/products/cpmm/instructions
+https://docs.raydium.io/products/clmm/instructions
+https://docs.raydium.io/integration-guides/priority-fee-tuning
+https://docs.raydium.io/reference/program-addresses
+https://docs.raydium.io/reference/error-codes
+```
+
+Ajustez selon les produits que vous intégrez.
+
+## Recette d'indexation
+
+Si vous construisez votre propre RAG et ne souhaitez pas utiliser `llms-full.txt`, voici la recette canonique :
+
+```ts
+import { fetch } from "undici";
+
+const INDEX_URL = "https://docs.raydium.io/llms.txt";
+const BASE      = "https://docs.raydium.io";
+
+const index    = await (await fetch(INDEX_URL)).text();
+const pageUrls = [...index.matchAll(/^- \[(.+?)\]\((.+?)\)/gm)].map(m => m[2]);
+
+for (const path of pageUrls) {
+  const md = await (await fetch(`${BASE}${path}.md`)).text();
+  // ingest md into your vector store, keyed by path
+}
+```
+
+Chaque page est servie à son chemin canonique avec le suffixe `.md` ajouté (ex. `/sdk-api/typescript-sdk` → `/sdk-api/typescript-sdk.md`).
+
+## Mises en garde
+
+- **Ne collez pas d'état privé dans les prompts.** Le serveur MCP ne connaît que ce qui figure dans les docs publiques. Les clés de wallet, les identifiants RPC et autres secrets similaires ne doivent jamais entrer dans le contexte de l'agent.
+- **La sortie IA n'est pas une référence.** Les modèles hallucinent des adresses de programme, des noms d'instruction et des listes de comptes avec une inquiétante facilité. Vérifiez toujours par rapport aux docs et à l'IDL avant de faire confiance aux transactions générées par un agent.
+- **Dérive de version.** Le SDK v2 est pré-1.0 ; les agents entraînés sur d'anciennes versions peuvent générer du code qui ne compile pas avec votre version épinglée. Incluez la version du SDK épinglée dans le prompt système de votre agent.
+
+## Ressources utiles
+
+- [`sdk-api/typescript-sdk`](/fr/sdk-api/typescript-sdk) — la référence principale du SDK.
+- [`sdk-api/trade-api`](/fr/sdk-api/trade-api) — transactions de swap construites côté serveur, idéales pour les intégrations adaptées aux agents.
+- [`reference/program-addresses`](/fr/reference/program-addresses) — IDs de programme vérifiés.
+- [Model Context Protocol](https://modelcontextprotocol.io) — la spécification MCP en amont.
+- [Proposition `llms.txt`](https://llmstxt.org) — contexte sur le standard d'index.
+
+Sources :
+
+- [Support MCP et llms.txt de Mintlify](https://mintlify.com/docs/ai/llms).
+- Déploiement des docs Raydium.

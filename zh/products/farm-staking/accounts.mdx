@@ -1,0 +1,224 @@
+---
+title: "Farm / Staking 账户"
+description: "FarmState、UserStake / Ledger、reward vaults 及 authority PDAs — farm v3、v5、v6 的布局与 PDA seeds。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/farm-staking/accounts)
+</Info>
+
+<Info>
+  **三个程序，三套 schema。** Farm v3、v5 和 v6 是各自独立的程序，拥有不同的状态布局。本页将它们并排说明。实际上，大多数新集成以 v6 为目标；v3 和 v5 对大多数集成者而言是只读的（质押早已发生，这些池正在退出阶段）。
+</Info>
+
+## 账户清单（每个 farm，任意版本）
+
+| 账户 | 所有者 | 用途 |
+|---------|-------|---------|
+| `FarmState` | Farm 程序（v3/v5/v6） | 根状态：staking mint、总质押量、奖励流。 |
+| `farm_authority` | Farm 程序 | 拥有 staking vault 和 reward vault 的 PDA。 |
+| `staking_vault` | SPL Token | 持有已质押的 LP（或其他 staking mint）。 |
+| `reward_vault_{i}` | SPL Token | 持有奖励流 `i` 的未分配预算。每条奖励流对应一个。 |
+| `UserStake`（v3/v5）/ `UserLedger`（v6） | Farm 程序 | 每个 `(farm, user)` 的账本：质押数量 + 每条奖励流的 reward-per-share 快照。 |
+
+SDK 通过 `raydium.farm.getFarmById` 返回完整集合。对于任意第三方 farm，API 端点 `GET https://api-v3.raydium.io/main/farms/info?ids=<FARM_ID>` 同样会返回这些数据。
+
+## `FarmState` 布局 — v6
+
+v6 是当前版本，其账户结构最为通用。
+
+```rust
+// programs/farm_v6/src/state/farm.rs (abridged)
+pub struct FarmState {
+    pub state: u64,                // bitfield: 0 = live, 1 = paused, ...
+    pub nonce: u64,                 // bump for farm_authority
+    pub creator: Pubkey,            // original creator (can add rewards / transfer admin)
+    pub staking_mint: Pubkey,
+    pub staking_vault: Pubkey,
+    pub staking_token_program: Pubkey, // SPL Token or Token-2022
+    pub lp_mint_decimals: u8,
+    pub reward_period_len: u64,     // minimum duration between SetRewards edits
+    pub reward_period_min: u64,
+    pub total_staked: u64,
+    pub reward_info_count: u8,
+    pub _reserved: [u8; ...],
+    pub reward_infos: [RewardInfo; 5], // up to 5 reward streams
+}
+
+pub struct RewardInfo {
+    pub reward_state: u8,           // 0 = unused, 1 = running, 2 = ended
+    pub open_time: u64,             // start_time
+    pub end_time: u64,
+    pub last_update_time: u64,
+    pub emission_per_second_x64: u128, // Q64.64 fixed-point rate
+    pub reward_total_emissioned: u64,   // sum of emissions so far
+    pub reward_claimed: u64,            // sum paid out to stakers
+    pub reward_vault: Pubkey,
+    pub reward_mint: Pubkey,
+    pub reward_sender: Pubkey,          // who deposited the budget; can top up
+    pub reward_token_program: Pubkey,   // SPL or Token-2022
+    pub reward_per_share_x64: u128,     // Q64.64 counter
+}
+```
+
+面向集成者的字段：
+
+- **`staking_mint`, `staking_vault`** — 质押的资产及其存放位置。
+- **`total_staked`** — 当前总质押量。计算 APR 时需要：`reward_per_second × 86400 / total_staked`。
+- **`reward_infos[i].emission_per_second_x64`** — Q64.64 利率。除以 `2^64` 得到真实的每秒代币数量。
+- **`reward_infos[i].open_time` / `end_time`** — 用于 UI 显示"剩余 X 天"。
+- **`reward_infos[i].reward_per_share_x64`** — `UserLedger` 扣除债务所用的计数器。
+
+## `FarmState` 布局 — v5
+
+```rust
+pub struct FarmStateV5 {
+    pub state: u64,
+    pub nonce: u64,
+    pub lp_vault: Pubkey,            // aka staking_vault
+    pub reward_vaults: [Pubkey; 2],
+    pub owner: Pubkey,
+    pub reward_mints: [Pubkey; 2],
+    pub reward_total_emissioned: [u64; 2],
+    pub reward_claimed: [u64; 2],
+    pub reward_per_second: [u64; 2],  // integer, not fixed-point
+    pub reward_open_time: [u64; 2],
+    pub reward_end_time: [u64; 2],
+    pub reward_per_share: [u128; 2],  // Q56.8 or similar; check program source
+    pub total_staked: u64,
+    pub last_slot: u64,               // v5 updates per-slot on mainnet
+    pub _reserved: [u8; 256],
+}
+```
+
+与 v6 的区别：
+
+- **按 slot 更新，而非按秒。** v5 的更新循环以 slot 为单位运行，而非挂钟时间。SDK 在 UI 层将其归一化为"每秒"，但链上单位是 slot。
+- **整数排放速率。** `reward_per_second` 为 `u64`，这意味着最小可表示速率为每秒 1 个单位，对于 9 位精度 mint 的低排放流来说精度不足。v6 通过 Q64.64 速率解决了这一问题。
+- **无 `reward_sender`。** 在 v5 中，`owner` 是隐式发送者，只有 `owner` 可以追加预算。
+
+## `FarmState` 布局 — v3
+
+```rust
+pub struct FarmStateV3 {
+    pub state: u64,
+    pub nonce: u64,
+    pub lp_vault: Pubkey,
+    pub reward_vault: Pubkey,          // single reward
+    pub owner: Pubkey,
+    pub reward_mint: Pubkey,
+    pub reward_total_emissioned: u64,
+    pub reward_claimed: u64,
+    pub reward_per_slot: u64,
+    pub reward_per_share: u128,
+    pub total_staked: u64,
+    pub last_slot: u64,
+    pub _reserved: [u8; 256],
+}
+```
+
+单奖励，基于 slot。这是最早的程序版本，为 v5 之前的 RAY-USDC 和 SOL-USDC farm 保留。
+
+## `UserLedger`（v6）/ `UserStake`（v5/v3）
+
+每用户状态，每个 `(farm, user)` 对应一个账户。使用 seeded PDA：
+
+```ts
+// v6
+const [ledgerPda] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer(), user.toBuffer(), Buffer.from("user_stake_info_v2")],
+  FARM_V6_PROGRAM_ID,
+);
+
+// v5
+const [stakePda] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer(), user.toBuffer(), Buffer.from("user_stake_info")],
+  FARM_V5_PROGRAM_ID,
+);
+
+// v3
+const [stakePda] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer(), user.toBuffer(), Buffer.from("staker_info")],
+  FARM_V3_PROGRAM_ID,
+);
+```
+
+（seed 字符串是 SDK 实际使用的值；历史上各程序版本略有差异。对于安全敏感的场景，请以 v6 源码为准进行验证。）
+
+```rust
+// v6
+pub struct UserLedger {
+    pub version: u64,
+    pub farm_id: Pubkey,
+    pub owner: Pubkey,
+    pub deposited: u64,                          // current stake
+    pub reward_debts: [u128; 5],                 // snapshot of reward_per_share_x64 × deposited
+}
+```
+
+每条奖励流的债务是概览中所描述的会计偏移量：
+
+```
+pending_for_stream_i = deposited × reward_per_share_x64[i] / 2^64  − reward_debts[i]
+```
+
+每次 `Deposit`、`Withdraw` 或 `Harvest` 后，债务会被重置为当前的 `deposited × reward_per_share_x64[i] / 2^64`。
+
+## Authority PDAs
+
+```ts
+// v6
+const [farmAuthorityV6] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer()],
+  FARM_V6_PROGRAM_ID,
+);
+
+// v5
+const [farmAuthorityV5] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer()],
+  FARM_V5_PROGRAM_ID,
+);
+
+// v3
+const [farmAuthorityV3] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer()],
+  FARM_V3_PROGRAM_ID,
+);
+```
+
+三个版本均以单一 seed 按 farm 推导 farm authority。该 PDA 是 staking vault 和每个 reward vault 的 authority，负责签署 farm 发起的所有转账。
+
+## Vaults
+
+Staking vault 和 reward vault 均为标准 SPL Token 账户，其 `owner` 为 farm authority PDA。地址存储在 `FarmState` 上——请勿重新推导，直接从状态中读取。v5/v6 要求 staking mint 上的 freeze authority 必须禁用（程序会进行检查）。
+
+Token-2022 说明：
+
+- **v3**：仅支持 SPL Token。
+- **v5**：仅支持 SPL Token。
+- **v6**：通过 `staking_token_program` / `reward_token_program` 字段，同时支持 staking mint 和 reward mint 使用 Token-2022。Token-2022 reward mint 的转账手续费在发放时扣除（vault → 用户）。
+
+## 观测与 APR 计算
+
+Farm 不在链上存储 APR。计算方式如下：
+
+```
+annualized_rewards_value_usd = reward_per_second × 86400 × 365 × reward_usd_price
+tvl_usd                     = total_staked / 10^decimals × staking_mint_usd_price
+apr                         = annualized_rewards_value_usd / tvl_usd
+```
+
+消费者通常从 LP 所属的池（通过 `api-v3.raydium.io/pools/info/ids`）获取 `staking_mint_usd_price`，从任意价格预言机获取 `reward_usd_price`。
+
+## 下一步
+
+- [`products/farm-staking/instructions`](/zh/products/farm-staking/instructions) — 各版本指令参考。
+- [`products/farm-staking/code-demos`](/zh/products/farm-staking/code-demos) — 通过 SDK 进行质押、收割及创建 farm。
+- [`reference/program-addresses`](/zh/reference/program-addresses) — 三个程序 ID。
+
+参考来源：
+
+- [Raydium SDK v2 `Farm` 模块](https://github.com/raydium-io/raydium-sdk-V2)
+- Farm v6 程序源码目前未以独立仓库发布；IDL 打包在 SDK 中，位于 [`raydium-io/raydium-sdk-V2`](https://github.com/raydium-io/raydium-sdk-V2) 的 `src/raydium/farm/` 目录下。

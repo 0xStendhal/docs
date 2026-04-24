@@ -1,0 +1,114 @@
+---
+title: "Elegir un tipo de pool (guía de decisión para LP)"
+description: "Guía de decisión práctica para proveedores de liquidez: CPMM vs CLMM vs AMM v4. Relaciona tu apetito de riesgo y perfil de capital con el programa de pool correcto de Raydium."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/user-flows/choosing-a-pool-type)
+</Info>
+
+<Info>
+  **En resumen.** Si solo quieres hacer LP y olvidarte, elige **CPMM**. Si estás dispuesto a gestionar activamente un rango de precios a cambio de una mayor captura de comisiones por dólar, elige **CLMM**. No abras nuevas posiciones en **AMM v4** a menos que necesites específicamente la conectividad con el orderbook de OpenBook para un par existente.
+</Info>
+
+## Los tres pools en un párrafo
+
+Raydium ejecuta tres programas AMM en paralelo. **CPMM** es un pool de producto constante estándar `xy=k` — simple, robusto, compatible con Token-2022, acepta niveles de comisión del 0,01% / 0,25% / 1%. **CLMM** es un pool de liquidez concentrada al estilo de Uniswap V3 — tú eliges un rango de precios, y tu capital solo genera comisiones mientras el precio esté dentro de ese rango. **AMM v4** es el híbrido original de Raydium que combina una curva de producto constante con un orderbook de OpenBook; el programa aún lo acepta, pero ya no es la opción predeterminada para nuevos pools. Todos los nuevos lanzamientos de pares novedosos van hoy a CPMM o CLMM.
+
+Para una comparación lado a lado a nivel de producto, consulta [`products/index`](/es/products/index) y [`reference/fee-comparison`](/es/reference/fee-comparison). Esta página es la guía de decisión orientada al LP.
+
+## Matriz de decisión
+
+| Tu situación | Pool recomendado | Por qué |
+|---|---|---|
+| Primera vez como LP, quiero poco esfuerzo continuo | **CPMM 0,25%** | Depósito único, sin gestión de rangos, las comisiones se autocomponen en las reservas. |
+| Par estable-estable (USDC/USDT, wSOL/stSOL) | **CLMM 0,01% rango estrecho** | El rango estrecho captura la mayor parte de las comisiones con IL mínima. Enorme eficiencia de capital frente a CPMM. |
+| Correlacionados pero con deriva (SOL/JitoSOL, ETH/WETH bridged) | **CLMM 0,05% rango amplio** | Captura comisiones, tolera la deriva, y aun así es mucho más eficiente que CPMM. |
+| Majors volátiles (SOL/USDC, BTC/USDC) | **CLMM 0,25% rango medio** O **CPMM 0,25%** | CLMM si lo vas a gestionar; CPMM si lo dejarás sin tocar. |
+| Memecoin de largo plazo o par de baja liquidez | **CPMM 1%** | Los rangos amplios de CLMM apenas superan a CPMM en estos pares; la contabilidad más simple de CPMM gana. |
+| Necesito liquidez de orderbook además de AMM | **AMM v4** | El único programa que se integra con el orderbook de OpenBook. |
+| Lanzando una curva de bonding de nuevo token | **LaunchLab** (pasa a CPMM) | No es estrictamente una decisión de "tipo de pool" — el producto LaunchLab elige CPMM por ti. |
+
+## Las tres preguntas que realmente importan
+
+### 1. ¿Estoy dispuesto a rebalancear?
+
+CLMM recompensa la gestión activa; CPMM recompensa la inacción. Si puedes revisar tu posición una vez a la semana y mover el rango cuando el precio se acerque a un extremo, la captura de comisiones por dólar de CLMM es 4–40× mayor que la de CPMM en el mismo par con el mismo nivel de comisión nominal. Si no puedes, tu posición CLMM estará silenciosamente fuera de rango mientras los LPs de CPMM siguen ganando. Elige CPMM.
+
+### 2. ¿Qué tan correlacionados están los dos tokens?
+
+La pérdida impermanente (IL) crece con la **divergencia** entre los dos precios. Para activos fuertemente correlacionados (stable/stable, LST/SOL), el IL es mínimo y un rango estrecho de CLMM es muy efectivo. Para activos débilmente correlacionados (ej., memecoin/SOL), el IL puede superar fácilmente los ingresos por comisiones durante un año completo; amplía el rango o usa CPMM.
+
+Consulta [`algorithms/impermanent-loss`](/es/algorithms/impermanent-loss) para las matemáticas y ejemplos trabajados.
+
+### 3. ¿Qué nivel de comisión se ajusta a la volatilidad de mi par?
+
+Mayor volatilidad → mayor volumen realizado por TVL → un nivel de comisión más alto es sostenible. Guía aproximada:
+
+- Stable/stable → 0,01%
+- Major/major correlacionados → 0,05%
+- Major/major volátiles → 0,25%
+- Long-tail / memecoin → 1%
+
+Un par con mucho flujo de arbitraje al 0,25% puede generar más ingresos para el LP que el mismo par al 1% porque la comisión más alta elimina el volumen. Lee el ratio de volumen en 24h respecto al TVL desde `api-v3.raydium.io/pools/info/mint` antes de comprometer capital. Consulta [`sdk-api/rest-api`](/es/sdk-api/rest-api) para la estructura del endpoint.
+
+## CPMM vs CLMM en la práctica
+
+### CPMM
+
+- **Depósito:** dos tokens en la proporción de precio actual. Recibes tokens LP fungibles.
+- **Ganancias:** las comisiones se componen en las reservas del pool; tu participación de LP se aprecia.
+- **Retiro:** quemas los tokens LP, recibes tu parte proporcional de las reservas más las comisiones generadas.
+- **Perfil de IL:** IL estándar `xy=k` — consulta [`algorithms/impermanent-loss`](/es/algorithms/impermanent-loss).
+- **Mejor para:** LP pasivo, pares de largo plazo, mints Token-2022 con comisiones de transferencia (CPMM las maneja de forma nativa a través de `SwapV2`).
+
+### CLMM
+
+- **Depósito:** dos tokens (o uno si el precio está en el límite de un rango) para un rango específico `[tick_lower, tick_upper]`. Recibes un **NFT de posición**, no tokens LP fungibles.
+- **Ganancias:** las comisiones se acumulan por posición y deben **reclamarse** explícitamente (`collectFee`). No se autocomponen.
+- **Retiro:** quemas o reduces parcialmente la posición; recibes los tokens restantes y cualquier comisión no reclamada.
+- **Perfil de IL:** el IL se amplifica dentro del rango (efectivamente estás apalancado), pero también dejas de estar expuesto si el precio sale del rango. Consulta [`algorithms/impermanent-loss`](/es/algorithms/impermanent-loss#clmm-specific-il).
+- **Mejor para:** LP activo, activos correlacionados, pares donde tienes una visión sobre la distribución de precios.
+
+### AMM v4
+
+- **Depósito:** dos tokens en la proporción de precio actual. El pool también se registra contra un mercado de OpenBook, y los activos del pool se asientan parcialmente en el orderbook.
+- **Ganancias:** comisiones de swaps en la curva más cualquier interacción de maker/taker a través de OpenBook.
+- **Retiro:** igual que CPMM, pero el programa también debe deshacer órdenes del orderbook antes de liquidar.
+- **Cuándo elegirlo:** solo cuando necesitas la integración con OpenBook para un par de larga vida existente. Los nuevos pares deben ir a CPMM.
+
+Consulta [`products/amm-v4/overview`](/es/products/amm-v4/overview) para el modelo híbrido completo.
+
+## Ejemplo práctico: SOL/USDC como LP
+
+Supongamos \$10,000 de capital, SOL a \$160, volumen proyectado a 30 días de \$150M en cada pool.
+
+| Pool | Tu TVL | APR de comisiones estimado* | Esfuerzo de rebalanceo |
+|---|---|---|---|
+| CPMM 0,25% | \$10k en pool de \$50M | ~27% | Ninguno |
+| CLMM 0,25%, rango ±5% | \$10k concentrado | ~110% (cuando está en rango) | Revisar semanalmente, rebalancear con deriva de ±4% |
+| CLMM 0,05%, rango ±2% | \$10k concentrado | ~180% (cuando está en rango) | Revisar diariamente |
+| AMM v4 0,25% | \$10k en pool de \$30M | ~18% | Ninguno |
+
+*Los números de APR son ilustrativos; los números reales dependen del volumen, la volatilidad realizada, tu tiempo dentro del rango y la composición de comisiones. Usa [`algorithms/clmm-apr`](/es/algorithms/clmm-apr) para estimar según tus parámetros específicos.
+
+## Errores comunes
+
+- **"CLMM siempre gana más."** Solo mientras está en rango. CLMM fuera de rango gana cero; CPMM sigue ganando a cualquier precio.
+- **"Rango más estrecho = más comisiones."** Sí mientras está en rango — y más eventos fuera de rango si no rebalanceas. Los rangos estrechos en pares volátiles son para gestores activos.
+- **"Mayor nivel de comisión = más ingresos por comisiones."** No si el nivel es demasiado alto para el par y elimina el volumen. Siempre consulta el ratio volumen-TVL en cada nivel antes de elegir.
+- **"El token LP y el NFT de posición son intercambiables."** Los tokens LP de CPMM son tokens SPL fungibles (aptos para farming). Los NFT de posición de CLMM son no fungibles y llevan tu rango específico. Farm v6 solo hace staking de tokens LP de CPMM / AMM v4, no de NFTs de posición de CLMM.
+
+## Dónde ir a continuación
+
+- [`user-flows/add-remove-liquidity`](/es/user-flows/add-remove-liquidity) — mecánicas de depósito y retiro.
+- [`algorithms/impermanent-loss`](/es/algorithms/impermanent-loss) — matemáticas y escenarios de IL.
+- [`algorithms/clmm-apr`](/es/algorithms/clmm-apr) — estimación del APR de comisiones CLMM antes de abrir una posición.
+- [`reference/fee-comparison`](/es/reference/fee-comparison) — tabla de niveles de comisión por producto.
+
+Fuentes:
+
+- Endpoints de información de pools de Raydium en `api-v3.raydium.io`.
+- Distribución empírica de comisiones CLMM entre los top-100 pools CLMM de Raydium, abril de 2026.

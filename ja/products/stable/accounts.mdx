@@ -1,0 +1,215 @@
+---
+title: "Stable AMM アカウント"
+description: "AmmInfo、ModelDataInfo、DataElement、Fees、vault レイアウト、OpenBook アカウント。Stable AMM プールの完全なアカウント一覧。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/stable/accounts)
+</Info>
+
+<Info>
+  Stable AMM は AMM v4 のプール側アカウント構造（AmmInfo、vault、authority）を共有し、さらにルックアップテーブルを格納する `ModelDataInfo` アカウントを必要とします。このページでは両方を説明します。
+</Info>
+
+## 一覧
+
+Stable AMM プールはちょうど 1 つの OpenBook マーケットに紐付きます。完全な一覧は AMM v4 と非常によく似ています：
+
+| カテゴリ | アカウント | オーナー | 役割 |
+|----------|---------|-------|------|
+| Pool | `AmmInfo` | Stable プログラム | プール状態。vault、OpenBook、モデルデータアカウントへの参照。 |
+| Pool | `amm_authority` | Stable プログラム | vault の移動に署名するプログラム所有の PDA。すべての Stable AMM プールで共有。 |
+| Pool | `amm_open_orders` | OpenBook | プールの OpenBook `OpenOrders` アカウント。 |
+| Pool | `amm_target_orders` | Stable プログラム | 指値注文用のプール側グリッド。 |
+| Pool | `pool_coin_token_account` | SPL Token | プールの coin 側 vault。 |
+| Pool | `pool_pc_token_account` | SPL Token | プールの pc 側 vault。 |
+| Pool | `lp_mint` | SPL Token | ファンジブル LP ミント。 |
+| Model | **`model_data_account`** | Stable プログラム | **ルックアップテーブル：50,000 × DataElement。** |
+| Market | `serum_market` | OpenBook | OpenBook マーケット。 |
+| Market | `serum_bids`, `serum_asks` | OpenBook | 買い/売りキュー。 |
+| Market | `serum_event_queue` | OpenBook | イベントキュー。 |
+| Market | `serum_coin_vault`, `serum_pc_vault` | SPL Token | OpenBook マーケットレベルの vault。 |
+| Market | `serum_vault_signer` | OpenBook | マーケットレベルの vault 署名者。 |
+
+## `AmmInfo`
+
+ルート状態アカウント。レイアウトは AMM v4 とほぼ同一（プールパラメータ、小数点、fee、vault/mint 参照）で、ルックアップテーブルを指す `model_data_key` フィールドが追加されています。
+
+```rust
+// raydium-stable/program/src/state.rs (abridged)
+pub struct AmmInfo {
+    pub account_type: u64,              // = 0 (AmmAccount)
+    pub status: u64,                    // bitmask: swap/deposit/withdraw/crank enabled
+    pub nonce: u64,                     // bump for amm_authority
+    pub order_num: u64,
+    pub depth: u64,
+    pub coin_decimals: u64,
+    pub pc_decimals: u64,
+    pub state: u64,                     // state machine (IdleState, etc.)
+    pub reset_flag: u64,
+    pub min_size: u64,
+    pub vol_max_cut_ratio: u64,
+    pub amount_wave: u64,
+    pub coin_lot_size: u64,             // mirrors OpenBook
+    pub pc_lot_size: u64,
+    pub min_price_multiplier: u64,
+    pub max_price_multiplier: u64,
+    pub sys_decimal_value: u64,
+    pub abort_trade_factor: u64,
+    pub price_tick_multiplier: u64,
+    pub price_tick: u64,
+    
+    pub fees: Fees,                     // see below
+    pub out_put: OutPutData,            // PnL, swaps, punish amounts
+    
+    pub coin_vault: Pubkey,
+    pub pc_vault: Pubkey,
+    pub coin_mint: Pubkey,
+    pub pc_mint: Pubkey,
+    pub lp_mint: Pubkey,
+    pub model_data_key: Pubkey,         // ← THE LOOKUP TABLE
+    pub open_orders: Pubkey,            // OpenBook OpenOrders
+    pub serum_market: Pubkey,
+    pub serum_program: Pubkey,
+    pub target_orders: Pubkey,
+    pub amm_admin: Pubkey,              // admin key
+    pub client_order_id: u64,
+    pub lp_amount: u64,                 // LP supply
+    pub lp_net: u64,                    // LP value metric
+    pub padding: [u64; 61],
+}
+
+pub struct Fees {
+    pub min_separate_numerator: u64,
+    pub min_separate_denominator: u64,
+    pub trade_fee_numerator: u64,       // 25
+    pub trade_fee_denominator: u64,     // 10_000 → 0.25%
+    pub pnl_numerator: u64,             // 12
+    pub pnl_denominator: u64,           // 100 → 12% of fee = 0.03% of volume
+    pub swap_fee_numerator: u64,        // 25
+    pub swap_fee_denominator: u64,      // 10_000
+}
+
+pub struct OutPutData {
+    pub need_take_pnl_coin: u64,        // accrued protocol fee (coin)
+    pub need_take_pnl_pc: u64,          // accrued protocol fee (pc)
+    pub total_pnl_pc: u64,
+    pub total_pnl_coin: u64,
+    pub pool_open_time: u64,
+    pub punish_pc_amount: u64,
+    pub punish_coin_amount: u64,
+    pub orderbook_to_init_time: u64,
+    pub swap_coin_in_amount: u128,
+    pub swap_pc_out_amount: u128,
+    pub swap_pc_in_amount: u128,
+    pub swap_coin_out_amount: u128,
+    pub swap_pc_fee: u64,
+    pub swap_coin_fee: u64,
+}
+```
+
+インテグレーター向けの主要フィールド：
+
+- **`model_data_key`** — ルックアップテーブルのアドレス。すべてのインストラクションに渡す必要があります。
+- **`fees`** — AMM v4 と同一の構造。デフォルトは 0.25% の取引手数料、0.22% LP / 0.03% プロトコルの配分。
+- **`coin_vault`**、**`pc_vault`** — プールの vault。
+- **`status`** — swap/deposit/withdraw/crank を制御するビットマスク。
+- **`out_put.need_take_pnl_*`** — `WithdrawPnl` によって回収されます。
+
+## `ModelDataInfo`
+
+ルックアップテーブル。価格/数量ポイントの大規模なスパース配列です。
+
+```rust
+// raydium-stable/program/src/state.rs
+pub const ELEMENT_SIZE: usize = 50000;
+
+pub struct DataElement {
+    pub x: u64,         // table X (e.g., coin amount)
+    pub y: u64,         // table Y (e.g., pc amount)
+    pub price: u64,     // price at (x, y)
+}
+
+pub struct ModelDataInfo {
+    pub account_type: u64,              // = 2 (ModleDataAccount)
+    pub status: u64,                    // Initialized or Uninitialized
+    pub multiplier: u64,                // scale factor for x, y (e.g., 10^6)
+    pub valid_data_count: u64,          // how many elements are populated
+    pub elements: [DataElement; 50000], // the table itself
+}
+```
+
+**ライフサイクル：**
+
+1. **`InitModelData`** がアカウントを作成し、`status = Initialized`、`multiplier = <admin-provided>`、`valid_data_count = 0` を設定します。
+2. **`UpdateModelData`**（1 トランザクションにつき最大 5 回呼び出し）が以下の方法でエレメントを設定します：
+   - 入力：`(index: u64, DataElement)` ペアの配列。
+   - 各エントリを `elements[index]` に書き込みます。
+   - `index >= valid_data_count` の場合に `valid_data_count` をインクリメントします。
+3. **Swap/deposit/withdraw** は `elements[0..valid_data_count]` 内でバイナリサーチと補間を行うルックアップ関数を呼び出します。
+
+## `DataElement`
+
+テーブルのアトミックエントリ。バイナリサーチが機能するには、ソートされている（x 昇順、y 降順、price 昇順）必要があります。
+
+```rust
+pub struct DataElement {
+    pub x: u64,         // X coordinate (e.g., token_a balance, scaled by multiplier)
+    pub y: u64,         // Y coordinate (e.g., token_b balance, scaled by multiplier)
+    pub price: u64,     // price (x/y in scaled form, scaled by multiplier)
+}
+```
+
+テーブルに値を設定する際、管理者はあらかじめスケールされた値を指定します。プログラムはオンチェーンではソート順を検証しません（速度のため）。そのため、誤ったソートは不正確なクォートを引き起こします。
+
+## Authority と vault
+
+AMM v4 と同様：
+
+- **`amm_authority`** はシード `["amm authority"]` を使って導出されたプログラム全体で単一の PDA です。すべてのプール vault を所有し、移動に署名します。
+- **vault** はオーナーが ATA ではなく `amm_authority` である SPL Token アカウントです。
+
+Token-2022 は**サポートされていません**。
+
+## ステータスビットマスク
+
+AMM v4 と同一。swap/deposit/withdraw/crank が有効かどうかを制御します。
+
+## 手数料と PnL トラッキング
+
+AMM v4 と同様。`out_put` 構造体は以下を追跡します：
+
+- **`need_take_pnl_coin`**、**`need_take_pnl_pc`** — 累積したがまだ回収されていないプロトコル手数料。`WithdrawPnl` がこれらを移動させます。
+- **`swap_coin_in_amount`**、`swap_pc_in_amount` など — アナリティクスカウンター。
+
+## アカウントサイズ
+
+**`ModelDataInfo` は大きい**（~1.2 MB、50,000 エレメント × 1 エレメントあたり 24 バイト）。これが Stable プールの作成に明示的なレントとアカウントの事前割り当てが必要な理由です。Raydium SDK とツールはこれを透過的に処理するため、インテグレーターが手動で割り当てる必要はほとんどありません。
+
+## ゼロからアカウントを導出する
+
+AMM v4 と同様に、Stable AMM は**シードキー**（純粋な PDA ではない）を使用します。プールの正規 ID は以下の方法で導出されます：
+
+```
+ammId = createWithSeed(
+  owner: ammAuthority,
+  seed: marketPubkey.toBase58().slice(0, 32),
+  programId: STABLE_PROGRAM_ID,
+)
+```
+
+vault、LP ミント、ターゲット注文なども同様です。実際には SDK または API を使用して事前計算されたアドレスを取得してください。
+
+## 情報の参照先
+
+- **インストラクションのアカウントリスト**：[`products/stable/instructions`](/ja/products/stable/instructions)。
+- **テーブルを使った補間の仕組み**：[`products/stable/math`](/ja/products/stable/math)。
+- **手数料構造と WithdrawPnl**：[`products/stable/fees`](/ja/products/stable/fees)。
+- **OpenBook アカウントの導出**：OpenBook プログラムドキュメント。
+
+出典：
+
+- [Raydium Stable プログラム — `raydium-io/raydium-stable`](https://github.com/raydium-io/raydium-stable) (`program/src/state.rs`)
+- [`reference/program-addresses`](/ja/reference/program-addresses)

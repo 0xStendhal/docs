@@ -1,0 +1,160 @@
+---
+title: "Treasury & RAY buybacks"
+description: "Where Raydium's protocol fees flow, the on-chain addresses that hold them, and the RAY buyback mechanism that converts a portion of fees into RAY held in protocol treasury. Every address is verifiable on-chain."
+---
+
+<Info>
+  Raydium's protocol earns fees from three sources (CLMM, CPMM, AMM v4) and routes them through dedicated **collection addresses** before deploying them in two ways: USDC retained as treasury, or used to buy RAY from the open market for protocol-treasury accumulation. Every address on this page is controlled by the protocol multisig — see [`security/admin-and-multisig`](/security/admin-and-multisig).
+</Info>
+
+## The flow at a glance
+
+```
+Pool fees → Per-program collection address → Either:
+                                              ├── USDC treasury (for ops + grants)
+                                              └── RAY buyback → Buyback holding address
+```
+
+Every flow has an on-chain address you can inspect. Nothing about the buyback or treasury mechanism is off-chain.
+
+## Per-program fee collection addresses
+
+When a swap pays a protocol-side fee (the non-LP portion of the trading fee), the fee is accumulated at a per-program **collection address**. Each program writes to its own address; none of the three programs can write to another's collection account.
+
+| Source | Collection address |
+|---|---|
+| **CLMM** | `projjosVCPQH49d5em7VYS7fJZzaqKixqKtus7yk416` |
+| **CPMM** | `ProCXqRcXJjoUd1RNoo28bSizAA6EEqt9wURZYPDc5u` |
+| **AMM v4 (Standard)** | `PNLCQcVCD26aC7ZWgRyr5ptfaR7bBrWdTFgRWwu2tvF` |
+
+You can verify holdings at any time:
+
+```bash
+# List all token balances at a collection address.
+spl-token accounts --owner projjosVCPQH49d5em7VYS7fJZzaqKixqKtus7yk416
+```
+
+Or via Solscan: search the address; the "Tokens" tab lists every SPL holding.
+
+### What sits in collection addresses
+
+Collection addresses hold a heterogeneous bag of tokens — every quote token of every pool that paid into them. For SOL/USDC pools the collection holds wSOL and USDC; for SOL/RAY it holds wSOL and RAY; etc. The RAY-buyback / USDC-treasury split runs as a separate step that consolidates into either RAY or USDC.
+
+## RAY buybacks
+
+A portion of collected protocol fees is used to **market-buy RAY** — i.e. purchase RAY against existing Raydium pools using fees as the input. Bought-back RAY is sent to a designated holding address and **does not** circulate back into the trading market unless the DAO votes to redeploy it.
+
+### Buyback holding address
+
+| Purpose | Address |
+|---|---|
+| Bought-back RAY accumulation | `DdHDoz94o2WJmD9myRobHCwtx1bESpHTd4SSPe6VEZaz` |
+
+This address is read-only from the protocol's perspective unless the multisig moves it. Inspect it directly:
+
+```bash
+spl-token accounts --owner DdHDoz94o2WJmD9myRobHCwtx1bESpHTd4SSPe6VEZaz
+```
+
+Historical buyback volumes can be reconstructed from the address's incoming transfer log on Solscan.
+
+### Why the buyback is on-market
+
+Raydium's buyback runs through Raydium pools, not OTC. This:
+
+- **Provides observable price impact** — anyone watching the market can see buybacks as buy pressure on real pools.
+- **Pays back to LPs** — the trading fees on the buyback swap are paid to LPs of the pools the buyback routes through.
+- **Eliminates trust assumptions** — there is no off-chain accounting; the chain is the ledger.
+
+The downside is that buybacks contribute to RAY's volatility on the buy side. The team has historically batched buybacks to a regular cadence (weekly or biweekly) rather than randomized small purchases, to minimise market-timing accusations.
+
+### What happens to bought-back RAY
+
+Bought-back RAY accumulates at `DdHDoz...VEZaz`. The DAO can vote to:
+
+- **Hold** as protocol-owned RAY reserves.
+- **Burn** by sending to a non-recoverable address (irreversible supply reduction).
+- **Redeploy** as protocol-owned liquidity (POL) — see the POL discussion in [`operations/dao-and-ray`](/operations/dao-and-ray).
+- **Distribute** to RAY stakers as additional rewards.
+
+Past RIPs have used each option. Check the governance forum for the most recent vote.
+
+## USDC treasury
+
+Fees not used for RAY buyback consolidate to USDC and accumulate at per-program treasury addresses. The treasury funds operations, grants, and partnerships.
+
+| Source | Treasury address |
+|---|---|
+| **CLMM** | `CHynyGLd4fDo35VP4yftAZ9724Gt49uXYXuqmdWtt68F` |
+| **CPMM** | `FS3HipLdf13nhaeN9NhRfGr1cnH84GdNEam3WHhUXVYJ` |
+
+Inspect:
+
+```bash
+spl-token accounts --owner CHynyGLd4fDo35VP4yftAZ9724Gt49uXYXuqmdWtt68F
+```
+
+Outflows from these addresses are governed by the multisig under DAO direction. Every disbursement is on-chain and traceable.
+
+## Pool-creation fees (SOL)
+
+When a user creates a new pool, a one-time SOL creation fee is charged (separately from rent). Creation fees collect at a per-program address.
+
+| Pool type | Creation-fee address |
+|---|---|
+| **CPMM** | `DNXgeM9EiiaAbaWvwjHj9fQQLAX5ZsfHyvmYUNRAdNC8` |
+| **AMM v4 (Standard)** | `7YttLkHDoNj9wyDur5pM1ejNaAvT9X4eqaYcHQqtj2G5` |
+
+Creation fees are denominated in SOL and accumulate over time. They flow to the protocol treasury as part of operational funding. CLMM does not charge a separate creation fee; it relies on rent only.
+
+## Authority structure
+
+**All addresses on this page are owned by the protocol multisig.** No single key holder can move funds; transfers require N-of-M signatures from the multisig committee.
+
+For the multisig composition, signer set, and timelock policy, see [`security/admin-and-multisig`](/security/admin-and-multisig).
+
+## Verifying any flow yourself
+
+Anyone can audit Raydium's fee flow without trusting this documentation:
+
+1. **Pull a swap transaction** from any Raydium pool. Identify the protocol fee transfer instruction.
+2. **Trace the destination** of that transfer. It will be one of the three collection addresses above.
+3. **List the collection address's holdings** via Solscan or `spl-token accounts`.
+4. **Trace outflows** from the collection to the buyback / treasury / creation-fee addresses listed above.
+
+Any discrepancy between expected (per the table above) and observed routing should be reported via [`security/disclosure`](/security/disclosure).
+
+## RAY token reference
+
+For completeness, the canonical RAY mint:
+
+| Field | Value |
+|---|---|
+| Mint | `4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R` |
+| Decimals | 6 |
+| Mint authority | Burned (no further supply can be minted) |
+| Max supply | 555,000,000 |
+
+See [`operations/dao-and-ray`](/operations/dao-and-ray) for the full tokenomics, vesting history, and utility.
+
+## RAY whitepaper
+
+The original RAY token whitepaper covers tokenomics, distribution, and utility design rationale.
+
+- [RAY whitepaper PDF](https://4156559138-files.gitbook.io/~/files/v0/b/gitbook-x-prod.appspot.com/o/spaces%2FKX8cS73yXvgQvrUBJnkm%2Fuploads%2Fuig8ZmmwbNohhUHpfweT%2FRaydium%20Protocol%20(RAY)%20Token%20White%20Paper%20.pdf?alt=media&token=0014ad20-79d3-4462-8f3c-027ccad05002)
+
+The whitepaper predates several DAO votes that have since amended the on-chain reality (e.g. RIP-7 fee redirect, RIP-12 emissions taper). For current parameters, use the on-chain state and recent RIPs as the source of truth.
+
+## Pointers
+
+- [`operations/dao-and-ray`](/operations/dao-and-ray) — RAY tokenomics, governance surface, voting.
+- [`operations/fee-parameters`](/operations/fee-parameters) — how fee splits are set per AmmConfig.
+- [`security/admin-and-multisig`](/security/admin-and-multisig) — authority over these addresses.
+- [`reference/fee-comparison`](/reference/fee-comparison) — fee tiers and protocol shares per program.
+- [`reference/program-addresses`](/reference/program-addresses) — canonical program IDs.
+
+Sources:
+
+- Per-program protocol-fee accounts as configured in deployed AmmConfigs.
+- Public on-chain transaction history for each address (verifiable via Solscan / Solana Explorer).
+- DAO governance forum disclosures of treasury operations.

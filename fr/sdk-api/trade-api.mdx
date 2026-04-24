@@ -1,0 +1,238 @@
+---
+title: "Trade API"
+description: "Endpoint de transaction swap côté serveur de Raydium : obtenir un devis, construire, signer, envoyer. Le modèle d'intégration pour les applications qui souhaitent le routage Raydium sans embarquer le SDK — ce qu'il retourne, en quoi il diffère du SDK, et comment les agrégateurs l'utilisent."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/sdk-api/trade-api)
+</Info>
+
+<Info>
+  La **Trade API** est un ensemble léger d'endpoints sur `transaction-v1.raydium.io` (et quelques chemins miroirs sur `api-v3.raydium.io`) qui obtiennent un devis pour un swap, construisent une transaction Solana prête à être signée, et la retournent en un seul aller-retour. C'est la même interface que l'UI Raydium utilise. Utilisez-la lorsque vous souhaitez le routage Raydium sans embarquer le SDK TS — backends, gestionnaires Blinks, bots Telegram, applications tierces.
+</Info>
+
+## Quand utiliser la Trade API plutôt que le SDK
+
+| Vous souhaitez… | Utiliser |
+|---|---|
+| Intégrer des swaps dans un backend qui ne peut pas embarquer des packages npm (ex. bot Python, service Go, service Rust) | **Trade API** |
+| Afficher un Blink de swap dans une publication sur les réseaux sociaux | **Trade API** |
+| Construire une application navigateur où la réduction de la taille en kilooctets est importante | **Trade API** |
+| Intégrer la logique de routage dans un autre programme Solana (CPI) | Ni l'un ni l'autre — utilisez [`sdk-api/rust-cpi`](/fr/sdk-api/rust-cpi) |
+| Construire un client DEX complet avec prévisualisation de route personnalisée, superpositions de graphiques, heuristiques de frais de priorité | **SDK TS** |
+| Avoir des devis hors-ligne déterministes sans aller-retour réseau | **SDK TS** (avec état de pool local) |
+
+Le SDK est plus riche ; la Trade API est plus simple. Les deux enveloppent les mêmes programmes sous-jacents CPMM/CLMM/AMM v4, donc le swap on-chain résultant est identique.
+
+## Les trois endpoints
+
+### 1. `GET /compute/swap-base-in`
+
+Étant donné un montant d'entrée, choisit un itinéraire et retourne un devis.
+
+```
+GET https://transaction-v1.raydium.io/compute/swap-base-in
+  ?inputMint=So11111111111111111111111111111111111111112
+  &outputMint=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v
+  &amount=1000000000
+  &slippageBps=50
+  &txVersion=V0
+```
+
+Réponse :
+
+```json
+{
+  "id": "b2e4...",
+  "success": true,
+  "version": "V1",
+  "data": {
+    "swapType": "BaseIn",
+    "inputMint":  "So11111111111111111111111111111111111111112",
+    "inputAmount":  "1000000000",
+    "outputMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "outputAmount": "165234567",
+    "otherAmountThreshold": "164408394",
+    "slippageBps": 50,
+    "priceImpactPct": 0.0012,
+    "referrerAmount": "0",
+    "routePlan": [
+      { "poolId": "58oQ...", "inputMint": "So11...", "outputMint": "USDC...", "feeAmount": "2500000", "feeMint": "So11..." }
+    ]
+  }
+}
+```
+
+Le champ `id` est un identifiant de devis opaque transmis à l'endpoint suivant. Le devis est stable pendant ~30 secondes ; au-delà, il faut re-demander un devis.
+
+### 2. `GET /compute/swap-base-out`
+
+Forme inversée : « Je veux recevoir exactement N du token de sortie ; donnez-moi le montant d'entrée requis. »
+
+```
+GET /compute/swap-base-out
+  ?inputMint=<MINT_IN>
+  &outputMint=<MINT_OUT>
+  &amount=<DESIRED_OUTPUT_AMOUNT>
+  &slippageBps=50
+  &txVersion=V0
+```
+
+La structure de réponse est symétrique à `swap-base-in` ; la sémantique du champ `amount` est inversée.
+
+### 3. `POST /transaction/swap-base-in` et `/transaction/swap-base-out`
+
+Prend le devis de l'étape 1 et retourne une transaction versionnée prête à être signée :
+
+```
+POST https://transaction-v1.raydium.io/transaction/swap-base-in
+Content-Type: application/json
+
+{
+  "computeUnitPriceMicroLamports": "50000",
+  "swapResponse": { ... coller l'objet data provenant de swap-base-in ... },
+  "txVersion": "V0",
+  "wallet": "<user_pubkey>",
+  "wrapSol": true,
+  "unwrapSol": false,
+  "inputAccount": "<optional_token_account>",
+  "outputAccount": "<optional_token_account>"
+}
+```
+
+Réponse :
+
+```json
+{
+  "id": "9f1c...",
+  "success": true,
+  "version": "V1",
+  "data": [
+    { "transaction": "<base64-encoded-versioned-transaction>" }
+  ]
+}
+```
+
+Plusieurs transactions peuvent être retournées si le swap nécessite une configuration préalable (ex. création d'ATAs, wrapping de SOL). Signez-les et envoyez-les dans l'ordre.
+
+## Exemple minimal de bout en bout (Python)
+
+```python
+import base64, requests
+from solders.transaction import VersionedTransaction
+from solders.keypair import Keypair
+from solana.rpc.api import Client
+
+rpc = Client("https://api.mainnet-beta.solana.com")
+kp = Keypair.from_bytes(bytes([...]))    # your signer
+
+SOL  = "So11111111111111111111111111111111111111112"
+USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+
+quote = requests.get(
+    "https://transaction-v1.raydium.io/compute/swap-base-in",
+    params={
+        "inputMint": SOL, "outputMint": USDC,
+        "amount": 1_000_000_000, "slippageBps": 50, "txVersion": "V0",
+    },
+).json()
+
+built = requests.post(
+    "https://transaction-v1.raydium.io/transaction/swap-base-in",
+    json={
+        "computeUnitPriceMicroLamports": "50000",
+        "swapResponse": quote,
+        "txVersion": "V0",
+        "wallet": str(kp.pubkey()),
+        "wrapSol": True,
+        "unwrapSol": False,
+    },
+).json()
+
+for entry in built["data"]:
+    raw = base64.b64decode(entry["transaction"])
+    tx = VersionedTransaction.from_bytes(raw)
+    tx.sign([kp])
+    sig = rpc.send_raw_transaction(bytes(tx)).value
+    print(f"Sent: {sig}")
+```
+
+Cela fait ~20 lignes. L'équivalent avec le SDK TS en fait ~30 mais vous offre un contrôle plus riche (sélecteur de route personnalisé, budget de Compute Unit par pool, métadonnées d'erreur détaillées).
+
+## Routage et sélection de pool
+
+La Trade API route à travers **tous** les programmes Raydium (CPMM, CLMM, AMM v4) et choisit la meilleure exécution pour la taille demandée. Caractéristiques :
+
+- **Multi-hop supporté.** Un swap SOL→USDC peut passer par wSOL→JUP→USDC si c'est moins cher.
+- **Fractionnement multi-pool dans le même programme non supporté.** Un seul devis passe par exactement un chemin ; si vous souhaitez répartir la taille sur plusieurs pools, faites-le côté client (deux devis, deux transactions).
+- **Stable vs concentré.** Le routeur utilise préférentiellement CLMM lorsque la liquidité in-range est suffisante, en revenant au CPMM pour les paires longue traîne.
+- **Inclusion d'AMM v4.** Les pools AMM v4 sont inclus dans le routage mais ne sont choisis que lorsqu'ils offrent un meilleur prix que les alternatives CPMM/CLMM.
+
+Pour forcer le routage via un pool spécifique, utilisez le SDK à la place — la Trade API n'expose pas de paramètre de verrouillage de pool.
+
+## Paramètre de référence
+
+Ajoutez `&referrer=<wallet_pubkey>` à l'endpoint de calcul pour percevoir une commission de parrainage de 1% sur le swap. Voir [`user-flows/referrals-and-blinks`](/fr/user-flows/referrals-and-blinks) pour la sémantique. Lorsqu'il est présent :
+
+- `referrerAmount` dans la réponse du devis est le montant absolu (en token d'entrée) qui sera routé vers le référent.
+- La transaction finale contient un transfert SPL token supplémentaire vers l'ATA du référent.
+
+## Frais de priorité
+
+`computeUnitPriceMicroLamports` dans la requête de construction définit les frais de priorité pour la transaction retournée. Règle générale :
+
+- `50_000` (0,00005 lamport/CU × 200k CU ≈ 0,00001 SOL) : minimal, convient aux moments sans congestion.
+- `200_000` : congestion modérée.
+- `1_000_000` : forte congestion.
+
+Pour un ajustement adaptatif, appelez d'abord `getRecentPrioritizationFees` sur votre RPC et passez la médiane. Voir [`integration-guides/priority-fee-tuning`](/fr/integration-guides/priority-fee-tuning).
+
+## Versions de transaction
+
+- `"V0"` retourne une transaction versionnée (`MessageV0`) avec une table de recherche pour les comptes communs. Plus petite, plus rapide. **Recommandé.**
+- `"LEGACY"` retourne une transaction legacy. Plus grande ; à utiliser uniquement si votre wallet/infrastructure ne gère pas V0.
+
+## Formats d'erreur
+
+L'API retourne HTTP 200 avec `success: false` pour les erreurs logiques, HTTP 4xx/5xx pour les erreurs de transport / infrastructure.
+
+Erreurs logiques courantes :
+
+- `"No route found"` — aucun chemin entre les deux tokens à cette taille. Réduisez `amount` ou reconsidérez la paire.
+- `"Insufficient liquidity"` — un itinéraire existe mais dépasserait `slippageBps`. Élargissez le slippage.
+- `"Quote expired"` — `swapResponse` a plus de 30s. Re-demandez un devis.
+- `"Unsupported mint"` — le token n'est pas dans l'univers Raydium (non listé, ou sur un programme obsolète).
+
+## Limites de débit
+
+- **Endpoints de devis :** 120 requêtes/min par IP.
+- **Endpoints de construction :** 60 requêtes/min par IP (coût plus élevé côté serveur).
+- Le dépassement des limites retourne HTTP 429 avec l'en-tête `Retry-After`.
+
+Pour un débit plus élevé, contactez les relations développeurs de Raydium ; des clés de niveau agrégateur sont disponibles.
+
+## Schéma architectural pour les intégrateurs
+
+```
+┌─────────────┐   quote   ┌───────────────┐   build   ┌───────────────┐   sign/send   ┌──────────┐
+│ Your front  │──────────►│ Trade API     │──────────►│ Trade API     │──────────────►│ Solana   │
+│   end       │◄──────────│ /compute/...  │◄──────────│ /transaction/ │               │   RPC    │
+└─────────────┘           └───────────────┘           └───────────────┘               └──────────┘
+                              (stateless)                 (stateless)
+```
+
+Tout est sans état — la seule chose que vous devez transmettre entre l'appel de devis et l'appel de construction est le corps de la réponse du devis lui-même.
+
+## Prochaines étapes
+
+- [`sdk-api/typescript-sdk`](/fr/sdk-api/typescript-sdk) — interface programmatique plus riche avec les mêmes programmes sous-jacents.
+- [`sdk-api/rest-api`](/fr/sdk-api/rest-api) — endpoints en lecture seule (informations sur les pools, informations sur les tokens) pour compléter le côté écriture de la Trade API.
+- [`user-flows/swap`](/fr/user-flows/swap) — flux de swap UI de bout en bout.
+- [`integration-guides/aggregator`](/fr/integration-guides/aggregator) — schéma pour les agrégateurs qui routent à travers de nombreux DEX.
+
+Sources :
+
+- Endpoints live de `transaction-v1.raydium.io`.
+- Inspection de l'onglet réseau de l'UI Raydium (même interface consommée).

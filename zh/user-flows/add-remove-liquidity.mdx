@@ -1,0 +1,273 @@
+---
+title: "添加或移除流动性"
+description: "在 Raydium 三种产品中存入和提取流动性——CPMM 和 AMM v4 使用 LP 代币，CLMM 使用持仓 NFT。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/user-flows/add-remove-liquidity)
+</Info>
+
+<Info>
+  不同产品的流动性操作方式不同。**CPMM 和 AMM v4** 使用可互换的 LP 代币：你存入两种代币，获得代表份额的 LP 代币，燃烧 LP 代币即可提取。**CLMM** 使用持仓 NFT：每个持仓都是具有独立区间的唯一 NFT，你通过"增加"或"减少"其底层流动性来操作，而非铸造可互换份额。
+</Info>
+
+## 产品对比
+
+| | CPMM | AMM v4 | CLMM |
+|--|------|--------|------|
+| LP 表示方式 | 可互换 LP 代币（SPL Token） | 可互换 LP 代币（SPL Token） | 持仓 NFT |
+| 区间 | 始终全区间 | 始终全区间 | 用户自定义 |
+| 存入比例 | 池当前比例 | 池当前比例 | 取决于区间与当前价格的关系 |
+| 奖励累积 | 池费用分配给 LP 持有者 | 池费用 + OpenBook PnL 分配给 LP 持有者 | Swap 费用归持仓持有者；可配置独立奖励流 |
+| 追踪方式 | SPL Token 余额 | SPL Token 余额 | CLMM 持仓 PDA |
+
+## CPMM：存入
+
+### 界面操作
+
+1. 进入池页面。
+2. 输入一种代币的数量——另一种会按池当前比例自动填充。
+3. 查看"您将收到 X LP 代币"及在池中的份额占比。
+4. 确认。
+
+### 编程方式
+
+```ts
+const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId });
+
+const { execute, transaction } = await raydium.cpmm.addLiquidity({
+  poolInfo:  pool.poolInfo,
+  poolKeys:  pool.poolKeys,
+  inputAmount: new BN(1_000_000_000),   // 1 of mintA (9 decimals)
+  baseIn: true,                          // the amount is for mintA; mintB auto-computed
+  slippage: 0.01,                        // 1% tolerance on ratio
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+SDK 会自动处理 ATA 创建、Token-2022 转账手续费调整，以及在需要时封装 SOL。
+
+## CPMM：提取
+
+### 界面操作
+
+1. 池页面 → "移除"标签页。
+2. 输入要燃烧的 LP 代币数量（或使用百分比滑块）。
+3. 预览将收到的 mintA + mintB 数量。
+4. 确认。
+
+### 编程方式
+
+```ts
+const { execute } = await raydium.cpmm.withdrawLiquidity({
+  poolInfo: pool.poolInfo,
+  poolKeys: pool.poolKeys,
+  lpAmount: new BN(100_000_000),         // burn 100M LP units
+  slippage: 0.01,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+## AMM v4：存入与提取
+
+API 结构与 CPMM 相同，但通过 `raydium.liquidity` 调用：
+
+```ts
+const pool = await raydium.liquidity.getPoolInfoFromRpc({ poolId });
+
+// Deposit:
+await raydium.liquidity.addLiquidity({
+  poolInfo: pool.poolInfo,
+  amountInA: new BN(1_000_000_000),
+  amountInB: new BN(100_000_000),
+  // ...
+});
+
+// Withdraw:
+await raydium.liquidity.removeLiquidity({
+  poolInfo: pool.poolInfo,
+  lpAmount: new BN(50_000_000),
+  // ...
+});
+```
+
+**与 CPMM 的区别：**
+
+- 不支持 Token-2022——AMM v4 仅接受 SPL Token 代币。
+- 奖励累积包含 OpenBook PnL，通过 `MonitorStep` 曲柄计入。如果自上次曲柄调用以来已累积 PnL，你的 LP 份额可能略高于预期。
+- 手续费规则使用 `x/10_000` 而非 `x/1_000_000`（详见 [`algorithms/constant-product`](/zh/algorithms/constant-product)）。请正确显示。
+
+大多数用户应将 AMM v4 持仓迁移至 CPMM——参见 [`user-flows/migrate-amm-v4-to-cpmm`](/zh/user-flows/migrate-amm-v4-to-cpmm)。
+
+## CLMM：开仓 / 增加 / 减少 / 关闭持仓
+
+CLMM 持仓是 NFT，共有四种操作：
+
+1. **开仓** — 铸造一个带有初始区间和流动性的新持仓 NFT。
+2. **增加流动性** — 向现有持仓（同一 NFT）添加更多流动性。
+3. **减少流动性** — 从持仓中移除流动性（部分提取）。
+4. **关闭持仓** — 减至零并燃烧 NFT。
+
+### 开仓
+
+```ts
+const pool = await raydium.clmm.getPoolInfoFromRpc({ poolId });
+
+const { execute, extInfo } = await raydium.clmm.openPositionFromBase({
+  poolInfo:   pool.poolInfo,
+  poolKeys:   pool.poolKeys,
+  tickLower:  TickUtils.getTickWithPriceAndTickspacing(new Decimal("80"),  pool.poolInfo.config.tickSpacing, ...),
+  tickUpper:  TickUtils.getTickWithPriceAndTickspacing(new Decimal("120"), pool.poolInfo.config.tickSpacing, ...),
+  base:       "MintA",
+  baseAmount: new BN(500_000_000),       // 0.5 mintA
+  otherAmountMax: new BN(100_000_000),   // up to 100 mintB
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+console.log("Position NFT:", extInfo.nftMint.toBase58());
+```
+
+`baseAmount` 结合 tick 区间决定了另一种代币的需求量。当前价格接近 `tickLower` 时，另一种代币的需求量趋近于 0；接近 `tickUpper` 时，持仓几乎全部由 mintB 组成。
+
+### 增加流动性
+
+```ts
+const position = await raydium.clmm.getPositionInfo({ nftMint });
+
+await raydium.clmm.increasePositionFromBase({
+  poolInfo:   pool.poolInfo,
+  positionNftMint: position.nftMint,
+  base:       "MintA",
+  baseAmount: new BN(100_000_000),
+  otherAmountMax: new BN(50_000_000),
+  txVersion: TxVersion.V0,
+});
+```
+
+### 减少流动性
+
+```ts
+await raydium.clmm.decreaseLiquidity({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: position.nftMint,
+  liquidity:       new BN(1_000_000_000),  // partial: burn this much liquidity
+  amountMinA:      new BN(0),
+  amountMinB:      new BN(0),
+  closePosition:   false,                   // keep the NFT
+  txVersion: TxVersion.V0,
+});
+```
+
+### 关闭持仓
+
+将 `closePosition: true` 并设置 `liquidity: position.liquidity` 以完全平仓：
+
+```ts
+await raydium.clmm.decreaseLiquidity({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: position.nftMint,
+  liquidity:       position.liquidity,
+  closePosition:   true,
+  amountMinA:      new BN(0),
+  amountMinB:      new BN(0),
+  txVersion: TxVersion.V0,
+});
+```
+
+关闭持仓可收回 NFT 租金（约 0.003 SOL）和持仓 PDA 租金（约 0.003 SOL）。
+
+## CLMM：存入时的比例问题
+
+如果当前价格在持仓区间之外，则存入为**单边**——只需要一种代币：
+
+- 当前价格 < `tickLower`：只需 mintA。
+- 当前价格 > `tickUpper`：只需 mintB。
+
+这有时是有意为之（你希望建立一个类限价单的持仓，等价格进入区间后逐步成交），有时是误操作（区间设置有误）。UI 会在单边存入时提示警告。
+
+## CLMM 未收取的费用
+
+CLMM 持仓以 `tokenFeesOwedA` / `tokenFeesOwedB` 的形式累积费用——不会自动添加到持仓流动性中。收取方式：
+
+```ts
+await raydium.clmm.collectFee({
+  poolInfo: pool.poolInfo,
+  positionNftMint: position.nftMint,
+  txVersion: TxVersion.V0,
+});
+```
+
+减少流动性时也会触发费用收取，因此关仓+收费可在一笔交易中完成。
+
+## 持仓奖励
+
+如果池有奖励流，需单独收取：
+
+```ts
+await raydium.clmm.collectRewards({
+  poolInfo: pool.poolInfo,
+  positionNftMint: position.nftMint,
+  txVersion: TxVersion.V0,
+});
+```
+
+参见 [`user-flows/claim-rewards`](/zh/user-flows/claim-rewards)。
+
+## 验证
+
+存入后（CPMM/AMM v4）：
+
+```ts
+const lpBalance = await connection.getTokenAccountBalance(userLpAta);
+console.log("LP token balance:", lpBalance.value.uiAmountString);
+```
+
+开仓/增仓后（CLMM）：
+
+```ts
+const position = await raydium.clmm.getPositionInfo({ nftMint });
+console.log("Liquidity:", position.liquidity.toString());
+console.log("Range:", position.tickLower, "→", position.tickUpper);
+```
+
+## 常见问题
+
+### 1. 存入比例的 Slippage
+
+存入比例（每种代币的数量）在报价时计算。如果在报价到执行之间池价格发生变动，比例将会偏差。Raydium 程序会强制执行 slippage 限制，超出则回滚。默认 1% 通常足够；对于波动性较大的交易对可适当调高。
+
+### 2. 存入时 Token-2022 转账手续费
+
+存入带转账手续费的 Token-2022 代币时：池金库实际收到的金额少于你发送的金额。LP 代币计算基于实际收到的金额，因此你的份额会小于预期。UI 应显示相关提示；如果你在开发，请阅读 [`algorithms/token-2022-transfer-fees`](/zh/algorithms/token-2022-transfer-fees)。
+
+### 3. 提取时的粉尘余额
+
+从 CPMM/AMM v4 提取时，舍入可能在金库中留下 1–2 个最小单位。这是无害的，除了对精确精度的 LP 有所影响外不会产生任何问题。CLMM 也存在同样情况——按流动性减少时会向下舍入到整数代币单位。
+
+### 4. CLMM 持仓 ≠ LP 代币
+
+新的 CLMM 用户有时会尝试对"LP 代币"使用 `getTokenAccountBalance` 但看不到任何余额。CLMM 持仓是 NFT；请通过 `getOwnerPositionInfo` 枚举查询。
+
+### 5. 关闭持仓时存在未收取奖励
+
+`closePosition: true` 需要在交易中包含奖励认领的 remaining accounts。如果你手动构建交易并遗漏了这些账户，关仓操作会回滚。请使用 `raydium.clmm.decreaseLiquidity`，它会自动处理 remaining accounts。
+
+## 相关链接
+
+- [`products/cpmm/accounts`](/zh/products/cpmm/accounts)、[`products/clmm/accounts`](/zh/products/clmm/accounts)、[`products/amm-v4/accounts`](/zh/products/amm-v4/accounts) — 链上状态。
+- [`user-flows/claim-rewards`](/zh/user-flows/claim-rewards) — 奖励收取。
+- [`integration-guides/wallet-integration`](/zh/integration-guides/wallet-integration) — 在钱包 UI 中显示持仓。
+- [`algorithms/clmm-math`](/zh/algorithms/clmm-math) — 区间比例公式。
+
+来源：
+
+- Raydium SDK v2 `cpmm` / `liquidity` / `clmm` 模块。

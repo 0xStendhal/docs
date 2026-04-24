@@ -1,0 +1,218 @@
+---
+title: "AMM v4 → CPMM への移行"
+description: "AMM v4 プールから CPMM プールへの流動性移行：移行前チェックリスト、スクリプトによる手順、検証方法。プール運営者と個人 LP の両方を対象。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/user-flows/migrate-amm-v4-to-cpmm)
+</Info>
+
+<Info>
+  AMM v4 は完全に稼働中であり、廃止の予告もありません。移行は選択であり、強制ではありません。ただし、CPMM はより有利な LP 手数料配分（デフォルトでは全手数料収入が LP へ。AMM v4 はプロトコルが約 12% を取得）、低い作成コスト、Token-2022 サポート、OpenBook への依存なしといった利点があります。活発に取引されるペアでは、LP 手数料の向上が移行を正当化することがほとんどです。
+</Info>
+
+## 移行する理由
+
+| 項目 | AMM v4 | CPMM |
+|-----------|--------|------|
+| 手数料の受取先 | 3 bps をプロトコル、22 bps を LP（合計 25 bps） | 全 25 bps を LP（デフォルト） |
+| OpenBook 依存 | あり — プールの計算に OpenBook マーケットが必要 | なし |
+| 作成コスト | 約 0.6 SOL（OpenBook マーケット + プール） | 約 0.15 SOL |
+| Token-2022 サポート | なし | あり |
+| 新規上場のルーティング | まれ | デフォルト |
+| スワップあたりの CU | 約 140k | 約 140k（Token-2022 は約 180k） |
+| アドレスルックアップテーブル | 旧 LUT（RPC で引き続き解決） | 管理された最新 LUT |
+
+ペアの取引量が多い場合、LP 手数料の向上だけで移行を正当化できます。月単位で複利計算すると、取引手数料の 12% は無視できない額です。
+
+## 移行前チェックリスト
+
+**プール運営者 / プロジェクトトレジャリー**向け：
+
+- [ ] 移行タイムラインを LP に告知する（Twitter、Discord、Telegram）。
+- [ ] 日時を決定する。LP に ≥48 時間の猶予を設ける。
+- [ ] 移行先 CPMM プールの AmmConfig が、維持したい AMM v4 の手数料ティアに一致していることを確認する（0.25% がデフォルトの対応）。
+- [ ] 移行後のアナウンス（新しいプール ID、新しい LP ミント、新しいファームがあれば）を準備する。
+
+**個人 LP** 向け：
+
+- [ ] プロジェクトの移行に従うか確認する。プロジェクトが移行しない場合、新しいプールで唯一の LP になりたいか検討する。
+- [ ] ウォレットに 2 回のプール操作分の SOL があることを確認する（合計約 0.02 SOL）。
+- [ ] 現在の AMM v4 LP 残高と期待される原資産量をメモしておく。
+
+## スクリプトによる移行：個人 LP
+
+移行は概念的にシンプルです：AMM v4 から出金し、CPMM に入金するだけです。専用の「移行」インストラクションはなく、2 つの独立した操作です。
+
+### ステップ 1 — AMM v4 から出金
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({ connection, owner, cluster: "mainnet" });
+
+const ammV4PoolId = "LegAcyAMMv4PoolId...";
+const pool        = await raydium.liquidity.getPoolInfoFromRpc({ poolId: ammV4PoolId });
+
+// Withdraw all LP.
+const myLpBalance = /* fetch from user's LP ATA */ new BN("...");
+
+const { execute: withdrawExec } = await raydium.liquidity.removeLiquidity({
+  poolInfo: pool.poolInfo,
+  poolKeys: pool.poolKeys,
+  lpAmount: myLpBalance,
+  slippage: 0.01,
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+});
+
+await withdrawExec({ sendAndConfirm: true });
+console.log("Withdrew from AMM v4");
+```
+
+### ステップ 2 — CPMM に入金
+
+```ts
+const cpmmPoolId = "NewCpmmPoolId...";
+const newPool    = await raydium.cpmm.getPoolInfoFromRpc({ poolId: cpmmPoolId });
+
+// Fetch current balances of both mints in the wallet.
+const balA = await connection.getTokenAccountBalance(userAtaA);
+const balB = await connection.getTokenAccountBalance(userAtaB);
+
+const { execute: depositExec } = await raydium.cpmm.addLiquidity({
+  poolInfo:    newPool.poolInfo,
+  poolKeys:    newPool.poolKeys,
+  inputAmount: new BN(balA.value.amount),
+  baseIn:      true,
+  slippage:    0.01,   // allow 1% ratio drift
+  txVersion:   TxVersion.V0,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+});
+
+await depositExec({ sendAndConfirm: true });
+console.log("Deposited into CPMM");
+```
+
+### 注意事項
+
+- **レシオのズレ**：出金と入金の間に、CPMM プールの価格が AMM v4 プールの価格と一致しない場合があります。CPMM プールの流動性比率が大きく異なる場合、残高の一部が収まらず（端数として残る）、これは移行コストとして受け入れてください。
+- **1 トランザクション vs 2 トランザクション**：サイズが許す場合、両方を 1 つのバージョン付きトランザクションにまとめることができます。V0 + ルックアップテーブルで通常収まります。原子性が保証され（資金が LP から外れている期間がなくなる）、ただし CU が多く必要です。
+- **ファームステーク**：AMM v4 LP がファームにステークされている場合は、先にアンステーク（別の tx）してから移行してください。移行先 CPMM プールに独自のファームがある場合は、新しい LP トークンをそこにステークしてください。
+
+## スクリプトによる移行：プロジェクトトレジャリー
+
+AMM v4 プールに大きな LP を持つプロジェクトの場合、手順は上記と同じで、加えて連携が必要です：
+
+1. **事前にアナウンス**する。
+2. **CPMM プールを先にシード**する（作成し、初期流動性を入金して LP に移行先を提供する）。
+3. **トレジャリー LP を先に移行**し、公式に発表して信頼を示す。
+4. **ファームを移行**する（該当する場合）：旧ファームをクローズし、CPMM LP ミントを指す新しいファームを開設する。
+5. **個人 LP の移行を監視**する。数日から数週間かけて順次移行される。
+6. **旧プールを廃止**する — 自然に縮小させるか、十分な時間が経過した後に最後の端数を出金する。
+
+## 検証
+
+### 出金後
+
+```ts
+const lpBalance = await connection.getTokenAccountBalance(userAmmV4LpAta);
+console.log("AMM v4 LP balance (should be near 0):", lpBalance.value.uiAmountString);
+
+const mintABalance = await connection.getTokenAccountBalance(userAtaA);
+const mintBBalance = await connection.getTokenAccountBalance(userAtaB);
+console.log("Mint A in wallet:", mintABalance.value.uiAmountString);
+console.log("Mint B in wallet:", mintBBalance.value.uiAmountString);
+// Compare against pre-withdraw expectation.
+```
+
+### 入金後
+
+```ts
+const newLpBalance = await connection.getTokenAccountBalance(userCpmmLpAta);
+console.log("CPMM LP balance:", newLpBalance.value.uiAmountString);
+
+// Confirm pool info from chain.
+const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId: cpmmPoolId });
+console.log("Pool TVL:", pool.poolInfo.tvl);
+```
+
+### 移行の証明
+
+透明性のために（プロジェクトのアナウンス、DAO の投票など）、2 つのトランザクション署名を公開してください：
+
+```
+Withdraw from AMM v4: https://solscan.io/tx/<sig1>
+Deposit to CPMM:     https://solscan.io/tx/<sig2>
+```
+
+## ロールバックの考慮事項
+
+ロールバック（CPMM → AMM v4）は手順的には同じです — CPMM から出金し、AMM v4 に入金するだけです。ただし：
+
+- **AMM v4 プールの作成はコストが高い**（存在しないプールを作成する場合は約 0.6 SOL）。
+- **OpenBook マーケットが必要** — AMM v4 は対応する OpenBook マーケットなしでは存在できません。
+- **通常メリットなし** — OpenBook の可視性が特に必要でない限り、CPMM は AMM v4 と同等かそれ以上の LP 経済性を持ちます。
+
+移行が特定の理由（例：製品固有のバグ）で誤りだったと判明した場合、通常はロールバックよりも CPMM のパッチを待つことが解決策です。
+
+## よくある疑問
+
+### 「AMM v4 LP がファームにステークされています。移行できますか？」
+
+先にアンステーク（ファームの `withdraw`）し、次に AMM v4 から LP を出金し、次に CPMM に入金し、新しい CPMM ファームがあればそこにステークしてください。4 つのトランザクションなので、スクリプト化する価値があります。
+
+### 「CPMM プールがまだ存在しません。」
+
+プロジェクトが CPMM プールをまだ作成していない場合、以下の選択肢があります：
+
+1. プロジェクトがプールを作成するのを待つ（推奨）。
+2. 自分でプールを作成する（ただし、約 0.15 SOL を負担し、最初の LP となるため — レシオのズレのリスクをすべて負う）。
+
+ほとんどの LP は待つべきです。
+
+### 「大きなポジションがあります。スリッページはどうなりますか？」
+
+小さなプールでは、LP の出金だけでも価格が動く可能性があります。プール TVL の 10% 以上を出金する場合：
+
+1. 小分けにして出金する（それぞれ 5%ずつ）。
+2. 小分けの間に小さなスワップでリバランスする。
+3. 次に進む前に LP レシオが安定するのを待つ。
+
+時間はかかりますが価値を保全できます。あるいは、価格を動かさない同時多 LP 移行をプロジェクトと調整して実施する方法もあります。
+
+### 「移行し忘れた LP トークンはどうなりますか？」
+
+旧プールに残り、AMM v4 の手数料シェアを引き続き得られます。移行は強制ではありません。旧プールが非流動になった場合、そこからの出金はわずかに損失が増えますが、引き続き機能します — プールの計算式は時間とともに劣化しません。
+
+## 落とし穴
+
+### 1. 移行先の ATA が作成されていない
+
+新しい LP ミントを一度も保有したことがない場合、入金時に ATA の作成が必要です。SDK はこれを処理しますが、手動スクリプトではよく忘れて `AccountNotFound` で失敗します。
+
+### 2. 2 番目の tx の優先手数料
+
+両方のトランザクションに適切な優先手数料が必要です。ネットワーク混雑時、最初の tx がランディングしている間に 2 番目が保留になる可能性があり、トークンがまだ再入金されていない状態になります。監視して再試行してください。
+
+### 3. 誤った CPMM プール
+
+同じペアに対して複数の CPMM プール（異なる AmmConfig）が存在する可能性があります。最初に API が返したものではなく、TVL が最も高いもの、またはプロジェクトが明示的に推奨するものを選択してください。
+
+### 4. 税務上の影響
+
+一部の地域では、LP の出金は課税イベント（入金時の原価に対して損益が実現）です。移行によって税務上の責任が生じる可能性があります。お住まいの地域のルールをご確認ください。
+
+## 関連リンク
+
+- [`products/cpmm/overview`](/ja/products/cpmm/overview) — CPMM を選ぶ理由。
+- [`user-flows/create-cpmm-pool`](/ja/user-flows/create-cpmm-pool) — 移行先プールの作成。
+- [`user-flows/add-remove-liquidity`](/ja/user-flows/add-remove-liquidity) — 入出金の仕組み。
+- [`products/amm-v4/overview`](/ja/products/amm-v4/overview) — AMM v4 の製品コンテキスト。
+
+参考：
+
+- Raydium SDK v2 `liquidity`（AMM v4）および `cpmm` モジュール。

@@ -1,0 +1,207 @@
+---
+title: "アーキテクチャ"
+description: "Raydium のエンドツーエンドアーキテクチャ：4つのオンチェーンプログラム、それらが依存する共有 PDA および config アカウント、そしてそれらの前面に立つオフチェーンサーフェス（API、SDK、インデクサー）。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/protocol-overview/architecture)
+</Info>
+
+<Info>
+  **このページはドキュメントにおける唯一の正規アーキテクチャ図です。** 他のすべての章は、システムを再描画するのではなく、このページにリンクしています。プログラム ID はこのページには埋め込まれていません — 1か所だけで更新できるように [`reference/program-addresses`](/ja/reference/program-addresses) に置かれています。
+</Info>
+
+## Raydium とは何か
+
+Raydium は**1つのプログラムではありません**。共通のオフチェーンサーフェス（REST API、TypeScript SDK、IDL レジストリ）といくつかの規約（authority PDA、fee-config アカウント、admin マルチシグ）を共有する、独立したオンチェーン Solana プログラムの集合体です。ユーザーの操作 — swap、預け入れ、farm ハーベスト — はそれらのプログラムのうちの正確に1つにルーティングされます。オフチェーンサーフェスが、それらを単一のプロダクトのように見せています。
+
+オンチェーンのフットプリントは4種類のプログラムに分類されます：
+
+1. **AMM プログラム** — それぞれ独自のフォーマットと価格計算を持つ、4つの独立したプール プログラム：
+   - **AMM v4** — オリジナルの定積 AMM。元々は OpenBook（旧 Serum）マーケットにカーブをミラーするハイブリッド設計でしたが、OpenBook との統合は廃止され、現在はプールがカーブに対する純粋な AMM として動作しています。多くのメジャーペアで最も深い取引場所です。
+   - **CPMM** — Solana ネイティブで構築されたシンプルな定積 AMM（`x · y = k`）で、Token-2022 を一流サポートします。**新しい定積プールに推奨されるプログラムです。**
+   - **CLMM** — Uniswap v3 スタイルの集中流動性 AMM。流動性は価格レンジに提供され、手数料はポジションごとに発生し、状態はティックと `sqrt_price_x64` を中心に整理されています。
+   - **Stable AMM** — ルーターがステーブルコイン相関ペアに使用するルックアップテーブル価格曲線を持つ StableSwap スタイルのプログラム（AMM v4 からフォーク）。現在、UI でプール作成の主要オプションとしては表示されていません。
+2. **報酬分配** — **Farm**（v3 / v5 / v6、v6 がアクティブ世代；v3/v5 は段階的廃止のみ）。
+3. **トークン ローンチ** — **LaunchLab**、ボンディングカーブ プログラム。成功したローンチはローンチの設定に応じて AMM v4 プールまたは CPMM プールのいずれかに**グラデュエート**し、LP は LP-Lock プログラムを通じてラップされます。
+4. **流動性プリミティブ** — **AMM Routing**（1つのトランザクションで4つの AMM プログラムに CPI する オンチェーンマルチプール ルーター）と **LP-Lock / Burn & Earn**（手数料請求を開放したまま LP ポジションをロック）。
+
+スタックの残りの部分 — REST API、Transaction API、TypeScript SDK、UI — は、これらのプログラムを Solana と SPL Token / Token-2022 の上で構成するオフチェーンインフラです。Perps サーフェスは Orderly Network 上の独立した統合であり、オンチェーン Raydium プログラムではないため、この図からは除外されています。
+
+## 正規の図
+
+```mermaid
+flowchart TB
+  subgraph user ["User entry points"]
+    UI["Raydium web UI<br/>raydium.io"]
+    AGG["External aggregators<br/>Jupiter, 1inch, etc."]
+    CUST["Custom apps<br/>(SDK / direct CPI)"]
+  end
+
+  subgraph offchain ["Off-chain surface"]
+    API["REST API<br/>api-v3.raydium.io"]
+    TXAPI["Transaction API<br/>transaction-v1.raydium.io"]
+    SDK["TypeScript SDK<br/>@raydium-io/raydium-sdk-v2"]
+    IDL["IDL registry<br/>raydium-io/raydium-idl"]
+    IDX["Indexers &<br/>price feeds"]
+  end
+
+  subgraph onchain ["On-chain programs (Solana mainnet-beta)"]
+    subgraph amms ["AMM programs"]
+      direction TB
+      AMM4["AMM v4<br/>constant-product"]
+      CPMM["CPMM<br/>standard AMM"]
+      CLMM["CLMM<br/>concentrated liquidity"]
+      STABLE["Stable AMM<br/>lookup-table curve"]
+    end
+
+    subgraph support ["Support programs"]
+      direction TB
+      ROUTE["AMM Routing<br/>multi-pool router"]
+      FARM["Farm v6<br/>(v3 / v5 wind-down)"]
+      LAUNCH["LaunchLab<br/>bonding-curve launches"]
+      LOCK["LP-Lock /<br/>Burn & Earn"]
+    end
+  end
+
+  subgraph solana ["Solana platform primitives"]
+    TOKEN["SPL Token<br/>+ Token-2022"]
+    OB["OpenBook v2<br/>(CLOB; AMM v4 wiring inert)"]
+    SYS["System / Rent /<br/>Associated Token"]
+  end
+
+  %% Client paths
+  UI --> SDK
+  CUST --> SDK
+  AGG --> TXAPI
+  AGG --> ROUTE
+
+  %% Off-chain composition
+  SDK --> API
+  SDK --> TXAPI
+  SDK --> IDL
+  SDK --> AMM4
+  SDK --> CPMM
+  SDK --> CLMM
+  SDK --> FARM
+  SDK --> LAUNCH
+  SDK --> LOCK
+
+  TXAPI --> ROUTE
+  TXAPI --> CPMM
+  TXAPI --> CLMM
+
+  API --> IDX
+  IDX --> AMM4
+  IDX --> CPMM
+  IDX --> CLMM
+  IDX --> STABLE
+  IDX --> LAUNCH
+
+  %% Routing → AMM programs (CPI)
+  ROUTE --> AMM4
+  ROUTE --> CPMM
+  ROUTE --> CLMM
+  ROUTE --> STABLE
+
+  %% LaunchLab graduation paths
+  LAUNCH -- "MigrateToAmm" --> AMM4
+  LAUNCH -- "MigrateToCpswap" --> CPMM
+  LAUNCH --> LOCK
+
+  %% LP-Lock wraps LP from CPMM / CLMM pools
+  LOCK --> CPMM
+  LOCK --> CLMM
+
+  %% Programs → SPL Token / Token-2022
+  AMM4 --> TOKEN
+  CPMM --> TOKEN
+  CLMM --> TOKEN
+  STABLE --> TOKEN
+  FARM --> TOKEN
+  LAUNCH --> TOKEN
+  LOCK --> TOKEN
+
+  %% AMM v4's historical OpenBook wiring is inert
+  AMM4 -. "inert" .-> OB
+
+  %% Programs → System / Rent / ATA
+  AMM4 --> SYS
+  CPMM --> SYS
+  CLMM --> SYS
+  STABLE --> SYS
+  FARM --> SYS
+  LAUNCH --> SYS
+  LOCK --> SYS
+  ROUTE --> SYS
+```
+
+この図が表す主要な不変条件：
+
+- **AMM プログラムは対等です。** CPMM は CLMM を呼び出しません；CLMM は AMM v4 を呼び出しません；Stable AMM は独自のプログラムです。1つのプールへの直接 swap は正確に1つの AMM プログラムだけに触れます。1つのトランザクションで複数の AMM を構成する唯一のプログラムは **AMM Routing** であり、ルートがプールタイプをまたぐ場合に AMM v4 / CPMM / CLMM / Stable AMM に CPI します。
+- **SDK と Transaction API は構成レイヤーであり、プログラムではありません。** Web UI やアグリゲーターが「3つのプールを通じた swap」トランザクションを構築する際、SDK（クライアント側）または Transaction API（サーバー側）が REST API から取得したクォートを使って命令を組み合わせます。チェーンは N 個の命令を持つ単一の Solana トランザクションを見るだけで、フロー全体を所有するオーケストレーター プログラムはありません。
+- **AMM v4 の OpenBook 配線は不活性です。** AMM v4 は OpenBook にバインドされた唯一の AMM でしたが、その統合は廃止されました — プールはもはや流動性を OpenBook に共有せず、`MonitorStep` はクランクされず、OpenBook の障害は現在の swap トラフィックに影響しません。マーケット アカウントは後方互換性のためにプールの `AmmInfo` に残っていますが、未使用の状態を参照しています。CPMM、CLMM、Stable AMM には CLOB への依存関係がありませんでした。
+- **LaunchLab は2つの AMM プログラムのいずれかにグラデュエートします。** 成功したローンチは `migrate_type` に応じて `MigrateToAmm`（ターゲット：AMM v4）または `MigrateToCpswap`（ターゲット：CPMM）を呼び出します；Token-2022 ローンチは常に CPMM に移行します。グラデュエート後の LP は `PlatformConfig` を介して分割され、クリエーター/プラットフォームの分け前は LP-Lock プログラムを通じて Fee Key NFT（Burn & Earn パターン）としてラップされます。
+- **LP-Lock は第5の AMM ではなく、ラッパーです。** 基礎となる手数料を引き出し能力を公開せずに請求できるように、クリエーターに代わって PDA の下に LP ポジションを保持します。CPMM と CLMM プールの上に構成されます。
+- **オフチェーンサーフェスは互いを補完します。** REST API はキャッシュ付きの読み取り専用；Transaction API はサーバー側で署名準備済みトランザクションを構築；SDK はクライアント側で構築します。3つすべてが、スキーマの信頼できる情報源として同じ IDL レジストリに依存しています。
+
+## データフロー：CPMM swap のエンドツーエンド
+
+具体的なイメージを持つために、Raydium UI から CPMM プールで USDC → RAY を swap する際に何が起こるかを示します。（AMM v4 と CLMM は必要なアカウントが異なりますが、高レベルの形は同じです。）
+
+1. **クォートリクエスト（オフチェーン）。** UI は `GET https://api-v3.raydium.io/compute/swap-base-in` を入力 mint、出力 mint、金額、スリッページ許容範囲とともに呼び出します。API はインデクサーを参照し、ルート（複数のプールを経由する可能性あり）を選択し、クォートとクライアントが必要とするプログラム ID、プール ID、手数料アカウントのリストを返します。
+2. **トランザクション構築（クライアント + SDK）。** クライアントはクォートを `raydium-sdk-v2` に渡します。SDK は必要なすべての PDA（authority PDA、プール状態、observation、vault — [`products/cpmm/accounts`](/ja/products/cpmm/accounts) を参照）を解決し、ユーザーの associated token アカウントを注入し（不足している場合は Associated Token Program で作成）、未署名の `Transaction` を出力します。
+3. **ウォレット署名。** ユーザーのウォレットがトランザクションに署名します。Raydium 固有の部分はここにはなく、これは標準的な Solana ウォレットフローです。
+4. **オンチェーン実行。** 署名されたトランザクションが Raydium **CPMM プログラム**に届き、（a）プール状態を検証し、（b）プールの fee config で定積曲線を適用し、（c）SPL Token / Token-2022 への CPI でユーザーの ATA とプール vault の間でトークンを移動させ、（d）TWAP のために `observation` アカウントを更新し、（e）リターンします。
+5. **インデクサー取り込み。** Solana RPC は数スロット後にプログラムログを公開します。Raydium のインデクサーはそれらを解析し、プールのリザーブ、24h ボリューム、APR を更新し、次の `/pools/info/ids` リクエストに更新された値を提供します。
+
+ステップ 2〜4 はすべて単一の Solana トランザクション内で発生します。API は**ステップ 1**（クォート）と**ステップ 5**（次回のインデクシング）にのみ関与します。API がダウンしていても、ライブ SDK と Solana RPC を持つクライアントはトランザクションを実行できます — ただし、ルートを自分で計算する必要があります。
+
+## 共有インフラ
+
+すべてのプロダクトで使用されるプリミティブがいくつかあり、後の章が再定義なしに参照できるように一度命名しておく価値があります。詳細は [`protocol-overview/shared-infrastructure`](/ja/protocol-overview/shared-infrastructure) にあります；これはインデックスです。
+
+| プリミティブ | 概要 | 定義場所 |
+|-----------|------------|---------------------|
+| **Authority PDA** | トークン vault を実際に制御するプログラム所有の署名者。ユーザーは vault authority を保持しません。 | プログラムごと；CPMM は `vault_and_lp_mint_auth_seed` を使用 — [`products/cpmm/accounts`](/ja/products/cpmm/accounts) を参照。 |
+| **Config アカウント** | 手数料率、admin キー、fund/クリエーター宛先を保持するプログラムごとのアカウント。CPMM では `u16` でインデックス付け（`amm_config[index]`）。 | [`reference/program-addresses`](/ja/reference/program-addresses) にそれらを返す API エンドポイントが記載されています。 |
+| **Protocol/fund/creator 手数料分割** | 単一の取引手数料が決済時に3（場合によっては4）つに分割されます。CPMM と CLMM で同じパターン、異なるパラメーター。 | [`reference/fee-comparison`](/ja/reference/fee-comparison) |
+| **Observation アカウント** | TWAP に使用される価格サンプルのリングバッファー。すべての swap で書き込まれます。 | [`products/cpmm/accounts`](/ja/products/cpmm/accounts)、[`products/clmm/accounts`](/ja/products/clmm/accounts) |
+| **REST API (`api-v3.raydium.io`)** | プールメタデータ、ポジション、farm 状態、クォート計算のための単一の公開読み取り API。 | [`sdk-api/rest-api`](/ja/sdk-api/rest-api) |
+| **IDL レジストリ** | すべてのプログラムの Anchor IDL。[`github.com/raydium-io/raydium-idl`](https://github.com/raydium-io/raydium-idl) にミラーされています。SDK と CPI インテグレーターはこれらに対してデシリアライズします。 | [`sdk-api/anchor-idl`](/ja/sdk-api/anchor-idl) |
+
+## オフチェーンサーフェス：API vs SDK vs IDL
+
+これら3つはよく混同されます。それぞれ異なることをします：
+
+- **REST API**（`api-v3.raydium.io`）は、オンチェーン状態の**主に読み取り、キャッシュされたビュー**と**クォートエンジン**です。どのプールが存在するか、リザーブはいくつか、APR はどうか、swap の最良ルートは何かを教えてくれます。トランザクションは**構築しません**。
+- **TypeScript SDK**（`@raydium-io/raydium-sdk-v2`）は**トランザクションビルダー**です。すべてのプログラムのアカウントレイアウトと命令フォーマットを知っています。命令を構成する前に RPC から最新の状態を取得する（API からではなく）ため、正確なトランザクションに署名できます。クォートが必要な場合にのみ API と通信します。
+- **IDL レジストリ**は、上記の両方が依存する**スキーマ**です。Raydium プログラムへの Rust CPI を書いている場合、IDL がコントラクトです；TS 統合を書いている場合、SDK を通じて間接的に IDL を使用しています。
+
+## 各章の位置づけ
+
+上の図はドキュメント全体で — 縮小形式で — 繰り返し登場します。各部分の完全な説明がどこにあるかを示します：
+
+- **オンチェーンプログラム：** [`products/`](/ja/products) 下のプロダクトごとに1章。各章は同じテンプレートに従います（概要 → アカウント → 数学 → 命令 → 手数料 → コードデモ）。
+- **共有クロスプログラムプリミティブ：** [`protocol-overview/shared-infrastructure`](/ja/protocol-overview/shared-infrastructure) と、繰り返す数学（定積、集中流動性、曲線価格）のための [`algorithms/`](/ja/algorithms)。
+- **オフチェーンサーフェス：** [`sdk-api/`](/ja/sdk-api) に完全な SDK と REST API リファレンス、加えて [`sdk-api/anchor-idl`](/ja/sdk-api/anchor-idl) と [`sdk-api/rust-cpi`](/ja/sdk-api/rust-cpi)。
+- **ユーザーレベルのフロー（プールの作成、swap、LP、報酬請求、トークンのローンチ）：** [`user-flows/`](/ja/user-flows)。
+- **他チームのための統合パターン（アグリゲーター、ウォレット、ボット）：** [`integration-guides/`](/ja/integration-guides)。
+- **セキュリティサーフェス、admin キー、既知のリスク、監査：** [`security/`](/ja/security)。
+- **バージョン変更と AMM v4 → CPMM / Farm v3 → v6 移行の経緯：** [`protocol-overview/versions-and-migration`](/ja/protocol-overview/versions-and-migration)。
+
+## この図の非目標
+
+意図的な省略がいくつかあります：
+
+- **価格オラクルなし。** Raydium はコア AMM 価格設定において Pyth、Switchboard、または外部オラクルに依存しません。クォートはオンチェーンリザーブから来ます。`observation` アカウントは**他の**コントラクトが Raydium TWAP を読めるように存在します — Raydium 自身はそれを必要としません。
+- **ガバナンスプログラムなし。** 管理アクション（fee-config の更新、プログラムアップグレード）はマルチシグによって実行され、オンチェーンのトークン加重ガバナンスによってではありません。マルチシグキーとローテーションポリシーは [`security/admin-and-multisig`](/ja/security/admin-and-multisig) にあります。
+- **ブリッジなし。** Raydium は Solana ネイティブです。クロスチェーンフローはインテグレーターの問題であり、この図の外にあります。
+
+ソース：
+
+- [`reference/program-addresses`](/ja/reference/program-addresses) — このページ全体で参照される正規のプログラム ID
+- [github.com/raydium-io/raydium-sdk-V2](https://github.com/raydium-io/raydium-sdk-V2)
+- [github.com/raydium-io/raydium-idl](https://github.com/raydium-io/raydium-idl)

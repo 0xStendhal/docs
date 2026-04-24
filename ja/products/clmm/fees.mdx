@@ -1,0 +1,181 @@
+---
+title: "CLMMの手数料とリワード"
+description: "CLMMがトレード手数料をLP・プロトコル・ファンドに分配する方法、3スロットのリワードシステムがin-rangeポジションに排出する方法、およびそれらがポジションごとの残高に決済される方法。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/clmm/fees)
+</Info>
+
+## 手数料ティア
+
+CLMMプールは作成時に`AmmConfig`にバインドされます。このConfigがトレード手数料率、プロトコルおよびファンドのシェア、**tick spacing**（[`products/clmm/ticks-and-positions`](/ja/products/clmm/ticks-and-positions)を参照）を決定します。代表的な公開ティア（最新情報は`GET https://api-v3.raydium.io/main/clmm-config`で確認してください）：
+
+| `AmmConfig`インデックス | `trade_fee_rate` | Tick spacing | 典型的な用途 |
+|---|---|---|---|
+| 0 | `100`（0.01%） | 1 | ステーブルペア |
+| 1 | `500`（0.05%） | 10 | 相関の高いブルーチップ |
+| 2 | `2_500`（0.25%） | 60 | 標準ペア |
+| 3 | `10_000`（1.00%） | 200 | ボラティリティの高いペアやロングテール |
+
+トレード手数料率は出来高の`1/FEE_RATE_DENOMINATOR = 1/1_000_000`単位です。プロトコルおよびファンドの率も同じ分母を使いますが、出来高ではなく**トレード手数料**に適用されます — CPMMと同じ規則です。
+
+## スワップごとの手数料分配
+
+スワップの各ステップ（[`products/clmm/math`](/ja/products/clmm/math)を参照）において：
+
+```
+step_trade_fee   = ceil(step_input * trade_fee_rate / 1_000_000)
+step_protocol    = floor(step_trade_fee * protocol_fee_rate / 1_000_000)
+step_fund        = floor(step_trade_fee * fund_fee_rate     / 1_000_000)
+step_lp          = step_trade_fee - step_protocol - step_fund
+```
+
+- `step_lp`は現在のアクティブな流動性でスケールされ、`fee_growth_global_{input_side}_x64`に流入します：`fee_growth_global += step_lp × 2^64 / pool.liquidity`。
+- `step_protocol`は`PoolState.protocol_fees_token_{input_side}`に蓄積され — `CollectProtocolFee`で回収されます。
+- `step_fund`は`PoolState.fund_fees_token_{input_side}`に蓄積され — `CollectFundFee`で回収されます。
+
+CPMMと同様に、プロトコルおよびファンドの分はバルトに留まりますが、**カーブの流動性ビューからは除外**されます：スワップ計算は`pool.liquidity`を参照しますが、これは未回収の保留中手数料によって膨らまされることはありません。
+
+## 手数料がサイドごとである理由
+
+CPMM（スワップの手数料は常に入力トークンで徴収され、プール反対側がこのスワップのプロトコル/ファンド蓄積を受け取らない）とは異なり、CLMMでは各ステップに同じルールが適用されます：**手数料はそのステップで入力されるトークンで蓄積されます**。マルチティックスワップは一貫した方向を持つため、全ステップが同じトークンで手数料を徴収します — つまり実際には、特定のスワップの手数料は*一方の*サイドに行きます。
+
+ユーザーがtoken0 → token1をスワップすると、`fee_growth_global_0_x64`が上昇し、`fee_growth_global_1_x64`は変動しません。そのスワップではポジションはtoken0で手数料を獲得します。次のスワップは逆方向に進み、代わりに`fee_growth_global_1_x64`をクレジットする場合があります。時間が経つと、バランスの取れたプールは両サイドで蓄積されます。
+
+## ポジションごとの手数料計算
+
+各ポジションは最後のタッチ時に以下を保存します：
+
+- `fee_growth_inside_0_last_x64`と`fee_growth_inside_1_last_x64` — そのスナップショット時点のレンジ固有の手数料増加。
+
+以降のタッチ（`IncreaseLiquidity`、`DecreaseLiquidity`、および暗黙的にtickバウンドの手数料増加を更新する状態遷移）のたびに：
+
+1. プログラムは**グローバル**な手数料増加と2つのエンドポイントtickの`fee_growth_outside_*`から`fee_growth_inside_{0,1}_x64`を再計算します。
+2. Δがポジションの流動性で重み付けされて`tokens_fees_owed_{0,1}`に加算されます：
+
+   ```
+   Δ_fee_growth_inside_0 = fee_growth_inside_now_0 - fee_growth_inside_last_0
+   tokens_fees_owed_0  += Δ_fee_growth_inside_0 * position.liquidity / 2^64
+   ```
+
+3. `fee_growth_inside_{0,1}_last_x64`が更新されます。
+
+トークンの物理的な移動は`DecreaseLiquidity`または専用の`CollectFees`パス（Raydiumの現在の命令セットでは、手数料は`DecreaseLiquidity`の一部として回収されます）でのみ行われます。`DecreaseLiquidity`の呼び出しで`liquidity = 0`に設定することが、「回収のみ」の慣用的な方法です。
+
+### レンジ外のポジションは何も獲得しない
+
+ポジションのレンジが`tick_current`を含まない場合、そのために計算される`fee_growth_inside`は**上限が制限**され、価格がレンジ外にある間は変動しません。価格がレンジに戻るまで、ポジションは手数料の蓄積を停止します。これはバグではなく機能です — 集中型流動性が資本だけでなく*手数料収益*も集中させる仕組みです。
+
+## リワードストリーム
+
+CLMMプールは最大**3つ**のリワードストリームを同時にアクティブにできます。各ストリームは`PoolState.reward_infos[i]`に保存された（リワードmint、排出率、開始時刻、終了時刻）のタプルです。
+
+```rust
+pub struct RewardInfo {
+    pub reward_state: u8,               // Uninitialized | Initialized | Open | Ended
+    pub open_time: u64,
+    pub end_time: u64,
+    pub last_update_time: u64,
+    pub emissions_per_second_x64: u128, // Q64.64 reward tokens per second
+    pub reward_total_emissioned: u64,
+    pub reward_claimed: u64,
+    pub token_mint:    Pubkey,
+    pub token_vault:   Pubkey,
+    pub authority:     Pubkey,           // who can SetRewardParams / fund
+    pub reward_growth_global_x64: u128,  // accumulator, Q64.64
+}
+```
+
+### 決済ループ
+
+流動性に触れる全ての命令（およびスタンドアロンとしての`UpdateRewardInfos`）は、全てのアクティブなストリームを`now`まで進めます：
+
+```
+for each reward_info with state in {Open, Ended within grace}:
+    elapsed         = min(now, end_time) − last_update_time
+    if elapsed > 0 && pool.liquidity > 0:
+        reward_growth_global_x64 += emissions_per_second_x64 × elapsed × 2^64 / pool.liquidity
+        reward_total_emissioned  += emissions_per_second × elapsed
+    last_update_time = min(now, end_time)
+```
+
+`pool.liquidity == 0`の期間がある場合、その期間の排出は**配布されません**（in-rangeの流動性が存在しないため、支払い先がありません）。残りの予算はリワードバルトに残ります。mintして放置するプロトコルは`SetRewardParams`でストリームを補充または終了できます。
+
+### ポジションごとのリワード蓄積
+
+手数料と全く同様に、ストリームごとに追加の次元があります：
+
+```
+for each stream i:
+    reward_growth_inside_now_i   = compute_inside_i(pool, tick_lower, tick_upper)
+    Δ_i = reward_growth_inside_now_i - personal_position.reward_infos[i].growth_inside_last_x64
+    personal_position.reward_infos[i].reward_amount_owed += Δ_i * personal_position.liquidity / 2^64
+    personal_position.reward_infos[i].growth_inside_last_x64 = reward_growth_inside_now_i
+```
+
+ユーザーは`CollectReward`でクレームします。これはストリームのバルトからユーザーに`reward_amount_owed`を転送し、カウンターをゼロにリセットします。
+
+### in-rangeのポジションのみがリワードを獲得する
+
+`reward_growth_inside`は`fee_growth_inside`と同じ計算式を使用します — tickアウトサイドアキュムレーターを介して — 現在の価格レンジ外のポジションはリワードを蓄積しません。これはUniswap v3の「インセンティブはアクティブな流動性へ」というデザイン判断を踏襲し、LPの利益をスポット価格のカバレッジに一致させます。
+
+### ストリームの資金調達と終了
+
+ストリームは`InitializeReward`で作成され、合計予算（`emissions_per_second × (end_time − open_time)`）がストリームのリワードバルトに事前入金されます。資金提供者の残高が不足している場合、プログラムは`InitializeReward`を拒否します。`SetRewardParams`は`end_time`を延長したり排出率を引き上げることができます。LPにすでに約束された排出をrug-pullするリスクを避けるため、どちらの縮小もブロックされます。
+
+`now > end_time`になるとストリームは`Ended`に移行しますが、その`reward_growth_global_x64`は引き続き読み取られます — 排出が停止した後も、LPは過去に獲得した金額に対して`CollectReward`を実行できます。
+
+## 管理者による回収
+
+| 署名者 | 命令 | 効果 |
+|--------|-------------|--------|
+| `amm_config.owner` | `CollectProtocolFee` | `protocol_fees_token_{0,1}`を受取人に転送する。 |
+| `amm_config.fund_owner` | `CollectFundFee` | `fund_fees_token_{0,1}`を受取人に転送する。 |
+
+どちらもカーブを動かしません — 蓄積された金額はすでに`pool.liquidity`の外にあります。メインネットでこれらの署名者を保有するのが誰かについては、[`security/admin-and-multisig`](/ja/security/admin-and-multisig)を参照してください。
+
+## Token-2022との相互作用
+
+手数料とリワードは全て、プールまたはストリームのトークンの一つで表示されます。Token-2022の拡張機能はCPMMと同様に動作します：
+
+- **スワップの入力mintにTransfer fee。** プールは`amount_in − mint_transfer_fee`を受け取ります。CLMMプログラムのステップ入力は正味の金額に対して計算されるため、プールの手数料アキュムレーターはバルト内の実際のトークンを反映します。
+- **出力mintにTransfer fee。** プールは`amount_out`を送信し、ユーザーは`amount_out − mint_transfer_fee`を受け取ります。スリッページチェックはユーザー受け取り金額に対して行うべきです。
+- **リワードmintにTransfer fee。** 排出は`InitializeReward`時に「バルトへの入金」単位で表示されます（資金提供者はバルトへのmint transfer feeを支払います）。`CollectReward`での引き出し時に別のmint transfer feeが発生します。LPはtransfer feeのリワードトークンで若干の減額を予想すべきです。
+- **Non-transferable / confidential / group-memberのmint。** `CreatePool` / `InitializeReward`で拒否されます。
+
+マルチホップのtransfer feeスワップへの複合的な影響は大きくなる場合があります。これを無視するQuoterは過大な約束をすることになります。参照計算については[`algorithms/token-2022-transfer-fees`](/ja/algorithms/token-2022-transfer-fees)を参照してください。
+
+## オフチェーンでの手数料とリワードの読み取り
+
+```ts
+const pool = await raydium.clmm.getPoolInfoFromRpc(poolId);
+const position = await raydium.clmm.getOwnerPositionInfo({
+  wallet: owner.publicKey,
+});
+
+for (const p of position) {
+  console.log("Position", p.nftMint.toBase58(),
+              "range", p.tickLower, "→", p.tickUpper,
+              "L", p.liquidity.toString(),
+              "fees owed:", p.tokenFeesOwed0.toString(),
+              p.tokenFeesOwed1.toString(),
+              "rewards owed:", p.rewardInfos.map(r => r.rewardAmountOwed.toString()));
+}
+```
+
+`tokenFeesOwed*`と`rewardAmountOwed`は、ポジションが最後にタッチされた時点のスナップショットです。**現在の**値（それ以降の増加を反映した）を確認するには、ゼロ流動性でシミュレーションとして`IncreaseLiquidity`を呼び出すか、グローバルな`fee_growth_*`と2つのtick-outsideスナップショットを使用して単純に再計算してください。
+
+## 次のステップ
+
+- [`products/clmm/math`](/ja/products/clmm/math) — `fee_growth_inside`の完全な導出。
+- [`products/clmm/instructions`](/ja/products/clmm/instructions) — `CollectReward`、`InitializeReward`、`SetRewardParams`のアカウントリスト。
+- [`algorithms/token-2022-transfer-fees`](/ja/algorithms/token-2022-transfer-fees) — transfer feeのmintでのクォート。
+- [`reference/fee-comparison`](/ja/reference/fee-comparison) — CLMM/CPMM/AMM-v4手数料マトリクスの並列比較。
+
+出典：
+
+- [`raydium-io/raydium-clmm` — `states/pool.rs`, `libraries/fixed_point_64.rs`](https://github.com/raydium-io/raydium-clmm)
+- "Uniswap v3 Core" ホワイトペーパー、§7（手数料増加）

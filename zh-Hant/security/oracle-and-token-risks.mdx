@@ -1,0 +1,174 @@
+---
+title: "Oracle 與代幣風險"
+description: "Raydium 如何處理 Oracle 輸入，以及 Token-2022 擴充功能所帶來的特定風險——凍結權限、轉帳 Hook、永久委託、預設凍結——包括程式層面的保護措施與使用者必須自行承擔的風險。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/security/oracle-and-token-risks)
+</Info>
+
+<Info>
+  Raydium 的核心產品不依賴外部 Oracle 進行定價——池子狀態本身*即為* Oracle。但 API 和 SDK 會使用外部 Oracle 來顯示給使用者的美元定價，而 Token-2022 鑄造帳戶比 SPL Token 提供更豐富的控制機制，其中部分機制從根本上改變了池子的信任模型。本頁將兩者一併整理說明。
+</Info>
+
+## Raydium 中的 Oracle
+
+### 內部：池子即 Oracle
+
+對於 AMM v4、CPMM 和 CLMM，協議定義的「當前價格」僅由池子狀態推導而來：
+
+- AMM v4 / CPMM：`price = vaultB_balance / vaultA_balance`（考量小數位數）。
+- CLMM：`price = (sqrtPriceX64 / 2^64)^2 × 10^(decimalsA - decimalsB)`。
+
+在 swap、存款或提款過程中，不會查詢任何外部 Oracle。這是 AMM 設計中「無需信任」的核心：若池子的數學邏輯正確，外部價格來源的操控便無法破壞它。
+
+### CLMM `ObservationState` 作為 TWAP Oracle
+
+CLMM 池子維護一個 `ObservationState` 帳戶，記錄歷史 `sqrt_price` 快照。其他程式可以基於此推導出具有抗操控性的時間加權平均價格（TWAP）：
+
+```rust
+// A simplified TWAP: average of (current, N slots ago).
+let obs_now  = load_observation(pool, Clock::slot());
+let obs_past = load_observation(pool, Clock::slot() - 300);  // ~2 min ago
+let twap = (obs_now.price_cumulative - obs_past.price_cumulative)
+         / (obs_now.slot - obs_past.slot);
+```
+
+這與 Uniswap V3 採用的模式相同。短期價格操控（例如大戶暫時推動池子價格）不會破壞 TWAP，因為它是在數百個 slot 上取平均值。
+
+需要為 CLMM 鑄造帳戶取得更安全價格來源的程式（清算 Oracle、選擇權定價等），應使用 ObservationState TWAP 而非即時價格。
+
+**請勿在可組合性場景中使用即時 CLMM 價格。** 單一大型 swap 可能在流動性淺的池子上將現貨價格推動 10% 以上；TWAP 可以緩和這種影響。資料結構請參閱 [`products/clmm/accounts#observation-state`](/zh-Hant/products/clmm/accounts)。
+
+### 外部：前端/API 上的美元定價
+
+Raydium 前端和 `api-v3.raydium.io` 顯示美元數值（TVL、手續費 APR、美元交易量）。這些數據來源為：
+
+- **Pyth**：主要鑄造帳戶的主要 Oracle。
+- **Jupiter 聚合器價格**：備援來源。
+- **池子推導價格**：用於無外部 Oracle 覆蓋的長尾鑄造帳戶。
+
+美元顯示純屬外觀用途——鏈上操作從不讀取 Pyth，池子數學計算也不使用美元。若 Pyth 停止提供某個鑄造帳戶的數據，UI 顯示「—」；池子繼續正常運作。
+
+### Oracle 操控不適用於 Raydium 池子
+
+由於池子狀態本身即為 Oracle，因此不存在漏洞賞金文獻所定義的「Oracle 攻擊」——沒有攻擊者可以破壞的外部可操控數據來源。對池子狀態的經濟攻擊（閃電貸式操控）詳見 [`security/attack-vectors`](/zh-Hant/security/attack-vectors)。
+
+## Token-2022 擴充功能風險
+
+SPL Token-2022（又稱「Token Extensions」）透過擴充功能為鑄造帳戶添加可設定的行為。部分擴充功能會改變包含它們的池子的信任屬性。Raydium 程式會自動處理部分情況，並將其他情況作為警告呈現給使用者。
+
+### 轉帳手續費（Transfer Fee）
+
+**定義：** 每次轉帳時，發送方須向鑄造授權方支付可設定的手續費（轉帳金額的百分比，以絕對值計有 `maximum_fee` 上限）。
+
+**風險：** 手續費可由鑄造帳戶的費用設定授權方變更。若您在手續費為 1% 時存入流動性，而授權方將其提高至 50%，後續 swap 的返回金額將遠低於預期。
+
+**Raydium 的緩解措施：** 池子在 swap 時讀取當前 `transferFeeConfig` 並調整計算。池子本身不會損壞，但使用者會看到較差的輸出。費用授權方也可以安排延遲費用變更；Raydium 的 UI 會標記即將發生費用變更的池子。
+
+**殘餘風險：** 若惡意費用授權方在您的 swap 進行中變更費用，您的 `minimumAmountOut` 可保護下行空間——交易將回滾。若您信任鑄造帳戶發行方，這是可接受的；若不信任，請勿提供流動性。
+
+### 轉帳 Hook（Transfer Hook）
+
+**定義：** 轉帳時會調用一個獨立程式（「hook」）來執行自訂驗證或副作用。
+
+**風險：** Hook 可以阻斷任何轉帳，包括 swap 過程中池子的內部轉帳。可升級的 hook 之後可能變為惡意——存款時安全的 hook，提款時可能變得無法 swap。
+
+**Raydium 的緩解措施：** Raydium 在池子狀態中列出 hook 程式 ID。整合方應向使用者顯示 hook 程式 ID，讓他們能夠驗證這是預期的（不可升級、已審計）程式。
+
+**殘餘風險：** 若 hook 可升級且其授權方變為惡意，池子可能被凍結。Raydium 不會阻止帶有轉帳 hook 的池子，但會標記它們。只有在 hook 經過驗證安全時，才應向此類池子提供流動性。
+
+### 凍結權限（Freeze Authority）
+
+**定義：** 鑄造帳戶的凍結授權方可以凍結持有該鑄造帳戶的任何代幣帳戶，阻止所有轉帳。
+
+**風險：** 具有凍結池子金庫帳戶能力的凍結授權方，實際上可以關閉池子——使用者無法提款，交易者無法 swap。這適用於 SPL Token *和* Token-2022；並非 Token-2022 的新問題，但仍是一項風險。
+
+**Raydium 的緩解措施：** 程式層面無法緩解——SPL Token 的凍結對池子是不透明的。Raydium 的 UI 會對含有可凍結鑄造帳戶的池子發出警告。存款的使用者應驗證凍結授權方為 null 或他們信任的多簽帳戶（USDC 有凍結授權方，即發行方 Circle）。
+
+**殘餘風險：** 接受可凍結的鑄造帳戶可能被凍結這一事實。主要鑄造帳戶（USDC、USDT、USDY）的凍結授權方由發行方持有，僅用於監管合規；這通常是可接受的。
+
+### 永久委託（Permanent Delegate）
+
+**定義：** Token-2022 擴充功能，指定一個永久委託方，可以在未經批准的情況下從任何持有者轉移代幣。
+
+**風險：** 永久委託方可以隨時清空池子的金庫。
+
+**Raydium 的緩解措施：** CPMM 和 CLMM **拒絕創建**含有永久委託的鑄造帳戶的池子。初始化將回滾。目前沒有任何運行中的 Raydium 池子含有永久委託鑄造帳戶。
+
+**殘餘風險：** 零（前提是檢查邏輯正確，兩次審計均已驗證）。
+
+### 不可轉帳（Non-transferable）
+
+**定義：** 持有者無法轉帳的鑄造帳戶。
+
+**風險：** 池子依賴可轉帳性在使用者 ATA 和池子金庫之間移動代幣。不可轉帳的鑄造帳戶會使池子無法正常運作。
+
+**Raydium 的緩解措施：** 不可轉帳的鑄造帳戶創建池子時將回滾。Farm 也拒絕不可轉帳的質押鑄造帳戶。
+
+### 預設凍結 / 關閉授權 / 計息
+
+影響較低的擴充功能，由 Raydium 處理：
+
+- **預設凍結（Default-frozen）**：新代幣帳戶在使用前需要解凍。Raydium 在 ATA 創建時透明地處理這一點。
+- **關閉授權（Close-authority）**：指定的授權方可以關閉代幣帳戶。池子金庫由池子的程式衍生授權方擁有，因此鑄造帳戶上的關閉授權不適用於金庫。
+- **計息（Interest-bearing）**：顯示餘額會累計利息；`amount` 保持固定但 `uiAmount` 增長。Raydium 池子數學使用 `amount`，而非累計利息；顯示則另行調整。
+
+### 鑄造授權（Mint Authority）
+
+這不是 Token-2022 特有的風險，但值得注意：若鑄造帳戶保留鑄造授權，持有者可以隨意增發供應量。對於已上線的代幣，這會以池子當前價格稀釋 LP。LaunchLab 拒絕在鑄造授權不為 null 的情況下創建發射項目。
+
+## UI 中的風險標籤
+
+Raydium 前端為每個池子標記適用的風險標籤：
+
+- **TRANSFER_FEE** — 非零轉帳手續費。
+- **TRANSFER_HOOK** — 轉帳 Hook 擴充功能啟用中。
+- **FREEZE** — 鑄造帳戶有凍結授權方。
+- **MINT** — 鑄造帳戶有鑄造授權方（供應量可能增發）。
+- **CLOSE** — 鑄造帳戶有關閉授權方。
+
+使用 Raydium API 的聚合器應將這些標籤呈現給使用者。
+
+## 整合者檢查清單
+
+在與 Raydium 池子組合使用前：
+
+- [ ] 透過 `getMint(mint, TOKEN_2022_PROGRAM_ID)` 檢查每個鑄造帳戶的擴充功能。
+- [ ] 跳過任何鑄造帳戶含有 permanent_delegate 或 non_transferable 的池子（這些不應存在於 Raydium，但縱深防禦仍有必要）。
+- [ ] 檢查兩個鑄造帳戶的凍結授權方；僅接受 null 或受信任的授權方。
+- [ ] 對於含有轉帳 Hook 的池子，對照白名單驗證 hook 程式 ID。
+- [ ] 針對轉帳手續費情境評估曝險規模（若手續費達到上限會如何？）。
+- [ ] 在衍生品定價中使用 CLMM TWAP（ObservationState）而非現貨價格。
+
+## 殘餘風險聲明
+
+Raydium 的程式在程式層面強制執行可執行的部分：
+
+- 池子創建拒絕永久委託 / 不可轉帳的鑄造帳戶。
+- Swap 數學正確調整當前轉帳手續費。
+- ObservationState 提供具有抗操控性的 Oracle。
+
+使用者必須自行承擔的殘餘風險：
+
+- 鑄造帳戶的凍結授權方可以凍結池子。
+- 鑄造帳戶的費用授權方可以隨時提高轉帳手續費（受 `maximum_fee` 上限約束）。
+- 轉帳 Hook 程式可以被升級為惡意程式碼。
+- 計息鑄造帳戶的累計利率可以被更改。
+
+正確的防禦是在提供流動性前進行盡職調查：不要向含有您不信任的集中授權方的鑄造帳戶的池子存款。Raydium 無法替您做出信任判斷；它只能呈現相關事實。
+
+## 延伸閱讀
+
+- [`algorithms/token-2022-transfer-fees`](/zh-Hant/algorithms/token-2022-transfer-fees) — 轉帳手續費鑄造帳戶的數學調整。
+- [`security/attack-vectors`](/zh-Hant/security/attack-vectors) — 這些風險如何具體化為攻擊。
+- [`integration-guides/wallet-integration`](/zh-Hant/integration-guides/wallet-integration) — 顯示 Token-2022 風險標籤。
+- [`products/clmm/accounts`](/zh-Hant/products/clmm/accounts) — ObservationState 資料結構。
+
+資料來源：
+
+- [SPL Token-2022 擴充功能文件](https://spl.solana.com/token-2022/extensions)。
+- 池子初始化驗證邏輯：`src/raydium/cpmm/instrument.ts`、`src/raydium/clmm/instrument.ts`。
+- [Pyth](https://pyth.network) — 前端使用的外部價格 Oracle。

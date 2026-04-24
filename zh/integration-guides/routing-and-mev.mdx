@@ -1,0 +1,224 @@
+---
+title: "路由与 MEV"
+description: "跨 Raydium 产品的拆分路由、抗三明治攻击模式、Jito bundle 集成，以及私有内存池与公共内存池提交路径的权衡。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/integration-guides/routing-and-mev)
+</Info>
+
+<Info>
+  Solana 上的"MEV"与以太坊内存池驱动的 MEV 并不完全相同。区块领导者在 tx 包到达时即可看到，而非按序排列的内存池；抢先交易通过领导者端重排序或共置搜索者实现，夹击攻击则由监视池状态并以更高费用抢跑你的交易的机器人执行。对应的防御手段也有所不同。
+</Info>
+
+## 拆分路由基础
+
+"拆分路由"是指将一笔逻辑上的 swap 拆分到多个池中执行，使边际价格趋于相等——效果等同于在每个切片所在池的价格下各自交易。当任意单一池相对于交易规模较浅时，可有效降低实际价格冲击。
+
+问题描述：给定池 `P_1, ..., P_n`，其函数 `f_i(x)` 将输入 `x` 映射为输出，求拆分 `x_1 + ... + x_n = X` 使 `Σ f_i(x_i)` 最大化。由于每个 `f_i` 是凹函数，最优解满足 `f'_1(x_1) = f'_2(x_2) = ... = f'_n(x_n)`（边际价格相等）。
+
+### 贪心实现
+
+一种在实践中可达最优解约 ~1% 误差的简单方法：
+
+```
+remaining = X
+routes    = []
+step      = X / 1000     // slice size
+while remaining > 0:
+    best_pool = argmax over i of f'_i(current_x_i + step)
+    x_i += step
+    routes.append((best_pool, step))
+    remaining -= step
+```
+
+`step` 越小 → 越接近最优，迭代次数越多。实践中 100–500 个切片是合理的折中点。
+
+### 凸优化实现
+
+对于生产级聚合器，可直接求解优化问题。每个池都有封闭形式的 `f'_i(x)`：
+
+- **恒定乘积（CPMM / AMM v4）**：`f'(x) = y * R_y / (R_x + x)^2`，其中 `R_x, R_y` 为储备量，`y = R_x * R_y / (R_x + x) - R_y` …（更简单的推导：边际价格为 `R_y / (R_x + x)`，因此均衡边际价格的拆分是一维搜索）。
+- **CLMM**：分段光滑——在单个 tick 内，`f'(x)` 是 `sqrt_price` 的有理函数；跨 tick 时是离散步进的。使用小步长求解器拆分，或将每段连续 tick 视为独立"池"处理。
+
+拆分路由的输出是一个向量 `[(pool_1, x_1), (pool_2, x_2), ...]`，你的交易组装步骤将其转换为一系列 swap 指令。
+
+### 拆分路由的适用场景
+
+| 交易规模 vs TVL | 拆分有效？ |
+|-----------------|------------|
+| `<0.1%` | 否——单池占优 |
+| 0.1–1% | 边际效果 |
+| 1–5% | 是，提升 10–50 bps |
+| `>5%` | 是，提升显著 |
+
+如果你在为零售用户的钱包内 UI swap 报价，且在深度池中交易 `<$10k`，无需拆分——gas 开销超过收益。对于聚合器处理机构流量，始终拆分。
+
+## 多跳路由
+
+当不存在直接池，或直接池的价格冲击过大时，通过中间代币跳转：
+
+```
+tokenA → tokenHub → tokenB
+```
+
+常见枢纽：USDC、SOL、RAY。每一跳都有：
+
+- 独立的滑点上限（直接跳较低；多跳时每跳独立计算）。
+- 独立的费用支出。
+- 独立的价格冲击。
+
+总冲击复合计算：`(1 - impact_1) * (1 - impact_2)`。两次各 1% 的冲击合计为 1.99%，而非 2%。
+
+**永远不要通过同一个池跳转两次。** 在同一 CLMM 中走 `A → B → A → B` 只会白白消耗费用和滑点。聚合器应在路由生成阶段过滤此类路径。（注意：这里指的是*在同一交易对上循环*，而非一般意义上的多跳——通过不同池走 `A → USDC → B` 是上述推荐的标准有效模式。）
+
+**逐跳 vs 端到端最低值。** 使用 CPI 组合（[`integration-guides/cpi-integration`](/zh/integration-guides/cpi-integration)），你可以将每一跳的 `minimum_amount_out` 设为 0，在你的代理中仅强制一个端到端最低值。不使用 CPI 时，每一跳自行强制执行最低值，需要计算合理的中间边界——通常为每跳 `quote_i * (1 - slippage_bps/10000)`。
+
+## 夹击攻击
+
+### 机制
+
+机器人监视交易 gossip 流。当它看到你的 swap 时：
+
+1. 抢先：机器人在你*之前*买入相同代币，推高池价格。
+2. 受害者 tx：你以更差的价格 swap。
+3. 尾随：机器人在高价时卖出，获取价差。
+
+机器人为两笔交易支付优先费；利润是夹击差价减去两倍优先费。仅在你的交易能明显移动价格的池中才有利可图。
+
+### 防御手段
+
+**收紧滑点。** 如果你的 minimum-out 比报价低 0.5%，一个将价格移动超过 0.5% 的夹击会使你的交易回滚，但机器人的预交易仍以你的旧价格成交。它们亏损。夹击机器人以宽滑点（≥1–2%）为目标；低于 0.3% 的滑点基本免疫。
+
+**私有内存池提交（Jito）。** 将交易作为 Jito bundle 的一部分提交。Bundle 不出现在公共 gossip 流上；机器人无法在飞行途中看到交易并抢先。权衡：bundle 需要验证者端小费，并非每个领导者都支持 Jito（尽管大多数支持）。
+
+**降低单笔交易规模。** 将交易拆分到多笔 tx 中，使单笔 tx 移动价格的幅度不足以成为有利可图的夹击目标。增加总 gas 成本。
+
+**时间随机化。** 尽可能在低交易量时段提交。不适用于交互式用户 swap，但对定时机器人流量可行。
+
+Raydium 的 CLMM 池通常比 CPMM 遭受更少的夹击活动，因为单 tick 流动性结构意味着小额交易完全不移动价格（它们停留在 tick 内）。深度 CLMM 池天然是最佳的抗夹击场所。
+
+## Jito Bundles
+
+Jito 是一个经过修改的 Solana 验证者客户端，接受 **bundle**——原子性落链的有序交易组。机器人使用 Jito 进行 MEV 提取；普通用户使用 Jito 防御这些机器人。
+
+### Bundle 工作原理
+
+- 连接 Jito block engine 端点（例如 `https://mainnet.block-engine.jito.wtf`）。
+- 提交包含 1–5 笔交易的 bundle，并向 Jito 的某个小费账户支付小费。
+- 如果当前领导者运行 Jito，你的 bundle 会被纳入考虑。该 slot 的拍卖获胜者（tip-per-CU 最高的 bundle）落链；其他 bundle 丢弃。
+
+### 小费金额估算
+
+小费金额遵循近期 bundle 分布。Jito 发布实时百分位数：
+
+```ts
+const tipRes = await fetch("https://worker.jito.wtf/api/v1/bundles/tip_floor");
+const tips   = await tipRes.json();
+// { ema_landed_tips_25th_percentile, 50th, 75th, 95th, 99th }
+
+// 普通日面向用户的 swap——第 50 百分位即可。
+const tipSol = tips.ema_landed_tips_50th_percentile_lamports / 1e9;
+
+// 拥堵期间时间敏感的机器人交易——第 75–95 百分位。
+```
+
+典型范围：非紧急用户 swap 为 0.0001–0.001 SOL；高优先级机器人在拥堵期间为 0.01–0.1 SOL。
+
+### 构建 Bundle
+
+```ts
+import { SearcherClient } from "jito-ts";
+
+const client = new SearcherClient("https://mainnet.block-engine.jito.wtf");
+
+const tipIx = SystemProgram.transfer({
+  fromPubkey: user.publicKey,
+  toPubkey:   JITO_TIP_ACCOUNTS[Math.floor(Math.random() * 8)],  // 8 tip accts
+  lamports:   tipLamports,
+});
+
+const tx1 = new VersionedTransaction(...);  // the swap
+tx1.sign([user]);
+
+const bundleUuid = await client.sendBundle([tx1], tipLamports);
+// Optionally: await confirmation via client.getBundleStatuses([bundleUuid])
+```
+
+注意事项：
+
+- **小费必须在 bundle 内。** 将 `SystemProgram.transfer` 到 Jito 小费账户作为 bundle 某笔交易（通常是最后一笔）中的指令。bundle 之外的独立小费 tx 会被忽略。
+- **领导者不支持 Jito。** 约 75% 的领导者运行 Jito；约 25% 不运行。发送 bundle 时若 slot 由非 Jito 领导者持有，bundle 会被丢弃。客户端会自动重试。
+- **过期。** Bundle 使用与普通 tx 相同的 blockhash 过期模型。尽快组装并发送；约 60 秒窗口。
+
+### Bundle vs 优先费
+
+优先费贿赂领导者优先打包你的 tx。Jito bundle 额外将 tx 隐藏在公共内存池之外。对于紧迫性使用优先费；对于防夹击使用 bundle。双重保险：对高价值用户 swap 两者并用。
+
+优先费估算请参见 [`integration-guides/priority-fee-tuning`](/zh/integration-guides/priority-fee-tuning)。
+
+## MEV-share / 防回滚 RPC
+
+部分 RPC 提供商提供"MEV-share"或"revert-protected"端点，内部通过 Jito bundle 或等效私有路径路由你的交易：
+
+- **Helius** — 支持 bundle 的质押连接。
+- **QuickNode** — "Revert Protect"端点；自动围绕提交的 tx 形成 bundle。
+- **Triton** — 私有流量层。
+
+对于不想自行管理 bundle 逻辑的项目，使用上述服务是最简路径。权衡：内部机制不透明；需信任提供商的 bundle 构建方式。
+
+## 拥堵处理
+
+在高交易量窗口期间（主网发布、重大上线、持续涨势），领导者数据包队列会被填满。症状：
+
+- Tx 长达 60+ 秒未确认，然后以"blockhash not found"过期。
+- 昨天有效的优先费今天已不够用。
+- 模拟成功但执行从未落链。
+
+策略：
+
+1. **过期时积极重试。** 在 `TransactionExpiredBlockheightExceeded` 时，使用新的 blockhash 重建并重新提交。*不要*在回滚时重试——回滚是确定性的。
+2. **多 RPC 广播。** 将同一 tx 并行提交到多个 RPC；哪个先到达领导者哪个赢。
+3. **优先费逐级提升。** 从第 50 百分位开始；若第一次尝试过期，以第 75 百分位重试，再以第 95 百分位重试。
+4. **Jito bundle 作为后备。** Jito 领导者往往拥堵较少，因为 block engine 按 tip-per-CU 排序 bundle；高小费 bundle 获得优先权。
+5. **减少模拟次数。** 拥堵期间，预先模拟一次即可；重试时不再重新模拟，因为池状态已经改变。拥堵期间重新模拟往往会产生虚假失败。
+
+## 各产品 MEV 注意事项
+
+**CPMM。** 低 TVL 池极易被夹击。恒定乘积曲线会放大即使很小的机器人预交易效果。建议对任何超过池 TVL 0.5% 的 CPMM 交易使用 Jito bundle。
+
+**CLMM。** 深度池上夹击较少，因为 tick 内交易不移动价格。但跨 tick 交易绝对会移动价格；针对 tick 穿越的夹击是已知模式。紧滑点（`<0.3%`）是最佳防御。
+
+**AMM v4 + OpenBook。** OpenBook 订单簿成交在同一 tx 中运行，因此不了解订单簿状态的夹击机器人会低估价格冲击，往往失败。这使其天然成为低 MEV 场所。
+
+**LaunchLab。** 在早期联结曲线阶段，热门发行的抢先交易泛滥。曲线移动快，滑点宽。强烈建议使用 Jito bundle。毕业后，生成的 CPMM 遵循正常的 CPMM 动态。
+
+**Farms。** 收割和质押操作不是 swap，不可被夹击。无需特殊处理。
+
+## 检查清单
+
+面向生产级聚合器 / 钱包 swap UI：
+
+- [ ] 普通交易对的滑点默认值 ≤0.5%；用户可覆盖。
+- [ ] 对超过 $1k USD 价值的 swap 默认启用 Jito bundle 提交。
+- [ ] 优先费来源于实时估算（非硬编码）。
+- [ ] 重试逻辑区分回滚（不重试）和过期（用新 blockhash 重试）。
+- [ ] 多跳路由为每一跳设置独立最低值，而非端到端最低值。
+- [ ] 交易超过任意单一池 TVL 的 1% 时启用拆分路由。
+- [ ] 池新鲜度：提交前立即重新获取状态；若过期则重新报价。
+- [ ] 浅池抗夹击：仅使用 Jito，或在滑点 >1% 时拒绝。
+
+## 相关链接
+
+- [`integration-guides/aggregator`](/zh/integration-guides/aggregator) — 池发现、报价、交易组装。
+- [`integration-guides/priority-fee-tuning`](/zh/integration-guides/priority-fee-tuning) — CU 和优先费估算。
+- [`integration-guides/cpi-integration`](/zh/integration-guides/cpi-integration) — 单滑点门控的多跳组合。
+- [`algorithms/slippage-and-price-impact`](/zh/algorithms/slippage-and-price-impact) — 形式化定义。
+
+参考资料：
+
+- [Jito 文档](https://docs.jito.wtf)
+- [Solana 验证者优先费文档](https://docs.solana.com/transaction_fees)
+- [jito-ts](https://github.com/jito-labs/mev-protos-js) — TypeScript bundle 客户端。

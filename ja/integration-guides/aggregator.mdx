@@ -1,0 +1,202 @@
+---
+title: "アグリゲーター統合"
+description: "Raydium プールの探索、CPMM / CLMM / AMM v4 にまたがる見積もり、適切なプログラム群を通じたアトミックスワップのルーティング方法。DEX アグリゲーターおよびウォレットスワップ UI 向け。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/integration-guides/aggregator)
+</Info>
+
+<Info>
+  アグリゲーターの役割は、多くのプールをまたいでユーザーに可能な限り最良の価格を提供し、場合によっては1つの入力を複数のプールルートに分割し、それをアトミックに実行することです。このページでは、その仕事の Raydium 固有の部分（探索、見積もり、トランザクション組み立て）について説明します。
+</Info>
+
+## 探索
+
+### プールのインベントリ
+
+各プロダクトのライブ Raydium プールの完全なリストが必要です。3つのオプション：
+
+1. **REST API**（最もシンプル）: `GET https://api-v3.raydium.io/pools/info/list?poolType=all&pageSize=1000&page=1` でプールを1000件ずつ返します。すべて取得できるまでページネーションしてください。1〜5分キャッシュします。
+2. **オンチェーンスキャン**: CPMM、CLMM、AMM v4 プログラム ID に対して状態アカウントの discriminator でフィルタリングしながら `getProgramAccounts` を実行します。約10秒の RPC 時間でほぼすべてのライブプールが得られます。API がダウンしているか、レート制限されているときに有用です。
+3. **ハイブリッド**: API をプライマリソースとして使用し、毎日オンチェーンスキャンをサニティチェックとして実行します。チームは API を包括的に保つことにコミットしていますが、フロントエンドを介さず直接 CPI で作成されたプールは稀に遅延することがあります。
+
+### Mint ペアルックアップ
+
+特定の `(mintA, mintB)` ペアについては、`GET /pools/info/mint?mint1=...&mint2=...&poolType=all&sort=liquidity` を使用します。あらゆる手数料ティアとプロダクトタイプのすべてのプールを返します。よく取引される mint では1ペアあたり最大10件程度の結果が一般的です。TVL でソートし、ルーティング用に上位をいくつか取得します。
+
+## 見積もり
+
+見積もりの計算はプロダクトごとに異なります。SDK の純粋な数学関数を使用して再実装を避けてください：
+
+```ts
+// CPMM
+const cpmmQuote = raydium.cpmm.computeAmountOut({
+  poolInfo: cpmmPool,
+  amountIn,
+  mintIn,
+  mintOut,
+  slippage: 0,        // compute exact expected; layer slippage at route level
+});
+
+// CLMM — crosses ticks; deterministic but more expensive.
+// `computeAmountOutFormat` is the canonical helper exposed via `PoolUtils` in
+// raydium-sdk-v2: the `*Format` suffix signals that it returns the output
+// pre-shaped for transaction building (including `remainingAccounts` for tick arrays).
+const { output: clmmOut, remainingAccounts } = PoolUtils.computeAmountOutFormat({
+  poolInfo:  clmmPool,
+  poolState: clmmPoolState,
+  tickArrayCache,
+  amountIn,
+  tokenIn:   mintIn,
+  slippage:  0,
+});
+
+// AMM v4
+const ammV4Quote = raydium.liquidity.computeAmountOut({
+  poolInfo: ammV4Pool,
+  amountIn,
+  mintIn: mintIn,
+  mintOut: mintOut,
+  slippage: 0,
+});
+```
+
+3つすべての戻り値: `{ amountOut, fee, priceImpact, minAmountOut }`。アグリゲーターの比較には、`amountOut`（スリッページ前）を使用します。
+
+### キャッシュの鮮度
+
+プールの状態はすぐに古くなります。推奨される鮮度の目標：
+
+| プールタイプ | 再取得頻度 | 理由 |
+|-----------|---------------------|-----|
+| TVL `<$100k` の CPMM | `<10s` | リザーブは毎取引で変動する。 |
+| TVL `>$10M` の CPMM | 30–60s | リザーブが支配的で、小取引はノイズ。 |
+| CLMM | `<30s` | ティック境界；大きな1取引で流動性の再設定が発生しうる。 |
+| AMM v4 | `<30s` | ヴォールトに反映されない OpenBook サイドの動き。 |
+
+インタラクティブなレイテンシで見積もりを取るアグリゲーターは、各関連プール状態の WebSocket アカウント更新（`accountSubscribe`）をサブスクライブしてください。これによりポーリングからプッシュモデルに切り替わります。
+
+### Token-2022 の調整
+
+ルート内のいずれかの mint に Token-2022 の転送手数料がある場合、見積もり計算は [`algorithms/token-2022-transfer-fees`](/ja/algorithms/token-2022-transfer-fees) に従って入出力を調整する必要があります。SDK は `poolInfo.mintA.extensions.transferFeeConfig` が設定されていれば自動的に処理します。見積もりを信頼する前に `.extensions` フィールドを確認してください。
+
+## ルーティング
+
+### 単一プールルート
+
+ほとんどのルートは単一プールです。`amountOut` が最も高いプールを選択してください。複数が近い場合は、手数料ティア（低いほど良い）でタイブレークし、次に TVL（多いほど安全）で決めます。
+
+### スプリットルーティング
+
+単一プールで価格インパクトが5%を超える大口取引には、複数プールに分割します。シンプルな貪欲アルゴリズム：
+
+```
+remaining = amountIn
+routes    = []
+while remaining > 0:
+    best_pool, best_size = argmax over pools of:
+        marginal_out_per_in(pool, current_size_toward_pool + epsilon)
+    size = min(remaining, best_pool.max_size_at_target_impact)
+    routes.append((best_pool, size))
+    remaining -= size
+```
+
+これにより、集計インパクトを最小化するルーティングベクター `[(pool_A, 0.6), (pool_B, 0.3), (pool_C, 0.1)]` が得られます。適切な凸最適化解法（例：プール間で限界価格を均等化）は実際には貪欲法の結果と約1%以内です。
+
+### マルチホップルート
+
+直接の `USDC-SOL` プールが良い見積もりを出さない場合（稀）、2つの別々のプールを介した `USDC → RAY → SOL` が一般的です。ホップごとにスリッページの境界を適用し、各ホップが独自の `minAmountOut` を適用します。[`algorithms/slippage-and-price-impact`](/ja/algorithms/slippage-and-price-impact) を参照してください。
+
+同じプールをまたいだマルチホップ（例：`SOL-USDC` 上の2つの CLMM ホップ）は、常に単一ホップより劣ります。そのようなルートは生成しないでください。
+
+## トランザクション組み立て
+
+### 単一ホップ、単一プール
+
+SDK の `raydium.trade.swap` を直接使用します：
+
+```ts
+const { execute } = await raydium.trade.swap({
+  poolKeys:        poolInfo,
+  amountIn,
+  amountOut:       quote.minAmountOut,
+  fixedSide:       "in",
+  inputMint:       mintIn,
+  txVersion:       TxVersion.V0,
+  computeBudgetConfig: {
+    units:         250_000,
+    microLamports: priorityFee,
+  },
+});
+```
+
+### スプリットとマルチホップ
+
+ATA とインストラクションを手動で組み立てます。パターン：
+
+```
+[1] ComputeBudget set_compute_unit_limit
+[2] ComputeBudget set_compute_unit_price
+[3] createATA (if needed, once per mint the user doesn't hold)
+[4..N] SwapInstruction for each (pool, size) in routes
+[N+1] CloseAccount (if you wrap/unwrap SOL)
+```
+
+アトミック性のためすべて1つのトランザクション内に収めます。アドレスルックアップテーブルを使用した V0 上の3プールスプリットでは、通常約1100バイトに収まります。4プール以上の場合、トランザクションサイズの上限により、マルチトランザクションかハブ mint での統合のいずれかが必要になります。
+
+### アトミック性
+
+アグリゲーターはアトミック性を保証しなければなりません：ルート全体が成立するか、まったく成立しないかのどちらかです。Raydium のスワップインストラクションは `ExceededSlippage` でリバートするため、マルチプールルートで一方のホップが失敗するとトランザクション全体がリバートします。無償で提供されます。
+
+唯一の例外：ルートが Raydium とサードパーティ DEX を経由する場合、その DEX もスリッページ超過でリバートするモデルを持っていることを確認してください。スリッページ境界を無視するプログラムもあります（稀）。
+
+## 落とし穴
+
+### 1. 古い見積もり
+
+ユーザーが「125.43 RAY を受け取ります」と表示されてからトランザクションが着地するまでの間に、リザーブが変動することがあります。送信直前にプール状態を再取得し、再見積もりしてください。新しい見積もりが1%以上悪化している場合は、一時停止してユーザーに再確認を求めてください。
+
+### 2. プールのブラックリスト
+
+一部の Raydium プールは、転送手数料が99%に設定されているか、譲渡不可の拡張機能を持つ詐欺トークンです。REST API はこれらにタグを付けています（`tags` フィールドを参照）。`scam` または `honeypot` とタグ付けされたプールはスキップしてください。Raydium のタグに加えて独自の安全チェックを実行することが賢明です。
+
+### 3. CLMM での observation-state 要件
+
+CLMM の `SwapV2` は `observation_state` アカウントを必要とします。SDK はこれを自動的に設定しますが、手動で組み立てたインストラクションはよく忘れられ、プログラムが `AccountNotFound` でリバートします。必ず含めてください。
+
+### 4. アドレスルックアップテーブル
+
+Raydium は最もよく使用されるアカウント（主要 mint、プログラム ID、AmmConfigs）のパブリックルックアップテーブルを管理しています。アグリゲーターはこれらを活用すべきです。トランザクションごとに約100バイト節約でき、より大きなルートを V0 に収めることができます。LUT アドレスの取得：
+
+```ts
+const raydiumLUTs = await raydium.getRaydiumLutAddresses();
+```
+
+### 5. 輻輳への対応
+
+高取引量の時間帯には、トランザクションが複数ブロックにわたってメモリプールに留まることがあります。TX 期限切れ時のアグレッシブなリトライ（リバート時ではなく。リバートは決定的）を推奨します。SDK の `sendAndConfirm` オプションは基本的なリトライを行いますが、本番アグリゲーターはその上に独自ロジック（Jito バンドル、マルチ RPC ブロードキャスト）を重ねます。
+
+## チェックリスト
+
+本番稼働前に確認してください：
+
+- [ ] プールの探索が CPMM + CLMM + AMM v4 を包括的にカバーしている。
+- [ ] いくつかのテスト取引で見積もりが Raydium 自身の UI の見積もりと1ベーシスポイント以内で一致している。
+- [ ] 単一プールへのインパクトが5%を超える取引でスプリットルーティングが機能する。
+- [ ] 優先手数料が最近のプールプログラム手数料に基づいて適切なサイズに設定されている（[`integration-guides/priority-fee-tuning`](/ja/integration-guides/priority-fee-tuning) を参照）。
+- [ ] Token-2022 の転送手数料が計算されてユーザーに表示される。
+- [ ] スリッページ超過時にトランザクションがクリーンにリバートする。
+- [ ] リトライロジックが TX 期限切れ（リトライする）とリバート（リトライしない）を区別している。
+
+## 参考リンク
+
+- [`integration-guides/routing-and-mev`](/ja/integration-guides/routing-and-mev) — サンドイッチ耐性、バンドル。
+- [`integration-guides/priority-fee-tuning`](/ja/integration-guides/priority-fee-tuning) — compute-budget インストラクションのサイジング。
+- [`sdk-api/rest-api`](/ja/sdk-api/rest-api) — プールリストエンドポイント。
+
+ソース：
+
+- [Raydium SDK v2 `trade` モジュール](https://github.com/raydium-io/raydium-sdk-V2)

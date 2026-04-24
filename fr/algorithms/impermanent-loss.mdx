@@ -1,0 +1,134 @@
+---
+title: "Perte impermanente"
+description: "Le risque fondamental pour les LP : valeur perdue par rapport à une simple détention des deux tokens. Formules pour les pools CPMM (produit constant) et CLMM (liquidité concentrée), exemples concrets, et seuils de rentabilité en APR de frais qui comptent pour les LP."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/algorithms/impermanent-loss)
+</Info>
+
+<Info>
+  **La perte impermanente (IL)** est l'écart entre (a) la valeur de votre position LP et (b) la valeur que vous auriez eue si vous aviez simplement conservé les deux tokens du dépôt jusqu'à maintenant. Elle n'est « impermanente » que de nom — si vous retirez vos fonds alors que les prix ont divergé, la perte est réalisée. Cette page présente les formules, l'intuition, et les APR de seuil de rentabilité pour CPMM et CLMM.
+</Info>
+
+## Le cas simple : `xy=k` (CPMM, AMM v4)
+
+Supposons qu'au dépôt vous apportez `x₀` tokens de A et `y₀` tokens de B avec le prix `P₀ = y₀ / x₀`. Un pool à produit constant maintient `x · y = k = x₀ · y₀`. Lorsque le prix externe de A en B passe à `P₁`, les arbitrageurs rééquilibrent le pool jusqu'à ce que le prix marginal corresponde, donnant :
+
+```
+x₁ = √(k / P₁)
+y₁ = √(k · P₁)
+```
+
+Votre part de LP vaut `x₁ · P₁ + y₁` tokens de B. À comparer à une simple détention : `x₀ · P₁ + y₀`. Le ratio est :
+
+```
+V_LP / V_HOLD = 2 · √r / (1 + r)     où r = P₁ / P₀
+```
+
+**L'IL** est `1 − V_LP / V_HOLD`. Quelques exemples de valeurs :
+
+| Variation de prix `r` | `V_LP / V_HOLD` | IL |
+|---|---|---|
+| 1.00× (aucun changement) | 1.0000 | 0.00% |
+| 1.25× (+25%) | 0.9938 | 0.62% |
+| 1.50× (+50%) | 0.9798 | 2.02% |
+| 2.00× (+100%) | 0.9428 | 5.72% |
+| 3.00× (+200%) | 0.8660 | 13.40% |
+| 5.00× (+400%) | 0.7454 | 25.46% |
+| 0.50× (−50%) | 0.9428 | 5.72% |
+| 0.25× (−75%) | 0.8000 | 20.00% |
+
+L'IL est symétrique entre `P₁ / P₀` et `P₀ / P₁` : doubler et diviser par deux produisent la même IL.
+
+### Intuition
+
+Le pool vend en permanence le côté qui monte et achète celui qui baisse, à des prix moyens moins bons que le nouvel équilibre. L'IL est la remise que vous payez aux arbitrageurs pour maintenir l'honnêteté du pool. En échange, vous percevez des frais de trading — l'espoir est que ces frais compensent l'IL sur la durée de détention.
+
+## APR de frais au seuil de rentabilité (CPMM)
+
+Étant donné une volatilité réalisée `σ` (écart-type annualisé des log-rendements) et sans corrélation, un taux d'IL approximatif au premier ordre est :
+
+```
+dIL/dt ≈ σ² / 8    par an
+```
+
+Ainsi, l'APR de frais au seuil de rentabilité pour un LP CPMM est approximativement `σ² / 8`.
+
+| Vol réalisée (annualisée) | IL-par-an | APR de frais au seuil de rentabilité |
+|---|---|---|
+| 20% | 0.50% | 0.50% |
+| 40% | 2.00% | 2.00% |
+| 80% | 8.00% | 8.00% |
+| 120% | 18.00% | 18.00% |
+| 200% | 50.00% | 50.00% |
+
+Une paire SOL/USDC affichant ~80% de vol annualisée a besoin d'environ 8% d'APR de frais pour atteindre le seuil de rentabilité sur l'IL. Si le pool affiche 30% d'APR de frais, le LP génère ~22% nets après IL (avant le PnL libellé en SOL).
+
+### Mises en garde
+
+- Ceci ignore la capitalisation des frais dans la position.
+- Cela suppose un rééquilibrage continu par arbitrage parfaitement efficace, ce qui surestime légèrement l'IL sur Solana où l'arb a une certaine latence.
+- Cela suppose que la trajectoire est log-normale ; les tokens meme à queues épaisses sous-estiment l'IL avec cette formule.
+
+## IL spécifique au CLMM
+
+Dans un pool à liquidité concentrée, vous choisissez une plage `[P_lo, P_hi]`. Trois éléments diffèrent par rapport au CPMM :
+
+1. **À l'intérieur de la plage, l'IL est amplifiée** car vous avez effectivement mis votre capital en levier. Le multiplicateur est environ `1 / (1 − √(P_lo/P_hi))`, donc une plage allant de −50% à +100% (P_hi / P_lo = 4) a un levier de ~2× et une IL ~2× celle d'une position CPMM sur le même mouvement.
+2. **En dehors de la plage, vous ne détenez qu'un seul token.** Dès que le prix franchit `P_hi`, vous détenez 100% du token de numéro inférieur (typiquement le « base ») ; en dessous de `P_lo`, vous détenez 100% du quote. Aucun swap supplémentaire ne s'effectue contre votre position, donc l'IL est bornée mais les frais aussi (zéro).
+3. **Rééquilibrer = réaliser l'IL + ouvrir une nouvelle plage** au nouveau prix. Chaque rééquilibrage cristallise la perte jusqu'à ce point et repart de zéro.
+
+### IL vs HODL pour une position CLMM
+
+Pour une position avec la plage `[P_lo, P_hi]` et le prix actuel `P`, avec `P₀` le prix d'entrée (quelque part dans la plage), posons :
+
+```
+√P₀̄ = √P₀ · (borné par √P_lo, √P_hi)
+√P̄   = √P  · (borné par √P_lo, √P_hi)
+```
+
+L'IL par rapport à la conservation de la composition d'entrée est la formule standard V_LP / V_HOLD appliquée aux prix *bornés*. Autrement dit : si le prix reste dans la plage, l'IL se comporte comme une IL CPMM sur une position mise en levier par le facteur de largeur de plage. Si le prix sort de la plage, l'IL est fixée à la composition à token unique : tout en base ou tout en quote, valorisé à `P` mais comparé à un portefeuille que vous auriez détenu à 50/50 à `P₀`.
+
+### Exemple CLMM concret
+
+Supposons que vous déposez SOL/USDC dans un CLMM à SOL = \$160, plage `[$120, $200]`, \$10 000 répartis équitablement.
+
+- Largeur de plage : `P_hi / P_lo = 200 / 120 ≈ 1.67`. Facteur de levier ≈ `1 / (1 − √(120/200)) ≈ 4.6×`.
+- Si SOL passe à \$180 (+12.5%), valeur HODL = \$10 625 ; position CLMM ≈ \$10 597 ; IL ≈ 0.26%.
+- Si SOL passe à \$200 (+25%), valeur HODL = \$11 250 ; la position CLMM est désormais 100% USDC valant ~\$11 180 ; IL ≈ 0.62%.
+- Si SOL passe à \$240 (+50%, hors plage), valeur HODL = \$12 500 ; la position CLMM est toujours 100% USDC valant ~\$11 180 ; IL ≈ 10.6%.
+
+La même position dans un CPMM (sans plage) aurait une IL de ~2.02% à \$240 et continuerait à percevoir des frais. La position CLMM offre une meilleure capture de frais *tant qu'elle est dans la plage*, mais une IL bien plus importante une fois hors plage sur une période prolongée.
+
+## Dépôts unilatéraux
+
+Raydium CLMM prend en charge l'ouverture d'une position en ne déposant qu'un seul token si le prix actuel est à la limite de plage correspondante ou en dehors. C'est équivalent à un ordre à cours limité — le pool va échanger votre dépôt unilatéral contre l'autre token au fur et à mesure que le prix traverse la plage. L'IL sur les dépôts unilatéraux se calcule de la même façon, mais avec une composition d'entrée différente.
+
+## Atténuations
+
+- **Privilégiez les paires corrélées.** Les paires stable/stable et LST/SOL ont une IL quasi nulle sur des horizons réalistes.
+- **Soyez prudent avec les tokens LaunchLab.** Les tokens nouvellement lancés affichent typiquement 200–400% de vol annualisée, ce qui signifie que l'IL absorbe 20–50% par an.
+- **Élargissez les plages CLMM si vous ne rééquilibrez pas.** Une plage 2× plus large offre ~moitié de la densité de frais et ~moitié de l'amplification IL — un ratio IL-par-frais-perçus à peu près identique sur de longs horizons.
+- **Capitalisez automatiquement les frais.** Le CPMM le fait implicitement ; le CLMM nécessite un `collectFee` manuel + re-dépôt. Les vaults d'auto-capitalisation de farm (plusieurs tiers) automatisent cela.
+
+## Outils de vérification
+
+- [`sdk-api/typescript-sdk`](/fr/sdk-api/typescript-sdk) — `getLpTokenAmount` et `getPositionInfo` retournent l'exposition actuelle ; comparez avec votre base d'entrée.
+- [`sdk-api/rest-api`](/fr/sdk-api/rest-api) — `/pools/info/ids` retourne les séries de prix historiques pour des backtests d'IL.
+- Externes : dune.com et defillama.com hébergent tous deux des simulateurs d'IL pouvant importer un identifiant de pool Raydium et rejouer l'historique.
+
+## Références
+
+- [`algorithms/constant-product`](/fr/algorithms/constant-product) — l'invariant dont l'IL est dérivée.
+- [`algorithms/clmm-math`](/fr/algorithms/clmm-math) — conversion liquidité-vers-montant utilisée dans la dérivation de l'IL CLMM.
+- [`algorithms/clmm-apr`](/fr/algorithms/clmm-apr) — estimation du côté frais à mettre en regard de l'IL.
+- [`user-flows/choosing-a-pool-type`](/fr/user-flows/choosing-a-pool-type) — guide de décision LP qui utilise la logique de seuil de rentabilité de cette page.
+
+Sources :
+
+- Whitepaper Uniswap V2 (dérivation de l'IL CPMM).
+- Whitepaper Uniswap V3 (amplification de l'IL en liquidité concentrée).
+- Recherches de Panoptic et GFX Labs sur l'IL CLMM, 2024–2025.

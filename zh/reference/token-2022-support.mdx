@@ -1,0 +1,257 @@
+---
+title: "Token-2022 支持矩阵"
+description: "哪些 Raydium 程序支持 Token-2022、每个程序在创建池子时执行的扩展允许列表，以及用于允许否则会被拒绝的 mint 的绕过路径（静态 mint 白名单、每个 mint 的注册表、Superstate 检测）。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/reference/token-2022-support)
+</Info>
+
+<Info>
+  Raydium **不**接受任意的 Token-2022 mint。CPMM 和 CLMM 都运行严格的**允许列表模式**：默认情况下只有少量扩展可以通过；其他所有内容在创建池子时都会被拒绝。少数受信任的 mint 通过硬编码地址被允许；CLMM 还支持管理员管理的每个 mint 注册表和运行时 Superstate 代币检测。本页是关于执行内容和位置的单页参考，包含程序源代码的文件和行引用。
+</Info>
+
+## 程序级支持
+
+| 程序 | Token-2022 base/quote mints？ | 模式 |
+|---|---|---|
+| **CPMM** | 是 — 受限 | 严格扩展允许列表 + 4 个 mint 静态白名单。 |
+| **CLMM** | 是 — 受限 | 严格扩展允许列表 + 6 个 mint 静态白名单 + 管理员每个 mint 注册表 + Superstate 检测。 |
+| **AMM v4** | 否 | 程序早于 Token-2022；两个 mint 必须是经典的 SPL Token。 |
+| **Stable AMM** | 否 | 与 AMM v4 相同的限制。 |
+| **Farm v6** | 是，部分支持 | 奖励 mint 可以是 Token-2022（当 farm 包装 CPMM/CLMM LP 时，受相同的允许列表约束）；用户质押 LP mint 继承自包装的池子。 |
+| **LaunchLab** | 是，程序管理 | Base mint 可以是 Token-2022，但只能通过专用的 `initialize_with_token_2022` 指令；程序本身使用 `MetadataPointer`（始终）和可选的 `TransferFeeConfig`（费率 ≤ 5%）创建 mint。具有任意扩展的预先存在的 Token-2022 mint 不能用作 base。 |
+| **Burn & Earn** | 镜像池子程序 | 继承 CPMM / CLMM 的门控。 |
+
+允许列表检查位于：
+
+- **CPMM**：[`raydium-cp-swap/programs/cp-swap/src/utils/token.rs:178`](https://github.com/raydium-io/raydium-cp-swap) 中的 `is_supported_mint`，从 `Initialize` 调用。
+- **CLMM**：[`raydium-clmm/programs/amm/src/util/token.rs:280`](https://github.com/raydium-io/raydium-clmm) 中的 `is_supported_mint`，从 `CreatePool` 调用。
+- **LaunchLab**：[`raydium-launchpad/programs/launchpad/src/instructions/initialize_with_token_2022.rs:148`](https://github.com/raydium-io/raydium-launchpad) 中的 `initialize_with_token_2022`。
+
+CPMM 或 CLMM **没有** swap 时的 mint 检查——门控只在创建池子时触发。一旦池子存在，swap 只是信任 mint 没有改变，这对于 Token-2022 mint 状态的不可变部分来说是正确的。
+
+## CPMM 和 CLMM 扩展允许列表
+
+在静态白名单短路之后（下文介绍），程序会遍历 mint 的扩展，如果 mint 携带除以下五种之外的**任何**扩展，则拒绝该 mint：
+
+| 扩展 | 允许的原因 |
+|---|---|
+| `TransferFeeConfig` | 池子数学从入站费用中扣除；Token-2022 程序处理出站费用。参见 [`algorithms/token-2022-transfer-fees`](/zh/algorithms/token-2022-transfer-fees)。 |
+| `MetadataPointer` | 装饰性的——指向链上元数据。 |
+| `TokenMetadata` | 装饰性的——内联元数据。 |
+| `InterestBearingConfig` | 池子看到本金金额；UI 乘数仅为装饰器，底层余额被保留。 |
+| `ScaledUiAmount` | 与 interest-bearing 相同的形状——比例因子仅适用于 UI 显示。 |
+
+不在此列表中的任何内容——`TransferHook`、`NonTransferable`、`ConfidentialTransferMint`、`PermanentDelegate`、`MintCloseAuthority`、`DefaultAccountState`、`GroupPointer`、`GroupMemberPointer`、`MemberPointer`、`Pausable` 等——都会导致 `is_supported_mint` 返回 `false` 并使池子创建回滚。
+
+相关行（CPMM，CLMM 中形状相同）：
+
+```rust
+for e in extensions {
+    if e != ExtensionType::TransferFeeConfig
+        && e != ExtensionType::MetadataPointer
+        && e != ExtensionType::TokenMetadata
+        && e != ExtensionType::InterestBearingConfig
+        && e != ExtensionType::ScaledUiAmount
+    {
+        return Ok(false);
+    }
+}
+Ok(true)
+```
+
+— [`cp-swap/src/utils/token.rs:190–200`](https://github.com/raydium-io/raydium-cp-swap)
+
+## 绕过路径
+
+不符合允许列表的 Token-2022 mint 仍然可以通过三种明确的绕过方式之一被允许。它们在扩展迭代运行之前按顺序尝试。
+
+### 1. 静态 mint 白名单
+
+每个程序中都硬编码了一个 base58 字符串的常量 `MINT_WHITELIST` 数组。如果 mint 的地址匹配，函数立即返回 `true`，不执行扩展检查。
+
+| 程序 | 白名单 mint |
+|---|---|
+| CPMM | `HVbpJAQGNpkgBaYBZQBR1t7yFdvaYVp2vCQQfKKEN4tM`、`Crn4x1Y2HUKko7ox2EZMT6N2t2ZyH7eKtwkBGVnhEq1g`、`FrBfWJ4qE5sCzKm3k3JaAtqZcXUh4LvJygDeketsrsH4`、`2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo` |
+| CLMM | 以上四个，加上 `DAUcJBg4jSpVoEzASxYzdqHMUN8vuTpQyG2TvDcCHfZg`、`AUSD1jCcCyPLybk1YnvPWsHQSrZ46dxwoMniN4N2UEB9` |
+
+这些地址被编入程序中；更新列表需要通过 3/4 升级多签进行程序升级。
+
+### 2. 每个 mint 的注册表——仅 CLMM
+
+CLMM 还会查询种子为 `[b"support_mint", mint]` 的 `SupportMintAssociated` PDA。如果该 PDA 对某个 mint 存在，则无论其扩展集如何，该 mint 都会被允许。
+
+该 PDA 由 `CreateSupportMintAssociated` ([`admin/create_support_mint_associated.rs`](https://github.com/raydium-io/raydium-clmm)) 创建。该指令需要两个签名者：
+
+- `crate::admin::ID` — 标准 Raydium 管理员权限。
+- `crate::create_support_mint_associated_owner::ID` — 专为此目的设立的权限：`RayVyjyJQz9vAi126A4sGexKnSU1XeZaHTRcM1mZMPY`（主网），`rayf3nEbb3bnfN6RDGFpqPbjc5uUa3tRUzu6UVYrRx5`（开发网）。
+
+效果：CLMM 团队可以在不进行程序升级的情况下，将特定的 Token-2022 mint 加入池子创建白名单。CPMM 没有等效功能——其允许列表严格写在源代码中。
+
+### 3. Superstate 检测——仅 CLMM
+
+CLMM 有专门针对 Superstate 代币化资产的第三条路径，这些资产使用 `ScaledUiConfig` 扩展，而链接到 CLMM 程序的 `spl-token-2022` 版本无法解包。CLMM 没有升级依赖项，而是通过其权限形状来检测 Superstate 代币：
+
+```rust
+superstate_allowlist::ID == freeze_authority
+    && *mint_account_info.owner == spl_token_2022::ID
+    && default_account_state_freeze
+    && maybe_permanent_delegate
+```
+
+— [`raydium-clmm/programs/amm/src/util/token.rs:485`](https://github.com/raydium-io/raydium-clmm)
+
+如果**所有四个**条件都满足，mint 就会通过这个分支：
+
+- 其所属程序是 Token-2022 程序。
+- 其冻结权限等于 `superstate_allowlist::ID`。主网：`2Yq4T3mPNfjtEyTxSbRjRKqLf1pwbTasuCQrWe6QpM7x`。开发网：`3TRuL3MFvzHaUfQAb6EsSAbQhWdhmYrKxEiViVkdQfXu`。
+- 其 `DefaultAccountState` 扩展设置为 `Frozen`。
+- 其永久委托也是 `superstate_allowlist::ID`。
+
+这是一个启发式方法，而非注册表——Superstate 将来发行的具有相同权限形状的任何 mint 都会被自动允许。
+
+## 绕过路径不豁免的内容
+
+绕过路径会跳过扩展允许列表，但程序仍然强制执行：
+
+- mint 必须由 `Token` 或 `Token-2022` 拥有。自定义代币程序在上游被拒绝。
+- 池子 vault 使用 Token-2022 池子正确的 ATA 扩展（`ImmutableOwner` 等）创建。
+- 所有转账都通过 `transfer_checked` 进行——收取费用的 mint 会将正确的金额存入 vault。
+
+例如，白名单或 PDA 注册的 mint 之后添加了 `TransferHook`，不会在 swap 时进行检查；钩子只会在每次转账时运行，可能会导致 swap 无法使用。因此，白名单是一个高信任度的操作。
+
+## "被阻止"的语义
+
+当 `is_supported_mint` 返回 `false` 时，池子创建会以 `ErrorCode::NotSupportMint`（CPMM）/ `ErrorCode::NotSupportMint`（CLMM）回滚。数字代码请参见 [`reference/error-codes`](/zh/reference/error-codes)。
+
+现有池子不能追溯性地失败此检查——门控只在创建时运行。Raydium 拒绝的扩展类别的 mint 扩展是不可变的（transfer hook、non-transferable、confidential transfer 不能在创建后添加），因此静态检查就足够了。
+
+## 每种被排除扩展被排除的原因
+
+- **TransferHook** — 在每次转账时调用自定义程序，具有任意的 CU 消耗、任意的失败条件，以及重入调用程序的能力。不存在安全的沙箱。部分 DEX 维护钩子允许列表；Raydium 没有。
+- **NonTransferable** — `Transfer` 始终失败。池子无法获得托管权。
+- **ConfidentialTransfer** — 转账金额是加密的；曲线无法为 swap 定价。
+- **PermanentDelegate** — 委托持有者可以清空任何代币账户，包括池子 vault。仅通过静态白名单允许受信任的发行方（例如受监管的稳定币）。
+- **MintCloseAuthority** — mint 可以被关闭；现有池子将变得不可用。默认情况下不允许。
+- **DefaultAccountState (Frozen)** — 池子 ATA 会处于 `Frozen` 状态，需要逐账户解冻。仅通过 Superstate 检测允许，假设发行方在注册时解冻机构账户。
+- **Group/Member 指针** — 并非主动有害，但未经审查。默认情况下不允许，以保持较小的攻击面。
+
+## 转账费用核算
+
+对于携带 `TransferFeeConfig` 的 mint，每次 swap、存款和提款的实际转移金额都少于名义金额。SDK 展示了计算的两个部分：
+
+```ts
+const { amountIn, amountOut, feeAmount, token2022FeeIn, token2022FeeOut } =
+  await raydium.cpmm.computeSwapAmount({ ... });
+```
+
+正确的 UI 显示：
+
+- `amountIn + token2022FeeIn` 作为"您发送"
+- `amountOut - token2022FeeOut` 作为"您收到"
+- `feeAmount` 作为池子费用（LP + 协议），与 Token-2022 转账费用分开
+
+仅显示 `amountIn → amountOut` 的简单 UI 低估了成本。
+
+### `maximumFee` 上限
+
+Token-2022 转账费用每次转账都有上限。对于上限为 10,000 个代币的 1% mint，100,000,000 个代币的转账只需支付 10,000 的费用。SDK 的 `computeSwapAmount` 应用了上限；直接调用程序的调用方必须复现它。
+
+### Epoch 过渡
+
+mint 权限可以安排一个费率变更，在下一个 epoch 激活。在过渡窗口期间，mint 上同时存在两个配置（`older`、`newer`），`TransferChecked` 根据当前 epoch 进行选择。CPMM `SwapV2` 和 CLMM `SwapV2` 都在 `accounts` 中传递完整的 mint 账户，因此程序无需额外查询即可读取正确的配置。
+
+如果您通过 Trade API 或 SDK 提前超过一个 epoch 进行报价，实际执行的费用可能与报价费用不同——以旧配置的 `maximum_fee_basis_points` 为界。
+
+## Interest-bearing 和 ScaledUiAmount
+
+池子持有本金金额；"UI 金额"是本金乘以与时间相关或管理员设置的比例因子。Swap 数学操作本金：
+
+```
+principal_in = ui_amount_in / ui_multiplier(now)
+```
+
+SDK 会自动转换。直接通过 RPC 读取的应将 `pool.token0Vault.amount` 视为本金。
+
+## "Token-2022 池子"定义
+
+如果**任意一个** mint 的 `programId == TokenzQdB...`，则该池子就是 Token-2022 池子。API 展示了这一点：
+
+```
+GET /pools/info/ids?ids=<POOL_ID>
+```
+
+```json
+{
+  "data": [{
+    "mintA": { "programId": "TokenzQdB...", "hasTransferFee": true, ... },
+    "mintB": { "programId": "Tokenkeg...", ... }
+  }]
+}
+```
+
+使用 `programId` 进行分派，使用 `hasTransferFee` 显示 UI 警告。
+
+## SDK 辅助工具
+
+```ts
+import { Raydium, TOKEN_2022_PROGRAM_ID } from "@raydium-io/raydium-sdk-v2";
+import { ExtensionType, getExtensionTypes, unpackMint } from "@solana/spl-token";
+
+const raydium = await Raydium.load({ owner, connection });
+
+const acct = await connection.getAccountInfo(mintPubkey);
+if (!acct) throw new Error("mint not found");
+const mint = unpackMint(mintPubkey, acct, acct.owner);
+
+if (acct.owner.equals(TOKEN_2022_PROGRAM_ID)) {
+  const extensions = getExtensionTypes(mint.tlvData);
+  const accepted = new Set([
+    ExtensionType.TransferFeeConfig,
+    ExtensionType.MetadataPointer,
+    ExtensionType.TokenMetadata,
+    ExtensionType.InterestBearingConfig,
+    ExtensionType.ScaledUiAmount,
+  ]);
+  const rejecting = extensions.filter(e => !accepted.has(e));
+  if (rejecting.length) {
+    console.warn("Pool creation will revert unless this mint is whitelisted:", rejecting);
+  }
+}
+```
+
+## 常见集成错误
+
+- **仅预检程序 ID。** mint 可以是 Token-2022 *同时*不被支持。在允许创建池子之前，根据允许列表（和静态白名单）遍历扩展列表。
+- **在 mint 完全不被接受的情况下信任 SDK 报价。** 报价 API 不会拒绝报价——创建池子才会回滚。在 UI 中暴露池子创建功能之前，请在链下确认 `is_supported_mint` 的语义。
+- **报价时未扣除转账费用。** 双边均为 1% 转账费 mint 的 0.25% CPMM 池子，实际费用约为 2.25%，而非 0.25%。使用 SDK 报价或 Trade API 报价——绝不要仅根据池子的费率等级手动计算费用。
+- **对 Token-2022 池子调用旧版 `Swap` 指令。** `Swap` 早于 Token-2022。当任一 mint 是 Token-2022 时，请使用 `SwapV2`。
+- **自动上架新的 Token-2022 mint。** 钱包和聚合器在向用户展示 mint 之前应检查 `TransferHook` 和 `NonTransferable`；两者对 Raydium 都不友好。
+
+## 未来工作
+
+可能改变此矩阵的 Solana 生态系统和协议路线图项目：
+
+- 在 Solana 层面允许列表的 transfer-hook 程序（生态系统惯例正在演变）。
+- 兼容机密转账的 AMM（研究阶段）。
+- 更广泛的 CPMM 每个 mint 注册表（与 CLMM 功能对齐）。
+- 依赖项升级，使 CLMM 的 `ScaledUiConfig` 解码无需 Superstate 启发式方法。
+
+当上述任何内容落地时，本页将进行更新。
+
+## 相关链接
+
+- [`algorithms/token-2022-transfer-fees`](/zh/algorithms/token-2022-transfer-fees) — swap 中的费用数学。
+- [`products/cpmm/instructions`](/zh/products/cpmm/instructions) — `SwapV2`、`Initialize`。
+- [`products/clmm/instructions`](/zh/products/clmm/instructions) — `SwapV2`、`CreatePool`、`CreateSupportMintAssociated`。
+- [`reference/error-codes`](/zh/reference/error-codes) — 每个程序的 `NotSupportMint` 数字代码。
+
+来源：
+
+- `raydium-cp-swap/programs/cp-swap/src/utils/token.rs` — `MINT_WHITELIST`、`is_supported_mint`。
+- `raydium-clmm/programs/amm/src/util/token.rs` — `MINT_WHITELIST`、`superstate_allowlist`、`is_superstate_token`、`is_supported_mint`。
+- `raydium-clmm/programs/amm/src/instructions/admin/create_support_mint_associated.rs` — 每个 mint 注册表指令。
+- `raydium-launchpad/programs/launchpad/src/instructions/initialize_with_token_2022.rs` — LaunchLab Token-2022 base mint 创建。

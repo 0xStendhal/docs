@@ -1,0 +1,349 @@
+---
+title: "LaunchLab 指令"
+description: "Initialize、Buy、Sell、Graduate、CollectFees、SetParams — 每個 LaunchLab 指令的參數結構、帳戶列表及前置/後置條件。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/launchlab/instructions)
+</Info>
+
+<Info>
+  LaunchLab 提供精簡的指令集：六個面向使用者的呼叫，加上少量管理員原語。SDK 封裝了所有指令；本頁為需要 CPI 的聚合器、監控工具及程式提供原始介面文件。
+</Info>
+
+## 指令清單
+
+| 群組 | 指令 | 可呼叫者 |
+|-------|-------------|-------------|
+| 全域設定 | `CreateConfig` / `UpdateConfig` | 管理員 |
+| 發射生命週期 | `Initialize` / `InitializeV2` | 任何人（創建者）— SPL Token 發射；V2 記錄 `amm_creator_fee_on` 供最終 CPMM 畢業使用 |
+| 發射生命週期 | `InitializeWithToken2022` | 任何人（創建者）— Token-2022 發射，可選 `TransferFeeConfig` |
+| 交易 | `BuyExactIn` / `BuyExactOut` | 任何人 — 在聯合曲線上進行精確輸入 / 精確輸出買入 |
+| 交易 | `SellExactIn` / `SellExactOut` | 任何人 — 在聯合曲線上進行精確輸入 / 精確輸出賣出 |
+| 畢業 | `MigrateToAmm` | 遷移錢包（設定於 `GlobalConfig`）— 畢業至 AMM v4。當 `amm_creator_fee_on = BothToken` 時使用，以便創建者費用可從任一側收取。 |
+| 畢業 | `MigrateToCpswap` | 遷移錢包 — 畢業至 CPMM。當 `amm_creator_fee_on = QuoteToken` 時使用，且為 Token-2022 發射所必須。封裝 CPMM 上的 `InitializeWithPermission`。 |
+| 費用 | `CollectFee` | 管理員 — 從發射中提取協議費用 |
+| 費用 | `CollectMigrateFee` | 管理員 — 提取累積的遷移費用 |
+| 費用 | `ClaimCreatorFee` | 創建者 — 在曲線階段領取累積的創建者費用 |
+| 歸屬 | `CreateVestingAccount` | 創建者 — 將鎖定的代幣分配給受益人，畢業後解鎖 |
+| 歸屬 | `CreatePlatformVestingAccount` | 平台管理員 — 將鎖定的代幣分配給平台端受益人 |
+| 歸屬 | `ClaimVestedToken` | 受益人 — 在懸崖期後領取已解鎖的代幣 |
+| 平台設定 | `CreatePlatformConfig` / `UpdatePlatformConfig` | 平台管理員 |
+| 平台設定 | `UpdatePlatformCurveParam` / `RemovePlatformCurveParam` | 平台管理員 — 管理每平台允許的曲線形狀列表 |
+| 平台費用 | `ClaimPlatformFee` / `ClaimPlatformFeeFromVault` | 平台管理員 |
+| 平台存取 | `CreatePlatformGlobalAccess` / `ClosePlatformGlobalAccess` | 管理員 — 控管哪些平台可使用特定 `GlobalConfig` |
+
+「ExactIn/ExactOut」的拆分方式對應 CPMM 的 `SwapBaseInput` / `SwapBaseOutput` — 在鏈上，它們是具有略微不同捨入方式的獨立指令判別器。
+
+**畢業路徑選擇。** `migrate_type` 在 `Initialize{V2,WithToken2022}` 時記錄於 `PoolState`，並決定哪個畢業指令可執行。Token-2022 發射始終遷移至 CPMM。SPL Token 發射則根據 `amm_creator_fee_on` 設定，遷移至 AMM v4 或 CPMM：
+
+- `BothToken` → `MigrateToAmm` → AMM v4 池（創建者費用可從任一側收取；AMM v4 沒有原生創建者費用欄位，因此創建者費用改透過 LP-lock NFT 機制收取）。
+- `QuoteToken` → `MigrateToCpswap` → 設有 `creator_fee_on = OnlyQuoteToken` 的 CPMM 池（創建者透過 LaunchLab Fee Key NFT 持續從 CPMM 池賺取費用 — 請參閱 [`products/launchlab/creator-fees`](/zh-Hant/products/launchlab/creator-fees)）。
+
+<Tip>
+  **關於 `AmmCreatorFeeOn` 列舉名稱的說明。** Rust 原始碼將此列舉命名為 `AmmCreatorFeeOn`，其變體為 `QuoteToken` 和 `BothToken`。這個名稱有些誤導：在目前的實際運作中，此變體不僅控制畢業後在 CPMM 池的哪一側收取創建者費用，也決定畢業的**目標程式**（AMM v4 或 CPMM），並與發射的 `PoolState` 上的 `migrate_type` 搭配。請將此欄位理解為「遷移目標 + 畢業後創建者費用側」的組合。鏈上的列舉名稱尚未重構，但將其理解為 `MigrationTarget` 更符合實際情況。
+</Tip>
+
+## `Initialize`
+
+建立新的發射。
+
+**參數**
+
+```
+launch_params: {
+    curve_type:                 u8,
+    base_supply_max:            u64,
+    base_supply_graduation:     u64,
+    k:                          u128,              // or initial_virtual_quote_reserve for curve_type=1
+    open_time:                  u64,
+    quote_mint:                 Pubkey,
+    base_token_metadata: {                         // inline name/symbol/uri; program CPIs to Metaplex
+        name:   String,
+        symbol: String,
+        uri:    String,
+    },
+    fees: {
+        buy_numerator:   u64,
+        buy_denominator: u64,
+        sell_numerator:  u64,
+        sell_denominator: u64,
+        lp_share:        u64,
+        creator_share:   u64,
+        protocol_share:  u64,
+        total_share:     u64,
+    },
+    post_graduation_lp_policy:  u8,                // 0 = Burn, 1 = Lock, 2 = ToCreator
+}
+```
+
+**帳戶**（簡略）
+
+| # | 名稱 | W | S | 備註 |
+|---|------|---|---|-------|
+| 1 | `creator` | W | S | 支付租金 + 基礎 mint 建立費用。 |
+| 2 | `launch_config` |   |   | 協議設定綁定。 |
+| 3 | `launch_state` | W |   | 新帳戶。 |
+| 4 | `launch_authority` |   |   | PDA。 |
+| 5 | `base_mint` | W | S | 全新 Keypair（或 PDA）— 此指令負責初始化。 |
+| 6 | `base_vault` | W |   | `launch_authority` 在 `base_mint` 上的 ATA。 |
+| 7 | `quote_mint` |   |   | |
+| 8 | `quote_vault` | W |   | `launch_authority` 在 `quote_mint` 上的 ATA。 |
+| 9 | `metadata` | W |   | Metaplex metadata PDA。 |
+| 10 | `metaplex_program` |   |   | |
+| 11 | `token_program` |   |   | 僅限 SPL Token。 |
+| 12 | `system_program` |   |   | |
+| 13 | `rent` |   |   | |
+
+**前置條件**
+
+- `quote_mint ∈ launch_config.allowed_quote_mints`。
+- `base_supply_graduation ≤ base_supply_max`。
+- 費用參數通過 `launch_config.max_*_fee_rate` 檢查。
+- `open_time ≥ now − slop`（SDK 強制 `≥ now`；程式允許略微向前回溯）。
+- `curve_type` 為已識別的類型。
+
+**後置條件**
+
+- `base_mint` 的 `supply = base_supply_max`，全部存放於 `base_vault`。
+- `base_mint.mint_authority = launch_authority`，`freeze_authority = None`。
+- `LaunchState` 初始化為 `status = Active`、`base_sold = 0`、`quote_reserve_real = 0`。
+- `quote_reserve_target` 由曲線參數 + `base_supply_graduation` + `buy_numerator` 計算得出（近似值）。
+
+**常見錯誤** — `InvalidQuoteMint`、`FeeRateTooHigh`、`InvalidCurveParams`、`MathOverflow`。
+
+## `Buy`（標準變體：`BuyExactIn`）
+
+使用者提供固定的 `quote_in`；曲線計算 `base_out`。
+
+**參數**
+
+```
+quote_in:          u64
+minimum_base_out:  u64
+```
+
+**帳戶**
+
+| # | 名稱 | W | S |
+|---|------|---|---|
+| 1 | `user` | W | S |
+| 2 | `launch_state` | W |   |
+| 3 | `launch_authority` |   |   |
+| 4 | `base_vault` | W |   |
+| 5 | `quote_vault` | W |   |
+| 6 | `user_base_ata` | W |   |
+| 7 | `user_quote_ata` | W |   |
+| 8 | `base_mint` |   |   |
+| 9 | `quote_mint` |   |   |
+| 10 | `token_program` |   |   |
+| 11 | `associated_token_program` |   |   |
+| 12 | `system_program` |   |   |
+
+**前置條件**
+
+- `launch_state.status == Active`。
+- `now ≥ open_time`。
+- `user_quote_ata.balance ≥ quote_in`。
+- `quote_in > 0`。
+
+**效果**
+
+1. 將 `quote_in` 分拆為 `quote_in_after_fee` 和各費用部分。
+2. 用牛頓迭代法根據扣費後的報價解算曲線得出 `base_out`。
+3. `require(base_out ≥ minimum_base_out)`，否則回滾並拋出 `ExceededSlippage`。
+4. 將 `quote_in` 從使用者移至金庫；將 `base_out` 從金庫移至使用者。
+5. 更新 `base_sold += base_out`、`quote_reserve_real += quote_in_after_fee × (lp_share / total_share)`。
+6. 更新費用計數器（`protocol_fees_quote`、`creator_fees_quote`）。
+7. `state_data.num_buys += 1`。
+8. 若更新後 `quote_reserve_real ≥ quote_reserve_target`，SDK 通常會在同一筆交易中串接一個 `Graduate` 指令。程式不會在 `Buy` 內部自動畢業 — 需要後續的 `Graduate` 指令。
+
+## `BuyExactOut`
+
+使用者指定精確的 `base_out`；程式計算所需的 `quote_in`。
+
+**參數**
+
+```
+base_out:      u64
+maximum_quote_in: u64
+```
+
+帳戶與 `BuyExactIn` 相同。使用封閉形式的二次積分（或針對 curve_type 1 使用 CPMM 反推），而非牛頓迭代法。
+
+## `Sell` / `SellExactIn` / `SellExactOut`
+
+`Buy` 的鏡像操作。使用者將 `base_in` 歸還給曲線並收到 `quote_out`。費用從 `quote_out` 中扣除，因此使用者收到的金額少於原始積分收益。
+
+**前置條件** —
+
+- `user_base_ata.balance ≥ base_in`。
+- 賣出操作不能使 `base_sold` 低於 0（在帳務一致的情況下，上述條件已隱含此保證，屬冗餘檢查）。
+- 發射狀態為 `Active`。
+
+**效果** — 與 `Buy` 對稱。`base_sold` 減少，`quote_reserve_real` 減少。費用仍持續累積。
+
+## `MigrateToAmm` / `MigrateToCpswap`
+
+當曲線達到 `total_quote_fund_raising` 後，將發射畢業至可交易的 AMM 池。兩個指令對應兩個畢業目標 — AMM v4 和 CPMM — 且**對任何特定發射而言只有其中一個有效**，由 `pool_state.migrate_type`（在 `Initialize` 時設定）決定。
+
+**簽名者**
+
+- `MigrateToAmm` — 綁定 `GlobalConfig` 上記錄的 `migrate_to_amm_wallet`。
+- `MigrateToCpswap` — 綁定 `GlobalConfig` 上記錄的 `migrate_to_cpswap_wallet`。
+
+這些錢包通常由 Raydium 運作的畢業曲柄持有；實際上，無論是誰觸發了最後一筆買入，畢業都會在達到門檻後幾秒內完成。
+
+**參數**
+
+`MigrateToAmm` 接受三個參數（主要為程式轉發至 AMM v4 的 OpenBook 市場參數）：
+
+```
+base_lot_size:               u64
+quote_lot_size:              u64
+market_vault_signer_nonce:   u8
+```
+
+`MigrateToCpswap` 不接受任何參數。
+
+**效果（兩者共通）**
+
+1. 驗證 `pool_state.status == Migrate`（即 `quote_reserve_target` 已達到）。否則，若狀態已為 `Migrated` 則回滾並拋出 `PoolMigrated`，若仍在募資中則拋出 `PoolFunding`。
+2. 驗證 `pool_state.migrate_type` 與指令匹配（AMM 為 `0`，CPMM 為 `1`）。否則回滾並拋出 `MigrateTypeNotMatch`。
+3. 計算畢業後的儲備：
+   - `base_amount_out = base_vault.amount − vesting_schedule.total_locked_amount`
+   - `quote_amount_out = quote_vault.amount − quote_protocol_fee − migrate_fee − platform_fee`
+4. 用這些儲備 CPI 至目標程式（`AMM v4 Initialize2` 或 `CPMM InitializeWithPermission`）以建立畢業後的池。
+5. 根據綁定的 `PlatformConfig.{platform_scale, creator_scale, burn_scale}`（僅限 CPMM）分拆所產生的 LP — 一份鑄造至 `platform_nft_wallet`，一份鑄造至由 LP-Lock 程式封裝的創建者 NFT，一份透過 Burn & Earn 銷毀。對於 AMM v4 畢業，LP 的處置由 AMM v4 本身的初始化參數控管。
+6. 撤銷 `base_mint.mint_authority`（設為 `None`）。
+7. 將 `pool_state.status` 翻轉為 `Migrated`，設定 `vesting_schedule.start_time = block_time + cliff_period`。
+
+**後置條件** — 從此刻起，`BuyExactIn`、`BuyExactOut`、`SellExactIn`、`SellExactOut` 將拒絕執行並拋出 `PoolMigrated`。產生的 AMM 池為正式池，交易方式與任何其他 AMM v4 / CPMM 池相同。
+
+**常見錯誤** — `PoolFunding`、`PoolMigrated`、`MigrateTypeNotMatch`、`InvalidCpSwapConfig`、`MathOverflow`。
+
+## `CollectFee`
+
+管理員提取單一發射上累積的協議交易費用。
+
+**參數** — 無。
+
+**帳戶**
+
+| # | 名稱 | W | S | 備註 |
+|---|------|---|---|-------|
+| 1 | `protocol_fee_owner` |   | S | 必須等於 `global_config.protocol_fee_owner`。 |
+| 2 | `authority` |   |   | PDA `[b"vault_auth_seed"]`；簽署金庫轉帳。 |
+| 3 | `pool_state` | W |   | 被修改以將 `quote_protocol_fee` 歸零。 |
+| 4 | `global_config` |   |   | 簽名者的依據來源。 |
+| 5 | `quote_vault` | W |   | 被提取 `quote_protocol_fee` 金額。 |
+| 6 | `recipient_token_account` | W |   | `protocol_fee_owner` 在 `quote_mint` 上的 ATA。 |
+| 7 | `quote_mint` |   |   | |
+| 8 | `token_program` |   |   | SPL Token（報價 mint 始終為 SPL Token）。 |
+
+**效果** — 將 `pool_state.quote_protocol_fee` 從 `quote_vault` 轉至 `recipient_token_account`，然後將計數器歸零。可在第一筆買入後的任何時間呼叫。
+
+## `CollectMigrateFee`
+
+管理員提取畢業時累積的遷移費用。帳戶結構與 `CollectFee` 相同，但以 `migrate_fee_owner` 作為簽名者（而非 `protocol_fee_owner`），並以 `pool_state.migrate_fee` 作為被清空的計數器。
+
+## `ClaimCreatorFee`
+
+創建者跨**其擁有的所有使用相同報價 mint 的發射**提取累積的創建者費用。清空的是每創建者費用金庫，而非每池金庫。
+
+**參數** — 無。
+
+**帳戶**
+
+| # | 名稱 | W | S | 備註 |
+|---|------|---|---|-------|
+| 1 | `creator` | W | S | 池的創建者。 |
+| 2 | `fee_vault_authority` |   |   | PDA `[b"creator_fee_vault_auth_seed"]`。 |
+| 3 | `creator_fee_vault` | W |   | 種子為 `[creator, quote_mint]` 的 PDA；聚合的創建者金庫。 |
+| 4 | `recipient_token_account` | W |   | `init_if_needed`；`creator` 在 `quote_mint` 上的 ATA。 |
+| 5 | `quote_mint` |   |   | |
+| 6 | `token_program` |   |   | |
+| 7 | `system_program` |   |   | 若需建立 ATA 時使用。 |
+| 8 | `associated_token_program` |   |   | |
+
+**效果** — 將 `creator_fee_vault` 的全部餘額轉至 `recipient_token_account`。若金庫為空，則以「需大於零」的檢查回滾。
+
+## `ClaimPlatformFee`
+
+平台提取，直接清空發射的報價金庫。當平台希望針對某一特定發射領取其份額，而不透過聚合的平台金庫時使用。
+
+**參數** — 無。
+
+**帳戶**
+
+| # | 名稱 | W | S | 備註 |
+|---|------|---|---|-------|
+| 1 | `platform_fee_wallet` | W | S | 必須等於 `platform_config.platform_fee_wallet`。 |
+| 2 | `authority` |   |   | PDA `[b"vault_auth_seed"]`。 |
+| 3 | `pool_state` | W |   | 被提取 `pool_state.platform_fee`。 |
+| 4 | `platform_config` |   |   | 簽名者的依據來源。 |
+| 5 | `quote_vault` | W |   | 被清空。 |
+| 6 | `recipient_token_account` | W |   | `init_if_needed`；`platform_fee_wallet` 的 ATA。 |
+| 7 | `quote_mint` |   |   | |
+| 8 | `token_program` |   |   | |
+| 9 | `system_program` |   |   | |
+| 10 | `associated_token_program` |   |   | |
+
+**效果** — 將 `pool_state.platform_fee` 從 `quote_vault` 轉至 `recipient_token_account`，並將計數器歸零。
+
+## `ClaimPlatformFeeFromVault`
+
+平台聚合提取。清空平台的每報價 mint 費用金庫，該金庫累積了所有經由該平台路由之發射的費用。
+
+**參數** — 無。
+
+**帳戶**
+
+| # | 名稱 | W | S | 備註 |
+|---|------|---|---|-------|
+| 1 | `platform_fee_wallet` | W | S | 必須等於 `platform_config.platform_fee_wallet`。 |
+| 2 | `fee_vault_authority` |   |   | PDA `[b"platform_fee_vault_auth_seed"]`。 |
+| 3 | `platform_config` |   |   | |
+| 4 | `platform_fee_vault` | W |   | 種子為 `[platform_config, quote_mint]` 的 PDA。 |
+| 5 | `recipient_token_account` | W |   | `init_if_needed`；`platform_fee_wallet` 的 ATA。 |
+| 6 | `quote_mint` |   |   | |
+| 7 | `token_program` |   |   | |
+| 8 | `system_program` |   |   | |
+| 9 | `associated_token_program` |   |   | |
+
+**效果** — 將 `platform_fee_vault` 的全部餘額轉至 `recipient_token_account`。若金庫為空則回滾。
+
+## 歸屬與平台設定指令
+
+以下指令因各自擁有獨立的狀態模型，故記錄於專屬頁面：
+
+- [`CreateVestingAccount`、`CreatePlatformVestingAccount`、`ClaimVestedToken`](/zh-Hant/products/launchlab/vesting)
+- [`CreatePlatformConfig`、`UpdatePlatformConfig`、`UpdatePlatformCurveParam`、`RemovePlatformCurveParam`、`CreatePlatformGlobalAccess`、`ClosePlatformGlobalAccess`](/zh-Hant/products/launchlab/platform-config)
+- [`CreateConfig`、`UpdateConfig`](/zh-Hant/products/launchlab/global-config)
+
+## 狀態變更矩陣
+
+| 指令 | `status` | `real_base` | `real_quote` | 費用計數器 | 後置狀態池 |
+|-------------|----------|-------------|--------------|--------------|------------------|
+| `Initialize{V2,WithToken2022}` | Funding | 0 | 0 | 0 | — |
+| `BuyExactIn(q_in)` | Funding | +∆ | +∆q_after_fee | `quote_protocol_fee += ∆`、`platform_fee += ∆` | — |
+| `SellExactIn(b_in)` | Funding | −∆ | −∆q_before_fee | （同上） | — |
+| 達到門檻 | → Migrate | — | — | — | — |
+| `MigrateToAmm` / `MigrateToCpswap` | → Migrated | （凍結） | （凍結） | 設定 `migrate_fee` | 已建立，LP 按 `PlatformConfig` 分拆 |
+| `CollectFee` / `CollectMigrateFee` | 任意 | — | — | 計數器歸零 | — |
+| `ClaimCreatorFee` / `ClaimPlatformFee*` | 任意 | — | — | 清空金庫 | — |
+| `CreateVestingAccount` | Funding | — | — | — | 增加 `allocated_share_amount` |
+| `ClaimVestedToken` | Migrated | — | — | — | 清空 `base_vault` |
+
+## 下一步
+
+- [`products/launchlab/code-demos`](/zh-Hant/products/launchlab/code-demos) — 每個指令的 TypeScript 範例。
+- [`products/launchlab/accounts`](/zh-Hant/products/launchlab/accounts) — 完整的狀態結構。
+- [`reference/error-codes`](/zh-Hant/reference/error-codes) — LaunchLab 錯誤列舉。
+
+資料來源：
+
+- [Raydium SDK v2 `LaunchLab` 模組](https://github.com/raydium-io/raydium-sdk-V2)
+- Raydium LaunchLab 程式原始碼

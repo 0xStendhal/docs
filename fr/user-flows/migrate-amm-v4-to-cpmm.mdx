@@ -1,0 +1,218 @@
+---
+title: "Migrer AMM v4 → CPMM"
+description: "Déplacer la liquidité d'un pool AMM v4 vers un pool CPMM : checklist pré-migration, script automatisé et vérification. Pour les opérateurs de pool et les LPs individuels."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/user-flows/migrate-amm-v4-to-cpmm)
+</Info>
+
+<Info>
+  AMM v4 est entièrement opérationnel et n'a pas de date de fin annoncée — la migration est un choix, pas une obligation. Cela dit, CPMM offre une meilleure répartition des frais LP (l'intégralité des frais revient aux LPs par défaut, contre ~12% prélevés par le protocole dans AMM v4), des coûts de création plus faibles, la prise en charge de Token-2022 et aucune dépendance à OpenBook. Pour les paires très échangées, la hausse des frais LP justifie généralement la migration.
+</Info>
+
+## Pourquoi migrer
+
+| Dimension | AMM v4 | CPMM |
+|-----------|--------|------|
+| Destination des frais | 3 bps au protocole, 22 bps aux LPs (sur 25 bps au total) | 25 bps intégraux aux LPs (par défaut) |
+| Dépendance OpenBook | Oui — nécessite un marché OpenBook pour les calculs du pool | Aucune |
+| Coût de création | ~0.6 SOL (marché OpenBook + pool) | ~0.15 SOL |
+| Prise en charge Token-2022 | Non | Oui |
+| Nouvelles inscriptions routées vers | Rare | Par défaut |
+| CU par swap | ~140k | ~140k (~180k pour Token-2022) |
+| Tables de correspondance d'adresses | Ancien LUT (toujours résolu par RPC) | LUT actif et maintenu |
+
+Si votre paire est très échangée, la hausse des frais LP à elle seule justifie la migration — 12% des frais de trading composés sur plusieurs mois représentent un montant significatif.
+
+## Checklist pré-migration
+
+Pour les **opérateurs de pool / trésoreries de projet** :
+
+- [ ] Annoncer le calendrier de migration aux LPs (Twitter, Discord, Telegram).
+- [ ] Choisir une date/heure. Donner aux LPs ≥48 heures de préavis.
+- [ ] Confirmer que l'`AmmConfig` du pool CPMM de destination correspond au tier de frais AMM v4 que vous souhaitez conserver (0.25% est la correspondance par défaut).
+- [ ] Préparer les annonces post-migration (nouveau pool ID, nouveau LP mint, nouvelle ferme si applicable).
+
+Pour les **LPs individuels** :
+
+- [ ] Confirmer que vous suivez la migration du projet. Si le projet ne migre pas, réfléchissez à si vous souhaitez être le seul LP dans le nouveau pool.
+- [ ] S'assurer que le wallet dispose de suffisamment de SOL pour deux interactions avec le pool (~0.02 SOL au total).
+- [ ] Noter votre solde LP AMM v4 actuel et les montants sous-jacents attendus.
+
+## Migration scriptée : LP individuel
+
+La migration est conceptuellement simple : retirer de l'AMM v4, puis déposer dans le CPMM. Il n'existe pas d'instruction dédiée « migrate » ; ce sont deux opérations distinctes.
+
+### Étape 1 — retrait de l'AMM v4
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({ connection, owner, cluster: "mainnet" });
+
+const ammV4PoolId = "LegAcyAMMv4PoolId...";
+const pool        = await raydium.liquidity.getPoolInfoFromRpc({ poolId: ammV4PoolId });
+
+// Withdraw all LP.
+const myLpBalance = /* fetch from user's LP ATA */ new BN("...");
+
+const { execute: withdrawExec } = await raydium.liquidity.removeLiquidity({
+  poolInfo: pool.poolInfo,
+  poolKeys: pool.poolKeys,
+  lpAmount: myLpBalance,
+  slippage: 0.01,
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+});
+
+await withdrawExec({ sendAndConfirm: true });
+console.log("Withdrew from AMM v4");
+```
+
+### Étape 2 — dépôt dans le CPMM
+
+```ts
+const cpmmPoolId = "NewCpmmPoolId...";
+const newPool    = await raydium.cpmm.getPoolInfoFromRpc({ poolId: cpmmPoolId });
+
+// Fetch current balances of both mints in the wallet.
+const balA = await connection.getTokenAccountBalance(userAtaA);
+const balB = await connection.getTokenAccountBalance(userAtaB);
+
+const { execute: depositExec } = await raydium.cpmm.addLiquidity({
+  poolInfo:    newPool.poolInfo,
+  poolKeys:    newPool.poolKeys,
+  inputAmount: new BN(balA.value.amount),
+  baseIn:      true,
+  slippage:    0.01,   // allow 1% ratio drift
+  txVersion:   TxVersion.V0,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+});
+
+await depositExec({ sendAndConfirm: true });
+console.log("Deposited into CPMM");
+```
+
+### Remarques
+
+- **Dérive de ratio** : entre le retrait et le dépôt, le prix du pool CPMM peut ne pas correspondre au prix du pool AMM v4. Si le pool CPMM présente un ratio de liquidité significativement différent, une partie de votre solde ne rentrera pas (se retrouve en poussière). Acceptez cela comme un coût de migration.
+- **Une transaction vs deux** : vous pouvez combiner les deux en une seule transaction versionnée si la taille le permet. V0 + lookup tables tient généralement. Cela garantit l'atomicité (aucune fenêtre où les fonds ne sont pas LP'd), mais nécessite plus de CU.
+- **Stake en ferme** : si votre LP AMM v4 était staké dans une ferme, déstakez d'abord (tx séparée), puis migrez. Le pool CPMM de destination peut avoir sa propre ferme — stakez les nouveaux tokens LP là-bas.
+
+## Migration scriptée : trésorerie de projet
+
+Pour un projet détenant une position LP significative dans un pool AMM v4, le processus est identique à celui décrit ci-dessus, avec en plus la coordination :
+
+1. **Annoncer** la migration à l'avance.
+2. **Amorcer le pool CPMM** avant l'annonce (créer, déposer la liquidité initiale) pour que les LPs aient une destination.
+3. **Migrer la trésorerie LP** en premier, publiquement, pour signaler la confiance.
+4. **Migrer la ferme** si applicable : fermer l'ancienne ferme, ouvrir une nouvelle ferme pointant vers le LP mint CPMM.
+5. **Surveiller** les migrations LP individuelles ; elles arriveront progressivement sur plusieurs jours/semaines.
+6. **Déprécier** l'ancien pool — soit le laisser se vider naturellement, soit retirer la dernière poussière après un délai significatif.
+
+## Vérification
+
+### Après le retrait
+
+```ts
+const lpBalance = await connection.getTokenAccountBalance(userAmmV4LpAta);
+console.log("AMM v4 LP balance (should be near 0):", lpBalance.value.uiAmountString);
+
+const mintABalance = await connection.getTokenAccountBalance(userAtaA);
+const mintBBalance = await connection.getTokenAccountBalance(userAtaB);
+console.log("Mint A in wallet:", mintABalance.value.uiAmountString);
+console.log("Mint B in wallet:", mintBBalance.value.uiAmountString);
+// Compare against pre-withdraw expectation.
+```
+
+### Après le dépôt
+
+```ts
+const newLpBalance = await connection.getTokenAccountBalance(userCpmmLpAta);
+console.log("CPMM LP balance:", newLpBalance.value.uiAmountString);
+
+// Confirm pool info from chain.
+const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId: cpmmPoolId });
+console.log("Pool TVL:", pool.poolInfo.tvl);
+```
+
+### Preuve de migration
+
+Pour la transparence (annonces de projet, votes DAO, etc.), publiez les deux signatures de transaction :
+
+```
+Withdraw from AMM v4: https://solscan.io/tx/<sig1>
+Deposit to CPMM:     https://solscan.io/tx/<sig2>
+```
+
+## Considérations de rollback
+
+Revenir en arrière (CPMM → AMM v4) est mécaniquement identique — retirez simplement du CPMM, déposez dans l'AMM v4. Mais :
+
+- **La création d'un pool AMM v4 est coûteuse** (~0.6 SOL) si vous devez en créer un qui n'existe pas.
+- **Un marché OpenBook est requis** — AMM v4 ne peut pas exister sans un marché OpenBook correspondant.
+- **Généralement aucun avantage** — sauf si vous avez spécifiquement besoin de la visibilité OpenBook, CPMM égale ou surpasse AMM v4 en termes d'économie LP.
+
+Si la migration s'avère être une erreur d'une façon spécifique (par ex. un bug propre à un produit), la solution est généralement d'attendre un correctif CPMM plutôt que de faire marche arrière.
+
+## Questions fréquentes
+
+### « Mon LP AMM v4 est staké dans une ferme. Puis-je migrer ? »
+
+Déstakez d'abord (farm `withdraw`), puis retirez le LP de l'AMM v4, puis déposez dans le CPMM, puis stakez dans la nouvelle ferme CPMM si elle existe. Quatre transactions ; ça vaut la peine de scripter ça.
+
+### « Le pool CPMM n'existe pas encore. »
+
+Si le projet n'a pas créé de pool CPMM, vous pouvez soit :
+
+1. Attendre que le projet en crée un (recommandé).
+2. En créer un vous-même (mais dans ce cas vous payez les ~0.15 SOL et vous êtes le premier LP — vous assumez tout le risque de dérive de ratio).
+
+La plupart des LPs devraient attendre.
+
+### « J'ai une position importante ; qu'en est-il du slippage ? »
+
+Sur les petits pools, même un retrait LP peut faire bouger le prix. Si vous retirez >10% du TVL du pool :
+
+1. Retirez en tranches plus petites (5% chacune).
+2. Rééquilibrez entre les tranches en effectuant un petit swap.
+3. Attendez que le ratio LP se stabilise avant de continuer.
+
+C'est lent mais préserve la valeur. Alternativement, coordonnez-vous avec le projet pour effectuer une migration multi-LP simultanée qui ne fait pas bouger le prix.
+
+### « Que se passe-t-il avec les LP tokens que j'oublie de migrer ? »
+
+Ils restent dans l'ancien pool et continuent de générer la part des frais AMM v4. Rien ne vous force à migrer. Si l'ancien pool devient illiquide, en retirer des fonds devient marginalement moins avantageux mais fonctionne toujours — les calculs du pool ne se dégradent pas avec le temps.
+
+## Pièges à éviter
+
+### 1. ATA non créé sur la destination
+
+Si vous n'avez jamais détenu le nouveau LP mint, le dépôt nécessite la création d'un ATA. Le SDK gère cela ; les scripts manuels oublient souvent et échouent avec `AccountNotFound`.
+
+### 2. Frais de priorité sur la deuxième tx
+
+Les deux transactions nécessitent des frais de priorité raisonnables. En cas de congestion, la seconde peut rester en attente pendant que la première est confirmée — vous laissant avec des tokens pas encore redéposés. Surveillez et relancez.
+
+### 3. Mauvais pool CPMM
+
+Plusieurs pools CPMM peuvent exister pour la même paire (différents `AmmConfig`). Choisissez celui avec le TVL le plus élevé, ou celui explicitement recommandé par le projet, pas simplement le premier retour d'API.
+
+### 4. Implications fiscales
+
+Dans certaines juridictions, le retrait LP est un événement imposable (vous réalisez un gain/perte par rapport à la base de dépôt). Migrer peut créer une obligation fiscale. Consultez les règles de votre juridiction.
+
+## Ressources
+
+- [`products/cpmm/overview`](/fr/products/cpmm/overview) — pourquoi CPMM.
+- [`user-flows/create-cpmm-pool`](/fr/user-flows/create-cpmm-pool) — créer le pool de destination.
+- [`user-flows/add-remove-liquidity`](/fr/user-flows/add-remove-liquidity) — mécanique de dépôt / retrait.
+- [`products/amm-v4/overview`](/fr/products/amm-v4/overview) — contexte du produit AMM v4.
+
+Sources :
+
+- Modules `liquidity` (AMM v4) et `cpmm` du SDK Raydium v2.

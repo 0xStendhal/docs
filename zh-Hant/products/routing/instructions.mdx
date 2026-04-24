@@ -1,0 +1,269 @@
+---
+title: "路由指令"
+description: "主網上啟用的 AMM Routing 指令參考 — 涵蓋精確輸入/精確輸出 swap 與 wSOL 工具的六種變體。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/routing/instructions)
+</Info>
+
+<Info>
+  本頁是 AMM Routing 程式的權威指令參考。程式碼範例請見 [`products/routing/code-demos`](/zh-Hant/products/routing/code-demos)。錯誤說明請見 [`reference/error-codes`](/zh-Hant/reference/error-codes)。
+</Info>
+
+## 指令摘要
+
+| 標籤 | 判別器 | 精確 | 變體 |
+|------|--------|------|------|
+| 0 | `SwapBaseInWithUserAccount` | 輸入 | 舊版 |
+| 1 | `SwapBaseOutWithUserAccount` | 輸出 | 舊版 |
+| 5 | `CreateSyncNative` | — | 工具 |
+| 6 | `CloseTokenAccount` | — | 工具 |
+| 8 | `SwapBaseIn` | 輸入 | 目前 |
+| 9 | `SwapBaseOut` | 輸出 | 目前 |
+
+**說明：**
+
+- **精確：** 呼叫者固定哪個金額（輸入 = 精確輸入 `amount_in`；輸出 = 精確輸出 `amount_out`）。
+- **變體：** 舊版指令即使路由中沒有 CLMM 跳躍，也需要非空的 `limit_prices` 雙端佇列。目前指令（8 / 9）將空的 `limit_prices` 視為「不檢查」，這是新程式碼的推薦路徑。
+
+所有 swap 變體都透過**使用者控制的 ATA** 路由中間代幣 — 使用者擁有輸入 ATA、每個中間 ATA 以及輸出 ATA。新整合請使用**標籤 8 (`SwapBaseIn`)** 或**標籤 9 (`SwapBaseOut`)**，除非有特定原因需要呼叫舊版變體。
+
+## 目前的 swap 指令（推薦）
+
+這些是新程式碼應使用的進入點。參數結構與舊版變體相同，但 `limit_prices` 可以為空。
+
+### `SwapBaseIn`（標籤 8）
+
+精確輸入的多跳 swap。呼叫者固定 `amount_in`；路由器逐跳執行，並斷言最終金額落在 `minimum_amount_out` 或以上。
+
+**參數**
+
+```
+amount_in:            u64
+minimum_amount_out:   u64
+limit_prices:         VecDeque<u128>  // optional; empty deque means no per-hop CLMM price check
+```
+
+**帳戶**
+
+```
+[
+  <user_input_ata> W S,         // signer; balance >= amount_in
+  <user_intermediate_ata_1> W,  // one per intermediate hop
+  ... <user_intermediate_ata_N> W,
+  <user_output_ata> W,
+  <token_program>,
+
+  <pool_program_hop_1>,         // identifies which AMM family hop 1 is
+  <pool_state_hop_1> W,
+  ... <other accounts required by hop 1's program>,
+
+  <pool_program_hop_2>,
+  <pool_state_hop_2> W,
+  ... <hop 2 accounts>,
+
+  ... [repeat per hop]
+]
+```
+
+每跳的確切帳戶清單取決於底層 AMM 程式（AMM v4 / CPMM / CLMM / Stable）。路由器依序對每個程式進行 CPI，並驗證程式 ID 符合四個支援程式之一。
+
+**前置條件**
+
+- 呼叫者以 `user_input_ata` 簽署。
+- `user_input_ata.amount >= amount_in`。
+- 每個中間使用者 ATA 存在且由呼叫者擁有。
+- 如果任何跳躍是 CLMM 且您想要價格邊界強制執行，請為每個 CLMM 跳躍提供一個 `limit_prices` 項目。
+
+**後置條件**
+
+- `user_input_ata` 餘額減少 `amount_in`。
+- `user_output_ata` 餘額增加 ≥ `minimum_amount_out`。
+- 每個中間 ATA 的淨變化為零（路由消耗前一跳所產生的任何數量）。
+
+**常見錯誤**
+
+- `ExceededSlippage` — 最終輸出 < `minimum_amount_out`。
+- `InvalidInput` — 空路由、格式錯誤的帳戶，或不支援的 `pool_program`。
+- `SqrtPriceX64` — CLMM 跳躍的價格超出提供的 `limit_prices` 邊界（僅當 `limit_prices` 非空時）。
+
+---
+
+### `SwapBaseOut`（標籤 9）
+
+精確輸出的多跳 swap。呼叫者固定 `amount_out`；路由器斷言實際輸入不超過 `maximum_amount_in`。
+
+**參數**
+
+```
+maximum_amount_in:   u64
+amount_out:          u64
+limit_prices:        VecDeque<u128>  // optional; empty deque means no per-hop CLMM price check
+```
+
+**帳戶** — 與標籤 8 結構相同。
+
+**前置條件**
+
+- 呼叫者以 `user_input_ata` 簽署；餘額 `>= maximum_amount_in`（最壞情況）。
+- 每個中間帳戶及輸出 ATA 均存在。
+
+**後置條件**
+
+- `user_input_ata` 減少實際所需金額（≤ `maximum_amount_in`）。
+- `user_output_ata` 精確增加 `amount_out`。
+
+**常見錯誤**
+
+- `ExceededSlippage` — 所需輸入超過 `maximum_amount_in`。
+- `InvalidInput`、`SqrtPriceX64` — 與標籤 8 相同。
+
+---
+
+## 舊版 swap 指令
+
+這些較舊的變體在線上程式中仍可呼叫，此處記錄以供完整參考。新程式碼請優先使用標籤 8 / 標籤 9；以下兩個舊版變體即使沒有 CLMM 跳躍，也需要非空的 `limit_prices` 雙端佇列，因此使用起來較為麻煩。
+
+### `SwapBaseInWithUserAccount`（標籤 0）
+
+精確輸入的多跳 swap，形式上與標籤 8 相同，但有更嚴格的 `limit_prices` 要求。
+
+**參數**
+
+```
+amount_in:           u64
+minimum_amount_out:  u64
+limit_prices:        VecDeque<u128>  // required, non-empty
+```
+
+**帳戶** — 與 `SwapBaseIn`（標籤 8）形式相同。所有中間插槽必須是呼叫者擁有的 ATA。
+
+**前置條件**
+
+- 呼叫者以 `user_input_ata` 簽署。
+- `user_input_ata.amount >= amount_in`。
+- 所有中間使用者 ATA 存在且由呼叫者擁有。
+- `limit_prices` 非空（每個 CLMM 跳躍一個項目；若沒有 CLMM 跳躍，請以佔位值填充）。
+
+**後置條件**
+
+- `user_input_ata` 餘額減少 `amount_in`。
+- `user_output_ata` 餘額增加 ≥ `minimum_amount_out`。
+
+**常見錯誤**
+
+- `ExceededSlippage`。
+- `InvalidInput` — 此舊版變體拒絕空的 `limit_prices`。
+- `SqrtPriceX64`。
+
+---
+
+### `SwapBaseOutWithUserAccount`（標籤 1）
+
+精確輸出 swap，`SwapBaseOut`（標籤 9）的舊版對應。
+
+**參數**
+
+```
+maximum_amount_in:   u64
+amount_out:          u64
+limit_prices:        VecDeque<u128>  // required, non-empty
+```
+
+**帳戶** — 與標籤 0 / 標籤 9 形式相同。
+
+**前置條件**
+
+- 呼叫者以 `user_input_ata` 簽署。
+- `user_input_ata.amount >= maximum_amount_in`。
+- 所有中間使用者 ATA 存在且由呼叫者擁有。
+- `limit_prices` 非空。
+
+**後置條件**
+
+- `user_input_ata` 減少實際所需金額（≤ `maximum_amount_in`）。
+- `user_output_ata` 精確增加 `amount_out`。
+
+**常見錯誤**
+
+- `ExceededSlippage`。
+- `InvalidInput`。
+- `SqrtPriceX64`。
+
+---
+
+## 工具指令
+
+### `CreateSyncNative`（標籤 5）
+
+一步驟建立（若不存在）並同步 wSOL ATA。在與 swap 一起包裝 SOL 時非常方便。
+
+**參數**
+
+```
+amount: u64    // SOL to wrap (lamports)
+```
+
+**帳戶**
+
+```
+[
+  <user_wsol_ata> W,            // ATA for wSOL; created if missing
+  <user_native_account> W S,    // signer; SOL is debited from here
+  <wsol_mint>,
+  <system_program>,
+  <token_program>,
+  <associated_token_program>,
+]
+```
+
+**效果**
+
+- 若 `user_wsol_ata` 尚不存在則建立它。
+- 從簽署者的原生 SOL 餘額將 `amount` lamports 轉移至 ATA。
+- 對 ATA 呼叫 `SyncNative`，使其代幣餘額反映新的 lamports。
+
+**常見錯誤**
+
+- `InvalidOwner` — `user_wsol_ata` 的擁有者不是簽署者。
+
+---
+
+### `CloseTokenAccount`（標籤 6）
+
+關閉代幣帳戶並將其租金返還至目標錢包。與 `CreateSyncNative` 配對使用：在涉及 wSOL 的 swap 之後，呼叫 `CloseTokenAccount` 以回收支撐 wSOL ATA 的租金。
+
+**參數** — 無。
+
+**帳戶**
+
+```
+[
+  <token_account_to_close> W,
+  <destination_for_rent> W,
+  <owner> S,
+  <token_program>,
+]
+```
+
+**效果**
+
+- 關閉 `token_account_to_close`。
+- 將免租 lamport 餘額（主網上一般 SPL Token 帳戶約 ~0.00203928 SOL）轉移至 `destination_for_rent`。
+- 代幣帳戶必須有零代幣餘額。
+
+**常見錯誤**
+
+- `InvalidOwner` — 呼叫者不是 ATA 擁有者。
+- 代幣帳戶餘額不為零。
+
+---
+
+## 下一步
+
+- [`products/routing/code-demos`](/zh-Hant/products/routing/code-demos) — 以 TypeScript 建構這些指令的各個範例。
+- [`products/routing/accounts`](/zh-Hant/products/routing/accounts) — 每個 AMM 的 dispatch key 及每跳的帳戶佈局。
+- [`reference/error-codes`](/zh-Hant/reference/error-codes) — 完整的 `RouteError` 清單。

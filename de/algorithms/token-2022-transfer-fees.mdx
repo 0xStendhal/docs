@@ -1,0 +1,179 @@
+---
+title: "Token-2022-Transfergebühren bei Swaps"
+description: "Wie die Transfer-Fee-Extension von Token-2022 die Vor-/Nach-Swap-Mengenberechnung verändert, welche Raydium-Produkte sie unterstützen und welche Sonderfälle Integratoren berücksichtigen müssen (asymmetrische Gebühren, Gebührenaktualisierungen, Max-Fee-Caps, nicht übertragbare Extensions)."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/algorithms/token-2022-transfer-fees)
+</Info>
+
+<Info>
+  Support-Matrix: **CPMM** unterstützt Token-2022 vollständig, einschließlich Transfer-Fee-Mints. **CLMM** unterstützt Token-2022 mit Transfergebühren über explizite `SwapV2`-Accounts. **AMM v4** unterstützt Token-2022 überhaupt nicht. **LaunchLab** unterstützt Token-2022 für den Base-Mint nicht (es erstellt klassische SPL-Mints). **Farm v6** unterstützt Token-2022 sowohl für Staking- als auch für Reward-Mints.
+</Info>
+
+## Was eine Transfergebühr ist
+
+Token-2022 ist das zweite SPL-Token-Programm (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` → `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`). Unter seinen Extensions bewirkt die **Transfer-Fee**-Extension, dass jeder `TransferChecked` auf einem Token-Mint eine Gebühr vom übertragenen Betrag abzieht. Die Gebühr wird an einen Empfänger weitergeleitet, der von der Mint-Authority festgelegt wird, und kann von der Authority (innerhalb bestimmter Grenzen) aktualisiert werden.
+
+Ein Mint mit Transfergebühr hat zwei relevante Parameter:
+
+- **`transfer_fee_basis_points`** — der Satz (z. B. 100 = 1 %).
+- **`maximum_fee`** — ein absolutes Limit pro Transfer (damit Großanleger bei sehr hohen Beträgen keine unbegrenzten Gebühren zahlen).
+
+Ein Mint kann **zwei** aktive Transfer-Fee-Konfigurationen gleichzeitig haben: die „neuere" (aktuell gültige) und die „ältere" (die ausläuft). Dies ist das „Epoch-Transition"-Design — Transfergebührenänderungen treten an einer Epoch-Grenze in Kraft, um laufende Transaktionen nicht zu überraschen.
+
+## Warum das für Swaps relevant ist
+
+Die Vaults eines Pools halten tatsächliche Guthaben. Wenn ein Nutzer einen Raydium-Swap aufruft:
+
+1. Der Nutzer sendet `amount_in` an den Pool-Vault. Hat der **in-Mint** eine Transfergebühr, empfängt der Vault `amount_in − fee_in`, nicht `amount_in`.
+2. Die Swap-Mathematik operiert auf dem vom Vault empfangenen Betrag.
+3. Der Pool sendet `amount_out` an die ATA des Nutzers. Hat der **out-Mint** eine Transfergebühr, empfängt der Nutzer `amount_out − fee_out`, nicht `amount_out`.
+
+Wenn das Swap-Programm naiv das rohe `amount_in`-Argument verwendet, schlägt die Invariantenprüfung fehl, weil der Vault weniger erhalten hat als das Programm annimmt. Umgekehrt sieht der Nutzer ein Defizit und gibt dem Programm die Schuld, wenn `amount_out` ohne Abzug der ausgehenden Transfergebühr berechnet wird.
+
+Raydium CPMM und CLMM (via `SwapV2`) behandeln dies folgendermaßen:
+
+- **Vor dem Swap**: Berechnung von `in_after_fee = amount_in − transfer_fee_on(amount_in, in_mint)` und Verwendung von `in_after_fee` in der Kurven-Mathematik.
+- **Nach dem Swap**: Berechnung von `out_gross = amount_out_from_curve`, Senden von `out_gross` an den Nutzer via `TransferChecked`, wobei das Token-2022-Programm selbst die Transfergebühr abzieht.
+
+Die `minAmountOut`-Slippage-Grenze des Nutzers wird gegen `out_gross` (was der Pool sendet) geprüft, **nicht** gegen das, was der Nutzer empfängt. So behandelt jede große Solana-DEX Token-2022, und das ist wichtig, weil:
+
+- Wenn der Pool nach der Gebühr prüfen würde, würde eine Gebührenaktualisierung zwischen Quote und Ausführung dazu führen, dass der Trade revertiert.
+- Die Prüfung vor der Gebühr verknüpft das Scheitern mit der Qualität der Quote selbst, nicht mit außerplanmäßigen Gebührenänderungen des Nutzers.
+
+UIs sollten die erwartete Token-2022-Transfergebühr abziehen, wenn sie dem Nutzer „Du erhältst" anzeigen.
+
+## Berechnung der Token-2022-Gebühr
+
+Das SPL-Token-2022-Programm bietet einen deterministischen Helfer. In Rust:
+
+```rust
+use spl_token_2022::extension::transfer_fee::TransferFeeConfig;
+use spl_token_2022::extension::StateWithExtensions;
+
+let mint_data = ...;
+let state = StateWithExtensions::<Mint>::unpack(&mint_data)?;
+let config = state.get_extension::<TransferFeeConfig>()?;
+
+let epoch = Clock::get()?.epoch;
+let fee_bp = config.get_epoch_fee(epoch).transfer_fee_basis_points;
+let max_fee = u64::from(config.get_epoch_fee(epoch).maximum_fee);
+
+let fee = (amount as u128 * fee_bp as u128 / 10_000).min(max_fee as u128) as u64;
+```
+
+In TypeScript (via `@solana/spl-token`):
+
+```ts
+import { getTransferFeeConfig, getTransferFeeAmount } from "@solana/spl-token";
+
+const config = getTransferFeeConfig(mintAccount);
+const currentEpochFee = config.olderTransferFee.epoch <= currentEpoch
+  ? config.newerTransferFee
+  : config.olderTransferFee;
+
+const rate   = currentEpochFee.transferFeeBasisPoints;
+const maxFee = currentEpochFee.maximumFee;
+const fee    = Math.min(Math.floor(amount * rate / 10_000), Number(maxFee));
+```
+
+## Angepasste Swap-Formeln (CPMM, Exact-Input)
+
+Sei `f_pool` der Pool-Gebührensatz, `f_in` der Transfergebührensatz des in-Mints, `max_in` sein Max-Cap, `f_out` der Transfergebührensatz des out-Mints, `max_out` sein Max-Cap.
+
+```
+transfer_fee_in  = min(amount_in · f_in / 10_000, max_in)
+vault_received   = amount_in − transfer_fee_in
+
+pool_fee         = ceil(vault_received · f_pool / 1_000_000)
+amount_after     = vault_received − pool_fee
+amount_out_gross = y · amount_after / (x + amount_after)
+
+transfer_fee_out = min(amount_out_gross · f_out / 10_000, max_out)
+user_receives    = amount_out_gross − transfer_fee_out
+```
+
+Slippage-Prüfung: `amount_out_gross ≥ min_amount_out` (nicht `user_receives ≥ min_amount_out`). Das `minAmountOut` des Nutzers wird vom SDK auf `expected_gross · (1 − slippage)` gesetzt — die Grenze bleibt auf der „gesendeten" Seite, nicht auf der „empfangenen" Seite.
+
+## Angepasste Formeln (CPMM, Exact-Output)
+
+Das SDK iteriert, um `amount_in` zu finden, sodass `user_receives = amount_out_exact`:
+
+```
+# user wants to receive amount_out_exact after transfer fee
+amount_out_gross = amount_out_exact + transfer_fee_out_for(amount_out_exact)
+
+# then solve CPMM exact-output for amount_after:
+amount_after     = ceil(x · amount_out_gross / (y − amount_out_gross))
+
+# then add pool fee:
+vault_received   = ceil(amount_after · 1_000_000 / (1_000_000 − f_pool))
+
+# then add in transfer fee:
+amount_in = ceil(vault_received · 10_000 / (10_000 − f_in))
+# (or iterate — see fee-cap edge case below)
+```
+
+Die `max_in`- / `max_out`-Caps machen die Berechnung nicht-linear, weil die Gebühr nach Erreichen des Caps nicht weiter wächst. Die `computeAmountIn`- / `computeAmountOut`-Funktionen des SDKs behandeln dies durch Iteration, wenn die naive Formel den Cap überschreiten würde.
+
+## Sonderfälle
+
+### Asymmetrische Gebühren (eine Seite hat eine Gebühr, die andere nicht)
+
+In der Praxis häufig. Die obigen Formeln behandeln dies bereits — wenn eine Seite `f_in = 0` hat, fallen die entsprechenden Terme weg. Im Programm gibt es keinen Sonderfall.
+
+### Gebührenaktualisierungen während eines Swaps
+
+Wenn sich die Transfergebühr des Mints zwischen Quote-Zeitpunkt und Ausführung ändert, landet der Swap entweder mit etwas schlechteren Konditionen (der Nutzer trägt die Differenz innerhalb der Slippage-Toleranz) oder er revertiert (der Brutto-Output fällt unter `minAmountOut`). Slippage-Grenzen fangen dies auf; kein zusätzlicher Schutz ist erforderlich.
+
+### Maximum-Fee-Cap
+
+Sobald der Trade groß genug ist, um `maximum_fee` zu erreichen, sättigt die Gebühr und weiteres Wachstum ist null. Dies macht den effektiven Satz für sehr große Trades asymptotisch gegen null, was bei sehr illiquiden Märkten zu ungewöhnlichen Preiskurven führen kann. Das `computeAmountOut` des SDKs berücksichtigt dies.
+
+### Non-Transferable Extension
+
+Einige Token-2022-Mints verwenden die `NonTransferable`-Extension, die alle `Transfer`-Aufrufe außer zu und von der Mint-Authority ablehnt. Solche Mints **können** in einem Raydium-Pool überhaupt nicht verwendet werden. `CreatePool` lehnt sie bei der Initialisierung ab.
+
+### Zinstragende Mints
+
+Token-2022 unterstützt auch eine `InterestBearingConfig`-Extension, die Guthaben scheinbar im Laufe der Zeit wachsen lässt. Raydiums Pools lesen rohe Vault-Guthaben (die die Zinsansammlung ignorieren), sodass LPs bei einem Pool mit einem zinstragendem Mint die aufgelaufenen Zinsen als reinen Gewinn erhalten, wenn sie einlösen (das Vault-Guthaben wuchs schneller als die LP-Supply-Darstellung). Integratoren sollten dies als unproblematisch behandeln, aber für die LP-Seite dokumentieren.
+
+### Transfer Hooks
+
+Die `TransferHook`-Extension von Token-2022 ermöglicht beliebige CPIs bei jedem Transfer. Raydium CPMM unterstützt diese — die Swap-Instruktion leitet die Hook-Accounts weiter — aber es fügt CU-Overhead hinzu und setzt voraus, dass der Hook sich korrekt verhält. CLMM `SwapV2` unterstützt Hooks ebenfalls. AMM v4 unterstützt Token-2022 überhaupt nicht, daher stellt sich die Frage dort nicht.
+
+## Durchgearbeitetes Beispiel
+
+CPMM-Pool, `x = 1_000_000 USDY, y = 1_000_000 USDC`, Pool-Gebühr 0,25 %.
+
+- USDY hat eine 1 %-Transfergebühr, `max_fee = 10_000` (0,01 USDY mit 6 Dezimalstellen).
+- USDC hat keine Transfergebühr.
+
+Nutzer tauscht `amount_in = 1_000 USDY` gegen USDC (Exact-Input).
+
+```
+transfer_fee_in = min(1_000 · 100 / 10_000, 10_000)  = 10     // 1%, well under cap
+vault_received  = 1_000 − 10 = 990
+
+pool_fee        = ceil(990 · 2_500 / 1_000_000)  = 3    // 0.25%
+amount_after    = 990 − 3 = 987
+
+amount_out_gross = 1_000_000 · 987 / (1_000_000 + 987) = 986_027 / ...  ≈ 985.97
+```
+
+≈ 985,97 USDC. Keine ausgehende Transfergebühr, daher erhält der Nutzer 985,97 USDC.
+
+## Weiterführende Links
+
+- [`products/cpmm/overview`](/de/products/cpmm/overview) — CPMM Token-2022-Unterstützung.
+- [`products/clmm/instructions`](/de/products/clmm/instructions) — `SwapV2` vs. `Swap` für Token-2022-Routing.
+- [`solana-fundamentals/spl-token-and-token-2022`](/de/solana-fundamentals/spl-token-and-token-2022) — das allgemeine Token-2022-Extension-Modell.
+
+Quellen:
+
+- [SPL Token-2022 Transfer-Fee Extension Dokumentation](https://spl.solana.com/token-2022/extensions#transfer-fees)
+- Raydium CPMM-Programmquellcode (`SwapBaseInput` / `SwapBaseOutput` Token-2022-Behandlung).
+- Raydium CLMM-Programmquellcode (`SwapV2`).

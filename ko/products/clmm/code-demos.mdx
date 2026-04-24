@@ -1,0 +1,330 @@
+---
+title: "CLMM 코드 데모"
+description: "엔드투엔드 TypeScript 예제: CLMM 풀 생성, 선택한 가격 범위에서 포지션 열기, 유동성 조정, 스왑, 수수료 및 리워드 수집."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/products/clmm/code-demos)
+</Info>
+
+<Info>
+  **버전 안내.** 모든 데모는 Solana mainnet-beta 환경에서 `@raydium-io/raydium-sdk-v2@0.2.41-alpha`를 대상으로 하며, 2026-04에 검증되었습니다. 프로그램 ID는 SDK를 통해 [`reference/program-addresses`](/ko/reference/program-addresses)에서 가져옵니다.
+</Info>
+
+## 설정
+
+```bash
+npm install @raydium-io/raydium-sdk-v2 @solana/web3.js @solana/spl-token bn.js decimal.js
+```
+
+표준 부트스트랩:
+
+```ts
+import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import fs from "node:fs";
+
+const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-beta"));
+const owner = Keypair.fromSecretKey(
+  new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
+);
+const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+```
+
+## CLMM 풀 생성
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+import { CLMM_PROGRAM_ID } from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+import Decimal from "decimal.js";
+
+const mintA = await raydium.token.getTokenInfo(
+  new PublicKey("So11111111111111111111111111111111111111112"));   // wSOL
+const mintB = await raydium.token.getTokenInfo(
+  new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"));   // USDC
+
+const ammConfigs = await raydium.api.getClmmConfigs();
+const ammConfig  = ammConfigs.find((c) => c.index === 1)!;        // 0.05% tier
+
+const initialPrice = new Decimal(160);        // 160 USDC per SOL
+const { execute, extInfo } = await raydium.clmm.createPool({
+  programId: CLMM_PROGRAM_ID,
+  mint1:     mintA,
+  mint2:     mintB,
+  ammConfig,
+  initialPrice,
+  startTime: new BN(0),
+  txVersion: TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Pool:", extInfo.address.id.toBase58(), "tx:", txId);
+```
+
+SDK 동작:
+
+- 파생(derivation) 전에 바이트 순서로 `mint1`/`mint2`를 정렬합니다.
+- `sqrt_price_x64 = floor(sqrt(initialPrice × 10^(dB−dA)) × 2^64)`를 계산합니다.
+- `observation` 및 `tick_array_bitmap_extension` 계정을 생성합니다.
+- `ammConfig`에 정의된 풀 생성 수수료를 지불합니다.
+
+## 선택한 범위에서 포지션 열기
+
+```ts
+import { PoolUtils, TickUtils } from "@raydium-io/raydium-sdk-v2";
+
+const poolId = new PublicKey("<POOL_ID>");
+const { poolInfo, poolKeys, rpcData } = await raydium.clmm.getPoolInfoFromRpc(poolId);
+
+// 가격 범위 선택. 여기서는 현재 가격의 ±10%.
+const currentPrice = new Decimal(poolInfo.price);
+const lowerPrice   = currentPrice.mul(0.9);
+const upperPrice   = currentPrice.mul(1.1);
+
+// 이 풀의 tick_spacing에 맞는 유효한 틱으로 스냅.
+const { tick: tickLower } = TickUtils.getPriceAndTick({
+  poolInfo, price: lowerPrice, baseIn: true,
+});
+const { tick: tickUpper } = TickUtils.getPriceAndTick({
+  poolInfo, price: upperPrice, baseIn: true,
+});
+
+// 예치할 각 토큰의 양.
+const inputAmount = new BN(10_000_000);  // 0.01 SOL
+const inputMint   = poolInfo.mintA.address;
+
+const res = PoolUtils.getLiquidityAmountOutFromAmountIn({
+  poolInfo,
+  slippage: 0.01,
+  inputA: true,
+  tickUpper,
+  tickLower,
+  amount: inputAmount,
+  add: true,
+  amountHasFee: true,
+  epochInfo: await raydium.fetchEpochInfo(),
+});
+
+const { execute } = await raydium.clmm.openPositionFromBase({
+  poolInfo,
+  poolKeys,
+  tickUpper,
+  tickLower,
+  base: "MintA",
+  ownerInfo: { useSOLBalance: true },
+  baseAmount: inputAmount,
+  otherAmountMax: res.amountSlippageB.amount,
+  txVersion: TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Position opened, tx:", txId);
+```
+
+SDK는 범위가 닿는 틱 배열을 자동으로 계산하고, 초기화되지 않은 배열이 있으면 `InitTickArray` 명령어를 번들로 포함시킵니다.
+
+## 기존 포지션의 유동성 증가
+
+```ts
+const positionNftMint = new PublicKey("<POSITION_NFT_MINT>");
+
+const positionAccount = await raydium.clmm.getPositionInfo({
+  nftMint: positionNftMint,
+});
+
+const { execute } = await raydium.clmm.increasePositionFromBase({
+  poolInfo,
+  poolKeys,
+  ownerPosition: positionAccount,
+  base: "MintA",
+  baseAmount: new BN(5_000_000),
+  otherAmountMax: new BN(1_000_000_000),
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+## 유동성 감소 (동시에 수수료 수집)
+
+```ts
+const { execute } = await raydium.clmm.decreaseLiquidity({
+  poolInfo,
+  poolKeys,
+  ownerPosition: positionAccount,
+  liquidity: positionAccount.liquidity.divn(2),   // 절반으로 줄임
+  amountMinA: new BN(0),
+  amountMinB: new BN(0),
+  closePosition: false,
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+**수수료만 수집**하려면 `liquidity = new BN(0)`으로 `decreaseLiquidity`를 호출하세요. 명령어의 사이드 이펙트로 `tokens_fees_owed_{0,1}`이 정산되어 전송됩니다.
+
+유동성과 수수료를 모두 정리한 후 포지션을 완전히 닫으려면, 마지막 `decreaseLiquidity` 호출에 `closePosition: true`를 전달하세요. SDK가 `ClosePosition`을 추가하고 NFT를 소각합니다.
+
+## 리워드 수집
+
+```ts
+const { execute } = await raydium.clmm.harvestAllRewards({
+  ownerInfo: { useSOLBalance: true },
+  allPoolInfo: { [poolInfo.id]: poolInfo },
+  allPositions: { [poolInfo.id]: [positionAccount] },
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+`harvestAllRewards`는 전달된 모든 풀의 모든 포지션을 순회하며, `CollectReward`(및 필요한 `UpdateRewardInfos`) 명령어를 배치로 묶고, 필요하면 여러 트랜잭션으로 나눕니다.
+
+## 스왑
+
+```ts
+import { PoolUtils } from "@raydium-io/raydium-sdk-v2";
+
+const amountIn = new BN(10_000_000);
+const baseIn   = true;               // A (SOL) → B (USDC) 스왑
+const slippage = 0.005;
+
+const { minAmountOut, remainingAccounts, priceImpact } =
+  PoolUtils.computeAmountOutFormat({
+    poolInfo,
+    tickArrayCache: await raydium.clmm.fetchTickArrays({ poolInfo }),
+    amountIn,
+    tokenOut: poolInfo.mintB,
+    slippage,
+    epochInfo: await raydium.fetchEpochInfo(),
+  });
+
+const { execute } = await raydium.clmm.swap({
+  poolInfo,
+  poolKeys,
+  inputMint: new PublicKey(poolInfo.mintA.address),
+  amountIn,
+  amountOutMin: minAmountOut.amount,
+  observationId: poolKeys.observationId,
+  remainingAccounts,
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+`computeAmountOutFormat`은 온체인 프로그램과 동일한 로직을 사용해 오프체인에서 틱 맵을 순회하며 다음을 반환합니다:
+
+- 예상 출력량,
+- 슬리피지 적용 후 최소 출력량,
+- 실제 스왑이 접근할 틱 배열 계정 목록 (`remainingAccounts`).
+
+시뮬레이션에서 반환된 `remainingAccounts`를 반드시 전달하세요: 너무 적게 전달하면 스왑이 중간에 `TickArrayNotFound`로 되돌아가고, 오래된 것을 전달하면 컴퓨트가 낭비됩니다.
+
+## Rust CPI 스켈레톤
+
+```rust
+use anchor_lang::prelude::*;
+use raydium_amm_v3::cpi;
+use raydium_amm_v3::program::AmmV3;
+use raydium_amm_v3::cpi::accounts::SwapV2;
+
+#[derive(Accounts)]
+pub struct ProxyClmmSwap<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    /// CHECK:
+    pub amm_config: UncheckedAccount<'info>,
+    #[account(mut)]
+    /// CHECK:
+    pub pool_state: UncheckedAccount<'info>,
+    #[account(mut)]
+    /// CHECK:
+    pub input_token_account: UncheckedAccount<'info>,
+    #[account(mut)]
+    /// CHECK:
+    pub output_token_account: UncheckedAccount<'info>,
+    #[account(mut)]
+    /// CHECK:
+    pub input_vault: UncheckedAccount<'info>,
+    #[account(mut)]
+    /// CHECK:
+    pub output_vault: UncheckedAccount<'info>,
+    #[account(mut)]
+    /// CHECK:
+    pub observation_state: UncheckedAccount<'info>,
+    /// CHECK:
+    pub token_program: UncheckedAccount<'info>,
+    /// CHECK:
+    pub token_program_2022: UncheckedAccount<'info>,
+    /// CHECK:
+    pub memo_program: UncheckedAccount<'info>,
+    /// CHECK:
+    pub input_vault_mint: UncheckedAccount<'info>,
+    /// CHECK:
+    pub output_vault_mint: UncheckedAccount<'info>,
+    pub clmm_program: Program<'info, AmmV3>,
+    // `remaining_accounts`는 tick_array 및 bitmap_extension 계정을 전달합니다.
+}
+
+pub fn proxy_swap(
+    ctx: Context<ProxyClmmSwap>,
+    amount: u64,
+    other_amount_threshold: u64,
+    sqrt_price_limit_x64: u128,
+    is_base_input: bool,
+) -> Result<()> {
+    let cpi_accounts = SwapV2 {
+        payer:                 ctx.accounts.payer.to_account_info(),
+        amm_config:            ctx.accounts.amm_config.to_account_info(),
+        pool_state:            ctx.accounts.pool_state.to_account_info(),
+        input_token_account:   ctx.accounts.input_token_account.to_account_info(),
+        output_token_account:  ctx.accounts.output_token_account.to_account_info(),
+        input_vault:           ctx.accounts.input_vault.to_account_info(),
+        output_vault:          ctx.accounts.output_vault.to_account_info(),
+        observation_state:     ctx.accounts.observation_state.to_account_info(),
+        token_program:         ctx.accounts.token_program.to_account_info(),
+        token_program_2022:    ctx.accounts.token_program_2022.to_account_info(),
+        memo_program:          ctx.accounts.memo_program.to_account_info(),
+        input_vault_mint:      ctx.accounts.input_vault_mint.to_account_info(),
+        output_vault_mint:     ctx.accounts.output_vault_mint.to_account_info(),
+    };
+    let cpi_ctx = CpiContext::new(ctx.accounts.clmm_program.to_account_info(), cpi_accounts)
+        .with_remaining_accounts(ctx.remaining_accounts.to_vec());
+    cpi::swap_v2(cpi_ctx, amount, other_amount_threshold, sqrt_price_limit_x64, is_base_input)
+}
+```
+
+`SwapV2`의 remaining account 순서:
+
+```
+[tick_array_bitmap_extension?, tick_array_0, tick_array_1, …]
+```
+
+스왑에서 extension이 필요 없으면 생략하고, 필요하다면 첫 번째 remaining account로 전달합니다.
+
+## 흔한 실수
+
+- **틱 엔드포인트의 간격 오류** → `InvalidTickIndex`. 항상 `TickUtils.getPriceAndTick`으로 스냅하세요.
+- **`SwapV2`에 충분하지 않은 틱 배열 공급** → `TickArrayNotFound`. 전체 목록을 얻으려면 `computeAmountOutFormat`을 사용하세요.
+- **bitmap extension 없이 전체 범위 포지션 설정** → extension PDA는 쓰기 가능해야 합니다; SDK가 자동으로 처리합니다.
+- **`sqrt_price_x64`를 `price`로 혼동** → 여기서 2배 혼동은 특히 치명적입니다. 확실하지 않으면 SDK가 사람이 읽을 수 있는 가격에서 계산하도록 하세요.
+- **리워드를 너무 자주 수집** → 수집마다 트랜잭션 비용이 발생합니다. `harvestAllRewards`로 여러 포지션을 배치 처리하세요.
+- **rent가 남아있는 상태에서 NFT 소각** → `ClosePosition`은 NFT mint와 ATA도 함께 닫습니다; 별도로 닫으면 프로그램이 되돌아갑니다.
+
+## 다음 단계
+
+- [`sdk-api/typescript-sdk`](/ko/sdk-api/typescript-sdk) — 전체 SDK 인터페이스.
+- [`sdk-api/rest-api`](/ko/sdk-api/rest-api) — 견적 및 풀 메타데이터 엔드포인트.
+- [`user-flows/create-clmm-pool`](/ko/user-flows/create-clmm-pool) — 코드 없는 단계별 가이드.
+- [`integration-guides/aggregator`](/ko/integration-guides/aggregator) — 경로의 일부로 CLMM 라우팅.
+
+참고 자료:
+
+- [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2)
+- [Raydium SDK v2 데모](https://github.com/raydium-io/raydium-sdk-V2-demo)
+- [`raydium-io/raydium-clmm`](https://github.com/raydium-io/raydium-clmm)

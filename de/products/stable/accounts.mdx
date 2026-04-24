@@ -1,0 +1,215 @@
+---
+title: "Stable AMM Konten"
+description: "AmmInfo, ModelDataInfo, DataElement, Fees, Vault-Layout und OpenBook-Konten. Das vollständige Kontoinventar eines Stable AMM Pools."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/products/stable/accounts)
+</Info>
+
+<Info>
+  Stable AMM teilt die pool-seitige Kontostruktur von AMM v4 (AmmInfo, Vaults, Authority) und benötigt zusätzlich ein `ModelDataInfo`-Konto, das die Lookup-Tabelle speichert. Diese Seite behandelt beides.
+</Info>
+
+## Inventar
+
+Ein Stable AMM Pool ist genau einem OpenBook Market zugeordnet. Das vollständige Inventar entspricht weitgehend AMM v4:
+
+| Kategorie | Konto | Eigentümer | Rolle |
+|-----------|-------|------------|-------|
+| Pool | `AmmInfo` | Stable-Programm | Pool-Zustand, Referenzen auf Vaults, OpenBook und Model-Data-Konto. |
+| Pool | `amm_authority` | Stable-Programm | Programmweite PDA, die Vault-Transfers signiert. Gemeinsam für alle Stable AMM Pools. |
+| Pool | `amm_open_orders` | OpenBook | Das `OpenOrders`-Konto des Pools bei OpenBook. |
+| Pool | `amm_target_orders` | Stable-Programm | Pool-seitiges Raster für Limit Orders. |
+| Pool | `pool_coin_token_account` | SPL Token | Coin-seitiger Vault des Pools. |
+| Pool | `pool_pc_token_account` | SPL Token | PC-seitiger Vault des Pools. |
+| Pool | `lp_mint` | SPL Token | Fungibler LP Mint. |
+| Modell | **`model_data_account`** | Stable-Programm | **Die Lookup-Tabelle: 50.000 × DataElement.** |
+| Market | `serum_market` | OpenBook | OpenBook Market. |
+| Market | `serum_bids`, `serum_asks` | OpenBook | Bid/Ask-Queues. |
+| Market | `serum_event_queue` | OpenBook | Event Queue. |
+| Market | `serum_coin_vault`, `serum_pc_vault` | SPL Token | Vaults auf OpenBook-Market-Ebene. |
+| Market | `serum_vault_signer` | OpenBook | Vault-Signer auf Market-Ebene. |
+
+## `AmmInfo`
+
+Root-Zustandskonto. Das Layout ist nahezu identisch mit AMM v4 — Pool-Parameter, Dezimalstellen, Gebühren, Vault-/Mint-Referenzen — mit einer Ergänzung: ein `model_data_key`-Feld, das auf die Lookup-Tabelle zeigt.
+
+```rust
+// raydium-stable/program/src/state.rs (abridged)
+pub struct AmmInfo {
+    pub account_type: u64,              // = 0 (AmmAccount)
+    pub status: u64,                    // bitmask: swap/deposit/withdraw/crank enabled
+    pub nonce: u64,                     // bump for amm_authority
+    pub order_num: u64,
+    pub depth: u64,
+    pub coin_decimals: u64,
+    pub pc_decimals: u64,
+    pub state: u64,                     // state machine (IdleState, etc.)
+    pub reset_flag: u64,
+    pub min_size: u64,
+    pub vol_max_cut_ratio: u64,
+    pub amount_wave: u64,
+    pub coin_lot_size: u64,             // mirrors OpenBook
+    pub pc_lot_size: u64,
+    pub min_price_multiplier: u64,
+    pub max_price_multiplier: u64,
+    pub sys_decimal_value: u64,
+    pub abort_trade_factor: u64,
+    pub price_tick_multiplier: u64,
+    pub price_tick: u64,
+    
+    pub fees: Fees,                     // see below
+    pub out_put: OutPutData,            // PnL, swaps, punish amounts
+    
+    pub coin_vault: Pubkey,
+    pub pc_vault: Pubkey,
+    pub coin_mint: Pubkey,
+    pub pc_mint: Pubkey,
+    pub lp_mint: Pubkey,
+    pub model_data_key: Pubkey,         // ← THE LOOKUP TABLE
+    pub open_orders: Pubkey,            // OpenBook OpenOrders
+    pub serum_market: Pubkey,
+    pub serum_program: Pubkey,
+    pub target_orders: Pubkey,
+    pub amm_admin: Pubkey,              // admin key
+    pub client_order_id: u64,
+    pub lp_amount: u64,                 // LP supply
+    pub lp_net: u64,                    // LP value metric
+    pub padding: [u64; 61],
+}
+
+pub struct Fees {
+    pub min_separate_numerator: u64,
+    pub min_separate_denominator: u64,
+    pub trade_fee_numerator: u64,       // 25
+    pub trade_fee_denominator: u64,     // 10_000 → 0.25%
+    pub pnl_numerator: u64,             // 12
+    pub pnl_denominator: u64,           // 100 → 12% of fee = 0.03% of volume
+    pub swap_fee_numerator: u64,        // 25
+    pub swap_fee_denominator: u64,      // 10_000
+}
+
+pub struct OutPutData {
+    pub need_take_pnl_coin: u64,        // accrued protocol fee (coin)
+    pub need_take_pnl_pc: u64,          // accrued protocol fee (pc)
+    pub total_pnl_pc: u64,
+    pub total_pnl_coin: u64,
+    pub pool_open_time: u64,
+    pub punish_pc_amount: u64,
+    pub punish_coin_amount: u64,
+    pub orderbook_to_init_time: u64,
+    pub swap_coin_in_amount: u128,
+    pub swap_pc_out_amount: u128,
+    pub swap_pc_in_amount: u128,
+    pub swap_coin_out_amount: u128,
+    pub swap_pc_fee: u64,
+    pub swap_coin_fee: u64,
+}
+```
+
+Für Integratoren relevante Felder:
+
+- **`model_data_key`** — die Adresse der Lookup-Tabelle. Muss bei jeder Instruction übergeben werden.
+- **`fees`** — identische Struktur wie AMM v4. Standardmäßig 0,25% Trade Fee, Aufteilung 0,22% LP / 0,03% Protokoll.
+- **`coin_vault`**, **`pc_vault`** — die Vaults des Pools.
+- **`status`** — Bitmask, die Swap/Deposit/Withdraw/Crank aktiviert oder deaktiviert.
+- **`out_put.need_take_pnl_*`** — wird durch `WithdrawPnl` abgerufen.
+
+## `ModelDataInfo`
+
+Die Lookup-Tabelle. Ein großes, dünn besetztes Array aus Preis-/Mengen-Punkten.
+
+```rust
+// raydium-stable/program/src/state.rs
+pub const ELEMENT_SIZE: usize = 50000;
+
+pub struct DataElement {
+    pub x: u64,         // table X (e.g., coin amount)
+    pub y: u64,         // table Y (e.g., pc amount)
+    pub price: u64,     // price at (x, y)
+}
+
+pub struct ModelDataInfo {
+    pub account_type: u64,              // = 2 (ModleDataAccount)
+    pub status: u64,                    // Initialized or Uninitialized
+    pub multiplier: u64,                // scale factor for x, y (e.g., 10^6)
+    pub valid_data_count: u64,          // how many elements are populated
+    pub elements: [DataElement; 50000], // the table itself
+}
+```
+
+**Lebenszyklus:**
+
+1. **`InitModelData`** erstellt das Konto und setzt `status = Initialized`, `multiplier = <admin-provided>`, `valid_data_count = 0`.
+2. **`UpdateModelData`** (bis zu 5-mal pro Transaktion aufrufbar) befüllt Elemente über:
+   - Eingabe: Array von `(index: u64, DataElement)`-Paaren.
+   - Schreibt jedes Element in `elements[index]`.
+   - Erhöht `valid_data_count`, falls `index >= valid_data_count`.
+3. **Swap/Deposit/Withdraw** rufen Lookup-Funktionen auf, die innerhalb `elements[0..valid_data_count]` binär suchen und interpolieren.
+
+## `DataElement`
+
+Der atomare Eintrag in der Tabelle. Muss sortiert sein (x aufsteigend, y absteigend, Preis aufsteigend), damit die Binärsuche funktioniert.
+
+```rust
+pub struct DataElement {
+    pub x: u64,         // X coordinate (e.g., token_a balance, scaled by multiplier)
+    pub y: u64,         // Y coordinate (e.g., token_b balance, scaled by multiplier)
+    pub price: u64,     // price (x/y in scaled form, scaled by multiplier)
+}
+```
+
+Beim Befüllen der Tabelle gibt der Admin diese Werte vorskaliert an. Das Programm prüft die Sortierreihenfolge on-chain nicht (aus Performancegründen) — eine falsche Sortierung führt zu falschen Kursangaben.
+
+## Authority und Vaults
+
+Identisch mit AMM v4:
+
+- **`amm_authority`** ist eine programmweite PDA, abgeleitet mit dem Seed `["amm authority"]`. Sie besitzt alle Pool-Vaults und signiert deren Transfers.
+- **Vaults** sind SPL-Token-Konten, deren Eigentümer `amm_authority` ist — keine ATAs.
+
+Token-2022 wird **nicht** unterstützt.
+
+## Status-Bitmask
+
+Identisch mit AMM v4. Steuert, ob Swap/Deposit/Withdraw/Crank aktiviert sind.
+
+## Gebühren- und PnL-Tracking
+
+Identisch mit AMM v4. Das `out_put`-Struct verfolgt:
+
+- **`need_take_pnl_coin`**, **`need_take_pnl_pc`** — aufgelaufene Protokollgebühren, die noch nicht abgerufen wurden. `WithdrawPnl` transferiert diese heraus.
+- **`swap_coin_in_amount`**, `swap_pc_in_amount` usw. — Analyse-Zähler.
+
+## Kontogröße
+
+Das **`ModelDataInfo` ist groß** (~1,2 MB, da 50.000 Elemente × 24 Bytes pro Element). Deshalb erfordert die Erstellung eines Stable Pools eine explizite Rent-Zahlung und Vor-Allokation des Kontos. Das Raydium SDK und die Tools erledigen dies transparent; Integratoren müssen in der Regel nicht manuell allokieren.
+
+## Konten von Grund auf ableiten
+
+Wie AMM v4 verwendet Stable AMM **Seed-basierte Schlüssel** (keine reinen PDAs). Die kanonische Pool-Identität wird wie folgt abgeleitet:
+
+```
+ammId = createWithSeed(
+  owner: ammAuthority,
+  seed: marketPubkey.toBase58().slice(0, 32),
+  programId: STABLE_PROGRAM_ID,
+)
+```
+
+Entsprechend für Vaults, LP Mint, Target Orders usw. In der Praxis empfiehlt es sich, das SDK oder die API zu verwenden, um vorberechnete Adressen abzurufen.
+
+## Was wo nachzulesen ist
+
+- **Instruction-Kontolisten**: [`products/stable/instructions`](/de/products/stable/instructions).
+- **Wie Interpolation die Tabelle nutzt**: [`products/stable/math`](/de/products/stable/math).
+- **Gebührenstruktur und WithdrawPnl**: [`products/stable/fees`](/de/products/stable/fees).
+- **OpenBook-Kontoableitung**: OpenBook-Programmdokumentation.
+
+Quellen:
+
+- [Raydium Stable-Programm — `raydium-io/raydium-stable`](https://github.com/raydium-io/raydium-stable) (`program/src/state.rs`)
+- [`reference/program-addresses`](/de/reference/program-addresses)

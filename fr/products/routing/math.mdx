@@ -1,0 +1,161 @@
+---
+title: "Mathématiques du routing"
+description: "Le routeur n'effectue aucun calcul de prix lui-même ; chaque saut délègue à la courbe du programme de pool correspondant. Le slippage se compose sur plusieurs sauts ; les sauts CLMM utilisent des limit_prices."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/products/routing/math)
+</Info>
+
+## Le routeur n'effectue aucun calcul
+
+Le programme de routing **n'implémente aucune logique de tarification**. C'est un pur orchestrateur : il accepte une route, transmet les comptes aux programmes enfants et enchaîne les flux de tokens.
+
+Chaque saut calcule son prix à partir de la courbe de son propre programme de pool :
+
+- **Sauts AMM v4 :** utilisent la formule à produit constant (`x · y = k`) avec la tarification hybride OpenBook. Voir [`products/amm-v4/math`](/fr/products/amm-v4/math).
+- **Sauts CPMM :** utilisent la formule à produit constant avec des niveaux de frais configurables. Voir [`products/cpmm/math`](/fr/products/cpmm/math).
+- **Sauts CLMM :** utilisent le calcul de tick en liquidité concentrée. Voir [`algorithms/clmm-math`](/fr/algorithms/clmm-math).
+- **Sauts Stable :** utilisent la courbe stable-swap pour des actifs de même nature. Voir [`products/stable/math`](/fr/products/stable/math).
+
+Le routeur intervient uniquement pour :
+
+1. Appeler l'instruction de swap de chaque pool via CPI.
+2. Collecter le montant en sortie.
+3. Le passer comme montant d'entrée au saut suivant.
+4. Vérifier la sortie finale par rapport à la limite de slippage fournie par l'appelant.
+
+## Composition du slippage
+
+Sur une route multi-sauts, le slippage à chaque saut se compose. Un faible slippage au saut 1 entraîne un slippage plus important au saut 2, car le volume entrant dans le saut 2 est déjà réduit.
+
+**Exemple :**
+
+```
+Route : USDC → SOL → STEP
+
+Pool 1 (USDC / SOL) :
+  Entrée : 1000 USDC
+  Slippage : 1% (le spot donnerait 0,5 SOL, mais vous obtenez 0,495 SOL)
+  Sortie : 0,495 SOL
+
+Pool 2 (SOL / STEP) :
+  Entrée : 0,495 SOL (déjà réduit)
+  Slippage : 1% (le spot donnerait 495 STEP, mais vous obtenez 490 STEP)
+  Sortie : 490 STEP
+
+Slippage effectif total sur USDC → STEP : 1,99%, et non 1% + 1% = 2%.
+```
+
+Lorsque vous fournissez `minimum_amount_out`, le routeur vérifie votre sortie finale par rapport à cette limite globale. Chaque saut vérifie également son propre swap par rapport à sa structure de frais locale, mais le routeur ne recalcule pas le prix en cours de route — vous devez pré-calculer la route et intégrer une tolérance de slippage suffisante.
+
+## Sauts CLMM et limit_prices
+
+Pour chaque saut vers un pool CLMM, le routeur vérifie que le `sqrt_price_x64` actuel du pool se trouve dans une plage spécifiée. Ces bornes sont transmises sous forme de `VecDeque<u128>` appelé `limit_prices` :
+
+- Un `sqrt_price_x64` par saut CLMM dans la route.
+- `sqrt_price_x64` est la représentation du prix basée sur les ticks utilisée par CLMM. Voir [`algorithms/clmm-math`](/fr/algorithms/clmm-math) pour la définition.
+- Le routeur impose :
+
+```
+  sqrt_price_lower <= pool.sqrt_price_x64 <= sqrt_price_upper
+```
+
+pour chaque saut CLMM, rejetant le swap si le prix est hors bornes.
+
+### Variantes d'instruction et limit_prices
+
+- **`SwapBaseInWithUserAccount`, `SwapBaseOutWithUserAccount` (Legacy, tags 0 et 1) :** le `VecDeque` `limit_prices` est **obligatoire**. Une deque vide est rejetée avec une erreur si un saut quelconque est un pool CLMM. Vous devez fournir un prix par saut CLMM, dans l'ordre.
+
+- **`SwapBaseIn`, `SwapBaseOut` (Actuel, tags 8 et 9) :** le `VecDeque` `limit_prices` est **optionnel**. Une deque vide est silencieusement ignorée ; aucune vérification de prix n'est effectuée. Le nouveau code devrait utiliser ces variantes.
+
+### Construction de limit_prices
+
+Pour une route comportant M sauts CLMM, la deque doit contenir exactement M entrées. Ordonnez-les par saut :
+
+```
+limit_prices = [
+  sqrt_price_for_first_clmm_hop,
+  sqrt_price_for_second_clmm_hop,
+  ...
+]
+```
+
+### Quand vérifier limit_prices
+
+Le `sqrt_price_x64` est un instantané du prix actuel du pool. Il évolue en permanence au fur et à mesure que les swaps s'exécutent. Vous devriez :
+
+1. Récupérer l'état actuel du pool depuis la chaîne.
+2. Calculer des bornes acceptables (par ex. ±0,5% du prix actuel).
+3. Encoder ces bornes dans `limit_prices`.
+4. Inclure les bornes dans votre instruction de routeur.
+
+Si le prix du pool dérive au-delà de vos bornes avant que la transaction ne soit confirmée, le routeur la rejettera.
+
+## Gestion des frais
+
+Chaque pool facture ses propres frais selon sa configuration :
+
+- **AMM v4 :** 0,25% (fixe) réparti entre LP, protocole et fonds.
+- **CPMM :** configurable par `AmmConfig` (par défaut 0,25%, répartition variable selon le niveau).
+- **CLMM :** configurable par pool, prélevé sur le montant d'entrée.
+- **Stable :** comme AMM v4, 0,25% réparti.
+
+Le routeur **ne prélève aucun frais pour son propre compte**. Toute la gestion des frais est déléguée à chaque pool enfant. La sortie du saut N a déjà les frais de ce saut déduits.
+
+Consultez la documentation sur les frais de chaque pool :
+
+- [`products/amm-v4/fees`](/fr/products/amm-v4/fees)
+- [`products/cpmm/fees`](/fr/products/cpmm/fees)
+- [`products/clmm/fees`](/fr/products/clmm/fees) (si disponible)
+- [`products/stable/fees`](/fr/products/stable/fees) (si disponible)
+
+## Exemple de comptabilité multi-sauts
+
+Supposons que vous routiez USDC → SOL → STEP sur deux pools à produit constant, chacun avec des frais de 0,25% :
+
+```
+Entrée : 1000 USDC
+Pool 1 (USDC/SOL) :
+  Frais prélevés : ceil(1000 * 0.25%) = 2,5 USDC
+  Entrée nette dans la courbe : 997,5 USDC
+  Sortie de la courbe (avant slippage) : 0,5 SOL
+  Marge de slippage : supposons 1%, vous obtenez ~0,495 SOL
+
+Pool 2 (SOL/STEP) :
+  Entrée : 0,495 SOL
+  Frais prélevés : ceil(0.495 * 0.25%) ≈ 0,001 SOL
+  Entrée nette dans la courbe : 0,494 SOL
+  Sortie de la courbe : ~494 STEP
+  Marge de slippage : 1%, vous obtenez ~489 STEP
+
+Sortie finale : ~489 STEP
+```
+
+Le routeur vérifie :
+
+```
+489 >= minimum_amount_out  // spécifié par l'appelant
+```
+
+Si faux, l'ensemble de la route échoue de manière atomique.
+
+## Considérations de précision
+
+Comme tous les programmes Solana, le routeur utilise l'arithmétique entière :
+
+- Tous les montants sont en `u64` (lamports ou plus petites unités de token).
+- Les calculs de courbe utilisent des intermédiaires `u128` si nécessaire pour éviter les dépassements.
+- Les conventions d'arrondi dépendent du programme enfant. Le routeur n'effectue pas de rearrondi.
+
+Si un saut produit un montant nul en raison de ratios de prix extrêmes (par ex., échanger 1 lamport sur un pool à rapport 1B:1), le routeur propage ce zéro au saut suivant, qui peut alors le rejeter comme insuffisant. Consultez les codes d'erreur de chaque pool.
+
+## Où aller ensuite
+
+- [`products/amm-v4/math`](/fr/products/amm-v4/math) — calcul à produit constant.
+- [`products/cpmm/math`](/fr/products/cpmm/math) — CPMM à produit constant avec Token-2022.
+- [`algorithms/clmm-math`](/fr/algorithms/clmm-math) — tarification en liquidité concentrée.
+- [`products/stable/math`](/fr/products/stable/math) — courbe stable-swap.
+- [`products/routing/code-demos`](/fr/products/routing/code-demos) — exemples de cotation avant le routing.

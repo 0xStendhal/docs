@@ -1,0 +1,208 @@
+---
+title: "LaunchLab Bonding Curve"
+description: "Die von LaunchLab unterstützten Kurvenformeln, geschlossene Kauf- und Verkaufskosten, Herleitung der Graduierungsschwelle und ein numerisches Durchlaufbeispiel eines Launches vom ersten Kauf bis zur Graduierung."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/products/launchlab/bonding-curve)
+</Info>
+
+<Info>
+  LaunchLab unterstützt drei Kurvenformen, die bei `Initialize` ausgewählt werden: **constant-product** (die häufigste, auf virtuellen Reserven basierende Form der Standard-`x · y = k`-Kurve), **linear-price** und **fixed-price**. Die Formel für die Graduierungsschwelle ist bei allen drei identisch. Diese Seite erklärt die Constant-Product-Mathematik im Detail; die linearen und festen Formen werden am Ende zusammengefasst.
+</Info>
+
+## Auf `LaunchState` gespeicherte Parameter
+
+| Feld | Bedeutung |
+|-------|---------|
+| `curve_type` | `0` = constant-product (virtuelle Reserven), `1` = fixed-price, `2` = linear-price. |
+| `base_supply_max` | Gesamtanzahl der Base-Tokens, die die Kurve jemals prägen kann. |
+| `base_supply_graduation` | Base-Tokens, die verkauft werden müssen, um die Graduierung zu erreichen. Normalerweise `0.8 × base_supply_max`; die verbleibenden 20% werden der initiale LP des Post-Graduierungs-Pools. |
+| `quote_reserve_target` | Quote-Betrag, der die Graduierung auslöst. Wird bei `Initialize` aus den Kurvenparametern + `base_supply_graduation` abgeleitet. |
+| `virtual_base` / `virtual_quote` | Virtuelle-Reserven-Seeds für die Constant-Product-Kurve. |
+| `migrate_type` | Wählt das Graduierungsziel aus: AMM v4 vs. CPMM. Siehe [`instructions`](/de/products/launchlab/instructions). |
+| `fees.buy_numerator / buy_denominator` | Kaufseitige Gebühr, z. B. `100 / 10_000 = 1.00%`. |
+| `fees.sell_numerator / sell_denominator` | Verkaufsseitige Gebühr. Oft identisch mit der Kaufgebühr. |
+| `fees.protocol_share`, `fees.creator_share`, `fees.lp_share` | Aufteilung der obigen Gebühren, die sich zum Nenner addieren. |
+
+Feldnamen in der Rust-Struktur entsprechen den `PoolState`-Feldern, die in [`accounts`](/de/products/launchlab/accounts) beschrieben sind; die obigen Einheiten sind konzeptuell.
+
+## Constant-Product-Kurve mit virtuellen Reserven (`curve_type = 0`)
+
+Die Standard- und meistgenutzte Kurve. Pump-Style-Launches verwenden alle diese Form. Die Kurve simuliert von Beginn an eine **virtuelle Quote-Reserve** `V_q` und eine **virtuelle Base-Reserve** `V_b` (gespeichert als `virtual_quote` und `virtual_base` auf `PoolState`), sodass der effektive Pool wie ein CPMM mit diesen Reserven aussieht. Käufe folgen der `x · y = k`-Mathematik:
+
+```
+(V_q + real_quote_in_after_fee) × (V_b + real_base_remaining − base_out) = V_q × V_b
+```
+
+Aufgelöst nach `base_out`:
+
+```
+base_out = (V_b + real_base_remaining) × quote_in_after_fee / (V_q + real_quote_in_after_fee)
+```
+
+Effektiver Preis bei Base-verkauft `s`:
+
+```
+price(s) = (V_q + real_quote_in(s)) / (V_b + real_base_remaining(s))
+```
+
+Die gleiche `x · y = k`-Invariante, die LaunchLab vor der Graduierung anwendet, ist dann buchstäblich die CPMM- (oder AMM v4-) Kurve nach der Graduierung, sodass die Übergabe bei der Graduierung mechanisch nahtlos ist: Der Grenzpreis bei `base_sold = base_supply_graduation` entspricht dem Preis, zu dem der Post-Graduierungs-Pool mit `(quote_vault, base_vault_remaining)` als Reserven eröffnet.
+
+## Fixed-Price-Kurve (`curve_type = 1`)
+
+Eine Kurve mit konstantem Preis. Jeder Kauf/Verkauf erfolgt zu einem festen Preis, der bei `Initialize` konfiguriert wird:
+
+```
+price(s) = virtual_quote / virtual_base    (konstant für alle s)
+```
+
+Nützlich für faire Launches, bei denen das Team einheitliche Preise für alle Teilnehmer unabhängig vom Kaufzeitpunkt möchte. Die Graduierung wird ausgelöst, wenn `base_supply_graduation` verkauft wurde (die lineare Kostenbeziehung macht die Ableitung von `quote_reserve_target` unkompliziert).
+
+## Linear-Price-Kurve (`curve_type = 2`)
+
+Der Preis steigt linear mit `base_sold`:
+
+```
+price(s) = a · s     (a = Steigung, abgeleitet aus virtual_base / virtual_quote)
+```
+
+Integrierte Kosten:
+
+```
+cost(s_0, s_1) = a · (s_1² − s_0²) / 2
+```
+
+Quadratisch in `base_sold` — frühe Käufer zahlen nahe null, späte Käufer zahlen erheblich mehr, wobei der Grenzpreis immer mit einer festen Steigung steigt. Die On-Chain-Implementierung befindet sich in `curve/linear_price.rs`.
+
+## Vergleich der Kurvenformen
+
+```
+price
+  │   linear (steep tail)               linear (curve_type = 2)
+  │       ╱
+  │      ╱
+  │     ╱            const-product (curve_type = 0)
+  │    ╱            ╱
+  │   ╱           ╱
+  │  ╱         ╱
+  │ ╱       ╱
+  │╱_____╱_______________________  fixed-price (curve_type = 1)
+  └──────────────────────────────── base_sold
+  0                  S_grad         S_max
+```
+
+## Graduierungsschwelle
+
+`quote_reserve_target` wird bei `Initialize` als die Quote berechnet, die erforderlich ist, um `base_sold` von 0 auf `base_supply_graduation` zu erhöhen:
+
+```
+quote_reserve_target = cost(0, base_supply_graduation) × (1 + buy_fee_rate)
+                                                         ^^^^^^^^^^^^^^^^^
+                                                         approximate; exact
+                                                         form matches the fee
+                                                         rounding used on Buy.
+```
+
+Ein Launch graduiert, sobald `quote_vault.balance ≥ quote_reserve_target`. Da Käufe in diskreten Größen eingehen, kann das tatsächliche Guthaben bei der Graduierung den Zielwert leicht überschreiten — der Überschuss wird zu zusätzlicher Quote-seitiger Liquidität im entstehenden CPMM-Pool.
+
+## Durchlaufbeispiel — ein quadratischer Launch
+
+Parameter:
+
+- `base_supply_max        = 1_000_000_000` (1 Milliarde Base-Tokens, 6 Dezimalstellen)
+- `base_supply_graduation = 800_000_000`   (80% verkauft löst Graduierung aus)
+- `k                      = 40` (Preisskala)
+- Gebühren: 1% Kauf, 1% Verkauf, Aufteilung `lp:creator:protocol = 60:20:20`.
+
+**Anfangspreis** (`s = 0`): `0` (rein quadratisch beginnt bei null).
+
+**Preis bei 50% verkauft** (`s = 500_000_000`):
+
+```
+price = 40 × (500e6 / 1e9)² = 40 × 0.25 = 10  (quote per base, 6 decimals)
+```
+
+**Preis bei Graduierung** (`s = 800_000_000`):
+
+```
+price = 40 × (800e6 / 1e9)² = 40 × 0.64 = 25.6
+```
+
+**Erforderliche Quote zur Graduierung** (integrierte Kosten):
+
+```
+cost(0, 800_000_000) = (40 / (3 × 1e18)) × ((800e6)³ − 0)
+                     = (40 / 3e18) × 5.12e26
+                     ≈ 6.827e9
+```
+
+Das entspricht ≈ 6.827 nativen Quote-Einheiten (in welchem auch immer 6-dezimalen Quote-Mint konfiguriert ist, z. B. ~6.827 USDC wenn die Quote USDC ist).
+
+**Gebühr obendrauf**:
+
+```
+quote_reserve_target ≈ 6.827e9 × 1.01 ≈ 6.895e9  (6,895 USDC)
+```
+
+**Erster Kauf** von `10 USDC`:
+
+- Virtueller Zustand: `s = 0`, `quote_vault = 0`.
+- Gebühr abziehen: `quote_after_fee = 10 × 0.99 = 9.9`.
+- Lösen von `(40 / (3e18)) × s³ = 9.9` ⇒ `s ≈ 6.22e6` gekaufte Base-Tokens.
+- 1% Gebühr (`0.1 USDC`) aufgeteilt: lp `0.06`, creator `0.02`, protocol `0.02`. Der lp-Anteil verbleibt in `quote_vault`; die anderen beiden werden an ihre jeweiligen Aufwuchszähler weitergeleitet.
+
+**Kauf bei 75% verkauft** (Annäherung an die Graduierung):
+
+Die gleichen 10 USDC kaufen jetzt viel weniger Base, weil die Kurve steil ist. Eine Newton-Lösung bei `s₀ = 750e6` mit `quote_in_after_fee = 9.9` ergibt ungefähr `∆s ≈ 0.4e6` — eine ~15-fache Reduktion der Base pro USDC im Vergleich zum ersten Kauf.
+
+## Gebührenmechanik während der Kurvenphase
+
+Bei jedem `Buy`:
+
+```
+gross_fee      = ceil(quote_in_gross × buy_numerator / buy_denominator)
+lp_share       = gross_fee × fees.lp_share / fees.total_share
+protocol_share = gross_fee × fees.protocol_share / fees.total_share
+creator_share  = gross_fee × fees.creator_share / fees.total_share
+```
+
+- `lp_share` verbleibt in `quote_vault`. Das macht die effektive Kurve enger (mehr Quote-Reserve gegen dasselbe Base-Angebot).
+- `protocol_share` erhöht `LaunchState.state_data.protocol_fees_quote`.
+- `creator_share` erhöht `LaunchState.state_data.creator_fees_quote`.
+
+Bei `Sell` gilt dieselbe Aufteilung, aber die Gebühr wird vom ausgehenden `quote_out` abgezogen.
+
+Beide Zähler werden über `CollectFees` geleert (Admin oder Creator, jeweils an ihren eigenen Zähler).
+
+## Präzision
+
+- Base-seitige Beträge: `u64`.
+- Quote-seitige Beträge: `u64`.
+- Zwischenkuben / Produkte: `u128`.
+- Newton-Lösungen für „exakten Quote kaufen" und „exakten Quote verkaufen" iterieren in `u128` Fixed-Point mit einer konfigurierbaren maximalen Iterationsanzahl (Standard 10). Fehlerfall ist `NotConverged` — außerhalb von Randfällen nahe der Graduierung selten.
+
+## Übergabe an CPMM
+
+Wenn `Graduate` ausgelöst wird:
+
+```
+cpmm_quote_reserve = quote_vault − swept_protocol_fees − swept_creator_fees
+cpmm_base_reserve  = base_vault                       // i.e. base_supply_max − base_sold
+cpmm_initial_price = cpmm_quote_reserve / cpmm_base_reserve
+```
+
+Für die quadratische Kurve entspricht `cpmm_initial_price` mechanisch `price(base_sold)` (es ist der Grenzpreis der Kurve zum Zeitpunkt der Übergabe). Der CPMM-Pool eröffnet genau zu diesem Preis, sodass ein Beobachter, der von der Kurven-UI zur CPMM-UI wechselt, keinen Sprung sieht.
+
+## Weiterführende Links
+
+- [`products/launchlab/accounts`](/de/products/launchlab/accounts) — die `LaunchState`-Felder, in denen diese Parameter gespeichert sind.
+- [`products/launchlab/instructions`](/de/products/launchlab/instructions) — `Buy`, `Sell`, `Graduate`-Kontolisten.
+- [`algorithms/constant-product`](/de/algorithms/constant-product) — die CPMM-Mathematik, die der Post-Graduierungs-Pool verwendet.
+
+Quellen:
+
+- [Raydium SDK v2 `LaunchLab`-Modul](https://github.com/raydium-io/raydium-sdk-V2)
+- Raydium LaunchLab Programmquellcode

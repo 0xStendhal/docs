@@ -1,0 +1,365 @@
+---
+title: "路由代码示例"
+description: "TypeScript 示例：基于 SDK 的多跳 swap 路由，以及原始指令构建。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/routing/code-demos)
+</Info>
+
+## 版本信息
+
+- **SDK：** `@raydium-io/raydium-sdk-v2@0.2.41-alpha`
+- **网络：** mainnet-beta
+- **Router 程序 ID：** `routeUGWgWzqBWFcrCfv8tritsqukccJPu3q5GPP3xS`
+- **验证时间：** 2026 年 4 月
+
+## 示例 1：基于 SDK 的路由
+
+Raydium SDK 封装了路由构建逻辑。使用 SDK 的交易函数来组合多跳路由，并通过路由器自动执行。
+
+### 初始化
+
+```typescript
+import {
+  Raydium,
+  AmmV4,
+  CPMM,
+  CLMM,
+  StableSwap,
+} from "@raydium-io/raydium-sdk-v2";
+import {
+  Connection,
+  Keypair,
+  PublicKey,
+  VersionedTransaction,
+} from "@solana/web3.js";
+
+const connection = new Connection("https://api.mainnet-beta.solana.com", "confirmed");
+const wallet = Keypair.fromSecretKey(/* your key bytes */);
+
+const raydium = await Raydium.load({
+  connection,
+  owner: wallet.publicKey,
+});
+```
+
+### 构建多跳 swap
+
+SDK 提供了 `Trade` 类（或类似接口），可以计算路由并生成指令。具体 API 可能有所不同，请参阅 SDK 最新文档。
+
+```typescript
+// Example: swap USDC → SOL → mSOL using two hops
+const routes = await raydium.swap.getRoutes({
+  inputMint: USDC_MINT,
+  outputMint: MSOL_MINT,
+  inputAmount: new BN(1000_000_000), // 1000 USDC (6 decimals)
+  slippageTolerance: 0.01, // 1% slippage
+});
+
+// routes is an array of possible routes; pick the best
+const bestRoute = routes[0];
+
+// If the route is multi-hop and qualifies for the router,
+// the SDK will use the routing program:
+const instructions = await raydium.swap.makeSwapInstructions({
+  route: bestRoute,
+});
+
+// Build transaction
+const { blockhash } = await connection.getLatestBlockhash();
+const tx = new VersionedTransaction(
+  new TransactionMessage({
+    instructions: instructions,
+    payerKey: wallet.publicKey,
+    recentBlockhash: blockhash,
+  }).compileToV0Message()
+);
+
+// Sign and send
+tx.sign([wallet]);
+const sig = await connection.sendTransaction(tx);
+await connection.confirmTransaction(sig);
+```
+
+### 预期行为
+
+SDK 负责处理：
+
+- 路由发现（使用哪些流动性池）。
+- 账户推导（池状态、vault 等）。
+- 指令打包（是否使用 `SwapBaseIn`、共享账户等）。
+- 滑点限制。
+
+生成的交易对于多跳路由会调用路由程序，或者在路由足够简单时直接拼接各池指令。
+
+---
+
+## 示例 2：原始指令构建（类 Rust 伪代码）
+
+如果需要更精细的控制，或正在构建一个通过 CPI 调用路由器的程序，可以手动构建指令。以下示例使用 **tag 8（`SwapBaseIn`）** — 推荐的 Current 变体 — 并通过用户自有 ATA 端到端路由。
+
+### 场景：USDC → SOL（CPMM） → mSOL（CPMM）
+
+#### 步骤 1：推导用户的 ATA
+
+```typescript
+import { getAssociatedTokenAddressSync } from "@solana/spl-token";
+import { PublicKey } from "@solana/web3.js";
+
+const ROUTER_PROGRAM_ID = new PublicKey(
+  "routeUGWgWzqBWFcrCfv8tritsqukccJPu3q5GPP3xS"
+);
+
+const USDC_MINT = new PublicKey(
+  "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+);
+const SOL_MINT = new PublicKey(
+  "So11111111111111111111111111111111111111112"
+);
+const MSOL_MINT = new PublicKey(
+  "mSoL1MK4LCEDcTYVhPnD6DHK4PMGQ8WyXDEMXbnQAaW"
+);
+
+// User input / intermediate / output ATAs — all owned by the caller.
+const user_usdc_ata = getAssociatedTokenAddressSync(USDC_MINT, wallet.publicKey);
+const user_sol_ata  = getAssociatedTokenAddressSync(SOL_MINT,  wallet.publicKey, true); // wSOL: allowOwnerOffCurve
+const user_msol_ata = getAssociatedTokenAddressSync(MSOL_MINT, wallet.publicKey);
+
+// If the user's intermediate / output ATAs do not yet exist, create them up
+// front via the Associated Token Account program (or use CreateSyncNative for
+// the wSOL ATA on tag 5).
+```
+
+#### 步骤 2：收集每一跳的账户
+
+第 1 跳是 CPMM 上的 USDC/SOL，第 2 跳是 CPMM 上的 SOL/mSOL。
+
+```typescript
+// Hop 1: USDC/SOL swap on CPMM
+const CPMM_PROGRAM_ID = new PublicKey(
+  "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
+);
+
+// Fetch pool state for USDC/SOL
+const usdc_sol_pool = await connection.getParsedAccountInfo(
+  USDC_SOL_POOL_STATE
+);
+
+// Pool state, authority, vaults, mints, token programs, etc.
+// (see products/cpmm/accounts for the full 11-account list)
+const hop1_accounts = [
+  CPMM_PROGRAM_ID,           // Identifies this as CPMM
+  USDC_SOL_POOL_STATE,
+  CPMM_AUTHORITY,
+  USDC_SOL_VAULT_TOKEN0,
+  USDC_SOL_VAULT_TOKEN1,
+  USDC_MINT,
+  SOL_MINT,
+  LP_MINT,
+  OBSERVATION_STATE,
+  TOKEN_PROGRAM,
+  ASSOCIATED_TOKEN_PROGRAM,
+  SYSTEM_PROGRAM,
+];
+
+// Hop 2: SOL/mSOL swap on CPMM
+const sol_msol_pool = await connection.getParsedAccountInfo(
+  SOL_MSOL_POOL_STATE
+);
+
+const hop2_accounts = [
+  CPMM_PROGRAM_ID,           // Identifies this as CPMM
+  SOL_MSOL_POOL_STATE,
+  CPMM_AUTHORITY,
+  SOL_MSOL_VAULT_TOKEN0,
+  SOL_MSOL_VAULT_TOKEN1,
+  SOL_MINT,
+  MSOL_MINT,
+  LP_MINT_2,
+  OBSERVATION_STATE_2,
+  TOKEN_PROGRAM,
+  ASSOCIATED_TOKEN_PROGRAM,
+  SYSTEM_PROGRAM,
+];
+```
+
+#### 步骤 3：构建指令
+
+```typescript
+import BN from "bn.js";
+
+// Arguments
+const amount_in = new BN(1_000_000_000); // 1000 USDC (6 decimals)
+const minimum_amount_out = new BN(500_000_000_000); // 500 mSOL (9 decimals)
+
+// No CLMM hops, so limit_prices is empty
+const limit_prices: BN[] = [];
+
+// Pack arguments
+let data = Buffer.alloc(1024);
+let offset = 0;
+
+// Tag 8: SwapBaseIn (Current variant; empty limit_prices is allowed)
+data[offset++] = 8;
+
+// amount_in (u64)
+data.writeBigUInt64LE(BigInt(amount_in.toString()), offset);
+offset += 8;
+
+// minimum_amount_out (u64)
+data.writeBigUInt64LE(BigInt(minimum_amount_out.toString()), offset);
+offset += 8;
+
+// limit_prices (VecDeque<u128>) — empty (no CLMM hops in this route).
+// Tag 8 accepts an empty deque without error. Write zero entries (no u128s).
+
+data = data.slice(0, offset);
+
+// Construct accounts list — every intermediate ATA is user-owned.
+const accounts = [
+  { pubkey: user_usdc_ata, isSigner: true,  isWritable: true },
+  { pubkey: user_sol_ata,  isSigner: false, isWritable: true },
+  { pubkey: user_msol_ata, isSigner: false, isWritable: true },
+  ...hop1_accounts.map((pk, i) => ({
+    pubkey: pk,
+    isSigner: false,
+    isWritable: i === 0 ? false : true, // program ID is not writable
+  })),
+  ...hop2_accounts.map((pk, i) => ({
+    pubkey: pk,
+    isSigner: false,
+    isWritable: i === 0 ? false : true,
+  })),
+];
+
+const instruction = new TransactionInstruction({
+  programId: ROUTER_PROGRAM_ID,
+  keys: accounts,
+  data,
+});
+```
+
+#### 步骤 4：发送交易
+
+```typescript
+const { blockhash } = await connection.getLatestBlockhash();
+
+const tx = new VersionedTransaction(
+  new TransactionMessage({
+    instructions: [instruction],
+    payerKey: wallet.publicKey,
+    recentBlockhash: blockhash,
+  }).compileToV0Message()
+);
+
+tx.sign([wallet]);
+const sig = await connection.sendTransaction(tx);
+await connection.confirmTransaction(sig);
+```
+
+---
+
+## 示例 3：错误处理
+
+常见错误及恢复方法：
+
+### ExceededSlippage
+
+输出金额低于 `minimum_amount_out`。请以更高的滑点容忍度重试，或重新报价路由。
+
+```typescript
+try {
+  const sig = await connection.sendTransaction(tx);
+} catch (error) {
+  if (error.message.includes("ExceededSlippage")) {
+    console.log(
+      "Route price moved. Re-quote and rebuild transaction."
+    );
+  }
+}
+```
+
+### SqrtPriceX64（CLMM）
+
+某个 CLMM 跳的价格漂移超出了 `limit_prices` 的范围。请更新边界后重试。
+
+### InvalidOwner
+
+某个中间或输出 ATA 不属于调用者。路由器会在每个 slot 验证所有权；请确保传入的每个 ATA 均由用户钱包派生（而非其他授权方）。
+
+---
+
+## 提示与最佳实践
+
+### 提前创建中间 ATA
+
+在首次通过某个新的中间代币进行路由之前，先创建用户的 ATA，以避免路由验证失败：
+
+```typescript
+import { createAssociatedTokenAccountInstruction } from "@solana/spl-token";
+
+const createAtaIx = createAssociatedTokenAccountInstruction(
+  wallet.publicKey,  // payer
+  user_sol_ata,      // ATA to create
+  wallet.publicKey,  // owner — always the user
+  SOL_MINT,
+);
+
+// Bundle createAtaIx into the same transaction as the first route, or send it
+// once up front; the rent (~0.002 SOL) is reclaimable later via tag 6
+// (CloseTokenAccount) once the ATA is empty.
+```
+
+对于 wSOL，推荐使用 [`CreateSyncNative`](/zh/products/routing/instructions#createsyncnative-tag-5)（tag 5）— 它在一条指令中完成 ATA 创建、SOL 转账和同步操作。
+
+### 执行前先报价
+
+在构建指令之前，始终查询池状态并计算预期输出：
+
+```typescript
+// Pseudocode: get the current pool state and compute price
+const pool1State = await connection.getAccountInfo(USDC_SOL_POOL_STATE);
+const amount_out_hop1 = computeSwapOutput(
+  amount_in,
+  pool1State,
+  USDC_MINT,
+  SOL_MINT
+);
+
+const pool2State = await connection.getAccountInfo(SOL_MSOL_POOL_STATE);
+const amount_out_hop2 = computeSwapOutput(
+  amount_out_hop1,
+  pool2State,
+  SOL_MINT,
+  MSOL_MINT
+);
+
+const minimum_amount_out = amount_out_hop2 * 0.99; // 1% slippage
+```
+
+### 使用更新的指令变体（8–9）
+
+Tag 8 和 9（`SwapBaseIn` 和 `SwapBaseOut`）对 `limit_prices` 的处理更为宽松。如无需 CLMM 价格验证，优先使用它们而非旧版变体。
+
+```typescript
+// Tag 8: SwapBaseIn with optional limit_prices
+data[offset++] = 8;
+// ... rest of packing; limit_prices deque can be empty
+```
+
+---
+
+## 下一步
+
+- [`products/routing/instructions`](/zh/products/routing/instructions) — 完整指令参考。
+- [`products/routing/accounts`](/zh/products/routing/accounts) — 账户推导详情。
+- [`products/cpmm/code-demos`](/zh/products/cpmm/code-demos) — CPMM swap 示例（供对比参考）。
+- [`reference/program-addresses`](/zh/reference/program-addresses) — 规范程序 ID 及 devnet 地址。
+
+来源：
+
+- npm 和 GitHub 上的 `@raydium-io/raydium-sdk-v2` 源码
+- `raydium-io/raydium-programs/raydium-route` 路由程序源码

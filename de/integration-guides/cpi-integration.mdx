@@ -1,0 +1,415 @@
+---
+title: "CPI aus einem benutzerdefinierten Programm"
+description: "Kompositionsmuster für On-Chain-Programme, die Raydium aufrufen — Escrows, Aggregator-Proxys, Auto-Compounding-Vaults — mit vollständigen Arbeitsbeispielen, die Account-Konstruktion, PDA-Signer, Remaining Accounts und Compute-Budget-Planung umfassen."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/integration-guides/cpi-integration)
+</Info>
+
+<Info>
+  [`sdk-api/rust-cpi`](/de/sdk-api/rust-cpi) behandelt die Low-Level-Mechanik des Aufrufs jedes Raydium-Programms. Diese Seite ist der übergeordnete Begleiter: *warum* du Raydium in dein eigenes Programm einbetten würdest, *welches* Muster zu deinem Anwendungsfall passt und der vollständige Verbindungscode, den du von Anfang bis Ende benötigst.
+</Info>
+
+## Wann CPI das richtige Werkzeug ist
+
+Ein benutzerdefiniertes Programm ist sinnvoll, wenn der Trade atomar mit anderen On-Chain-Zustandsänderungen stattfinden muss, die nur dein Programm vornehmen kann. Häufige Fälle:
+
+- **Escrow- / Limit-Order-Programme** — Der Nutzer hinterlegt einen Mint in deinem Escrow, dein Programm überwacht eine Preisbedingung, und wenn sie ausgelöst wird, tauscht dein Programm atomar über Raydium und schreibt dem Konto des Nutzers gut.
+- **Aggregator-Proxys** — Eine einzelne Instruktion, die einen Swap über Raydium + einen oder mehrere andere DEXes leitet, wobei alle Hops unter einer einzigen Slippage-Prüfung stehen, die dein Programm kontrolliert.
+- **Auto-Compounding-Vaults** — LP- oder Farm-Stake in deinen Vault einzahlen, Vault erntet Rewards nach einem Zeitplan, stellt Liquidität wieder bereit, gibt Share-Token aus.
+- **Strategy-Vaults** — Gehebelte LP-Positionen, die durch Swaps über CLMM neu ausbalancieren; Liquidatoren, die Positionen schließen und Sicherheiten in einer Transaktion swappen.
+- **Token-Launch-Plattformen mit benutzerdefiniertem Vesting** — Dein Programm hält Vesting-Token und gibt sie planmäßig in einen Raydium-Pool frei.
+
+Wenn du lediglich einen Swap aus Off-Chain-Code senden möchtest, ist CPI überdimensioniert — nutze das SDK. CPI rechtfertigt seine Komplexität nur dann, wenn Atomarität mit deinem eigenen Zustand die Anforderung ist.
+
+## Kompositionsmuster
+
+### Muster 1: Thin Proxy
+
+Dein Programm stellt eine einzelne Instruktion bereit, die eine bestimmte Richtlinie validiert (z. B. auf der Whitelist stehende Mint-Paare, Gebührenrabatt für verifizierte Nutzer) und dann an Raydium weiterleitet.
+
+```
+┌──────────────┐   user tx    ┌────────────────┐  CPI  ┌──────────┐
+│ user         │─────────────▶│ your program   │──────▶│ Raydium  │
+└──────────────┘              │  (validate)    │       │  (CPMM)  │
+                              └────────────────┘       └──────────┘
+```
+
+Der Zustand liegt in den ATAs des Nutzers. Dein Programm besitzt keine Token. Minimaler Vertrauensbedarf.
+
+### Muster 2: Escrow
+
+Dein Programm besitzt eine PDA, die den Input-Mint des Nutzers hält. Bei Auslösung signiert die PDA einen CPI an Raydium, um ihr eigenes Guthaben zu swappen.
+
+```
+           deposit                   trigger
+   user ───────────▶  PDA vault  ───────────────▶  Raydium swap
+                     (your prog)                    (signed by PDA)
+                                                            │
+                                                            ▼
+                                                    PDA vault (output mint)
+                                                            │
+                                                     withdraw ▼
+                                                         user
+```
+
+Wichtiges Detail: Die PDA signiert über `CpiContext::new_with_signer`. Siehe [Signer Seeds](#pda-signer-seeds).
+
+### Muster 3: Zusammengesetzter Multi-Hop
+
+Dein Programm gibt mehrere CPIs in einer Instruktion aus und erzwingt eine einzige Slippage-Grenze über alle. Die Raydium-Swap-Instruktionen haben jeweils ihr eigenes `minimum_amount_out`, aber du setzt diese auf 0 (oder einen sehr lockeren Boden) und erzwingst selbst nach dem letzten Hop ein striktes finales Minimum.
+
+```
+instruction:
+  CPI swap: tokenA → tokenB   (raydium, loose min)
+  CPI swap: tokenB → tokenC   (raydium / third-party, loose min)
+  CPI swap: tokenC → tokenD   (raydium, loose min)
+  require(user.tokenD_ata.amount - pre_balance >= user_min_out)
+```
+
+Das ergibt ein einziges revertierendes Gate für die gesamte Route. Nutze dieses Muster nur, wenn du jedem Hop vertraust, slippage-sicher zu sein; andernfalls lass jeden Hop sein eigenes Minimum durchsetzen.
+
+### Muster 4: Vault / Strategy
+
+Dein Programm hält LP-Token oder Farm-Stake in einer PDA. Ein Keeper (oder der Nutzer) ruft `compound()` auf, das:
+
+1. Rewards aus der Farm erntet.
+2. Rewards gegen Pool-Token tauscht (CPI in CPMM oder CLMM).
+3. Den Erlös wieder in die LP einzahlt (weiterer CPI).
+4. Den neuen LP staked (weiterer CPI).
+
+Alles in einer Transaktion, damit der NAV des Vaults atomar bewegt wird. Das Compute-Budget liegt typischerweise bei 600k–1M CU; Address-Lookup-Tables sind Pflicht.
+
+## Account-Listen-Konstruktion
+
+Die `Accounts`-Struktur des aufrufenden Programms spiegelt die Account-Reihenfolge des Raydium-Programms wider, aber die meisten Raydium-seitigen Accounts sind `UncheckedAccount`, da Raydium sie selbst validiert. Du fügst Constraints nur für Accounts hinzu, die *du* besitzt:
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_spl::token::{Token, TokenAccount};
+
+#[derive(Accounts)]
+pub struct EscrowSwap<'info> {
+    /// The escrow PDA; holds input mint and signs the CPI.
+    #[account(
+        mut,
+        seeds = [b"escrow", user.key().as_ref()],
+        bump = escrow.bump,
+    )]
+    pub escrow: Account<'info, Escrow>,
+
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    // ----- Raydium-side accounts, mostly unchecked -----
+
+    /// CHECK: validated by CPMM
+    #[account(mut)] pub pool_state: UncheckedAccount<'info>,
+    /// CHECK: validated by CPMM
+    pub amm_config: UncheckedAccount<'info>,
+    /// CHECK: validated by CPMM
+    pub pool_authority: UncheckedAccount<'info>,
+    #[account(mut)] pub input_vault:  Account<'info, TokenAccount>,
+    #[account(mut)] pub output_vault: Account<'info, TokenAccount>,
+    /// CHECK: validated by CPMM
+    #[account(mut)] pub observation_state: UncheckedAccount<'info>,
+
+    /// Escrow's input ATA — owned by the escrow PDA.
+    #[account(
+        mut,
+        associated_token::mint = input_mint,
+        associated_token::authority = escrow,
+    )]
+    pub escrow_input_ata: Account<'info, TokenAccount>,
+
+    /// Escrow's output ATA.
+    #[account(
+        mut,
+        associated_token::mint = output_mint,
+        associated_token::authority = escrow,
+    )]
+    pub escrow_output_ata: Account<'info, TokenAccount>,
+
+    pub input_mint:  Account<'info, anchor_spl::token::Mint>,
+    pub output_mint: Account<'info, anchor_spl::token::Mint>,
+
+    pub cpmm_program:       Program<'info, raydium_cp_swap::program::RaydiumCpSwap>,
+    pub token_program:      Program<'info, Token>,
+    pub token_program_2022: Program<'info, anchor_spl::token_2022::Token2022>,
+}
+```
+
+Die Asymmetrie — strenge Validierung bei deinen Accounts, `UncheckedAccount` bei Raydiums — ist keine Nachlässigkeit. Der Empfänger validiert seine eigenen; eine doppelte Validierung beim Aufrufer verbrennt nur CU und birgt das Risiko, bei einer neuen Struct-Layout-Änderung von Raydium aus dem Takt zu geraten.
+
+## Der CPI-Aufruf selbst
+
+```rust
+use raydium_cp_swap::cpi::{self, accounts::Swap as CpmmSwap};
+
+pub fn escrow_swap(
+    ctx: Context<EscrowSwap>,
+    amount_in: u64,
+    minimum_amount_out: u64,
+) -> Result<()> {
+    let user_key = ctx.accounts.user.key();
+    let bump     = ctx.accounts.escrow.bump;
+    let seeds: &[&[u8]] = &[b"escrow", user_key.as_ref(), &[bump]];
+    let signer: &[&[&[u8]]] = &[seeds];
+
+    let cpi_accounts = CpmmSwap {
+        payer:                ctx.accounts.user.to_account_info(),
+        authority:            ctx.accounts.escrow.to_account_info(),
+        amm_config:           ctx.accounts.amm_config.to_account_info(),
+        pool_state:           ctx.accounts.pool_state.to_account_info(),
+        input_token_account:  ctx.accounts.escrow_input_ata.to_account_info(),
+        output_token_account: ctx.accounts.escrow_output_ata.to_account_info(),
+        input_vault:          ctx.accounts.input_vault.to_account_info(),
+        output_vault:         ctx.accounts.output_vault.to_account_info(),
+        input_token_program:  ctx.accounts.token_program.to_account_info(),
+        output_token_program: ctx.accounts.token_program.to_account_info(),
+        input_token_mint:     ctx.accounts.input_mint.to_account_info(),
+        output_token_mint:    ctx.accounts.output_mint.to_account_info(),
+        observation_state:    ctx.accounts.observation_state.to_account_info(),
+    };
+
+    let cpi_ctx = CpiContext::new_with_signer(
+        ctx.accounts.cpmm_program.to_account_info(),
+        cpi_accounts,
+        signer,
+    );
+
+    cpi::swap_base_input(cpi_ctx, amount_in, minimum_amount_out)?;
+    Ok(())
+}
+```
+
+### PDA-Signer-Seeds
+
+Der CPI gelingt nur, wenn die als `authority` übergebene PDA der Ableitung entspricht, die der Aufrufer behauptet. Beide müssen übereinstimmen bei:
+
+1. Der Seed-Byte-Sequenz (hier `[b"escrow", user.key().as_ref()]`).
+2. Dem Bump.
+3. Der aufrufenden Programm-ID (dein Programm, nicht Raydiums).
+
+Raydium ist gleichgültig, wer die Authority ist — es kümmert sich nur darum, dass die `authority`-Signatur die Transaktion abdeckt und dass die Input-ATA dieser Authority gehört. Die Validierung findet in `anchor_spl::token::transfer` statt: Das `authority`-Feld der ATA muss dem Signer entsprechen.
+
+Häufiger Fehler: `user` als Authority übergeben (und von `escrow_input_ata` übertragen, die dem Escrow-PDA gehört). Das SPL-Token-Programm lehnt mit `owner mismatch` ab. Stelle immer sicher, dass das `authority`-Feld dem ATA-Eigentümer entspricht.
+
+## Remaining Accounts
+
+Mehrere Raydium-Instruktionen akzeptieren eine variable Liste von Accounts, die nach den festen angehängt werden — **Remaining Accounts**.
+
+- **CLMM `SwapV2`**: 1–8 `TickArrayState`-Accounts für die Tick-Arrays, die der Swap möglicherweise durchläuft, in Swap-Richtung.
+- **Farm v6 `Deposit` / `Harvest` / `Withdraw`**: `(reward_vault, user_reward_ata)`-Paare, ein Paar pro aktivem Reward-Slot.
+- **Token-2022-Transfer-Hook-Mints**: Das Transfer-Hook-Programm plus alle Accounts, die der Hook benötigt.
+
+Die Anchor-CPI-Helfer prüfen Remaining Accounts nicht typsicher. Übergib sie wie folgt:
+
+```rust
+let cpi_ctx = CpiContext::new_with_signer(program, accounts, signer)
+    .with_remaining_accounts(ctx.remaining_accounts.to_vec());
+```
+
+**Die Reihenfolge ist wichtig.** Für CLMM:
+
+```
+remaining = [
+    tick_array_in_direction_0,    // first one crossed
+    tick_array_in_direction_1,
+    ...,
+]
+```
+
+Für Farm v6 Harvest:
+
+```
+remaining = [
+    reward_vault_0, user_reward_ata_0,
+    reward_vault_1, user_reward_ata_1,
+    // omit any slot whose reward_state is Uninitialized
+]
+```
+
+Dein aufrufendes Programm muss die Remaining Accounts, die es vom Client erhält, unverändert durchreichen. Versuche nicht, sie zu filtern oder umzusortieren.
+
+## Compute-Budget für zusammengesetzte Aufrufe
+
+Ein CPI kostet ~1.500 CU für den Call-Frame selbst; der eigene CU-Verbrauch des Callees kommt obendrauf. Ungefähres Budget pro Raydium-CPI:
+
+| Aufruf | CU (SPL Token) | CU (Token-2022) |
+|--------|----------------|-----------------|
+| CPMM swap_base_input | ~150.000 | ~200.000 |
+| CLMM swap_v2 (einzelnes Tick-Array) | ~180.000 | ~230.000 |
+| CLMM swap_v2 (überquert 2 Ticks) | ~220.000 | ~270.000 |
+| Farm v6 deposit | ~120.000 | ~150.000 |
+| Farm v6 harvest (pro Reward-Slot) | +30.000 | +40.000 |
+| AMM v4 swap_base_in | ~140.000 | n/a |
+
+Addiere ~1.500 für jeden CPI-Frame und ~20.000 für den Overhead deines eigenen Programms. Ein Auto-Compounder, der `harvest → swap A → swap B → deposit LP → stake LP` ausführt, erreicht leicht 700k CU.
+
+Setze immer ein explizites `ComputeBudgetProgram::set_compute_unit_limit`:
+
+```ts
+import { ComputeBudgetProgram } from "@solana/web3.js";
+
+const tx = new Transaction().add(
+  ComputeBudgetProgram.setComputeUnitLimit({ units: 900_000 }),
+  ComputeBudgetProgram.setComputeUnitPrice({ microLamports: priorityFeeMicroLamports }),
+  yourInstruction,
+);
+```
+
+Die Standard-CU-Grenze von 200k wird weit vor dem Abschluss eines zusammengesetzten Aufrufs lautlos erschöpft sein.
+
+## Fehlerweiterleitung
+
+Raydiums Programme geben Anchor-Fehler mit stabilen Fehlercodes zurück. Dein aufrufendes Programm sieht sie als `Err(ProgramError::Custom(code))`. Standardmäßig nach oben weiterleiten:
+
+```rust
+cpi::swap_base_input(cpi_ctx, amount_in, minimum_amount_out)?;
+```
+
+Oder für spezifische Codes abfangen:
+
+```rust
+use raydium_cp_swap::error::ErrorCode as CpmmErr;
+
+match cpi::swap_base_input(cpi_ctx, amount_in, minimum_amount_out) {
+    Ok(_) => {},
+    Err(err) if is_err(err, CpmmErr::ExceededSlippage) => {
+        // Your program might want to retry at a larger slippage, or unwind state.
+        return err!(YourErr::PoolTooVolatile);
+    }
+    Err(err) => return Err(err),
+}
+```
+
+Die Zuordnung von Fehlercode zu Bedeutung ist gemäß der IDL-Richtlinie stabil ([`sdk-api/anchor-idl`](/de/sdk-api/anchor-idl)); neue Codes werden am Ende angehängt, bestehende Codes ändern ihre Bedeutung nie.
+
+## Vollständiges Arbeitsbeispiel: Limit-Order-Escrow
+
+Ablauf:
+
+1. **`open_order`** — Nutzer hinterlegt `amount_in` des `input_mint` im Escrow-PDA; speichert Ziel-`min_amount_out` und Ablaufzeit.
+2. **`execute_order`** — Jeder (Keeper) ruft mit den aktuellen Pool-Accounts auf. Das Programm prüft, ob das aktuelle Kursangebot ≥ `min_amount_out` ist, führt dann den CPI-Raydium-Swap aus und behält den Output im Escrow.
+3. **`claim`** — Nutzer hebt den Output-Mint aus dem Escrow ab.
+
+```rust
+#[account]
+pub struct LimitOrder {
+    pub user:          Pubkey,
+    pub input_mint:    Pubkey,
+    pub output_mint:   Pubkey,
+    pub amount_in:     u64,
+    pub min_out:       u64,
+    pub expiry_unix:   i64,
+    pub state:         u8,    // 0 open, 1 filled, 2 cancelled, 3 expired
+    pub bump:          u8,
+}
+
+#[program]
+pub mod limit_orders {
+    use super::*;
+
+    pub fn execute_order(
+        ctx: Context<ExecuteOrder>,
+    ) -> Result<()> {
+        let order = &ctx.accounts.order;
+        require!(order.state == 0, OrderErr::NotOpen);
+        require!(Clock::get()?.unix_timestamp < order.expiry_unix, OrderErr::Expired);
+
+        let user_key = order.user;
+        let seeds: &[&[u8]] = &[b"order", user_key.as_ref(), &[order.bump]];
+        let signer: &[&[&[u8]]] = &[seeds];
+
+        let pre_out_balance = ctx.accounts.escrow_output_ata.amount;
+
+        let cpi_accounts = CpmmSwap {
+            payer:                ctx.accounts.keeper.to_account_info(),
+            authority:            ctx.accounts.order.to_account_info(),
+            amm_config:           ctx.accounts.amm_config.to_account_info(),
+            pool_state:           ctx.accounts.pool_state.to_account_info(),
+            input_token_account:  ctx.accounts.escrow_input_ata.to_account_info(),
+            output_token_account: ctx.accounts.escrow_output_ata.to_account_info(),
+            input_vault:          ctx.accounts.input_vault.to_account_info(),
+            output_vault:         ctx.accounts.output_vault.to_account_info(),
+            input_token_program:  ctx.accounts.token_program.to_account_info(),
+            output_token_program: ctx.accounts.token_program.to_account_info(),
+            input_token_mint:     ctx.accounts.input_mint.to_account_info(),
+            output_token_mint:    ctx.accounts.output_mint.to_account_info(),
+            observation_state:    ctx.accounts.observation_state.to_account_info(),
+        };
+
+        let cpi_ctx = CpiContext::new_with_signer(
+            ctx.accounts.cpmm_program.to_account_info(),
+            cpi_accounts,
+            signer,
+        );
+
+        // Let the escrow enforce the minimum — we trust Raydium's slippage, but we
+        // also re-check our own post-swap delta in case a future change ever relaxes it.
+        cpi::swap_base_input(cpi_ctx, order.amount_in, order.min_out)?;
+
+        ctx.accounts.escrow_output_ata.reload()?;
+        let delta = ctx.accounts.escrow_output_ata.amount
+            .checked_sub(pre_out_balance)
+            .ok_or(error!(OrderErr::AccountingError))?;
+        require!(delta >= order.min_out, OrderErr::InsufficientOutput);
+
+        let order = &mut ctx.accounts.order;
+        order.state = 1;
+        Ok(())
+    }
+}
+```
+
+Der Keeper zahlt die Transaktionsgebühr (er erhält anderswo eine Keeper-Gebühr — nicht gezeigt). Der Escrow-PDA signiert den CPI. Sowohl die Raydium-seitige Slippage-Prüfung *als auch* die eigene Delta-Prüfung des Escrows erzwingen den Mindestbetrag — doppelt hält besser.
+
+## Tests
+
+Raydium-Programme in einen lokalen Validator für Integrationstests einbinden (aus `Anchor.toml`):
+
+```toml
+[test.validator]
+clone = [
+  { address = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK" }, # CPMM
+  { address = "CLMM...." },                                     # CLMM
+  { address = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8" }, # AMM v4
+  { address = "FarmqiPv5eAj3j1GMdMCMUGXqPUvmquZtMy86QH6rzhG" }, # Farm v6
+]
+```
+
+Klone auch die Pool-State-Accounts, damit deine Tests tatsächlich Swaps ausführen können; `anchor test` holt sie beim Start von Mainnet. Siehe [`sdk-api/rust-cpi`](/de/sdk-api/rust-cpi#testing-a-cpi-flow).
+
+## Fallstricke bei der Komposition
+
+### Reentrancy
+
+Solana hat keine echte Reentrancy — ein CPI kann in derselben Invokation nicht in das ursprüngliche Programm zurückrufen. Du kannst dich jedoch dennoch in eine logische Reentrancy manövrieren: ein CPI, der deinen Zustand liest, und dann liest dein Code ihn erneut unter der Annahme, der CPI habe ihn nicht verändert. Bei Raydium berühren die CPIs deinen Zustand nicht, daher ist das weniger ein Problem als z. B. bei Flash-Loan-Kontexten. Wenn du Raydium jedoch mit einem Lending-Protokoll kombinierst, sei dir dessen bewusst.
+
+### Account-Mutability-Drift
+
+Wenn dein Programm einen Account als `mut` übergibt, Raydium ihn aber read-only erwartet (oder umgekehrt), lehnt die Runtime die Invokation mit `InvalidAccountData` ab. Überprüfe immer die erwartete Mutability der Raydium-Instruktion im IDL; `anchor_cp_swap::cpi::accounts::Swap` erzwingt sie über seine Feldtypen.
+
+### Token-2022-Programmfeld
+
+Input- und Output-Mints können unter verschiedenen Token-Programmen liegen — eines SPL Token, eines Token-2022. Der CPI hat dafür separate `input_token_program`- und `output_token_program`-Felder. Überprüfe immer das `owner`-Feld jedes Mints und leite das korrekte Programm in den jeweiligen Slot.
+
+### Versionierte Transaktionen
+
+Eine zusammengesetzte Transaktion mit 2+ Raydium-CPIs plus einer ATA-Erstellung passt selten in eine Legacy-(v0-ohne-LUT-)Transaktion. Verwende V0 mit Address-Lookup-Tables; hole Raydiums öffentliche LUTs über `raydium.getRaydiumLutAddresses()`.
+
+## Weiterführende Links
+
+- [`sdk-api/rust-cpi`](/de/sdk-api/rust-cpi) — Low-Level-CPI-Mechanik.
+- [`integration-guides/priority-fee-tuning`](/de/integration-guides/priority-fee-tuning) — Compute-Budget richtig bemessen.
+- [`products/cpmm/code-demos`](/de/products/cpmm/code-demos), [`products/clmm/code-demos`](/de/products/clmm/code-demos), [`products/farm-staking/code-demos`](/de/products/farm-staking/code-demos) — CPI-Schnipsel je Produkt.
+
+Quellen:
+
+- [raydium-cp-swap CPI crate](https://github.com/raydium-io/raydium-cp-swap)
+- [raydium-clmm CPI crate](https://github.com/raydium-io/raydium-clmm)
+- [Anchor CPI docs](https://www.anchor-lang.com/docs/cross-program-invocations)

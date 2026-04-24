@@ -1,0 +1,207 @@
+---
+title: "架構"
+description: "Raydium 的端對端架構：四個鏈上程式、它們所依賴的共享 PDA 與設定帳戶，以及對外呈現的鏈下介面（API、SDK、索引器）。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/protocol-overview/architecture)
+</Info>
+
+<Info>
+  **本頁是文件中唯一的標準架構圖。** 其他所有章節均連回此處，而不會重新繪製系統圖。程式 ID 不嵌入本頁——它們存放於 [`reference/program-addresses`](/zh-Hant/reference/program-addresses)，以便在單一位置進行更新。
+</Info>
+
+## Raydium 究竟是什麼
+
+Raydium **並非單一程式**。它是一組獨立的 Solana 鏈上程式，這些程式共享一套通用的鏈下介面（REST API、TypeScript SDK、IDL 登錄檔）以及若干慣例（authority PDA、fee-config 帳戶、admin multisig）。一次使用者互動——swap、存款、farm 領取獎勵——會路由到其中的某一個程式；鏈下介面讓它們感覺像是一個統一的產品。
+
+鏈上的程式可分為四類：
+
+1. **AMM 程式** — 四個獨立的 pool 程式，各自有不同的格式與定價數學：
+   - **AMM v4** — 最初的恆積 AMM。最初是一種將曲線映射到 OpenBook（前身為 Serum）市場的混合設計；OpenBook 整合此後已停用，pool 現在作為純 AMM 在曲線下運作。目前仍是許多主流交易對流動性最深的場所。
+   - **CPMM** — 一個在 Solana 上原生構建的普通恆積 AMM（`x · y = k`），原生支援 Token-2022。**是新恆積 pool 的推薦程式。**
+   - **CLMM** — 類似 Uniswap v3 風格的集中流動性 AMM。流動性提供在價格區間內；費用按倉位累積；狀態圍繞 tick 與 `sqrt_price_x64` 組織。
+   - **Stable AMM** — 一個薄流動性的 StableSwap 風格程式（從 AMM v4 分叉，採用查找表定價曲線），路由器用它處理穩定幣相關交易對。目前在 UI 中不作為頭等建池選項呈現。
+2. **獎勵分發** — **Farm**（v3 / v5 / v6，v6 為現役版本；v3/v5 僅處於退場狀態）。
+3. **Token 發行** — **LaunchLab**，一個黏合曲線（bonding-curve）程式。成功發行的 Token 會根據發行設定**畢業**進入 AMM v4 pool 或 CPMM pool，LP 通過 LP-Lock 程式封裝。
+4. **流動性基礎設施** — **AMM Routing**（在單筆交易中以 CPI 呼叫四個 AMM 程式的鏈上多池路由器）以及 **LP-Lock / Burn & Earn**（鎖定 LP 倉位的同時保持費用領取功能）。
+
+堆疊中的其他一切——REST API、Transaction API、TypeScript SDK、UI——都是鏈下基礎設施，它們在 Solana 和 SPL Token / Token-2022 之上組合這些程式。Perps 介面是在 Orderly Network 之上的獨立整合，並非 Raydium 的鏈上程式；本圖不包含它。
+
+## 標準架構圖
+
+```mermaid
+flowchart TB
+  subgraph user ["User entry points"]
+    UI["Raydium web UI<br/>raydium.io"]
+    AGG["External aggregators<br/>Jupiter, 1inch, etc."]
+    CUST["Custom apps<br/>(SDK / direct CPI)"]
+  end
+
+  subgraph offchain ["Off-chain surface"]
+    API["REST API<br/>api-v3.raydium.io"]
+    TXAPI["Transaction API<br/>transaction-v1.raydium.io"]
+    SDK["TypeScript SDK<br/>@raydium-io/raydium-sdk-v2"]
+    IDL["IDL registry<br/>raydium-io/raydium-idl"]
+    IDX["Indexers &<br/>price feeds"]
+  end
+
+  subgraph onchain ["On-chain programs (Solana mainnet-beta)"]
+    subgraph amms ["AMM programs"]
+      direction TB
+      AMM4["AMM v4<br/>constant-product"]
+      CPMM["CPMM<br/>standard AMM"]
+      CLMM["CLMM<br/>concentrated liquidity"]
+      STABLE["Stable AMM<br/>lookup-table curve"]
+    end
+
+    subgraph support ["Support programs"]
+      direction TB
+      ROUTE["AMM Routing<br/>multi-pool router"]
+      FARM["Farm v6<br/>(v3 / v5 wind-down)"]
+      LAUNCH["LaunchLab<br/>bonding-curve launches"]
+      LOCK["LP-Lock /<br/>Burn & Earn"]
+    end
+  end
+
+  subgraph solana ["Solana platform primitives"]
+    TOKEN["SPL Token<br/>+ Token-2022"]
+    OB["OpenBook v2<br/>(CLOB; AMM v4 wiring inert)"]
+    SYS["System / Rent /<br/>Associated Token"]
+  end
+
+  %% Client paths
+  UI --> SDK
+  CUST --> SDK
+  AGG --> TXAPI
+  AGG --> ROUTE
+
+  %% Off-chain composition
+  SDK --> API
+  SDK --> TXAPI
+  SDK --> IDL
+  SDK --> AMM4
+  SDK --> CPMM
+  SDK --> CLMM
+  SDK --> FARM
+  SDK --> LAUNCH
+  SDK --> LOCK
+
+  TXAPI --> ROUTE
+  TXAPI --> CPMM
+  TXAPI --> CLMM
+
+  API --> IDX
+  IDX --> AMM4
+  IDX --> CPMM
+  IDX --> CLMM
+  IDX --> STABLE
+  IDX --> LAUNCH
+
+  %% Routing → AMM programs (CPI)
+  ROUTE --> AMM4
+  ROUTE --> CPMM
+  ROUTE --> CLMM
+  ROUTE --> STABLE
+
+  %% LaunchLab graduation paths
+  LAUNCH -- "MigrateToAmm" --> AMM4
+  LAUNCH -- "MigrateToCpswap" --> CPMM
+  LAUNCH --> LOCK
+
+  %% LP-Lock wraps LP from CPMM / CLMM pools
+  LOCK --> CPMM
+  LOCK --> CLMM
+
+  %% Programs → SPL Token / Token-2022
+  AMM4 --> TOKEN
+  CPMM --> TOKEN
+  CLMM --> TOKEN
+  STABLE --> TOKEN
+  FARM --> TOKEN
+  LAUNCH --> TOKEN
+  LOCK --> TOKEN
+
+  %% AMM v4's historical OpenBook wiring is inert
+  AMM4 -. "inert" .-> OB
+
+  %% Programs → System / Rent / ATA
+  AMM4 --> SYS
+  CPMM --> SYS
+  CLMM --> SYS
+  STABLE --> SYS
+  FARM --> SYS
+  LAUNCH --> SYS
+  LOCK --> SYS
+  ROUTE --> SYS
+```
+
+本圖所呈現的關鍵不變量：
+
+- **AMM 程式是對等關係。** CPMM 不會呼叫 CLMM；CLMM 不會呼叫 AMM v4；Stable AMM 是其自己的程式。在單一 pool 上的直接 swap 只會觸及一個 AMM 程式。唯一能在單筆交易中組合多個 AMM 的程式是 **AMM Routing**，當路由跨越不同 pool 類型時，它會以 CPI 呼叫 AMM v4 / CPMM / CLMM / Stable AMM。
+- **SDK 和 Transaction API 是組合層，而非程式。** 當 Web UI 或聚合器構建「跨三個 pool 的 swap」交易時，SDK（客戶端）或 Transaction API（服務端）會使用從 REST API 取得的報價將指令拼接在一起。鏈上看到的是一筆包含 N 條指令的 Solana 交易——沒有編排程式擁有整個流程。
+- **AMM v4 的 OpenBook 接線是閒置的。** AMM v4 是唯一曾與 OpenBook 綁定的 AMM，但整合已被停用——pool 不再向 OpenBook 共享流動性，`MonitorStep` 不再被驅動，OpenBook 中斷對當前 swap 流量沒有影響。市場帳戶為向後相容性保留在 pool 的 `AmmInfo` 中，但參照的是未使用的狀態。CPMM、CLMM 和 Stable AMM 從未有過 CLOB 依賴。
+- **LaunchLab 畢業進入兩個 AMM 程式之一。** 成功的發行根據其 `migrate_type` 呼叫 `MigrateToAmm`（目標：AMM v4）或 `MigrateToCpswap`（目標：CPMM）；Token-2022 發行始終遷移到 CPMM。畢業後的 LP 通過 `PlatformConfig` 分配，創作者/平台份額通過 LP-Lock 程式以 Fee Key NFT（Burn & Earn 模式）封裝。
+- **LP-Lock 是封裝器，而非第五個 AMM。** 它在 PDA 下代表創作者持有 LP 倉位，使底層費用仍可被領取，而不暴露提取流動性的能力。它在 CPMM 和 CLMM pool 之上組合。
+- **鏈下介面互為補充。** REST API 是帶緩存的只讀介面；Transaction API 在服務端構建即將簽名的交易；SDK 在客戶端構建它們。三者都依賴同一個 IDL 登錄檔作為 schema 的唯一來源。
+
+## 資料流：端對端的 CPMM swap
+
+為了讓圖更具體，以下是當使用者從 Raydium UI 在 CPMM pool 上 swap USDC → RAY 時發生的事情。（AMM v4 和 CLMM 在所需帳戶上有所不同，但整體流程相同。）
+
+1. **報價請求（鏈下）。** UI 以輸入 mint、輸出 mint、金額和 slippage 容忍度呼叫 `GET https://api-v3.raydium.io/compute/swap-base-in`。API 查詢其索引器，選擇一條路由（可能通過多個 pool），並返回報價以及客戶端所需的程式 ID、pool ID 和費用帳戶清單。
+2. **交易構建（客戶端 + SDK）。** 客戶端將報價傳遞給 `raydium-sdk-v2`。SDK 解析所需的每個 PDA（authority PDA、pool state、observation、vaults——見 [`products/cpmm/accounts`](/zh-Hant/products/cpmm/accounts)），注入使用者的關聯代幣帳戶（如缺失則使用 Associated Token Program 建立），並輸出一個未簽名的 `Transaction`。
+3. **錢包簽名。** 使用者的錢包對交易進行簽名。這裡沒有 Raydium 特定的內容；這是標準的 Solana 錢包流程。
+4. **鏈上執行。** 已簽名的交易進入 Raydium **CPMM 程式**，該程式（a）驗證 pool 狀態，（b）使用 pool 的 fee config 應用恆積曲線，（c）通過 CPI 呼叫 SPL Token / Token-2022 在使用者的 ATA 和 pool vault 之間移動代幣，（d）更新用於 TWAP 的 `observation` 帳戶，（e）返回。
+5. **索引器攝取。** 幾個 slot 後，Solana RPC 公開程式日誌。Raydium 的索引器解析它們，更新 pool 的儲備、24h 交易量和 APR，並在下一個 `/pools/info/ids` 請求中提供更新後的值。
+
+步驟 2–4 全部發生在單筆 Solana 交易中。API 只參與**步驟 1**（報價）和**步驟 5**（為下次更新索引）。如果 API 下線，擁有可用 SDK 和 Solana RPC 的客戶端仍然可以交易——只是需要自行計算路由。
+
+## 共享基礎設施
+
+若干基礎元件被每個產品使用，值得在此一次性命名，以便後續章節可以直接引用而無需重複定義。詳細說明在 [`protocol-overview/shared-infrastructure`](/zh-Hant/protocol-overview/shared-infrastructure)；這裡是索引。
+
+| 基礎元件 | 說明 | 定義位置 |
+|-----------|------------|---------------------|
+| **Authority PDA** | 程式擁有的簽名者，實際控制代幣 vault。使用者從不持有 vault 授權。 | 各程式獨立；CPMM 使用 `vault_and_lp_mint_auth_seed`——見 [`products/cpmm/accounts`](/zh-Hant/products/cpmm/accounts)。 |
+| **Config 帳戶** | 各程式帳戶，存放費率、admin 金鑰和資金/創作者目標地址。在 CPMM 中以 `u16` 索引（`amm_config[index]`）。 | [`reference/program-addresses`](/zh-Hant/reference/program-addresses) 列出了返回它們的 API 端點。 |
+| **Protocol/fund/creator 費用分配** | 單筆交易費用在結算時分三（有時四）種方式拆分。CPMM 和 CLMM 使用相同模式，但設定不同。 | [`reference/fee-comparison`](/zh-Hant/reference/fee-comparison) |
+| **Observation 帳戶** | 用於 TWAP 的價格樣本環形緩衝區。每次 swap 時寫入。 | [`products/cpmm/accounts`](/zh-Hant/products/cpmm/accounts)、[`products/clmm/accounts`](/zh-Hant/products/clmm/accounts) |
+| **REST API（`api-v3.raydium.io`）** | 用於 pool 元數據、倉位、farm 狀態和報價計算的單一公開讀取 API。 | [`sdk-api/rest-api`](/zh-Hant/sdk-api/rest-api) |
+| **IDL 登錄檔** | 所有程式的 Anchor IDL，鏡像於 [`github.com/raydium-io/raydium-idl`](https://github.com/raydium-io/raydium-idl)。SDK 和 CPI 整合者對這些進行反序列化。 | [`sdk-api/anchor-idl`](/zh-Hant/sdk-api/anchor-idl) |
+
+## 鏈下介面：API vs SDK vs IDL
+
+這三者經常被混淆。它們做的事情不同：
+
+- **REST API**（`api-v3.raydium.io`）是鏈上狀態的**以讀取為主的緩存視圖**加上**報價引擎**。它告訴你哪些 pool 存在、它們的儲備是多少、APR 如何，以及 swap 的最佳路由是什麼。它**不**構建交易。
+- **TypeScript SDK**（`@raydium-io/raydium-sdk-v2`）是一個**交易構建器**。它了解每個程式的帳戶佈局和指令格式。在組合指令前，它從 RPC（而非 API）獲取最新狀態，因此可以簽署準確的交易。只有在需要報價時才會呼叫 API。
+- **IDL 登錄檔**是上述兩者所依賴的 **schema**。如果你正在編寫 Rust CPI 呼叫 Raydium 程式，IDL 是合約；如果你正在編寫 TS 整合，你是通過 SDK 間接使用 IDL。
+
+## 各章節的位置
+
+上面的架構圖在整個文件中以簡化形式重複出現。以下是每個部分完整說明的位置，供你深入研究：
+
+- **鏈上程式：** 每個產品在 [`products/`](/zh-Hant/products) 下各有一個章節。每個章節遵循相同的模板（概述 → 帳戶 → 數學 → 指令 → 費用 → 程式碼示範）。
+- **跨程式共享基礎元件：** [`protocol-overview/shared-infrastructure`](/zh-Hant/protocol-overview/shared-infrastructure) 以及 [`algorithms/`](/zh-Hant/algorithms)，用於反覆出現的數學（恆積、集中流動性、曲線定價）。
+- **鏈下介面：** [`sdk-api/`](/zh-Hant/sdk-api) 有完整的 SDK 和 REST API 參考，以及 [`sdk-api/anchor-idl`](/zh-Hant/sdk-api/anchor-idl) 和 [`sdk-api/rust-cpi`](/zh-Hant/sdk-api/rust-cpi)。
+- **使用者層面的流程（建立 pool、swap、LP、領取獎勵、發行代幣）：** [`user-flows/`](/zh-Hant/user-flows)。
+- **其他團隊的整合模式（聚合器、錢包、機器人）：** [`integration-guides/`](/zh-Hant/integration-guides)。
+- **安全介面、admin 金鑰、已知風險、審計：** [`security/`](/zh-Hant/security)。
+- **版本變更以及 AMM v4 → CPMM / Farm v3 → v6 的遷移故事：** [`protocol-overview/versions-and-migration`](/zh-Hant/protocol-overview/versions-and-migration)。
+
+## 本圖的非目標
+
+若干刻意的省略，以免有人過度解讀：
+
+- **無價格預言機。** Raydium 的核心 AMM 定價不依賴 Pyth、Switchboard 或任何外部預言機。報價來自鏈上儲備。`observation` 帳戶的存在是為了讓**其他**合約可以讀取 Raydium TWAP——Raydium 本身並不需要它。
+- **無治理程式。** Admin 操作（fee-config 更新、程式升級）由 multisig 執行，而非鏈上代幣加權治理。multisig 金鑰和輪換策略在 [`security/admin-and-multisig`](/zh-Hant/security/admin-and-multisig)。
+- **無跨鏈橋。** Raydium 是 Solana 原生的。跨鏈流程是整合者的問題，超出本圖範圍。
+
+來源：
+
+- [`reference/program-addresses`](/zh-Hant/reference/program-addresses) 提供本頁引用的標準程式 ID
+- [github.com/raydium-io/raydium-sdk-V2](https://github.com/raydium-io/raydium-sdk-V2)
+- [github.com/raydium-io/raydium-idl](https://github.com/raydium-io/raydium-idl)

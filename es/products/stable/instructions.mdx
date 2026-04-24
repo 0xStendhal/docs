@@ -1,0 +1,349 @@
+---
+title: "Instrucciones del Stable AMM"
+description: "El conjunto completo de instrucciones: Initialize, InitModelData, UpdateModelData, Deposit, Withdraw, SwapBaseIn, SwapBaseOut, MonitorStep, SetParams, WithdrawPnl, WithdrawSrm, PreInitialize, SimulateInfo."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/stable/instructions)
+</Info>
+
+<Info>
+  El Stable AMM comparte la mayor parte de su superficie de instrucciones con AMM v4. Las instrucciones únicas son `InitModelData` y `UpdateModelData`, que crean y actualizan la tabla de consulta. Todas las demás operaciones (swap, depósito, retiro, crank) siguen el mismo patrón que AMM v4.
+</Info>
+
+## Inventario de instrucciones
+
+| Instrucción | Categoría | Notas |
+|-------------|-----------|-------|
+| `Initialize` | Ciclo de vida | Crear pool (requiere cuenta de datos del modelo preasignada). |
+| `PreInitialize` | Ciclo de vida | Ayudante de preasignación heredado. |
+| `InitModelData` | Configuración del modelo | Crear e inicializar la tabla de consulta. |
+| `UpdateModelData` | Configuración del modelo | Poblar hasta 5 elementos de la tabla por llamada. |
+| `Deposit` | Liquidez | Añadir liquidez, recibir LP. |
+| `Withdraw` | Liquidez | Quemar LP, recibir ambos lados. |
+| `SwapBaseIn` | Swap | Swap de entrada exacta. |
+| `SwapBaseOut` | Swap | Swap de salida exacta. |
+| `MonitorStep` | Crank | Liquidar OpenBook, actualizar órdenes. |
+| `SetParams` | Admin | Cambiar parámetros del pool. |
+| `WithdrawPnl` | Admin | Retirar las comisiones de protocolo acumuladas. |
+| `WithdrawSrm` | Heredado | Retirar rebates de SRM (**heredado**). |
+| `SimulateInfo` | Diagnóstico | Ayudante de cotización de solo lectura. |
+
+## `Initialize`
+
+Arranca un nuevo pool Stable AMM vinculado a un mercado OpenBook existente y una cuenta `ModelDataInfo` creada previamente.
+
+**Argumentos**
+
+```
+nonce: u8
+open_time: u64
+```
+
+**Cuentas** (escribible `W`, firmante `S`)
+
+| # | Nombre | W | S | Notas |
+|---|--------|---|---|-------|
+| 1 | `token_program` |   |   | SPL Token. |
+| 2 | `system_program` |   |   | |
+| 3 | `rent` |   |   | |
+| 4 | `amm` | W |   | Cuenta `AmmInfo` del pool. |
+| 5 | `amm_authority` |   |   | PDA de todo el programa. |
+| 6 | `amm_open_orders` | W |   | `OpenOrders` de OpenBook. |
+| 7 | `lp_mint` | W |   | Mint del token LP fungible. |
+| 8 | `coin_mint` |   |   | |
+| 9 | `pc_mint` |   |   | |
+| 10 | `pool_coin_token_account` | W |   | Bóveda coin del pool. |
+| 11 | `pool_pc_token_account` | W |   | Bóveda pc del pool. |
+| 12 | `amm_target_orders` | W |   | Cuadrícula para las órdenes de OpenBook. |
+| 13 | `model_data_account` |   |   | **La cuenta de la tabla de consulta.** |
+| 14 | `serum_program` |   |   | Programa OpenBook. |
+| 15 | `serum_market` |   |   | Mercado OpenBook. |
+| 16 | `user_dest_lp_token` | W |   | ATA de LP del creador (recibe el LP inicial). |
+| 17 | `user_wallet` | W | S | Creador; paga el rent y financia el depósito inicial. |
+| (opc) | `srm_token` | W |   | Cuenta de token SRM para descuentos de comisiones (heredado). |
+
+**Precondiciones**
+
+- `model_data_account` ya debe estar creada e inicializada por una llamada previa a `InitModelData`.
+- `lp_mint` debe estar vacío (suministro cero).
+- Las bóvedas deben existir y ser propiedad de `amm_authority`.
+
+**Postcondiciones**
+
+- `AmmInfo` se inicializa con todas las referencias.
+- `TargetOrders` se pone a cero y queda listo para el primer `MonitorStep`.
+- Los tokens LP iniciales se acuñan y se envían a `user_dest_lp_token`.
+- Las órdenes de OpenBook **no** se han publicado aún; el primer `MonitorStep` las publica.
+
+## `InitModelData`
+
+Crea e inicializa la cuenta `ModelDataInfo`. Debe llamarse una vez antes de `Initialize`.
+
+**Argumentos**
+
+```
+multiplier: u64       // factor de escala (p. ej., 10^6)
+```
+
+**Cuentas** (escribible `W`, firmante `S`)
+
+| # | Nombre | W | S | Notas |
+|---|--------|---|---|-------|
+| 1 | `model_data_account` | W |   | La cuenta de la tabla de 50k elementos. |
+| 2 | `amm_admin` |   | S | Admin del pool (debe firmar para demostrar autoridad). |
+
+**Precondiciones**
+
+- `model_data_account` debe ser suficientemente grande (~1.2 MB para 50k × 24 bytes).
+- `model_data_account` debe ser propiedad del programa Stable.
+
+**Postcondiciones**
+
+- `status = Initialized`.
+- `multiplier` se establece.
+- `valid_data_count = 0` (ningún elemento poblado aún; llama a `UpdateModelData` para añadirlos).
+- El array `elements` se pone a cero.
+
+## `UpdateModelData`
+
+Pobla hasta 5 elementos de la tabla en una sola llamada. Debe llamarse después de `InitModelData` pero antes de que los swaps empiecen a usar la tabla.
+
+**Argumentos**
+
+```
+array_data: [UpdateModelData; 5]
+
+pub struct UpdateModelData {
+  pub index: u64,
+  pub data: DataElement,
+}
+```
+
+**Cuentas** (escribible `W`, firmante `S`)
+
+| # | Nombre | W | S | Notas |
+|---|--------|---|---|-------|
+| 1 | `amm_admin` |   | S | Firmante (debe ser el admin del pool). |
+| 2 | `model_data_account` | W |   | La cuenta de la tabla. |
+
+**Precondiciones**
+
+- `amm_admin` debe coincidir con `AmmInfo.amm_admin`.
+- Cada índice en `array_data` debe ser válido (dentro de 50,000).
+- **Las entradas deben estar ordenadas** (no se valida on-chain por rendimiento): x ascendente, y descendente, precio ascendente.
+
+**Postcondiciones**
+
+- Los elementos se escriben en `model_data_account.elements[index]` para cada entrada.
+- `valid_data_count` se actualiza al índice máximo escrito + 1.
+
+**Nota de gobernanza:** No existe aplicación on-chain del orden de clasificación ni de la consistencia de precios. Un admin malicioso o descuidado puede corromper la tabla y provocar cotizaciones incorrectas. En la práctica, el multisig de Raydium controla esta dirección.
+
+## `Deposit`
+
+Añade liquidez y recibe tokens LP.
+
+**Argumentos**
+
+```
+max_coin_amount: u64
+max_pc_amount: u64
+base_side: u64          // 0 = base en coin, 1 = base en pc
+```
+
+**Cuentas** — como en AMM v4, ~13 cuentas. Debe incluir `model_data_account` como solo lectura.
+
+**Matemática** — pro-rata estándar usando la tabla de consulta para calcular la ratio. El SDK calcula el par coin/pc para el monto de LP deseado y verifica contra los límites máximos.
+
+## `Withdraw`
+
+Quema LP y recibe ambos lados de forma pro-rata.
+
+**Argumentos**
+
+```
+amount: u64            // tokens LP a quemar
+```
+
+**Cuentas** — como en AMM v4, con `model_data_account` como solo lectura.
+
+**Precondiciones**
+
+- `user_lp_token_account` debe contener al menos `amount`.
+
+**Postcondiciones**
+
+- Se queman `amount` tokens LP.
+- El usuario recibe los montos de coin y pc según la pro-rata actual, ajustada por las comisiones acumuladas.
+
+## `SwapBaseIn`
+
+Swap de entrada exacta usando la tabla de consulta para los precios.
+
+**Argumentos**
+
+```
+amount_in: u64
+minimum_amount_out: u64
+```
+
+**Cuentas** (~17 en total)
+
+| # | Nombre | W | S | Notas |
+|---|--------|---|---|-------|
+| 1 | `token_program` |   |   | |
+| 2 | `amm` | W |   | |
+| 3 | `amm_authority` |   |   | |
+| 4 | `amm_open_orders` | W |   | |
+| 5 | `amm_target_orders` | W |   | |
+| 6 | `pool_coin_token_account` | W |   | |
+| 7 | `pool_pc_token_account` | W |   | |
+| 8 | `model_data_account` |   |   | **Tabla de consulta de solo lectura.** |
+| 9 | `serum_program` |   |   | |
+| 10 | `serum_market` | W |   | |
+| 11 | `serum_bids` | W |   | |
+| 12 | `serum_asks` | W |   | |
+| 13 | `serum_event_queue` | W |   | |
+| 14 | `serum_coin_vault` | W |   | |
+| 15 | `serum_pc_vault` | W |   | |
+| 16 | `serum_vault_signer` |   |   | |
+| 17 | `user_source_token` | W |   | Cuenta del token de entrada del usuario. |
+| 18 | `user_dest_token` | W |   | Cuenta del token de salida del usuario. |
+| 19 | `user_owner` |   | S | Usuario (firmante de la transacción). |
+
+**Precondiciones**
+
+- `amm.status` permite el swap.
+- `user_source_token` contiene ≥ `amount_in`.
+
+**Postcondiciones**
+
+- El usuario pierde `amount_in` y gana `amount_out ≥ minimum_amount_out`.
+- Las comisiones del pool incrementan los contadores `need_take_pnl_*`.
+- Las órdenes de OpenBook pueden liquidarse si están completadas.
+
+**Matemática** — Interpolación de la tabla de consulta como se describe en [`products/stable/math`](/es/products/stable/math).
+
+## `SwapBaseOut`
+
+Swap de salida exacta (inverso de `SwapBaseIn`). Mismas cuentas, dirección matemática diferente.
+
+**Argumentos**
+
+```
+max_amount_in: u64
+amount_out: u64
+```
+
+## `MonitorStep`
+
+Crank sin permisos: liquida los fills de OpenBook y actualiza la cuadrícula de órdenes límite.
+
+**Argumentos**
+
+```
+plan_order_limit: u16
+place_order_limit: u16
+cancel_order_limit: u16
+```
+
+**Cuentas** (~18 en total) — iguales que las de `MonitorStep` de AMM v4 más `model_data_account` como solo lectura.
+
+**Precondiciones**
+
+- Las referencias de la cuenta de OpenBook deben coincidir con el mercado vinculado al pool.
+
+**Postcondiciones**
+
+- Los fills pendientes de OpenBook se liquidan en las bóvedas del pool.
+- Se publican nuevas órdenes límite en OpenBook basadas en la curva de la tabla de consulta.
+- `TargetOrders` se actualiza.
+
+## `SetParams`
+
+Solo admin. Cambia los parámetros del pool (estado, estado operativo, comisiones, propietario, clave de datos del modelo, etc.).
+
+**Argumentos**
+
+```
+param: u8              // qué parámetro cambiar (Status, State, Fees, etc.)
+value: Option<u64>    // nuevo valor (si el parámetro es numérico)
+new_pubkey: Option<Pubkey>  // nueva dirección (si el parámetro es una clave de cuenta)
+fees: Option<Fees>    // nuevas comisiones (si el parámetro es Fees)
+```
+
+**Cuentas** — varía según el parámetro. Siempre requiere `amm_admin` como firmante.
+
+**Parámetros comunes:**
+
+- `param = 0` (Status) — cambiar el bitmask de operación.
+- `param = 9` (Fees) — cambiar trade_fee, reparto de pnl, etc.
+- `param = 11` (ModelDataKey) — reasignar la tabla de consulta (raro, requiere acción del admin).
+
+## `WithdrawPnl`
+
+Solo admin. Retira las comisiones de protocolo acumuladas de `need_take_pnl_*` hacia las cuentas PnL designadas.
+
+**Argumentos** — ninguno (basado en estado).
+
+**Cuentas** (~14 en total)
+
+| # | Nombre | W | S | Notas |
+|---|--------|---|---|-------|
+| 1 | `token_program` |   |   | |
+| 2 | `amm` | W |   | |
+| 3 | `amm_authority` |   |   | |
+| 4 | `amm_open_orders` | W |   | |
+| 5 | `pool_coin_token_account` | W |   | |
+| 6 | `pool_pc_token_account` | W |   | |
+| 7 | `coin_pnl_dest` | W |   | Cuenta coin del admin (recibe la comisión). |
+| 8 | `pc_pnl_dest` | W |   | Cuenta pc del admin (recibe la comisión). |
+| 9 | `pnl_admin` |   | S | Firmante (debe coincidir con la propiedad del pool). |
+| 10+ | Cuentas de OpenBook (~4) |   |   | Liquidar fills pendientes primero. |
+
+**Precondiciones**
+
+- `pnl_admin` debe estar autorizado.
+
+**Postcondiciones**
+
+- `need_take_pnl_coin` y `need_take_pnl_pc` se transfieren a las cuentas del admin.
+- Los contadores se ponen a cero.
+
+## `WithdrawSrm`
+
+**Heredado** (**no usar en pools nuevos**). Retira los rebates de tokens SRM de descuento de comisiones de los pools de la era Serum.
+
+**Argumentos**
+
+```
+amount: u64
+```
+
+## `SimulateInfo`
+
+Ayudante de cotización de solo lectura para clientes y el SDK.
+
+**Argumentos**
+
+```
+param: u8              // PoolInfo, SwapBaseInInfo, SwapBaseOutInfo, RunCrankInfo
+swap_base_in_value: Option<SwapInstructionBaseIn>
+swap_base_out_value: Option<SwapInstructionBaseOut>
+```
+
+**Uso** — se invoca mediante `simulateTransaction` para obtener una cotización sin ejecutar un swap.
+
+## Qué hacer a continuación
+
+- [Cuentas](/es/products/stable/accounts) — para los diseños de campos y tamaños de las cuentas.
+- [Matemática](/es/products/stable/math) — para la lógica de interpolación de la tabla de consulta.
+- [Demos de código](/es/products/stable/code-demos) — para ver cómo llamar a estas instrucciones desde el SDK.
+
+Fuentes:
+
+- `raydium-stable/program/src/instruction.rs` (enum y pack/unpack)
+- `raydium-stable/program/src/processor.rs` (lógica de ejecución)

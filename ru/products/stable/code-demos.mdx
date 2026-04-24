@@ -1,0 +1,249 @@
+---
+title: "Примеры кода Stable AMM"
+description: "Как определить пул Stable AMM через API, выполнить swap через модуль Liquidity (нативно поддерживает пулы version=5) и использовать вспомогательные функции стабильной кривой на стороне клиента."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/products/stable/code-demos)
+</Info>
+
+<Info>
+  **Баннер версии.**
+
+  - SDK: `@raydium-io/raydium-sdk-v2@0.2.41-alpha`
+  - Cluster: Solana `mainnet-beta`
+  - Stable AMM program ID: `5quBtoiQqxF9Jv6KYKctB59NT3gtJD2Y65kdnB1Uev3h` (см. [`reference/program-addresses`](/ru/reference/program-addresses))
+  - Последняя проверка: 2026-04
+
+  Модуль `liquidity` SDK нативно поддерживает пулы Stable AMM. Stable-пулы отображаются как **`version: 5`** (или `pooltype: "StablePool"`) в `ApiV3PoolInfoStandardItem`; те же хелперы `addLiquidity` / `removeLiquidity` / swap работают для них так же, как для пулов AMM v4 (`version: 4`) с constant-product кривой — SDK автоматически определяет вариант и генерирует нужные инструкции. Математика стабильной кривой на стороне клиента находится в `src/raydium/liquidity/stable.ts`.
+</Info>
+
+## Настройка
+
+```bash
+npm install @raydium-io/raydium-sdk-v2 @solana/web3.js @solana/spl-token
+```
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
+import BN from "bn.js";
+import bs58 from "bs58";
+
+const connection = new Connection(clusterApiUrl("mainnet-beta"));
+const owner = Keypair.fromSecretKey(bs58.decode(process.env.PRIVATE_KEY!));
+
+const raydium = await Raydium.load({
+  connection,
+  owner,
+  cluster: "mainnet",
+  // Optional: load the stable curve model layout if you intend to call quoting
+  // helpers from `liquidity/stable.ts` directly. Pool-level swap / add / remove
+  // do this lazily for you, so most callers can skip this step.
+});
+
+// One-time: prefetch the on-chain model data layout used by the off-chain
+// stable-curve helpers. Only needed if you call getStablePrice / getDxByDyBaseIn /
+// getDyByDxBaseIn directly. addLiquidity / removeLiquidity / swap don't need this.
+await raydium.liquidity.initLayout();
+```
+
+## Определение Stable-пула
+
+Два равнозначных признака в `ApiV3PoolInfoStandardItem`:
+
+```ts
+const isStable =
+  pool.version === 5 ||
+  pool.pooltype.includes("StablePool"); // the SDK uses this string check internally
+
+// Alternatively, by program ID:
+const STABLE_AMM_PROGRAM_ID = "5quBtoiQqxF9Jv6KYKctB59NT3gtJD2Y65kdnB1Uev3h";
+const isStableByProgram = pool.programId === STABLE_AMM_PROGRAM_ID;
+```
+
+Как AMM v4 (`version: 4`, constant-product), так и Stable AMM (`version: 5`) проходят через один и тот же API `LiquidityModule` в SDK. Внутри модуль направляет вызовы к:
+
+- `InstructionType.AmmV4AddLiquidity` / `AmmV4RemoveLiquidity` для v4-пулов
+- `InstructionType.AmmV5AddLiquidity` / `AmmV5RemoveLiquidity` для v5 (Stable) пулов
+
+`programId` пула (возвращаемый вместе с ключами пула) сообщает SDK, в какую программу выполнять CPI; вам не нужно хардкодить его.
+
+## Поиск пула по паре mint
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+
+// Two common mints to use as an example
+const mintA = new PublicKey("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"); // USDT
+const mintB = new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"); // USDC
+
+const pools = await raydium.api.fetchPoolByMintPair({
+  mint1: mintA.toBase58(),
+  mint2: mintB.toBase58(),
+});
+
+const stablePool = pools.find(
+  (p) => p.version === 5 || p.pooltype.includes("StablePool"),
+);
+
+if (!stablePool) {
+  throw new Error("No Stable pool exists for this mint pair");
+}
+
+console.log("Stable pool id:", stablePool.id);
+console.log("Stable pool programId:", stablePool.programId);
+console.log("TVL:", stablePool.tvl);
+```
+
+Если для пары mint существуют и v4 (constant-product), и v5 (stable) пул, ответ будет содержать оба — выберите нужный для вашего сценария или передайте их в программу [AMM Routing](/ru/products/routing), чтобы она выбрала лучший маршрут.
+
+## Swap через Stable-пул
+
+Процесс `LiquidityModule.swap` имеет ту же структуру, что и для v4-пулов — просто передайте ему объект v5-пула:
+
+```ts
+import { Percent, TokenAmount, toToken } from "@raydium-io/raydium-sdk-v2";
+
+const inputAmount = new TokenAmount(toToken(stablePool.mintA), 1_000_000); // 1 USDT
+const slippage = new Percent(50, 10_000); // 0.5%
+
+// Compute expected output using the SDK's stable-curve helpers internally.
+const { amountOut, minAmountOut } = raydium.liquidity.computeAmountOut({
+  poolInfo: stablePool,
+  amountIn: inputAmount,
+  mintIn:  stablePool.mintA.address,
+  mintOut: stablePool.mintB.address,
+  slippage,
+});
+
+console.log("Expected out:", amountOut.toSignificant());
+console.log("Minimum out:", minAmountOut.toSignificant());
+
+// Build & sign the swap transaction.
+const { transaction, execute } = await raydium.liquidity.swap({
+  poolInfo: stablePool,
+  amountIn:    inputAmount.raw,
+  amountOut:   minAmountOut.raw,
+  fixedSide:   "in",
+  txVersion:   TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Stable swap tx:", txId);
+```
+
+SDK считывает `programId` пула из ключей пула и направляет вызов в программу Stable AMM. Никакого отдельного аргумента `programId` не требуется.
+
+## Добавление и удаление ликвидности
+
+`addLiquidity` и `removeLiquidity` работают одинаково для v4 и v5-пулов:
+
+```ts
+import { Percent, TokenAmount, toToken } from "@raydium-io/raydium-sdk-v2";
+
+const amountInA = new TokenAmount(toToken(stablePool.mintA), 100_000_000); // 100 USDT
+const slippage  = new Percent(50, 10_000); // 0.5%
+
+// Compute the matching B amount the curve requires for this size of A.
+const { anotherAmount, minAnotherAmount } = raydium.liquidity.computePairAmount({
+  poolInfo: stablePool,
+  amount:   amountInA.toSignificant(),
+  baseIn:   true,
+  slippage,
+});
+
+const { execute } = await raydium.liquidity.addLiquidity({
+  poolInfo: stablePool,
+  amountInA,
+  amountInB:      anotherAmount,
+  otherAmountMin: minAnotherAmount,
+  fixedSide:      "a",
+  txVersion:      TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Add-liquidity tx:", txId);
+```
+
+Внутри SDK генерирует `InstructionType.AmmV5AddLiquidity`, поскольку `pooltype.includes("StablePool")` возвращает true. Соответствующий процесс `removeLiquidity` симметричен — передайте `lpAmount` и минимальные суммы, которые вы готовы принять с каждой стороны.
+
+## Вспомогательные функции котирования на стороне клиента (stable.ts)
+
+Для серверного котирования или бэктестинга SDK предоставляет доступ к базовой математике стабильной кривой:
+
+```ts
+import {
+  getStablePrice,
+  getDxByDyBaseIn,
+  getDyByDxBaseIn,
+} from "@raydium-io/raydium-sdk-v2";
+
+// You must call initLayout() once before using these (loads the on-chain
+// `ModelDataInfo` PDA into the SDK's StableLayout cache).
+await raydium.liquidity.initLayout();
+
+const modelData = raydium.liquidity.stableLayout;
+
+// Spot price at the pool's current reserves.
+const price = getStablePrice(modelData, /* x */, /* y */, /* withFee */);
+console.log("Spot price:", price);
+
+// Quote: given dx in, how much dy out (no fee applied here)?
+const dyOut = getDyByDxBaseIn(modelData, /* x */, /* y */, /* dx */);
+
+// Quote: given dy out target, how much dx in needed?
+const dxIn  = getDxByDyBaseIn(modelData, /* x */, /* y */, /* dy */);
+```
+
+Это чистые функции — без RPC, без подписей. On-chain `ModelDataInfo` загружается один раз через `initLayout()` и кэшируется в `raydium.liquidity.stableLayout`. Передайте текущие резервы (`x`, `y`), и хелперы вычислят результат с помощью бинарного поиска по таблице поиска и линейной интерполяции между двумя соседними строками `DataElement`. См. [`products/stable/math`](/ru/products/stable/math) для описания алгоритма.
+
+## Маршрутизация через AMM Routing (мульти-хоп / лучшая цена)
+
+Если вы не хотите выбирать площадку самостоятельно, программа [AMM Routing](/ru/products/routing) рассмотрит все пулы Raydium (v4 / CPMM / CLMM / Stable) и выберет лучшую комбинацию:
+
+```ts
+const route = await raydium.tradeV2.fetchRoutes({
+  inputMint:  mintA,
+  outputMint: mintB,
+  amount:     new BN(1_000_000),
+  slippage,
+});
+
+// route.routes[0].poolType tells you which programs the best route uses;
+// "Stable" appears here whenever a Stable pool is part of the optimal path.
+console.log(route.routes[0]);
+
+const { execute } = await raydium.tradeV2.swap({
+  inputMint:    mintA,
+  outputMint:   mintB,
+  inputAmount:  new BN(1_000_000),
+  swapResult:   route.routes[0],
+  slippage,
+  txVersion:    TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+```
+
+Это рекомендуемый подход для production-свопов и агрегаторов — вам никогда не придётся вручную решать, существует ли Stable-пул и является ли он сегодня лучшей площадкой.
+
+## Рекомендации
+
+1. **Для свопов конечных пользователей** предпочтительнее использовать маршрутизацию [`tradeV2`](/ru/products/routing). Она поддерживает все типы пулов Raydium, включая Stable.
+2. **Для операций с конкретным пулом** (добавление/удаление ликвидности LP в известном Stable-пуле) используйте `LiquidityModule` напрямую — он автоматически определяет v5-пулы.
+3. **Для котирования на стороне клиента / аналитики** вызывайте `getStablePrice` / `getDyByDxBaseIn` / `getDxByDyBaseIn` после `initLayout()`. После кэширования данных модели никакого дополнительного RPC-трафика на каждое котирование не требуется.
+4. **Не кодируйте вручную сырые инструкции `SwapBaseIn`.** Программа Stable AMM (форк AMM v4) ожидает 17–19 аккаунтов OpenBook для V1-точек входа swap, с `model_data_account` в нужном месте среди них. Готовые хелперы SDK корректно обрабатывают каждый аккаунт и порядок их следования; самостоятельная реализация чревата ошибками.
+
+## Что дальше
+
+- [Математика](/ru/products/stable/math) — как работает интерполяция по таблице поиска.
+- [Инструкции](/ru/products/stable/instructions) — полный справочник инструкций.
+- [AMM Routing](/ru/products/routing) — мульти-пуловая маршрутизация через AMM v4, CPMM, CLMM, Stable.
+
+Источники:
+
+- [`raydium-sdk-V2/src/raydium/liquidity/liquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2/blob/master/src/raydium/liquidity/liquidity.ts) — точка входа модуля; диспетчеризация v4 / v5.
+- [`raydium-sdk-V2/src/raydium/liquidity/stable.ts`](https://github.com/raydium-io/raydium-sdk-V2/blob/master/src/raydium/liquidity/stable.ts) — `StableLayout`, `getStablePrice`, `getDxByDyBaseIn`, `getDyByDxBaseIn`.

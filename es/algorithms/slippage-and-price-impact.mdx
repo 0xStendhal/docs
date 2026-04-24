@@ -1,0 +1,158 @@
+---
+title: "Slippage e impacto en el precio"
+description: "Definiciones precisas de slippage vs impacto en el precio, cómo el SDK de Raydium calcula minAmountOut y maxAmountIn, diferencias entre tipos de AMM, y consideraciones de MEV para enrutamiento en producción."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/algorithms/slippage-and-price-impact)
+</Info>
+
+## Dos conceptos distintos
+
+**El impacto en el precio** y el **slippage** se confunden con frecuencia en las interfaces, pero se refieren a cosas diferentes.
+
+- **El impacto en el precio** es una propiedad determinista de una operación contra un estado de pool específico. Dados `(Δin, reserves)`, el impacto en el precio es totalmente calculable antes de que se envíe la operación.
+
+- **El slippage** es la diferencia realizada entre el precio que *esperabas* en el momento de la cotización y el precio que *realmente obtuviste* en el momento de la ejecución. Es una función de la latencia, las transacciones concurrentes y el orden de inclusión en el bloque — no de la matemática del pool.
+
+Una cotización del 1% contra un pool que de otro modo estaría inactivo tiene un 0% de slippage si llega al siguiente bloque; el 1% fue el impacto en el precio. Esa misma cotización llega un 0.2% peor si otra operación golpea el pool primero — el 0.2% adicional es slippage.
+
+## Definiciones formales
+
+### Impacto en el precio
+
+```
+p_before = pool.spot_price()
+p_after  = pool.spot_price_if_trade(Δin) applied
+impact   = (p_before − p_after) / p_before       // can be signed
+```
+
+Para un CPMM: `impact ≈ 2 · Δin / reserve_in` para operaciones pequeñas. Para CLMM: depende de cuántos ticks cruce la operación; a menudo es plano dentro del rango de tick actual, saltando en cada cruce de tick.
+
+### Slippage realizado
+
+```
+quoted_out = amount_out computed at quote time
+actual_out = amount_out observed on-chain
+slippage   = (quoted_out − actual_out) / quoted_out
+```
+
+El slippage siempre es no negativo (o cero), asumiendo que la cotización fue honesta. Un valor negativo significaría que obtuviste *más* de lo cotizado — posible si el estado del pool se movió a tu favor entre la cotización y la ejecución.
+
+## Cálculo de `minAmountOut` y `maxAmountIn`
+
+Cada swap en Raydium toma un límite de protección contra slippage:
+
+- `SwapBaseInput(amount_in, min_amount_out)` — entrada exacta, limita por abajo la salida.
+- `SwapBaseOutput(max_amount_in, amount_out)` — salida exacta, limita por arriba la entrada.
+
+El SDK los calcula de la siguiente manera:
+
+```ts
+const computed = raydium.<pool_type>.computeAmountOut({
+  poolInfo,
+  amountIn,
+  mintIn,
+  mintOut,
+  slippage: 0.005,     // 0.5% tolerance
+});
+
+// computed.amountOut         — the "expected" quote
+// computed.minAmountOut      — amountOut × (1 − slippage), used as the on-chain bound
+// computed.priceImpact       — deterministic, pool-state-only
+// computed.fee               — total fee charged (all components summed)
+```
+
+La tolerancia al slippage es un **margen alrededor del impacto en el precio**, no el impacto en el precio en sí mismo. Una tolerancia del 0.5% significa "acepta como máximo un 0.5% peor que mi cotización" — independientemente de si el impacto en el precio fue del 0.01% (una operación pequeña) o del 2% (una operación grande). Para una operación con un impacto en el precio del 2% y una tolerancia del 0.5%, `minAmountOut` está un `2.5%` por debajo del spot previo a la operación — la suma del impacto y la tolerancia, esencialmente.
+
+## Tolerancias de slippage recomendadas
+
+No existe un número único correcto; el límite adecuado depende de:
+
+1. **Estabilidad del par.** Los pools stablecoin-stablecoin pueden usar de forma segura el 0.1%. Los pools de pares de meme volátiles a menudo necesitan entre un 3% y un 5% solo para aterrizar de manera confiable.
+2. **Tamaño de la operación.** Las operaciones más grandes tienen mayores impactos en el precio, por lo que la tolerancia debe escalar con ellas para evitar reversiones. El slippage automático predeterminado del SDK ronda alrededor de `max(0.5%, 2 × price_impact)` por esta razón.
+3. **Latencia de inclusión en el bloque.** Las transacciones que permanecen en el mempool durante varios bloques están expuestas a más operaciones concurrentes. Los bundles de Jito y las tarifas de prioridad reducen esto.
+
+Reglas generales (valores predeterminados de la UI de Raydium):
+
+| Tipo de par | Tolerancia predeterminada |
+|-------------|--------------------------|
+| Stable-stable (USDC-USDT, USDC-USDS) | 0.1% |
+| Stable-major (USDC-SOL, USDC-BTC) | 0.5% |
+| Major-major (SOL-BTC, SOL-ETH) | 1% |
+| Volátil (tokens meme, long-tail ilíquido) | 3–5% |
+
+## Diferencias entre tipos de AMM
+
+### CPMM
+
+El impacto en el precio es suave y continuo (forma cerrada `2 · Δin / reserve_in`). La tolerancia al slippage escala linealmente con el tamaño de la operación.
+
+### AMM v4
+
+La misma matemática de curva que el CPMM, pero las "reservas efectivas" incluyen las órdenes límite publicadas en OpenBook del pool. En la práctica esto significa:
+
+- Cotizar con los saldos de bóveda en bruto *subestima* las reservas y por lo tanto sobreestima el impacto.
+- El SDK obtiene `AmmInfo` y suma `vault + on_book.free + on_book.locked` para obtener el número correcto.
+- El estado obsoleto de OpenBook (crank bloqueado) puede hacer que el impacto cotizado diverja de la realidad on-chain. Los agregadores rutinariamente pre-crankan (permissionless `MonitorStep`) antes de una operación grande de AMM-v4.
+
+### CLMM
+
+El impacto en el precio es **por tramos**. Dentro del rango de tick actual, el impacto es aproximadamente lineal en `Δin / L`. Cruzar un límite de tick puede cambiar `L` de forma discreta, causando un salto repentino en el precio marginal. Una operación que cruza varios ticks escasamente poblados puede tener un impacto mucho mayor de lo que sugiere la regla general `2 · Δin / reserve`.
+
+La cotización CLMM del SDK itera el paso del swap de forma determinista para devolver un `amountOut` esperado exacto, por lo que `minAmountOut = amountOut · (1 − slippage)` es correcto. Pero el valor de retorno **priceImpact** debe interpretarse como "la diferencia entre el spot previo a la operación y el spot posterior a la operación", que en CLMM puede ser mucho mayor que el slippage efectivo del swap para un usuario que solo se preocupa por `amount_out`.
+
+### Curva LaunchLab
+
+Similar al CPMM pero con una curva asimétrica (cuadrática o de reservas virtuales). El impacto crece más rápido para los compradores tardíos a medida que la curva se empina hacia la graduación. Las interfaces para pre-compradores deben advertir cuando se espera que una compra empuje la curva más de aproximadamente un 5% de `quote_reserve_target` en una sola transacción.
+
+## Consideraciones de MEV
+
+En Solana, la extracción de MEV contra swaps toma principalmente la forma de **ataques sandwich**: un bot coloca una transacción de back-run que opera después de la tuya, más un front-run que opera antes, ambas en el mismo slot. Tu operación se ejecuta a un precio peor del que habría tenido sin el sandwich; el back-run captura la diferencia.
+
+Mitigaciones:
+
+1. **`minAmountOut` ajustado.** Los límites de slippage agresivos hacen que la transacción víctima revierta si es sandwicheada intensamente, protegiendo los fondos (pero gastando gas). En Solana esta es una práctica estándar — el rechazo es barato.
+2. **Bundles de Jito.** Enviar a través de Jito con un tip incluido excluye a los intermediarios de reordenar tu transacción. Los bundles aterrizan como bloques atómicos.
+3. **Tarifas de prioridad.** Una tarifa de prioridad alta aumenta la probabilidad de que tu operación aterrice en el bloque del líder actual antes de que un sandwicher pueda reaccionar. Menos robustas que los bundles, pero más estándar.
+4. **RPC privado.** Enviar a través de un RPC privado (o mediante el endpoint directo de un validador) reduce la ventana durante la cual un sandwicher de mempool puede observar tu transacción.
+
+El SDK de Raydium no usa bundles; los integradores típicamente agregan Jito por encima. Consulta [`integration-guides/routing-and-mev`](/es/integration-guides/routing-and-mev) para ver patrones.
+
+## Slippage para rutas multi-hop
+
+Cuando un swap se enruta a través de múltiples pools (por ejemplo, `USDC → SOL → RAY`), la tolerancia al slippage debe aplicarse por hop, no solo de extremo a extremo:
+
+```ts
+// Bad: 0.5% applied at the end only, so any intermediate hop sliding fails the second hop.
+const finalMin = finalAmount * (1 - 0.005);
+
+// Better: each hop enforces its own bound.
+const hop1Min  = hop1Amount * (1 - 0.005);
+const hop2Min  = hop2Amount * (1 - 0.005);
+// End-to-end this is tighter (compound), but atomic — if either hop degrades, the tx reverts early.
+```
+
+El router del SDK aplica los límites por hop automáticamente cuando llamas a `raydium.trade.swap`. Para routers personalizados, replica el patrón.
+
+## Mostrarlo a los usuarios
+
+Reglas generales para una buena interfaz de swap:
+
+- Muestra **tanto** el impacto en el precio esperado como la tolerancia al slippage por separado.
+- Destaca cuando el impacto en el precio supera aproximadamente el 2% — advertencia de "alto impacto".
+- Destaca cuando el impacto en el precio supera la tolerancia — la transacción casi con certeza revertirá.
+- Para pares volátiles, ofrece un "modo de alto slippage" que relaja el límite y muestra una advertencia más prominente.
+
+## Referencias
+
+- [`products/cpmm/math`](/es/products/cpmm/math), [`products/amm-v4/math`](/es/products/amm-v4/math), [`products/clmm/math`](/es/products/clmm/math) — derivaciones de impacto por tipo de pool.
+- [`integration-guides/routing-and-mev`](/es/integration-guides/routing-and-mev) — enrutamiento multi-hop + defensas contra MEV.
+- [`integration-guides/priority-fee-tuning`](/es/integration-guides/priority-fee-tuning) — ajuste de tarifas de prioridad para reducir el slippage.
+
+Fuentes:
+
+- Implementación de slippage/impacto del SDK v2 de Raydium.
+- Flashbots / Jito en Solana MEV.

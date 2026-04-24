@@ -1,0 +1,407 @@
+---
+title: "ツールチェーン"
+description: "Raydiumのオンチェーン状態の読み取り、トランザクションの構築、プログラム開発に必要な最小限のセットアップ。Solana CLI、Anchor、TypeScript・PythonのSDK、devnet/localnetのヒント。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/solana-fundamentals/toolchain)
+</Info>
+
+<Info>
+  このドキュメントのすべての内容は、Solana開発ツールチェーンが動作していることを前提としています。このページでは、2026年4月時点でRaydiumと動作確認済みのツール・最小バージョン・セットアップ上の注意点を説明します。後続の章のコード例を実行する前に、まずここを確認してください。
+</Info>
+
+## コアツール
+
+### Solana CLI
+
+Solanaクラスターとのやり取りに使う公式コマンドラインインターフェース — ウォレット管理、RPCコール、プログラムデプロイ。
+
+インストール：
+
+```bash
+sh -c "$(curl -sSfL https://release.solana.com/v1.18.22/install)"
+# または最新安定版：
+sh -c "$(curl -sSfL https://release.solana.com/stable/install)"
+```
+
+確認：
+
+```bash
+solana --version   # → solana-cli 1.18.22 (以降)
+```
+
+メインネット向けに設定：
+
+```bash
+solana config set --url https://api.mainnet-beta.solana.com
+solana config set --keypair ~/.config/solana/id.json
+solana-keygen new                           # ウォレットがなければ作成
+solana address                              # 自分の公開鍵
+```
+
+Raydiumのテストでは、資金が入ったdevnetウォレットがほぼ必須です：
+
+```bash
+solana config set --url https://api.devnet.solana.com
+solana airdrop 2                            # テスト用に2 SOL
+```
+
+### SPL Token CLI
+
+SPL Token / Token-2022操作の公式CLI — mintの作成、トークンの発行、転送。
+
+インストール（Solana CLIに同梱）：
+
+```bash
+spl-token --version
+```
+
+よく使う操作：
+
+```bash
+spl-token create-token                                  # SPL Token mintを作成
+spl-token create-token --program-id TOKEN_2022 ...      # Token-2022 mintを作成
+spl-token create-account <MINT>                         # ATAを作成
+spl-token mint <MINT> 1000                              # 自分のATAに1000トークンをmint
+spl-token transfer <MINT> 100 <RECIPIENT>               # 100を転送
+spl-token display <ACCOUNT_OR_MINT>                     # 内容を確認
+```
+
+### Anchor CLI
+
+RaydiumのIDL取得、クライアントのビルド、プログラムの検証に必要です。
+
+インストール：
+
+```bash
+cargo install --git https://github.com/coral-xyz/anchor avm --locked
+avm install 0.30.1
+avm use 0.30.1
+anchor --version
+```
+
+よく使う操作：
+
+```bash
+anchor idl fetch <PROGRAM_ID> -o program.idl.json       # オンチェーンIDLを取得
+anchor idl init -f idl.json <PROGRAM_ID>                # IDLをアップロード
+anchor build                                             # ソースからプログラムをビルド
+```
+
+## TypeScriptセットアップ
+
+Raydiumの主要な統合パス。
+
+### パッケージ
+
+```bash
+npm install \
+  @solana/web3.js \
+  @solana/spl-token \
+  @coral-xyz/anchor \
+  @raydium-io/raydium-sdk-v2 \
+  bn.js \
+  decimal.js
+```
+
+2026年4月時点で動作確認済みのバージョン：
+
+| パッケージ | バージョン |
+|---------|---------|
+| `@solana/web3.js` | ≥1.95 |
+| `@solana/spl-token` | ≥0.4 |
+| `@coral-xyz/anchor` | ≥0.30 |
+| `@raydium-io/raydium-sdk-v2` | ≥0.2.41-alpha |
+
+### 最小限のスクリプト
+
+```ts
+import { Connection, Keypair } from "@solana/web3.js";
+import { Raydium } from "@raydium-io/raydium-sdk-v2";
+
+const connection = new Connection("https://api.mainnet-beta.solana.com", "confirmed");
+const owner      = Keypair.fromSecretKey(/* your key */);
+
+const raydium = await Raydium.load({
+  connection,
+  owner,
+  cluster:      "mainnet",
+  disableFeatureCheck: true,
+});
+
+const poolInfo = await raydium.api.fetchPoolById({ id: "..." });
+console.log(poolInfo);
+```
+
+完全なSDKリファレンスは [`sdk-api/typescript-sdk`](/ja/sdk-api/typescript-sdk) を参照してください。
+
+## Rustセットアップ
+
+CPI統合とオンチェーンプログラム向け。
+
+### ツールチェーン
+
+```bash
+rustup install 1.76.0           # またはAnchorが現在要求するバージョン
+rustup component add rustfmt clippy
+solana-install init 1.18.22     # BPFツールチェーン込み
+```
+
+### Raydium CPI統合向けプログラムの`Cargo.toml`
+
+```toml
+[dependencies]
+anchor-lang        = "0.30.1"
+anchor-spl         = "0.30.1"
+raydium-cp-swap    = { version = "0.2", features = ["cpi"] }
+raydium-clmm       = { version = "0.1", features = ["cpi"] }
+```
+
+`"cpi"` featureはCPIヘルパー付きの `cpi` モジュールをインポートします（`raydium_cp_swap::cpi::swap_base_input(...)` のように使えます）。[`sdk-api/rust-cpi`](/ja/sdk-api/rust-cpi) を参照してください。
+
+## Pythonセットアップ
+
+副次的な統合パス — ボット開発者によく使われます。
+
+### パッケージ
+
+```bash
+pip install solders solana-py anchorpy
+pip install raydium-py    # コミュニティ製RaydiumのSDK（公式ではありません）
+```
+
+バージョン：
+
+| パッケージ | バージョン |
+|---------|---------|
+| `solders` | ≥0.21 |
+| `solana-py` | ≥0.34 |
+| `anchorpy` | ≥0.21 |
+| `raydium-py` | ≥0.2.1 |
+
+### 最小限のスクリプト
+
+```python
+from solana.rpc.async_api import AsyncClient
+from solders.keypair import Keypair
+from anchorpy import Provider, Wallet, Program
+
+async def main():
+    conn = AsyncClient("https://api.mainnet-beta.solana.com")
+    owner = Keypair()
+    wallet = Wallet(owner)
+    provider = Provider(conn, wallet)
+
+    # Load IDL and program
+    with open("cpmm.idl.json") as f:
+        idl = json.load(f)
+    program = Program(idl, CPMM_PROGRAM_ID, provider)
+
+    pool = await program.account["PoolState"].fetch(pool_id)
+    print(pool)
+```
+
+[`sdk-api/python-integration`](/ja/sdk-api/python-integration) を参照してください。
+
+## RPCエンドポイント
+
+公開メインネットRPC（`api.mainnet-beta.solana.com`）はレート制限が厳しく、少しでも負荷がかかるとスロットリングされます。非trivialな用途ではプライベートエンドポイントを取得してください：
+
+| プロバイダー | 備考 |
+|----------|-------|
+| Helius | 最も人気。無料枠が充実。 |
+| Triton | エンタープライズ向け；プレミアム価格、安定性高。 |
+| QuickNode | 安定；サブ秒レイテンシ。 |
+| 自前のRPCノード | ハードウェアコスト約$500/月；完全制御。 |
+
+設定：
+
+```ts
+const connection = new Connection("https://mainnet.helius-rpc.com/?api-key=...");
+```
+
+一部のRPC操作には拡張機能が必要です：
+
+- `getProgramAccounts` — 無制限スキャンはコストが高い；一部プロバイダーはゲートするか、スキャンごとに課金。
+- `getPriorityFeeEstimate` — Helius固有のエンドポイント；他のプロバイダーにも同等機能あり。
+- `geyser` / WebSocketストリーミング — 低レイテンシのボットに必要；すべてのプロバイダーが公開しているわけではない。
+
+## DevnetとLocalnet
+
+### Devnet
+
+Solanaの公開テストクラスター。RaydiumはdevnetにPartialなデプロイがあります：
+
+- テスト用のCPMMプールがいくつか存在します。
+- AMM v4のhistorical devnetプールがあります。
+- CLMMにデモプールが少数あります。
+- Farm v6がデプロイされています。
+
+```bash
+solana config set --url https://api.devnet.solana.com
+solana airdrop 2
+```
+
+SDKは `cluster: "devnet"` でdevnetをサポートします：
+
+```ts
+const raydium = await Raydium.load({ connection, owner, cluster: "devnet" });
+```
+
+**注意**：devnetプールは流動性が薄く、状態が古い場合があります。価格発見にdevnetを使わないでください。命令フローのビルド・テストのみに使用してください。
+
+### メインネット状態をフォークしたLocalnet
+
+リアルなテストのために、メインネット状態をローカルバリデーターにフォークします：
+
+```bash
+solana-test-validator \
+  --url https://api.mainnet-beta.solana.com \
+  --clone CPMMoo8L3F4NbTegBCKVNunggL7H1Zpdmwpwh8KMoZ0F \
+  --clone CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK \
+  --clone <SOME_POOL_ID> \
+  --clone <SOME_MINT_ID>
+```
+
+これにより特定のプログラム/アカウント状態をローカルホストにクローンし、自由にトランザクションを実行できます。以下に最適です：
+
+- 本物のRaydiumプログラムに対してCPI統合をユニットテストする。
+- パラメーターを変更してトランザクションをリプレイし、デバッグする。
+- 大量の合成ボリュームでストレステストする。
+
+Raydiumチームは、メインネットデプロイ前のリグレッションテストにフォークしたlocalnetを積極的に利用しています。
+
+## プロジェクトテンプレート
+
+### TypeScript統合スターター
+
+```
+my-raydium-app/
+├── package.json
+├── tsconfig.json
+├── src/
+│   ├── swap.ts           # swap example
+│   ├── add-liquidity.ts
+│   └── read-pool.ts
+└── .env                  # RPC URL, wallet path
+```
+
+最小限の `package.json`：
+
+```json
+{
+  "name": "my-raydium-app",
+  "type": "module",
+  "scripts": { "swap": "tsx src/swap.ts" },
+  "dependencies": {
+    "@raydium-io/raydium-sdk-v2": "^0.2.41-alpha",
+    "@solana/web3.js": "^1.95",
+    "@solana/spl-token": "^0.4"
+  },
+  "devDependencies": {
+    "@types/node": "^20",
+    "tsx": "^4",
+    "typescript": "^5"
+  }
+}
+```
+
+### Anchor CPIプログラムスターター
+
+```
+my-raydium-cpi/
+├── Anchor.toml
+├── Cargo.toml
+├── programs/
+│   └── my-cpi/
+│       ├── Cargo.toml
+│       └── src/lib.rs
+└── tests/
+    └── my-cpi.ts
+```
+
+Anchor 0.30の場合：
+
+```bash
+anchor init my-raydium-cpi
+cd my-raydium-cpi
+# add raydium-cp-swap to Cargo.toml with features = ["cpi"]
+anchor build
+anchor test
+```
+
+## 便利なCLIユーティリティ
+
+### `solana-keygen`
+
+```bash
+solana-keygen new --outfile ./wallet.json          # キーを生成
+solana-keygen pubkey ./wallet.json                 # 公開鍵を表示
+```
+
+### 任意のアカウントを読み取る
+
+```bash
+solana account <ADDRESS> --output json-compact
+```
+
+デコーダーなしでプールの状態を確認するのに便利です。
+
+### プログラムログ
+
+```bash
+solana logs | grep CPMMoo8                         # CPMMに関するtxログをtail
+```
+
+### トランザクションの確認
+
+```bash
+solana confirm <TX_SIGNATURE> -v                   # ログを整形して表示
+```
+
+または [エクスプローラー](https://explorer.solana.com) 経由 — シグネチャーを貼り付けて「Program Logs」タブを確認してください。
+
+## 環境の管理
+
+### 用途別にウォレットを分ける
+
+- **開発ウォレット**：テストネットSOLを保有し、開発に使用。
+- **本番ウォレット**：実際のSOLを保有し、デプロイ/マルチシグの送信のみに使用。
+- **ボット用ホットウォレット**：少額残高、限定的な権限。
+
+キーは絶対にハードコードしないでください。環境変数やシークレットマネージャーを使用してください。
+
+### `.env` パターン
+
+```
+# .env (コミットしない)
+SOLANA_RPC_URL=https://mainnet.helius-rpc.com/?api-key=...
+WALLET_PATH=/Users/you/.config/solana/id.json
+```
+
+```ts
+import { config } from "dotenv";
+config();
+
+const connection = new Connection(process.env.SOLANA_RPC_URL!);
+```
+
+### バージョンの固定
+
+Solanaエコシステムの依存関係はすべてロックしてください。このエコシステムは変化が速く、`@solana/web3.js` のマイナーバージョンアップでも破壊的変更が入ることがあります。`package-lock.json` / `Cargo.lock` を厳守してください。
+
+## 参考リンク
+
+- [`sdk-api/typescript-sdk`](/ja/sdk-api/typescript-sdk) — TypeScript SDKリファレンス。
+- [`sdk-api/rust-cpi`](/ja/sdk-api/rust-cpi) — Rust CPIの使い方。
+- [`sdk-api/python-integration`](/ja/sdk-api/python-integration) — Pythonセットアップ。
+- [`solana-fundamentals/programs-and-anchor`](/ja/solana-fundamentals/programs-and-anchor) — Anchorの背景知識。
+
+参考資料：
+
+- [Solanaインストールドキュメント](https://docs.solana.com/cli/install-solana-cli-tools)。
+- [Anchor book: getting started](https://book.anchor-lang.com/getting_started/installation.html)。
+- [Raydium SDK v2リポジトリ](https://github.com/raydium-io/raydium-sdk-V2)。

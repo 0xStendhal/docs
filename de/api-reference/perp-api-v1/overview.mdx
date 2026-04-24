@@ -1,0 +1,319 @@
+---
+title: Perps API Übersicht
+description: Konfigurations- und Metadatendienst für Raydium Perpetual Futures.
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/api-reference/perp-api-v1/overview)
+</Info>
+
+## Was ist die Perps API?
+
+Die Raydium Perps API (V1) ist ein Konfigurations- und Metadatendienst für das Raydium Perpetual Futures-Frontend und Integrationen. Sie bietet:
+
+- **UI-Konfiguration** – aktuelle Version, minimale Versionsunterstützung
+- **RPC-Endpunkte** – whitelistete Solana-RPC-Endpunkte für die UI
+- **Marktstatistiken** – 24h/7d/30d-Handelsvolumen und Open Interest
+- **Regionale Einschränkungen** – länderspezifische Verfügbarkeitsprüfungen
+- **Pool-Metadaten** – aktive Perp-Märkte und Volumendaten
+- **Kampagnendaten** – Rangliste, Benutzerstatistiken und Belohnungen
+- **P&L-Sharing** – teilbare Screenshots von Positionen generieren
+
+**Wichtig**: Die Auftragserteilung selbst wird von der API von Orderly Network übernommen. Dieser Dienst konzentriert sich auf Frontend-Unterstützung und Metadaten.
+
+## Architekturübersicht
+
+Das Perps-System besteht aus zwei unabhängigen Komponenten:
+
+1. **Raydium Perp API (dieser Dienst)** – Liest Konfiguration, stellt UI-Daten bereit, generiert Bilder
+2. **Orderly Network** – Führt Orders aus, verwaltet Positionen und Abrechnung
+
+Wenn ein Benutzer eine Perp-Order über die Raydium-UI aufgibt:
+1. Die UI ruft die Marktkonfiguration von dieser API ab (Pools, RPCs, Verfügbarkeit)
+2. Die UI sendet die Order an die API von Orderly Network
+3. Orderly führt die Order aus und pflegt den Positionsstatus
+4. Die UI ruft Positionsdaten und Statistiken von der Orderly-API oder unserem Kampagnen-Endpunkt ab
+
+Diese Trennung ermöglicht es Raydium, Metadaten und Branding zu verwalten, während Orderly die schwere Arbeit des Order-Matchings und der Abrechnung übernimmt.
+
+## API-Endpunkte nach Kategorie
+
+### Haupt-Endpunkte
+Grundlegende Dienstinformationen und Verfügbarkeitsprüfungen.
+
+#### `GET /main/version`
+Gibt die aktuelle stabile UI-Version und die minimal unterstützte Version zurück.
+
+**Verwendung**: Prüfen, ob die UI-Version des Clients noch unterstützt wird.
+
+**Antwort**:
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "latest": "1.2.0",
+    "least": "1.0.0"
+  }
+}
+```
+
+#### `GET /main/rpcs`
+Gibt whitelistete Solana-RPC-Endpunkte zurück, die die UI verwenden soll.
+
+**Verwendung**: RPC-Auswahl in der UI befüllen; stellt sicher, dass Clients sich mit stabilen, von Raydium genehmigten Endpunkten verbinden.
+
+#### `GET /main/info`
+Gibt marktweite Statistiken zurück.
+
+**Verwendung**: 24h-Volumen, 7d-Volumen, 30d-Volumen und gesamtes/Long/Short-Open Interest im Dashboard anzeigen.
+
+**Antwort**:
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "volume": {
+      "24h": 1234567,
+      "7d": 9876543,
+      "30d": 50000000
+    },
+    "openInterest": {
+      "long": 5000000,
+      "short": 3000000,
+      "all": 8000000
+    }
+  }
+}
+```
+
+#### `GET /main/availability-check`
+Prüft, ob Perp-Handel in der Region des Benutzers verfügbar ist.
+
+**Verwendung**: Zugang in eingeschränkten Regionen warnen oder sperren (z. B. USA).
+
+**Funktionsweise**:
+- Liest den `cf-ipcountry`-Header von Cloudflare (wenn hinter Cloudflare)
+- Fällt auf eine Standardkonfiguration zurück, wenn der Header fehlt
+- Gibt den Verfügbarkeitsstatus pro Region zurück
+
+**Antwort**:
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "available": true,
+    "country": "US"
+  }
+}
+```
+
+#### `GET /main/temp-key?wallet=...`
+Generiert ein temporäres Ed25519-Schlüsselpaar für die Erstanmeldung oder temporäres Signieren.
+
+**Verwendung**: Non-custodiale temporäre Schlüsselgenerierung für bestimmte Authentifizierungsabläufe.
+
+**Antwort**:
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "key": "ed25519:AAAA..."
+  }
+}
+```
+
+### Pool-Endpunkte
+Konfiguration für Perpetual-Märkte.
+
+#### `GET /pool/default-list`
+Gibt eine Liste der Standard-Perp-Märkte mit 24h/7d/30d-Volumen zurück.
+
+**Verwendung**: Marktauswahl oder Dashboard-Widget mit verfügbaren Perp-Paaren befüllen.
+
+**Antwort**:
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": [
+    {
+      "symbol": "BTC/USDC",
+      "volume24h": "1000000",
+      "volume7d": "7000000",
+      "volume30d": "30000000"
+    }
+  ]
+}
+```
+
+### Kampagnen-Endpunkte
+Rangliste, Benutzerstatistiken und Belohnungsdaten.
+
+#### `GET /campaign/configs`
+Gibt aktive Kampagnenparameter und -regeln zurück.
+
+**Verwendung**: Kampagnenbedingungen und Teilnahmeanforderungen in der UI anzeigen.
+
+#### `GET /campaign/user?wallet=...&index=0`
+Gibt die Kampagnenstatistiken eines Benutzers zurück (Volumen, P&L, Score, verdiente Belohnungen).
+
+**Verwendung**: Im Benutzerprofil oder Account-Dashboard anzeigen.
+
+**Antwort** (Benutzer ohne Verlauf erhält standardmäßig Nullwerte):
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "userInfo": {
+      "index": "42",
+      "walletAddress": "11111...1111",
+      "volume": 500000,
+      "pnl": 25000,
+      "pnlW": 22500,
+      "score": 850,
+      "rewards": [...]
+    }
+  }
+}
+```
+
+#### `GET /campaign/list?index=0`
+Gibt die Rangliste für einen bestimmten Kampagnenindex zurück (paginiert).
+
+**Verwendung**: Top-Trader und Rankings anzeigen.
+
+**Antwort**:
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "updateTime": 1699999999000,
+    "rows": [
+      {
+        "rank": 1,
+        "wallet": "11111...1111",
+        "volume": 5000000,
+        "pnl": 250000,
+        "score": 9500
+      }
+    ]
+  }
+}
+```
+
+### Share-Endpunkte
+Teilbare Screenshots von Positionen generieren.
+
+#### `POST /share/position`
+Generiert ein teilbares Bild der aktuellen Perp-Position des Benutzers.
+
+**Verwendung**: Social Sharing (Twitter, Discord) von Live-Positionen.
+
+**Anfrage**:
+```json
+{
+  "symbol": "BTC/USDC",
+  "side": "long",
+  "size": "0.5",
+  "entryPrice": "45000",
+  "markPrice": "46000",
+  "pnl": "500",
+  "leverage": "5x"
+}
+```
+
+**Antwort**:
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "imgFileName": "abc123def456",
+    "msg": "Position image generated"
+  }
+}
+```
+
+#### `POST /share/history-position`
+Generiert ein teilbares Bild einer geschlossenen Position mit realisiertem P&L.
+
+**Verwendung**: Geschlossene Trades mit Gewinn-/Verlustdetails teilen.
+
+**Anfrage**:
+```json
+{
+  "symbol": "ETH/USDC",
+  "side": "short",
+  "size": "10",
+  "entryPrice": "2500",
+  "exitPrice": "2450",
+  "realizedPnl": "500"
+}
+```
+
+**Antwort**: Gleich wie bei `/share/position`.
+
+## Antwort-Envelope
+
+Alle Endpunkte geben einen Standard-Envelope zurück:
+
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "success": true,
+  "data": { ... }
+}
+```
+
+Bei Fehler:
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "success": false,
+  "msg": "Error message or code"
+}
+```
+
+## Caching
+
+Die meisten Endpunkte geben einen `cache-control: max-age=60`-Header zurück, was bedeutet:
+- Ergebnisse werden serverseitig gecacht und alle 60 Sekunden aktualisiert
+- Clients können ebenfalls 60 Sekunden lang cachen, um die Last zu reduzieren
+- Echtzeit-Daten sind nicht garantiert; es ist mit einer Verzögerung von 0–60 Sekunden zu rechnen
+
+## Regionale Verfügbarkeit
+
+Regionale Einschränkungen werden über den `cf-ipcountry`-Header (Cloudflare) verwaltet. Unterstützte Regionen und Einschränkungen werden serverseitig konfiguriert und regelmäßig aktualisiert.
+
+## Netzwerk-Endpunkte
+
+| Umgebung | Host |
+|----------|------|
+| Produktion | `api-perp-v1.raydium.io` |
+
+Es ist keine Devnet-Version verfügbar; Perp-Handel ist nur auf Mainnet verfügbar.
+
+## Integration mit Orderly Network
+
+So wird eine Order aufgegeben:
+
+1. `/campaign/user` oder `/main/info` aufrufen, um Metadaten abzurufen und dem Benutzer anzuzeigen
+2. Die Order an die **API von Orderly Network** senden (nicht an diese API)
+3. Orderly gibt eine Handelsbestätigung und den Positionsstatus zurück
+4. `/campaign/user` später erneut aufrufen, um aktualisierte Statistiken zu sehen
+
+Raydiums Perp-API übernimmt keine Auftragserteilung; sie ist rein lesend für Metadaten und Konfiguration.
+
+## Siehe auch
+
+- [OpenAPI-Spezifikation](/de/api-reference/openapi/perp-api-v1.yaml)
+- [Raydium Perpetual Futures](/de/products/perps)
+- [Orderly Network](https://orderly.network)

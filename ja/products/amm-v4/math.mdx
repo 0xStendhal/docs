@@ -1,0 +1,183 @@
+---
+title: "AMM v4 の数式"
+description: "AMM v4 の手数料規則に基づく定積不変量、リザーブから注文板への価格変換、ターゲット注文グリッドの構築、および PnL 決済ステップ。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/amm-v4/math)
+</Info>
+
+## 不変量
+
+プールは `coin_reserve × pc_reserve = k` を維持します。ここで：
+
+```
+coin_reserve = coin_vault_balance
+             + orders_posted_on_openbook.base
+             + pending_coin_fill_not_yet_settled
+pc_reserve   = pc_vault_balance
+             + orders_posted_on_openbook.quote
+             + pending_pc_fill_not_yet_settled
+             - accrued_pnl_pc
+```
+
+注意すべき点が 2 つあります：
+
+1. リザーブには **OpenBook にコミット済み** の金額が含まれます。AMM のリミット注文は流動性の一部であり続けます — 注文板に「消える」のではなく、そこにエスクローされているだけです。オンチェーンのボールト残高のみで `k` を計算するとリザーブを過小評価します。
+2. PnL 見越計上（`need_take_pnl_*`）は差し引かれるため、管理者が手数料を引き出す際もカーブが保存されます。CPMM の `protocol_fees_*` 除外と同じ原則です。
+
+すべての `Swap*` 操作は、LP の手数料シェアをリザーブに戻した後に `k' ≥ k` を強制します。
+
+## 手数料規則
+
+AMM v4 は CPMM / CLMM の `1/1_000_000` 規則ではなく、**比率手数料**（分子/分母のペア）を使用します。オンチェーンの `Fees` 構造体（プログラムソースの [`Fees::initialize`](https://github.com/raydium-io/raydium-amm/blob/master/program/src/state.rs) を参照）のデフォルト値は以下の通りです：
+
+```
+Fees {
+  min_separate_numerator:    5,
+  min_separate_denominator:  10_000,   //  5/10_000 = 0.05%
+
+  trade_fee_numerator:      25,
+  trade_fee_denominator:    10_000,    // 25/10_000 = 0.25% — OpenBook リミット注文の価格算定に使用
+
+  pnl_numerator:            12,
+  pnl_denominator:          100,       // 12/100   = 12%   — スワップ手数料に対するプロトコルのシェア
+
+  swap_fee_numerator:       25,
+  swap_fee_denominator:     10_000,    // 25/10_000 = 0.25% — AMM パス スワップの総手数料
+}
+```
+
+解釈（公開されたメインネットのデフォルト）：
+
+- **スワップ手数料の合計：** `swap_fee = amount_in × 25 / 10_000 = 0.25%`（総入力額に対して）。
+- **プロトコルシェア：** `pnl_numerator / pnl_denominator = 12 / 100 = 12%`（**スワップ手数料の** 12%）。これは取引量の `0.25% × 12% = 0.03%` に相当します。このシェアは PnL カウンターに累積され、`WithdrawPnl` によって引き出されます。
+- **LP シェア：** スワップ手数料の残り `88%`。取引量の `0.25% × 88% = 0.22%` に相当します。プール内に留まり `k` を増加させます。
+- **ファンドシェアなし。** AMM v4 には CPMM/CLMM のようなファンド手数料の分割がありません。
+
+`pnl_numerator / pnl_denominator` は取引量に対する割合ではなく、**手数料に対する** 割合であることに注意してください — これらのフィールド名のよくある誤読です。
+
+`trade_fee_numerator / trade_fee_denominator`（同じく `25 / 10_000`）は、AMM のグリッド注文の手数料込み価格を計算する際に OpenBook 統合が使用する別のフィールドです。デフォルトでは `swap_fee` と等しいですが、異なるコードパスから読み取られます。
+
+これらのデフォルト値からの逸脱はまれですが、一部のレガシープールには存在します。価格を提示する前に必ず `AmmInfo.fees` から手数料を読み取ってください。
+
+## 直接スワップの数式（AMM パス）
+
+最もシンプルなケース：ユーザーが OpenBook とやり取りせずにプールのボールトに対してスワップを行います。プールの内部リザーブ（オンブック割り当てを含む）が分母となります。
+
+**SwapBaseIn（入力額確定）：**
+
+```
+amount_after_fee = amount_in − ceil(amount_in × swap_fee_numerator / swap_fee_denominator)
+amount_out = amount_after_fee × out_reserve
+           / (in_reserve + amount_after_fee)
+require(amount_out >= minimum_amount_out)
+```
+
+ここで使用されるリザーブは **実効** リザーブです。従来は `coin_vault_balance + coin_posted_on_openbook + ...`（AMM のボールトと OpenBook 注文にロックされたトークン）でした。**OpenBook 無効化以降、オンブック残高はゼロ** であるため、実効リザーブは生のボールト残高と等しくなります。OpenBook 側を更新するために使われていた `MonitorStep` / 暗黙的決済パスは、実際にはもはや必要ありません。
+
+**SwapBaseOut（出力額確定）：**
+
+```
+amount_in_after_fee = ceil(in_reserve × amount_out / (out_reserve − amount_out))
+amount_in_gross     = ceil(amount_in_after_fee × swap_fee_denominator
+                            / (swap_fee_denominator − swap_fee_numerator))
+require(amount_in_gross <= maximum_amount_in)
+```
+
+## 注文板との統合（歴史的経緯）
+
+<Note>
+  **現在は非アクティブです。** このセクションで説明するグリッド構築は、AMM v4 が*当初* OpenBook マーケットにカーブをミラーリングしていた方法を示しています。OpenBook 統合は無効化されており、プールは OpenBook に注文を投稿・維持しなくなりました。以下の数式は参考として保存されています — オンチェーンの `target_orders` / `amm_open_orders` アカウントがどのようにサイジングされ、キーパーがクランクしなくなった現在でもプログラムが `MonitorStep` 関連パラメータを検証し続ける理由を説明します。
+</Note>
+
+ユーザースワップとは別に、AMM v4 はかつて OpenBook マーケットに **グリッド** のリミット注文を配置していました。グリッドは `AmmInfo` のパラメータから計算されていました：
+
+- **`depth`** — 各サイドの価格レベル数。
+- **`amount_wave`** — 各レベルのサイズの基本単位。
+- **`min_size`**、**`coin_lot_size`**、**`pc_lot_size`** — OpenBook マーケットの制約。
+- **`state_data.swap_acc_coin_fee`**、**`swap_acc_pc_fee`** — 最後の `TakePnl` 以降の累積手数料カウンター。
+
+プログラムは現在のカーブ価格から一定比率のステップで外側に向かって各レベルの価格を導出します：
+
+```
+price_level(k) = curve_price × (1.0001 ^ k)       # 概念的に
+size_level(k)  = amount_wave × f(depth, k)        # depth によってテーパー
+```
+
+正確な価格とサイズは `build_orders` で計算される `target_orders` によって決まり、各 `MonitorStep` で `amm_open_orders` と比較されます。乖離があればキャンセルと新規投稿が行われます。OpenBook で約定した注文は、次の OpenBook 側をリフレッシュする操作でプールのボールトに決済されます。
+
+インテグレーターがグリッドを計算する必要はほとんどありません（Raydium キーパーが維持します）が、以下を知っておくと有益です：
+
+- **オンブック** 流動性が大きいプールでは、その流動性が `k` に貢献しており、アイドル状態ではありません。
+- OpenBook マーケットが古くなっている（イベントキューが満杯、クランクがブロックされている）と、グリッドの更新が妨げられます。その場合、AMM は次のクランクまで目に見える注文板と乖離した価格を提示することがあります。
+
+## 決済ステップ（PnL）
+
+0.03% のプロトコルシェアは `state_data.need_take_pnl_coin` と `state_data.need_take_pnl_pc` に累積されます。`TakePnl` はこれらの金額をボールトから管理者指定の送付先に移動し、カウンターをゼロにリセットします。
+
+重要な特性：不変量におけるリザーブは常に累積 PnL を **差し引いて** 計算されるため、`TakePnl` はカーブを移動させません。これは CPMM の規則と一致します。
+
+## 計算例
+
+プール状態：
+
+- `coin_reserve = 1_000_000_000_000`（コインサイド 1,000,000；小数点以下 6 桁）
+- `pc_reserve   = 2_000_000_000_000`（PC サイド 2,000,000；小数点以下 6 桁）
+- 手数料：デフォルト `swap = 25/10_000`、`pnl = 3/10_000`。
+
+ユーザー：`SwapBaseIn` 入力額確定 `1_000_000_000` コイン（1,000 コイン）。
+
+```
+swap_fee        = ceil(1_000_000_000 * 25 / 10_000)    = 2_500_000
+amount_after_fee =                                      997_500_000
+
+amount_out = amount_after_fee * pc_reserve
+           / (coin_reserve + amount_after_fee)
+           = 997_500_000 * 2_000_000_000_000
+           / (1_000_000_000_000 + 997_500_000)
+           ≈ 1_995_015_009  (1,995.015 pc)
+
+// スワップ手数料 2_500_000 の内訳:
+pnl_share = 2_500_000 * 3 / 25  = 300_000    (need_take_pnl_coin 経由でプロトコルへ)
+lp_share  = 2_500_000 * 22 / 25 = 2_200_000  (coin_reserve に留まる)
+
+new coin_reserve = 1_000_000_000_000 + 1_000_000_000                 = 1_001_000_000_000
+                   (うち 300_000 は累積 PnL)
+  curve coin_reserve = 1_001_000_000_000 − 300_000 = 1_000_999_700_000
+new pc_reserve   = 2_000_000_000_000 − 1_995_015_009                 ≈ 1_998_004_984_991
+
+k' = curve_coin_reserve * new_pc_reserve
+   ≈ 2.000_002_701E24
+k  = 1_000_000_000_000 * 2_000_000_000_000
+   = 2.0E24
+k' > k   ✓
+```
+
+LP シェア（`2_200_000`）はどこにも分離されません — `k'` を増加させる残差です。
+
+## 精度ルール
+
+- リザーブの乗算は `u128` を使用し、最終的な除算はゼロ方向に丸めます。
+- `swap_fee` は切り上げ（プールが手数料を過少請求しないように）。
+- `SwapBaseOut` の `amount_in` は切り上げ（ユーザーが過少支払いをしないように）。
+- 極端なリザーブ比率を持つプールでは、非常に小さな入力で `ZeroTradingTokens` が発生することがあります；CPMM と同じ規則です。
+
+## CPMM との比較における制限事項
+
+- AMM v4 のリザーブには OpenBook にエスクローされた部分が含まれるため、インテグレーターは `getTokenAccountBalance` だけでは正確な価格を提示できません。常に完全な状態（ボールト + `open_orders.free` + `open_orders.locked`）を取得するか、SDK / API クォートを使用してください。
+- AMM v4 はオンチェーンの構造化 TWAP を公開していません。AMM v4 バックの価格を必要とする外部コンシューマーは、トレードログから自分で計算する必要があります。
+- Token-2022 はサポートされていません。
+
+## 次のステップ
+
+- [`products/amm-v4/instructions`](/ja/products/amm-v4/instructions) — `SwapBaseIn`、`Deposit` などの使い方。
+- [`products/amm-v4/fees`](/ja/products/amm-v4/fees) — 手数料の詳細な仕組み、`TakePnl` の詳細。
+- [`algorithms/constant-product`](/ja/algorithms/constant-product) — 共有の導出。
+
+出典：
+
+- [Raydium AMM プログラムソース — `raydium-io/raydium-amm`](https://github.com/raydium-io/raydium-amm)
+- Raydium SDK v2 `Liquidity` モジュール

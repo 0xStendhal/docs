@@ -1,0 +1,183 @@
+---
+title: "AMM v4 數學原理"
+description: "常數乘積不變式與 AMM v4 的手續費慣例、儲備轉訂單簿價格換算、目標訂單網格建構及 PnL 結算步驟。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/amm-v4/math)
+</Info>
+
+## 不變式
+
+資金池維持 `coin_reserve × pc_reserve = k`，其中：
+
+```
+coin_reserve = coin_vault_balance
+             + orders_posted_on_openbook.base
+             + pending_coin_fill_not_yet_settled
+pc_reserve   = pc_vault_balance
+             + orders_posted_on_openbook.quote
+             + pending_pc_fill_not_yet_settled
+             - accrued_pnl_pc
+```
+
+有兩點需要注意：
+
+1. 儲備包含**已在 OpenBook 上承諾**的金額。AMM 的限價單仍是其流動性的一部分——它們並未「流失」到訂單簿，只是暫存在那裡。僅從鏈上金庫餘額計算 `k` 會低估儲備量。
+2. PnL 累積值（`need_take_pnl_*`）被扣除，以確保管理員提取費用時曲線維持不變。這與 CPMM 排除 `protocol_fees_*` 的原則相同。
+
+每個 `Swap*` 操作在將 LP 的手續費份額加回儲備後，都會強制確保 `k' ≥ k`。
+
+## 手續費慣例
+
+AMM v4 使用**比例手續費**（分子/分母對），而非 CPMM / CLMM 的 `1/1_000_000` 慣例。鏈上 `Fees` 結構（參見程式碼中的 [`Fees::initialize`](https://github.com/raydium-io/raydium-amm/blob/master/program/src/state.rs)）預設為：
+
+```
+Fees {
+  min_separate_numerator:    5,
+  min_separate_denominator:  10_000,   //  5/10_000 = 0.05%
+
+  trade_fee_numerator:      25,
+  trade_fee_denominator:    10_000,    // 25/10_000 = 0.25% — 用於 OpenBook 限價單定價
+
+  pnl_numerator:            12,
+  pnl_denominator:          100,       // 12/100   = 12%   — 協議佔 swap 費用的比例
+
+  swap_fee_numerator:       25,
+  swap_fee_denominator:     10_000,    // 25/10_000 = 0.25% — AMM 路徑 swap 的總費用
+}
+```
+
+解讀（已公布的主網預設值）：
+
+- **總 swap 手續費：** `swap_fee = amount_in × 25 / 10_000 = 0.25%`，以總輸入量計算。
+- **協議份額：** `pnl_numerator / pnl_denominator = 12 / 100 = 12%`，為 **swap 手續費的** 12%，換算為交易量的 `0.25% × 12% = 0.03%`。此份額累積至 PnL 計數器，並由 `WithdrawPnl` 提取。
+- **LP 份額：** swap 手續費剩餘的 `88%`，換算為交易量的 `0.25% × 88% = 0.22%`。留在資金池中，使 `k` 增加。
+- **無基金份額。** AMM v4 沒有 CPMM/CLMM 的基金費用拆分。
+
+請注意，`pnl_numerator / pnl_denominator` 是**手續費的**分數，而非交易量的分數——這是對這些欄位名稱常見的誤讀。
+
+`trade_fee_numerator / trade_fee_denominator`（同樣是 `25 / 10_000`）是一個單獨的欄位，供 OpenBook 整合在計算 AMM 網格限價單的含費用價格時使用；預設值等於 `swap_fee`，但從不同的程式碼路徑讀取。
+
+這些預設值的偏差雖然罕見，但確實存在於少數遺留資金池中；在報價前請務必從 `AmmInfo.fees` 讀取費用。
+
+## 直接 swap 數學（AMM 路徑）
+
+最簡單的情況：使用者直接對資金池金庫進行 swap，無需與 OpenBook 互動。資金池的內部儲備（包含鏈上訂單的配置）為分母。
+
+**SwapBaseIn（精確輸入）：**
+
+```
+amount_after_fee = amount_in − ceil(amount_in × swap_fee_numerator / swap_fee_denominator)
+amount_out = amount_after_fee × out_reserve
+           / (in_reserve + amount_after_fee)
+require(amount_out >= minimum_amount_out)
+```
+
+此處使用的儲備為**有效**儲備。歷史上這是 `coin_vault_balance + coin_posted_on_openbook + ...`（AMM 金庫加上鎖入 OpenBook 訂單的代幣）。**自 OpenBook 停用後，鏈上餘額為零**，因此有效儲備等於原始金庫餘額。過去用於刷新 OpenBook 端的 `MonitorStep` / 隱式結算路徑在實務上已不再需要。
+
+**SwapBaseOut（精確輸出）：**
+
+```
+amount_in_after_fee = ceil(in_reserve × amount_out / (out_reserve − amount_out))
+amount_in_gross     = ceil(amount_in_after_fee × swap_fee_denominator
+                            / (swap_fee_denominator − swap_fee_numerator))
+require(amount_in_gross <= maximum_amount_in)
+```
+
+## 訂單簿互動（歷史）
+
+<Note>
+  **已不再啟用。** 本節描述的網格建構反映了 AMM v4 *最初*如何將曲線映射到 OpenBook 市場上的方式。OpenBook 整合已停用；資金池不再在 OpenBook 上發布或維護訂單。以下數學保留用於背景說明——它解釋了鏈上 `target_orders` / `amm_open_orders` 帳戶的大小設定原因，以及程式為何仍然驗證 `MonitorStep` 相關參數，即使 keeper 不再驅動它們。
+</Note>
+
+除使用者 swap 之外，AMM v4 歷史上曾在 OpenBook 市場上放置一個限價單**網格**。該網格由 `AmmInfo` 參數計算得出：
+
+- **`depth`** — 每側的價格層級數量。
+- **`amount_wave`** — 每個層級的基本單位大小。
+- **`min_size`**、**`coin_lot_size`**、**`pc_lot_size`** — OpenBook 市場限制。
+- **`state_data.swap_acc_coin_fee`**、**`swap_acc_pc_fee`** — 自上次 `TakePnl` 以來的累積手續費計數器。
+
+程式透過從當前曲線價格以固定比率步驟向外延伸，推導每個層級的價格：
+
+```
+price_level(k) = curve_price × (1.0001 ^ k)       # 概念性表示
+size_level(k)  = amount_wave × f(depth, k)        # 依深度遞減
+```
+
+精確的價格和大小由 `build_orders` 中計算的 `target_orders` 決定，並在每次 `MonitorStep` 時與 `amm_open_orders` 比較。任何差異都會導致撤單和重新掛單。OpenBook 上新成交的訂單會在下一次刷新 OpenBook 端的操作時結算至資金池金庫。
+
+整合者很少需要計算網格——Raydium keeper 會維護它——但了解以下內容很有用：
+
+- 擁有大量**鏈上**流動性的資金池，其流動性會計入 `k`，而非閒置。
+- 陳舊的 OpenBook 市場（事件隊列已滿、cranks 被阻塞）會阻止網格更新；在下一次 crank 之前，AMM 報出的價格可能與可見訂單簿出現偏差。
+
+## 結算步驟（PnL）
+
+0.03% 的協議份額累積到 `state_data.need_take_pnl_coin` 和 `state_data.need_take_pnl_pc` 中。`TakePnl` 將這些金額從金庫移至管理員指定的目的地，然後將計數器歸零。
+
+關鍵特性：不變式中的儲備始終**扣除**已累積的 PnL 後計算，因此 `TakePnl` 不會移動曲線。這與 CPMM 的慣例一致。
+
+## 計算範例
+
+資金池狀態：
+
+- `coin_reserve = 1_000_000_000_000`（1,000,000 coin 端；6 位小數）
+- `pc_reserve   = 2_000_000_000_000`（2,000,000 pc 端；6 位小數）
+- 費用：預設 `swap = 25/10_000`，`pnl = 3/10_000`。
+
+使用者：`SwapBaseIn` 精確輸入 `1_000_000_000` coin（1,000 coin）。
+
+```
+swap_fee        = ceil(1_000_000_000 * 25 / 10_000)    = 2_500_000
+amount_after_fee =                                      997_500_000
+
+amount_out = amount_after_fee * pc_reserve
+           / (coin_reserve + amount_after_fee)
+           = 997_500_000 * 2_000_000_000_000
+           / (1_000_000_000_000 + 997_500_000)
+           ≈ 1_995_015_009  (1,995.015 pc)
+
+// Of the 2_500_000 swap fee:
+pnl_share = 2_500_000 * 3 / 25  = 300_000    (goes to protocol via need_take_pnl_coin)
+lp_share  = 2_500_000 * 22 / 25 = 2_200_000  (stays in coin_reserve)
+
+new coin_reserve = 1_000_000_000_000 + 1_000_000_000                 = 1_001_000_000_000
+                   (of which 300_000 is accrued PnL)
+  curve coin_reserve = 1_001_000_000_000 − 300_000 = 1_000_999_700_000
+new pc_reserve   = 2_000_000_000_000 − 1_995_015_009                 ≈ 1_998_004_984_991
+
+k' = curve_coin_reserve * new_pc_reserve
+   ≈ 2.000_002_701E24
+k  = 1_000_000_000_000 * 2_000_000_000_000
+   = 2.0E24
+k' > k   ✓
+```
+
+LP 份額（`2_200_000`）不會單獨列出——它只是使 `k'` 提升的殘差。
+
+## 精度規則
+
+- 儲備乘法使用 `u128`；最終除法向零捨入。
+- `swap_fee` 向上取整（確保資金池不會收費不足）。
+- `SwapBaseOut` 的 `amount_in` 向上取整（確保使用者不會支付不足）。
+- 儲備比例極端的資金池在輸入量極小時可能觸發 `ZeroTradingTokens`；與 CPMM 慣例相同。
+
+## 與 CPMM 的限制比較
+
+- AMM v4 的儲備包含 OpenBook 託管部分，因此整合者無法僅從 `getTokenAccountBalance` 正確報價。請務必獲取完整狀態（金庫 + `open_orders.free` + `open_orders.locked`），或使用 SDK / API 報價。
+- AMM v4 未公開結構化的鏈上 TWAP。希望使用 AMM v4 支撐價格的外部使用者必須自行從交易日誌中計算。
+- 不支援 Token-2022。
+
+## 下一步
+
+- [`products/amm-v4/instructions`](/zh-Hant/products/amm-v4/instructions) — `SwapBaseIn`、`Deposit` 等指令的接入方式。
+- [`products/amm-v4/fees`](/zh-Hant/products/amm-v4/fees) — 完整手續費機制、`TakePnl` 細節。
+- [`algorithms/constant-product`](/zh-Hant/algorithms/constant-product) — 共用推導過程。
+
+資料來源：
+
+- [Raydium AMM 程式原始碼 — `raydium-io/raydium-amm`](https://github.com/raydium-io/raydium-amm)
+- Raydium SDK v2 `Liquidity` 模組

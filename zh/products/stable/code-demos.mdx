@@ -1,0 +1,249 @@
+---
+title: "Stable AMM 代码示例"
+description: "如何从 API 识别 Stable AMM 池，通过 Liquidity 模块进行 swap（原生支持 version=5 的池），以及使用链下稳定曲线辅助函数。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/stable/code-demos)
+</Info>
+
+<Info>
+  **版本说明**
+
+  - SDK: `@raydium-io/raydium-sdk-v2@0.2.41-alpha`
+  - 集群: Solana `mainnet-beta`
+  - Stable AMM 程序 ID: `5quBtoiQqxF9Jv6KYKctB59NT3gtJD2Y65kdnB1Uev3h`（参见 [`reference/program-addresses`](/zh/reference/program-addresses)）
+  - 最后验证时间: 2026-04
+
+  SDK 的 `liquidity` 模块原生支持 Stable AMM 池。Stable 池在 `ApiV3PoolInfoStandardItem` 上以 **`version: 5`**（或 `pooltype: "StablePool"`）的形式呈现；相同的 `addLiquidity` / `removeLiquidity` / swap 辅助函数同样适用，就像 AMM v4（`version: 4`）恒定乘积池一样——SDK 会自动检测变体并生成正确的指令。链下稳定曲线数学逻辑位于 `src/raydium/liquidity/stable.ts`。
+</Info>
+
+## 安装
+
+```bash
+npm install @raydium-io/raydium-sdk-v2 @solana/web3.js @solana/spl-token
+```
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
+import BN from "bn.js";
+import bs58 from "bs58";
+
+const connection = new Connection(clusterApiUrl("mainnet-beta"));
+const owner = Keypair.fromSecretKey(bs58.decode(process.env.PRIVATE_KEY!));
+
+const raydium = await Raydium.load({
+  connection,
+  owner,
+  cluster: "mainnet",
+  // 可选：如果你打算直接调用 `liquidity/stable.ts` 中的报价辅助函数，
+  // 则加载稳定曲线模型布局。池级别的 swap / add / remove 会懒加载此项，
+  // 因此大多数调用者可以跳过此步骤。
+});
+
+// 一次性操作：预取链下稳定曲线辅助函数所用的链上模型数据布局。
+// 仅在直接调用 getStablePrice / getDxByDyBaseIn / getDyByDxBaseIn 时才需要。
+// addLiquidity / removeLiquidity / swap 不需要此步骤。
+await raydium.liquidity.initLayout();
+```
+
+## 识别 Stable 池
+
+`ApiV3PoolInfoStandardItem` 上有两种等价的判断方式：
+
+```ts
+const isStable =
+  pool.version === 5 ||
+  pool.pooltype.includes("StablePool"); // SDK 内部使用此字符串检查
+
+// 或者，通过程序 ID 判断：
+const STABLE_AMM_PROGRAM_ID = "5quBtoiQqxF9Jv6KYKctB59NT3gtJD2Y65kdnB1Uev3h";
+const isStableByProgram = pool.programId === STABLE_AMM_PROGRAM_ID;
+```
+
+AMM v4（`version: 4`，恒定乘积）和 Stable AMM（`version: 5`）都通过 SDK 上相同的 `LiquidityModule` API 进行操作。模块内部会分发到：
+
+- `InstructionType.AmmV4AddLiquidity` / `AmmV4RemoveLiquidity`（用于 v4 池）
+- `InstructionType.AmmV5AddLiquidity` / `AmmV5RemoveLiquidity`（用于 v5 Stable 池）
+
+池的 `programId`（随池密钥一起返回）告知 SDK 应 CPI 调用哪个程序；你无需硬编码它。
+
+## 通过 mint 对查找池
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+
+// 以两个常见 mint 为例
+const mintA = new PublicKey("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"); // USDT
+const mintB = new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"); // USDC
+
+const pools = await raydium.api.fetchPoolByMintPair({
+  mint1: mintA.toBase58(),
+  mint2: mintB.toBase58(),
+});
+
+const stablePool = pools.find(
+  (p) => p.version === 5 || p.pooltype.includes("StablePool"),
+);
+
+if (!stablePool) {
+  throw new Error("No Stable pool exists for this mint pair");
+}
+
+console.log("Stable pool id:", stablePool.id);
+console.log("Stable pool programId:", stablePool.programId);
+console.log("TVL:", stablePool.tvl);
+```
+
+如果该 mint 对同时存在 v4（恒定乘积）池和 v5（稳定）池，响应中会包含两者——根据你的业务需求选择其一，或者将它们交给 [AMM Routing](/zh/products/routing) 程序，让它自动选择最优路线。
+
+## 通过 Stable 池进行 Swap
+
+`LiquidityModule.swap` 的流程与 v4 池相同——只需传入 v5 池对象即可：
+
+```ts
+import { Percent, TokenAmount, toToken } from "@raydium-io/raydium-sdk-v2";
+
+const inputAmount = new TokenAmount(toToken(stablePool.mintA), 1_000_000); // 1 USDT
+const slippage = new Percent(50, 10_000); // 0.5%
+
+// 使用 SDK 内部的稳定曲线辅助函数计算预期输出。
+const { amountOut, minAmountOut } = raydium.liquidity.computeAmountOut({
+  poolInfo: stablePool,
+  amountIn: inputAmount,
+  mintIn:  stablePool.mintA.address,
+  mintOut: stablePool.mintB.address,
+  slippage,
+});
+
+console.log("Expected out:", amountOut.toSignificant());
+console.log("Minimum out:", minAmountOut.toSignificant());
+
+// 构建并签名 swap 交易。
+const { transaction, execute } = await raydium.liquidity.swap({
+  poolInfo: stablePool,
+  amountIn:    inputAmount.raw,
+  amountOut:   minAmountOut.raw,
+  fixedSide:   "in",
+  txVersion:   TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Stable swap tx:", txId);
+```
+
+SDK 从池密钥中读取池的 `programId`，并调度到 Stable AMM 程序。无需额外传入 `programId` 参数。
+
+## 添加和移除流动性
+
+`addLiquidity` 和 `removeLiquidity` 在 v4 和 v5 池上的用法完全相同：
+
+```ts
+import { Percent, TokenAmount, toToken } from "@raydium-io/raydium-sdk-v2";
+
+const amountInA = new TokenAmount(toToken(stablePool.mintA), 100_000_000); // 100 USDT
+const slippage  = new Percent(50, 10_000); // 0.5%
+
+// 计算曲线对于当前 A 数量所要求的匹配 B 数量。
+const { anotherAmount, minAnotherAmount } = raydium.liquidity.computePairAmount({
+  poolInfo: stablePool,
+  amount:   amountInA.toSignificant(),
+  baseIn:   true,
+  slippage,
+});
+
+const { execute } = await raydium.liquidity.addLiquidity({
+  poolInfo: stablePool,
+  amountInA,
+  amountInB:      anotherAmount,
+  otherAmountMin: minAnotherAmount,
+  fixedSide:      "a",
+  txVersion:      TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Add-liquidity tx:", txId);
+```
+
+由于 `pooltype.includes("StablePool")` 为 true，SDK 内部会生成 `InstructionType.AmmV5AddLiquidity` 指令。对应的 `removeLiquidity` 流程是对称的——传入 `lpAmount` 以及你在每一侧愿意接受的最小数量即可。
+
+## 链下报价辅助函数（stable.ts）
+
+用于服务端报价或回测时，SDK 暴露了底层稳定曲线数学：
+
+```ts
+import {
+  getStablePrice,
+  getDxByDyBaseIn,
+  getDyByDxBaseIn,
+} from "@raydium-io/raydium-sdk-v2";
+
+// 在使用这些函数之前，必须调用一次 initLayout()
+// （将链上 `ModelDataInfo` PDA 加载到 SDK 的 StableLayout 缓存中）。
+await raydium.liquidity.initLayout();
+
+const modelData = raydium.liquidity.stableLayout;
+
+// 基于池当前储备的即时价格。
+const price = getStablePrice(modelData, /* x */, /* y */, /* withFee */);
+console.log("Spot price:", price);
+
+// 报价：给定 dx 输入，输出多少 dy（此处不计手续费）？
+const dyOut = getDyByDxBaseIn(modelData, /* x */, /* y */, /* dx */);
+
+// 报价：给定目标 dy 输出，需要多少 dx 输入？
+const dxIn  = getDxByDyBaseIn(modelData, /* x */, /* y */, /* dy */);
+```
+
+这些都是纯函数——不需要 RPC，不需要签名。链上 `ModelDataInfo` 由 `initLayout()` 一次性获取并缓存在 `raydium.liquidity.stableLayout` 中。传入当前储备（`x`、`y`），辅助函数通过二分搜索查找表并在相邻两个 `DataElement` 行之间线性插值来完成计算。底层算法详见 [`products/stable/math`](/zh/products/stable/math)。
+
+## 通过 AMM Routing 路由（多跳 / 最优价格）
+
+如果你不想自己选择交易场所，[AMM Routing](/zh/products/routing) 程序会综合考虑所有 Raydium AMM（v4 / CPMM / CLMM / Stable），并路由到最优组合：
+
+```ts
+const route = await raydium.tradeV2.fetchRoutes({
+  inputMint:  mintA,
+  outputMint: mintB,
+  amount:     new BN(1_000_000),
+  slippage,
+});
+
+// route.routes[0].poolType 告知你最优路线使用了哪些程序；
+// 当 Stable 池是最优路径的一部分时，"Stable" 会出现在此处。
+console.log(route.routes[0]);
+
+const { execute } = await raydium.tradeV2.swap({
+  inputMint:    mintA,
+  outputMint:   mintB,
+  inputAmount:  new BN(1_000_000),
+  swapResult:   route.routes[0],
+  slippage,
+  txVersion:    TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+```
+
+这是生产环境 swap 和聚合器的推荐方式——你无需手动判断 Stable 池是否存在，也无需判断它当前是否是更优的交易场所。
+
+## 建议
+
+1. **对于终端用户 swap**，优先使用 [`tradeV2`](/zh/products/routing) 路由流程。它支持所有 Raydium 池类型，包括 Stable。
+2. **对于池级别操作**（在已知 Stable 池上添加/移除 LP），直接使用 `LiquidityModule`——它会自动检测 v5 池。
+3. **对于链下报价 / 数据分析**，在 `initLayout()` 之后调用 `getStablePrice` / `getDyByDxBaseIn` / `getDxByDyBaseIn`。模型数据缓存后，每次报价无需额外 RPC 请求。
+4. **不要手动编码原始 `SwapBaseIn` 指令。** Stable AMM 程序（从 AMM v4 分叉）的 V1 swap 入口点需要 17–19 个 OpenBook 账户，并且 `model_data_account` 需要插入其中特定位置。SDK 预构建的辅助函数能正确处理所有账户和排序；自行实现极易出错。
+
+## 下一步
+
+- [数学原理](/zh/products/stable/math) — 查找表插值的工作原理。
+- [指令参考](/zh/products/stable/instructions) — 完整指令参考。
+- [AMM Routing](/zh/products/routing) — 跨 AMM v4、CPMM、CLMM、Stable 的多池路由。
+
+参考来源：
+
+- [`raydium-sdk-V2/src/raydium/liquidity/liquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2/blob/master/src/raydium/liquidity/liquidity.ts) — 模块入口；v4 / v5 分发逻辑。
+- [`raydium-sdk-V2/src/raydium/liquidity/stable.ts`](https://github.com/raydium-io/raydium-sdk-V2/blob/master/src/raydium/liquidity/stable.ts) — `StableLayout`、`getStablePrice`、`getDxByDyBaseIn`、`getDyByDxBaseIn`。

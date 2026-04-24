@@ -1,0 +1,99 @@
+---
+title: "LaunchLab Creator-Gebühren"
+description: "Gebührenakkumulation vor der Migration, der Fee Key NFT nach der Migration, Raydiums Standard-90/10-Burn/Creator-Aufteilung, 0,1% Token-Share-Empfehlung und wie Plattformen benutzerdefinierte Aufteilungen konfigurieren."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/products/launchlab/creator-fees)
+</Info>
+
+<Info>
+  **Zwei separate Mechanismen.** Creator-Gebühren haben eine **Pre-Migration**-Phase (Gebühren akkumulieren, solange der Token noch auf der Bonding Curve ist) und eine **Post-Migration**-Phase (Gebühren akkumulieren nach dem Wechsel in den CPMM/AMM v4 Pool). Sie werden unterschiedlich gespeist und unterschiedlich eingefordert. Diese Seite behandelt beide.
+</Info>
+
+## Pre-Migration: direkte Gebührenakkumulation
+
+Solange ein Token noch auf der Bonding Curve ist, zahlt jeder Kauf und jeder Verkauf eine Creator-Gebührenkomponente, die in einem tokenspezifischen Vault akkumuliert wird. Der **Creator** (die Wallet, die den Token gestartet hat) kann jederzeit aus dem Vault beanspruchen.
+
+Eigenschaften:
+
+- Denominiert im **Quote Token** (üblicherweise SOL).
+- Konfiguriert durch die **Plattform** (die Plattformkonfiguration steuert, ob Creator-Gebühren aktiviert sind und wie hoch sie in bps sind).
+- Jederzeit auf der Portfolio-Seite der LaunchLab-Oberfläche einlösbar; programmatisch über die LaunchLab-Instruktion `claim_creator_fees` (genaue Bezeichnung im IDL).
+- Läuft bis zur Graduation; bei der Graduation sind verbleibende Pre-Migration-Gebühren einlösbar, aber es entstehen keine neuen Pre-Migration-Gebühren mehr.
+
+## Post-Migration: Fee Key NFT über Burn & Earn
+
+Wenn die Bonding Curve eines Tokens ihr Ziel erreicht und Liquidität in einen CPMM- (oder AMM v4) Pool migriert, werden LP-Token geminted und **gemäß der Plattformkonfiguration aufgeteilt**. Die Aufteilung ergibt immer 100% und beinhaltet immer eine Kombination aus:
+
+- **Verbrannt** — in [Burn & Earn](/de/user-flows/burn-and-earn) für permanentes Sperren übertragen. Der Fee Key für diesen Anteil wird von einem plattformkontrollierten oder burn-designierten Konto gehalten.
+- **Creator** — ein Fee Key NFT, der direkt an die Wallet des Token-Creators geminted wird. Dieser Fee Key repräsentiert das Recht, LP-Handelsgebühren aus dem Creator-Anteil der LP-Token einzuziehen.
+- **Plattform** — optional; ein Anteil, der als weiterer Fee Key NFT in die Plattform-Treasury fließt.
+
+### Raydiums eigene LaunchLab-Standardwerte
+
+| Anteil | Standard auf raydium.io/launchlab |
+|---|---|
+| Verbrannt (Burn & Earn, dauerhaft gesperrt) | 90% |
+| Creator (Fee Key NFT) | 10% |
+| Plattform | 0% (Raydiums Plattform nimmt keinen Plattform-LP-Anteil) |
+
+Bei diesen Standardwerten **beansprucht nur der Creator Handelsgebühren aus seinem Anteil**; die anderen 90% sind gesperrt und ihre Gebühren gehen an Burn & Earn (fließen zurück in den Vertrauenssignal-Mechanismus statt in einzelne Taschen).
+
+### Andere Plattformen
+
+Drittanbieter-Plattformen, die auf LaunchLab aufbauen, können ihre eigene Aufteilung konfigurieren. Eine Plattform, die sich über Post-Migration-LP-Gebühren finanzieren möchte, kann z. B. 70 / 10 / 20 (Burn / Creator / Plattform) festlegen. Siehe [`products/launchlab/platforms`](/de/products/launchlab/platforms) für die Platform-PDA-Felder, die dies steuern.
+
+Unabhängig von der Aufteilung ist der **Mechanismus gleich**: Jeder nicht verbrannte Anteil wird als Fee Key NFT repräsentiert, der gehandelt, übertragen oder eingelöst werden kann.
+
+### Was passiert, wenn Post-Migration-Creator-Gebühren deaktiviert sind
+
+Wenn eine Plattform `creator_fee_enabled = false` setzt, durchläuft der graduierte Token **nicht** Burn & Earn. Stattdessen migriert er über den Legacy-LaunchLab-Migrationspfad in einen **AMM v4** Pool. In diesem Modus erhält der Creator keinen Fee Key NFT, und es gibt keine programmbasierte Post-Migration-Creator-Gebühr. Einige Creators in diesem Modus verwenden ein Off-Chain-CLI-Tool, um optionale Post-Migration-Gebühren einzufordern, die über `creatorFeeOn` konfiguriert wurden — siehe [`products/launchlab/instructions`](/de/products/launchlab/instructions) für die On-Chain-Oberfläche.
+
+## Die 0,1% Token-Share-Empfehlung
+
+Getrennt von der LP-Gebührenteilung können LaunchLab-Creators (und eigentlich jeder Nutzer) einen **Token-Seiten-Link** mit ihrer Wallet als Referrer teilen. Wenn jemand diesen Token (oder andere LaunchLab-Token in derselben Sitzung) über den geteilten Link handelt:
+
+- **0,1% jedes Trades** werden per Airdrop an die Referrer-Wallet ausgezahlt.
+- Bezahlt in SOL oder im Quote-Token des Pools.
+- Wird automatisch bei jedem Trade bezahlt; kein Einlöseschritt erforderlich.
+
+Dies ist ein eigenständiges Produkt, das sich von der 1%-Swap-Empfehlung unterscheidet, die in [`user-flows/referrals-and-blinks`](/de/user-flows/referrals-and-blinks) behandelt wird. Die 1%-Empfehlung gilt für Raydiums Spot-Swap-Oberfläche; die 0,1%-Token-Share-Empfehlung gilt speziell für LaunchLab-Token-Seiten.
+
+## Gebühren einfordern
+
+### Creator Vault (Pre-Migration)
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+const raydium = await Raydium.load({ owner, connection });
+const { execute } = await raydium.launchlab.claimCreatorFees({
+  mint,           // launched token mint
+  txVersion: TxVersion.V0,
+});
+await execute({ sendAndConfirm: true });
+```
+
+### Fee Key NFT (Post-Migration)
+
+Es genügt, den Fee Key in der eigenen Wallet zu halten — Einlösung über die Portfolio-Seite oder programmatisch über die Fee-Claim-Instruktion des jeweiligen Pool-Programms. Siehe [`products/cpmm/instructions`](/de/products/cpmm/instructions) oder das AMM v4 Äquivalent für die On-Chain-Oberfläche.
+
+## Integrator-Checkliste
+
+- **Beide Gebührenströme anzeigen.** Ein Creator-Dashboard, das nur einen von „Pre-Migration Vault" / „Post-Migration Fee Key" anzeigt, lässt Geld liegen für Nutzer, die nicht wissen, dass es das andere gibt.
+- **Fee Key Eigentumsübertragungen beachten.** Wenn ein Creator seinen Fee Key NFT verkauft oder überträgt, verliert der vorherige Eigentümer den Zugang zu zukünftigen Gebührenansprüchen. Deine Oberfläche sollte jedes Mal den aktuellen NFT-Inhaber lesen, nicht die ursprüngliche Creator-Adresse cachen.
+- **Plattformkonfigurationsabweichungen.** Raydiums Standardwerte können sich ändern. Für jede Plattform außer Raydiums eigener sollte man immer die Platform PDA live lesen, um die tatsächliche Burn / Creator / Plattform-Aufteilung für diesen spezifischen Launch zu sehen.
+- **Token-2022-Sicherheiten und Gebühren-Token.** Creator-Gebühren können in Token-2022-Tokens mit Transfer-Fees denominiert sein; berücksichtige den Transfer-Fee-Abzug in jeder angezeigten „einlösbaren Gebühr"-Zahl.
+
+## Weiterführende Informationen
+
+- [`products/launchlab/platforms`](/de/products/launchlab/platforms) — Konfiguration auf Plattformebene, die das Creator-Gebührenverhalten steuert.
+- [`user-flows/burn-and-earn`](/de/user-flows/burn-and-earn) — der Sperrmechanismus, der die Post-Migration-LP-Teilung unterstützt.
+- [`user-flows/launch-token-launchlab`](/de/user-flows/launch-token-launchlab) — der vollständige Creator-Flow.
+
+Quellen:
+
+- LaunchLab-Programm-IDL und `claim_creator_fees`-Instruktion.
+- Raydium LaunchLab UI-Standardwerte, beobachtet auf raydium.io/launchlab (2026-04).

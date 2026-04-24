@@ -1,0 +1,187 @@
+---
+title: "Infraestructura compartida"
+description: "Las primitivas que comparten todos los programas de Raydium — PDAs de autoridad, cuentas AmmConfig, la división de comisiones entre protocolo/fondo/creador, cuentas de observación y la superficie pública de la API REST — definidas una vez para que los capítulos por producto puedan remitirse a ellas."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/protocol-overview/shared-infrastructure)
+</Info>
+
+<Info>
+  Los cuatro programas de producto de Raydium (AMM v4, CPMM, CLMM, Farm + LaunchLab) son bases de código independientes, pero fueron diseñados siguiendo un conjunto común de convenciones. Esta página es la referencia canónica de esas convenciones. Los capítulos por producto describen cómo las convenciones se *instancian* en sus cuentas; esta página describe las convenciones en sí mismas.
+</Info>
+
+## Qué significa "compartido" aquí
+
+Tres tipos de compartición recorren el código:
+
+- **Compartición de convenciones.** Todos los programas usan el mismo patrón de derivación de PDA, la misma forma de división de comisiones y la misma idea de cuenta de observación — pero cada uno los implementa en su propio programa con sus propias semillas.
+- **Compartición de cuentas.** Un puñado de cuentas son *literalmente* el mismo registro en muchos pools (la PDA de autoridad global en CPMM, las cuentas AmmConfig).
+- **Compartición off-chain.** Una única API REST y un único SDK de TypeScript dan cobertura a los cuatro programas. Los integradores interactúan con un solo host HTTP y un solo paquete NPM independientemente del programa al que terminen llamando.
+
+Las cinco primitivas que se describen a continuación cubren todo lo que cruza los límites de los programas.
+
+## 1. PDAs de autoridad
+
+Cada programa de Raydium tiene exactamente una PDA que es propietaria de sus vaults de tokens. Los usuarios nunca tienen la autoridad del vault directamente — la PDA de autoridad es el único firmante que puede sacar fondos, y solo firma cuando una instrucción de programa válida se lo indica.
+
+El patrón es idéntico en todos los productos; las semillas difieren:
+
+| Programa | Semillas de la PDA de autoridad | Notas |
+|---------|---------------------|-------|
+| **AMM v4** | `[poolId]` | Autoridad por pool. Misma forma que el diseño por pool de v4. |
+| **CPMM** | `[b"vault_and_lp_mint_auth_seed"]` | **PDA única compartida por todos los pools CPMM.** Sin semilla específica por pool. |
+| **CLMM** | `[b"pool_vault_and_lp_mint_auth_seed"]` | PDA única compartida por todos los pools CLMM. |
+| **Farm v3 / v5 / v6** | `[farmId]` | Por farm. La PDA es propietaria de los vaults de staking y recompensas de ese farm. |
+| **LaunchLab** | `[b"vault_auth", launchId]` | Por lanzamiento. Es propietaria de los vaults base + quote antes de la graduación. |
+
+De esto se derivan algunas consecuencias:
+
+- Para CPMM y CLMM, la PDA de autoridad es **una cuenta global** — todos los pools de ese tipo la utilizan. Si estás haciendo CPI en CPMM, la necesitas una sola vez, no por cada pool.
+- Para autoridades por pool/farm, se deriva la PDA a partir del ID del pool/farm. El SDK hace esto en `getPoolKeys` / `getFarmKeys`; si integras directamente, la derivas con `findProgramAddressSync`.
+- **La propiedad del vault no puede cambiarse.** Una vez que se crea una cuenta de token con la PDA de autoridad como propietaria, solo esa PDA — invocada por el programa — puede transferir fondos. No existe ninguna anulación de administrador.
+
+Para las semillas exactas y los layouts de ATA por programa, consulta [`products/cpmm/accounts`](/es/products/cpmm/accounts), [`products/clmm/accounts`](/es/products/clmm/accounts), [`products/amm-v4/accounts`](/es/products/amm-v4/accounts), [`products/farm-staking/accounts`](/es/products/farm-staking/accounts), [`products/launchlab/accounts`](/es/products/launchlab/accounts).
+
+## 2. Cuentas de administración y configuración
+
+CPMM y CLMM comparten un patrón de cuenta de configuración llamado **`AmmConfig`**: una pequeña cuenta global, indexada por un `u16`, que contiene las tasas de comisión y los destinos de administración aplicables a un *nivel de comisiones* completo. Los pools se vinculan a una configuración en el momento de su creación y nunca cambian de vínculo.
+
+```rust
+// CPMM AmmConfig (abreviado — la versión CLMM es estructuralmente similar)
+pub struct AmmConfig {
+    pub bump: u8,
+    pub disable_create_pool: bool,        // bloquea la creación de nuevos pools en este nivel
+    pub index: u16,                       // índice del nivel
+    pub trade_fee_rate: u64,              // fracción del intercambio destinada a comisiones
+    pub protocol_fee_rate: u64,           // fracción de la comisión de intercambio para el protocolo
+    pub fund_fee_rate: u64,               // fracción de la comisión de intercambio para el fondo
+    pub create_pool_fee: u64,             // comisión única de creación por pool
+    pub protocol_owner: Pubkey,           // firmante para CollectProtocolFee
+    pub fund_owner: Pubkey,               // firmante para CollectFundFee
+    pub padding: [u64; 16],
+}
+```
+
+**Reglas del camino:**
+
+- **Los niveles de comisiones son globales.** Cuando un pool indica "este es un pool del 0.25%", significa que se vincula al AmmConfig cuyo `trade_fee_rate` era 0.25% en el momento de su creación. No existe anulación de tasa por pool.
+- **Una configuración puede cambiarse pero los pools no la siguen.** Si la gobernanza edita un AmmConfig — por ejemplo, reduciendo `protocol_fee_rate` del 15% al 12% — todos los pools existentes vinculados a esa configuración adoptan la nueva tasa de inmediato. Esto es una característica, no un error; así es como los cambios económicos a nivel de protocolo se propagan sin migraciones por pool.
+- **`disable_create_pool` es la palanca de deprecación.** Cuando se retira un nivel de comisiones, el multisig del protocolo activa este indicador — los pools existentes siguen funcionando pero no se pueden crear nuevos pools en ese nivel.
+- **`protocol_owner` / `fund_owner`** son los *firmantes* para las llamadas de recolección de comisiones. Configurarlos como un multisig es lo que controla el retiro de comisiones. NO son las direcciones de destino de las comisiones en sí; eso es `protocol_fee_destination` / `fund_fee_destination` en la misma cuenta.
+
+AMM v4 no tiene `AmmConfig` — sus parámetros de comisión son por pool, fijados en la creación. Farm y LaunchLab tienen sus propios equivalentes (`FarmConfig`, `LaunchConfig`) cubiertos en sus respectivos capítulos.
+
+Una tabla completa de quién puede cambiar qué está en [`security/admin-and-multisig`](/es/security/admin-and-multisig). El historial de niveles de comisiones (cómo han evolucionado las tasas) está en [`operations/fee-parameters`](/es/operations/fee-parameters).
+
+## 3. La división de comisiones entre protocolo / fondo / creador
+
+Cada comisión de swap en CPMM y CLMM se divide entre hasta cuatro destinos al salir:
+
+```
+                         comisión total del swap
+                              │
+              ┌───────────────┼───────────────┬──────────────┐
+              ▼               ▼               ▼              ▼
+        Lado del pool LP  Protocolo        Fondo         Creador
+        (aumenta k)       treasury         multisig     (pools LaunchLab)
+```
+
+Mecánicamente:
+
+1. **La comisión de intercambio se acumula en el pool.** La comisión se resta del lado de entrada del swap y el importe *después de la comisión* es lo que ve la matemática de producto constante. Esto es lo que significa "el LP gana la comisión" — `k` aumenta y también lo hace el valor implícito por token LP.
+2. **Las porciones de protocolo/fondo/creador se deducen de esa acumulación del lado LP en cuentas contadoras por pool.** Se asientan en el estado del pool (`protocol_fees_token{0,1}`, `fund_fees_token{0,1}`, etc.) hasta que alguien llama a `CollectProtocolFee` / `CollectFundFee` / `CollectCreatorFee`. No salen de los vaults del pool hasta entonces; desde la perspectiva de un swap, siguen estando "en el pool".
+3. **La recolección los extrae.** El firmante correspondiente (las claves `protocol_owner` / `fund_owner` en AmmConfig, o el creador del lanzamiento para los pools LaunchLab) llama a la instrucción de recolección y el programa transfiere desde el vault del pool a una ATA de destino.
+
+Algunas observaciones importantes:
+
+- **Los porcentajes de división son sobre la comisión de intercambio, no sobre el intercambio.** Una comisión de intercambio del 0.25% con una participación del protocolo del 12% significa que el protocolo recibe `0.25% × 12% = 0.03%` del intercambio — no el 12% del intercambio.
+- **Las comisiones del creador solo existen en pools graduados de LaunchLab.** Los pools estándar de CPMM/CLMM tienen una división en 3 partes (LP / protocolo / fondo). LaunchLab añade un cuarto destino dirigido a quien lanzó el token, configurado en `Initialize` e inmutable.
+- **AMM v4 divide de dos maneras únicamente**, fijo por pool: LP y protocolo. Sin destino de fondo, sin destino de creador.
+- **Fondo vs protocolo** — ambos son destinos del treasury del protocolo, pero tienen diferentes firmantes y usos previstos distintos. `protocol` históricamente financia las operaciones; `fund` es el treasury a largo plazo. La división entre ambos es en sí misma un parámetro ajustable.
+
+Las tasas específicas están en [`reference/fee-comparison`](/es/reference/fee-comparison) y el historial dinámico está en [`operations/fee-parameters`](/es/operations/fee-parameters).
+
+## 4. Cuentas de observación (ring buffer TWAP)
+
+Tanto CPMM como CLMM mantienen una **cuenta de observación** por pool — un ring buffer de tamaño fijo de muestras `(timestamp, precio_acumulado)` que otros contratos pueden usar para derivar un TWAP resistente a manipulaciones.
+
+```rust
+// CPMM ObservationState (abreviado)
+pub struct ObservationState {
+    pub initialized: bool,
+    pub observation_index: u16,            // siguiente slot a sobreescribir
+    pub pool_id: Pubkey,
+    pub observations: [Observation; OBSERVATION_NUM],
+    pub padding: [u64; 4],
+}
+
+pub struct Observation {
+    pub block_timestamp: u64,
+    pub cumulative_token_0_price_x32: u128,  // suma de (precio × dt) desde el inicio
+    pub cumulative_token_1_price_x32: u128,
+}
+```
+
+Cómo funciona:
+
+- **Cada swap llama a `update_observation`.** El programa lee el precio actual, lo multiplica por los segundos transcurridos desde la observación anterior y lo suma al contador acumulado. La nueva entrada sobreescribe el slot más antiguo (estilo ring buffer).
+- **TWAP sobre una ventana** = `(cumul[fin] − cumul[inicio]) / (timestamp[fin] − timestamp[inicio])`. Los consumidores eligen dos observaciones que enmarcan la ventana deseada y dividen.
+- **Raydium no usa el TWAP para fijar precios.** La matemática del AMM lee directamente las reservas spot. Las observaciones son una externalidad — Raydium paga el coste de escribirlas para que otros contratos puedan leerlas.
+- **AMM v4 no tiene cuenta de observación.** Es anterior al diseño de ObservationState; los integradores que necesiten un TWAP de v4 deben calcularlo off-chain a partir del historial de logs.
+
+Los detalles del layout y la matemática de indexación están en [`products/cpmm/accounts`](/es/products/cpmm/accounts) y [`products/clmm/accounts`](/es/products/clmm/accounts).
+
+## 5. API REST + SDK + IDL
+
+La superficie off-chain es un trío único utilizado por todos los productos:
+
+- **API REST** — `https://api-v3.raydium.io`. Una vista indexada principalmente de lectura de todo el estado on-chain más un motor de cotizaciones. Un solo host, un solo esquema.
+- **SDK de TypeScript** — `@raydium-io/raydium-sdk-v2` en NPM. Construye y firma transacciones para todos los programas. Consulta la API para cotizaciones/metadatos y un RPC de Solana para las actualizaciones de estado previas a la firma.
+- **Registro IDL** — IDLs de Anchor para todos los programas publicados, incluidos dentro de `raydium-sdk-V2` en `src/raydium/*/idl/`, con un repositorio separado `raydium-idl` como índice de descubrimiento.
+
+El límite entre ellos es claro:
+
+| Componente | Lee desde | Escribe en | Tolerancia a datos desactualizados |
+|-------|-----------|-----------|-----------------|
+| API REST | Indexador (parsea logs de la cadena) | — (solo lectura para integradores) | Pocos segundos |
+| SDK | API + RPC | Construye transacciones; no las emite | Ninguna — debe volver a obtener el estado antes de firmar |
+| IDL | Fuente del programa | — | Versionado por actualización del programa |
+
+Un error común es usar la salida de la API REST directamente en una transacción. No lo hagas — vuelve a obtener el estado relevante del pool/posición desde un RPC de Solana en el slot en el que estás firmando. El SDK hace esto automáticamente para los flujos de primera parte; si omites el SDK, debes hacerlo tú mismo.
+
+La referencia completa está en [`sdk-api/`](/es/sdk-api), con la superficie IDL específicamente en [`sdk-api/anchor-idl`](/es/sdk-api/anchor-idl).
+
+## 6. Indexadores y feeds de precio
+
+La API REST está alimentada por el propio indexador de Raydium, que se suscribe a los logs del programa desde una flota de RPCs de Solana y escribe registros desnormalizados en un almacén SQL. Dos consecuencias para los integradores:
+
+- **El indexador es el único que "conoce" el estado entre programas.** Mapear un pool CPMM con su contraparte CLMM, calcular un volumen de 24h entre versiones de programa, identificar un farm asociado a un LP mint — todo eso es trabajo del indexador. Los programas en sí no lo hacen.
+- **La caída del indexador es la caída de la API.** Si la API devuelve datos desactualizados o vacíos, el indexador es el sospechoso. El estado on-chain no se ve afectado; los integradores con su propio RPC y SDK pueden seguir realizando transacciones. Por eso el manual de [`operations/emergency-procedures`](/es/operations/emergency-procedures) distingue explícitamente "API caída" de "programa caído".
+
+Los feeds de precio son un asunto aparte. La API publica un campo `priceUsd` en la mayoría de las respuestas de pool; esto se calcula off-chain a partir de una instantánea de la vista del indexador de las reservas del pool y un precio de referencia cotizado (los pools USDC como pivote común). Es suficiente para la interfaz de usuario; no es seguro usarlo como oráculo on-chain. Para eso, usa el TWAP de observación.
+
+## Qué no se comparte
+
+Vale la pena listarlo explícitamente, porque los nuevos lectores suelen asumir más compartición de la que existe:
+
+- **Los programas no se llaman entre sí.** Un swap CPMM nunca hace CPI en CLMM o AMM v4. El único programa que compone múltiples AMMs es el programa AMM Routing — y ese es en sí mismo delgado, simplemente emite CPIs a cada AMM en secuencia.
+- **No hay autoridad de actualización compartida entre programas.** Cada programa on-chain tiene su propia clave de actualización de programa (un multisig 3/4 más un timelock de 24h). No están vinculadas.
+- **No hay estado compartido entre farms y AMMs.** Un farm no sabe si el LP que stakea proviene de un pool CPMM, un NFT-mint de posición CLMM o un token SPL no relacionado. El programa farm trata el mint de staking como opaco.
+- **Sin dependencia de oráculo.** El pricing se basa en las reservas on-chain. No hay fallback de Pyth/Switchboard; el AMM no consulta un oráculo antes de ejecutar.
+
+## Referencias
+
+- [`protocol-overview/architecture`](/es/protocol-overview/architecture) — el diagrama canónico que muestra cómo se componen estas piezas.
+- [`protocol-overview/versions-and-migration`](/es/protocol-overview/versions-and-migration) — cómo evolucionaron las convenciones entre versiones de programa.
+- [`security/admin-and-multisig`](/es/security/admin-and-multisig) — quién controla las claves detrás de los AmmConfigs.
+- [`reference/fee-comparison`](/es/reference/fee-comparison) — matriz de tasas de comisión por producto.
+- [`reference/program-addresses`](/es/reference/program-addresses) — IDs de programa canónicos.
+
+Fuentes:
+
+- [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2) — la fuente de verdad para semillas de PDA, layouts de cuentas y definiciones IDL.
+- [Registro IDL de Raydium](https://github.com/raydium-io/raydium-idl) — IDLs de Anchor.
+- Páginas de cuentas por producto citadas en línea arriba.

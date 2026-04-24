@@ -1,0 +1,269 @@
+---
+title: "Lancer un token (LaunchLab)"
+description: "Lancement de token de bout en bout via LaunchLab : choix de courbe, configuration initiale, suivi de l'activité de la bonding curve avant graduation, et vérification du pool CPMM post-graduation."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/user-flows/launch-token-launchlab)
+</Info>
+
+<Info>
+  LaunchLab est la plateforme de lancement en marché primaire de Raydium. Un projet dépose son offre de tokens dans une bonding curve ; les acheteurs tradent contre la courbe en utilisant du SOL (ou un autre quote mint) ; lorsqu'un seuil de graduation est atteint, les actifs de la courbe migrent automatiquement vers un pool CPMM, et le token devient librement échangeable. Cette page détaille l'ensemble du flux du point de vue du projet.
+</Info>
+
+## Ce dont vous avez besoin
+
+- **Token mint** — le token que vous souhaitez vendre. Doit être fraîchement minté avec :
+  - L'offre totale mintée dans votre wallet (pour pouvoir déposer dans la courbe).
+  - L'autorité de mint révoquée avant le lancement (sinon le prix de la courbe peut être manipulé par de nouveaux mints).
+- **Métadonnées** — nom, symbole, image, liens sociaux. Métadonnées Metaplex ou similaires.
+- **Wallet** — ~1 SOL pour le rent de création + financement des vaults + frais de priorité (la graduation elle-même est payée par le graduateur, pas par vous).
+- **Décisions sur** :
+  - Le type de courbe (quadratique vs virtual-reserves CPMM).
+  - Le seuil de graduation.
+  - La politique de disposition des LP (Burn / Lock / ToCreator).
+  - Le prix initial et le plafond.
+
+## Choix de courbe
+
+LaunchLab prend en charge deux familles de courbes :
+
+### Quadratique (`curve_type = 0`)
+
+Le prix croît de façon quadratique avec l'offre vendue. Sensation classique de « fair launch » — les premiers acheteurs bénéficient d'un avantage de prix, les acheteurs tardifs paient davantage, le prix s'accélère progressivement.
+
+```
+price(s) = a * s^2 + b * s + c
+```
+
+où `s` est l'offre vendue. Typiquement `a > 0` (convexe). L'écart entre le prix initial et le prix de graduation est déterministe, étant donné `a, b, c` et le plafond.
+
+Idéal pour : les lancements de nouveauté, les memes, les projets communautaires.
+
+### Virtual-reserves CPMM (`curve_type = 1`)
+
+Émule un AMM à produit constant en utilisant des réserves *virtuelles* — la courbe se comporte comme un CPMM avec `x * y = k` mais le pool démarre avec des tokens synthétiques qui ne sont jamais retirés.
+
+```
+price = virtual_quote_reserve / virtual_base_reserve
+```
+
+À mesure que les acheteurs achètent, `virtual_base_reserve` diminue et `virtual_quote_reserve` augmente — la courbe est identique à ce à quoi ressemblera le CPMM post-graduation. Transition plus fluide.
+
+Idéal pour : les lancements souhaitant une continuité de prix prévisible après la graduation.
+
+## Parcours via l'interface
+
+Sur [raydium.io/launchpad/create](https://raydium.io/launchpad/create) :
+
+1. **Token.** Collez l'adresse du mint. L'interface récupère les métadonnées et les affiche.
+2. **Type de courbe.** Choisissez quadratique ou virtual-CPMM ; l'interface affiche un aperçu du graphique de prix pour chacun.
+3. **Seuil de graduation.** Par défaut : la courbe se termine après que la totalité de `total_base_supply` a été vendue. Alternative : terminer à un `graduation_quote_amount` spécifique (ex. 85 SOL).
+4. **Quote mint.** SOL (par défaut), USDC, ou tout autre mint. SOL est le standard.
+5. **Politique de disposition des LP :**
+   - **Burn** — Les tokens LP sont envoyés à une adresse inutilisable à la graduation. Le créateur ne peut pas retirer la liquidité ; les utilisateurs font confiance au pool indéfiniment.
+   - **Lock** — Les tokens LP sont envoyés dans un escrow verrouillé dans le temps pour `lock_duration`.
+   - **ToCreator** — Les tokens LP sont envoyés au créateur. Le plus flexible, le moins axé sur la minimisation de la confiance.
+
+   La plupart des lancements respectés utilisent Burn.
+
+6. **Révision.** L'interface récapitule : plage de prix attendue, levée initiale si la courbe se vend entièrement, configuration du CPMM de graduation.
+7. **Signature.** Une transaction crée l'état de lancement + base vault + quote vault, transfère `total_base_supply` de votre wallet vers le base vault.
+
+## Parcours programmatique
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({ connection, owner, cluster: "mainnet" });
+
+const baseMint  = new PublicKey("MyNewToken...");
+const quoteMint = new PublicKey("So11111111111111111111111111111111111111112"); // SOL
+
+const { execute, extInfo } = await raydium.launchpad.createLaunchpad({
+  programId:      LAUNCHPAD_PROGRAM_ID,
+  baseMint,
+  quoteMint,
+  curveType:      0,                           // quadratic
+  totalBaseSupply:    new BN("1000000000000000000"),   // 1B tokens with 9 decimals
+  graduationQuoteAmount: new BN("85000000000"),         // 85 SOL
+  lpDisposalPolicy:   "Burn",
+  priceCurveParams: {
+    a: new BN("1"),
+    b: new BN("0"),
+    c: new BN("0"),
+  },
+  startTime: new BN(Math.floor(Date.now() / 1000) + 300),  // start in 5 min
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 400_000, microLamports: 50_000 },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Launch ID:", extInfo.launchId.toBase58());
+console.log("Base vault:", extInfo.baseVault.toBase58());
+console.log("Quote vault:", extInfo.quoteVault.toBase58());
+```
+
+## Suivi avant graduation
+
+Suivez l'activité via l'API :
+
+```ts
+const status = await fetch(
+  `https://api-v3.raydium.io/launchpad/status?launchId=${launchId}`
+).then(r => r.json());
+
+console.log("Sold so far:",       status.baseSold.toString());
+console.log("Quote raised:",      status.quoteRaised.toString());
+console.log("Current price:",     status.currentPriceUsd);
+console.log("Graduation progress:", status.graduationProgress, "%");
+```
+
+Ou décodez directement l'état on-chain :
+
+```ts
+const launchState = await raydium.launchpad.fetchLaunchState(launchId);
+console.log({
+  baseSold:   launchState.baseSold.toString(),
+  quoteHeld:  launchState.quoteHeld.toString(),
+  graduated:  launchState.graduated,
+});
+```
+
+### Métriques à surveiller
+
+- **Taux de vente** : pourcentage de la base vendue. Le seuil de graduation est typiquement à 80–100% de vente.
+- **Prix actuel** : dérivé de la courbe au `baseSold` courant.
+- **Acheteurs uniques** : nombre de payeurs distincts via l'indexeur.
+- **Ratio achat/vente** : les lancements récents voient une forte pression d'achat qui ralentit.
+
+Si le taux de vente est `<10%` après 24 heures, évaluez si le marketing est suffisant. LaunchLab ne sauve pas les lancements sous-médiatisés.
+
+## Graduation
+
+La graduation est une transaction distincte, callable par n'importe qui (généralement la première personne à remarquer que le seuil est atteint gagne le petit `graduation_bounty`). Aucune action requise de votre part en tant que créateur au-delà de la configuration initiale.
+
+### Ce que fait la graduation
+
+1. Lit les soldes des vaults.
+2. Ferme la courbe (plus d'achats/ventes contre elle).
+3. Crée un nouveau pool CPMM avec les soldes des vaults comme liquidité initiale.
+4. Minte les tokens LP initiaux en fonction des soldes des vaults.
+5. Dispose des tokens LP selon la politique configurée (Burn / Lock / ToCreator).
+
+Après la graduation, le pool CPMM est actif et les trades passent par le routage normal de Raydium.
+
+### Surveiller la graduation
+
+```ts
+const launchState = await raydium.launchpad.fetchLaunchState(launchId);
+if (launchState.graduated) {
+  const cpmmPoolId = launchState.graduatedCpmmPool;
+  console.log("Graduated to CPMM pool:", cpmmPoolId.toBase58());
+}
+```
+
+### Graduation manuelle
+
+Si personne ne réclame la prime et que vous souhaitez forcer la graduation, vous pouvez l'appeler vous-même :
+
+```ts
+await raydium.launchpad.graduate({
+  launchId,
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 600_000, microLamports: 100_000 },
+});
+```
+
+La graduation consomme beaucoup de CU ; prévoyez un budget de 600k.
+
+## Post-graduation
+
+### Vérifier le pool CPMM
+
+```ts
+const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId: cpmmPoolId });
+console.log("CPMM price:", pool.poolInfo.price);
+console.log("CPMM TVL:  ", pool.poolInfo.tvl);
+```
+
+Le pool CPMM devrait avoir (approximativement) :
+
+- Solde de tokens de base : `total_base_supply - baseSold` + résidu de courbe.
+- Solde de tokens de quote : `quoteRaised - graduationFee`.
+- Prix : correspond au dernier prix de la courbe.
+
+### Vérifier la disposition des LP
+
+- **Burn** : l'offre du mint LP montre un envoi vers 1nc1nerator11111111111111111111111111111111 ou similaire.
+- **Lock** : tokens LP dans le PDA escrow avec un timestamp de déverrouillage.
+- **ToCreator** : tokens LP dans le wallet du créateur.
+
+### Collecter les frais du créateur
+
+Si vous avez configuré une part de frais pour le créateur, appelez périodiquement :
+
+```ts
+await raydium.launchpad.collectCreatorFees({
+  launchId,
+  txVersion: TxVersion.V0,
+});
+```
+
+Les frais s'accumulent à partir des trades de la courbe avant la graduation et du pool CPMM post-graduation (si `ToCreator` LP).
+
+## Liste de contrôle pour l'annonce
+
+L'annonce post-graduation doit inclure :
+
+- [ ] Hash de la transaction de graduation.
+- [ ] Nouvel ID du pool CPMM.
+- [ ] Preuve de disposition des LP (tx de burn / tx de lock / wallet du créateur).
+- [ ] ETA d'indexation par les agrégateurs (les wallets indexent généralement en 5 minutes).
+- [ ] Vérification du contrat du token (correspondance de l'adresse du mint sur tous les canaux d'annonce).
+
+## Pièges à éviter
+
+### 1. Autorité de mint non révoquée
+
+Si `baseMint.mintAuthority` est toujours une clé que vous contrôlez, vous pouvez minter de nouvelles offres et vendre dans votre propre courbe. Les lancements qui n'ont pas révoqué sont traités comme des arnaques par les agrégateurs et les sites de listing. Révoquez avant de lancer.
+
+### 2. Paramètres de courbe incorrects
+
+Les courbes quadratiques avec un `a` trop élevé rendent les premiers tokens quasi gratuits (prix ≈ 0) et les tokens ultérieurs absurdes. Les courbes avec un `a` trop faible rendent la courbe quasi linéaire (perd l'aspect « bonding »). Testez les paramètres sur devnet d'abord.
+
+### 3. Seuil de graduation trop élevé
+
+Si la graduation nécessite plus de capital que la demande réaliste, la courbe ne graduate jamais et les acheteurs se retrouvent bloqués avec des tokens qu'ils ne peuvent vendre qu'à la courbe (à des prix moins favorables). Choisissez un seuil que vous pouvez réellement atteindre.
+
+### 4. Arnaques au quote mint
+
+Si votre quote mint est un token personnalisé (ni SOL ni USDC), les utilisateurs ne lui feront pas confiance. Restez sur SOL ou USDC pour le quote.
+
+### 5. Oublié de financer le base vault
+
+Le SDK transfère `totalBaseSupply` depuis votre wallet lors de la création. Si votre wallet ne l'a pas, la tx est annulée. Vérifiez le solde avant de signer.
+
+### 6. LP disposal = Burn est irréversible
+
+Une fois que les LP sont envoyés à 1nc1nerator, personne ne peut retirer la liquidité, *vous y compris*. C'est le but — minimisation de la confiance. Ne choisissez pas Burn si vous n'en êtes pas sûr.
+
+### 7. Palier de frais du CPMM post-graduation
+
+Le pool diplômé utilise la configuration CPMM par défaut de LaunchLab (0,25%). Si vous vouliez 1% ou 0,01%, vous devez créer un second pool CPMM vous-même après la graduation et migrer la liquidité — peu pratique et fragmentant. Acceptez le défaut, ou lancez via la création directe de CPMM plutôt que via LaunchLab.
+
+## Références
+
+- [`products/launchlab/overview`](/fr/products/launchlab/overview) — Concept LaunchLab.
+- [`products/launchlab/bonding-curve`](/fr/products/launchlab/bonding-curve) — Mathématiques de la courbe.
+- [`products/launchlab/instructions`](/fr/products/launchlab/instructions) — Référence des instructions.
+- [`algorithms/bonding-curves`](/fr/algorithms/bonding-curves) — Mathématiques générales des bonding curves.
+
+Sources :
+
+- Module `launchpad` du SDK Raydium v2.
+- Statut de lancement via les endpoints `api-v3.raydium.io`.

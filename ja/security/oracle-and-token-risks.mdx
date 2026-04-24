@@ -1,0 +1,174 @@
+---
+title: "オラクルとトークンのリスク"
+description: "Raydiumがオラクルの入力をどのように扱うか、そしてToken-2022拡張機能（freeze authority、transfer hook、permanent delegate、default-frozen）が導入する具体的なリスク — プログラムが保護する内容とユーザーが受け入れなければならないリスクを含む。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/security/oracle-and-token-risks)
+</Info>
+
+<Info>
+  Raydiumのコアプロダクトは価格付けに外部オラクルを必要としません — プールの状態そのものがオラクルです。ただし、APIとSDKはユーザーに表示されるUSD価格のために外部オラクルを使用しており、Token-2022 mintはSPL Tokenよりも豊富なコントロール機能を持ち、その一部はプールの信頼モデルを根本的に変えます。このページでは両方を整理します。
+</Info>
+
+## Raydiumにおけるオラクル
+
+### 内部：プールがオラクルである
+
+AMM v4、CPMM、CLMMにおいて、プロトコルの「現在の価格」の定義はプールの状態のみから導出されます：
+
+- AMM v4 / CPMM: `price = vaultB_balance / vaultA_balance`（小数点を考慮）。
+- CLMM: `price = (sqrtPriceX64 / 2^64)^2 × 10^(decimalsA - decimalsB)`。
+
+swap、デポジット、引き出しの際に外部オラクルは参照されません。これがAMM設計の「トラストレス」な部分です：プールの数学が正しければ、外部の価格フィードを操作してもそれを破壊することはできません。
+
+### TWAPオラクルとしてのCLMM `ObservationState`
+
+CLMMプールは過去の`sqrt_price`スナップショットを記録する`ObservationState`アカウントを保持しています。他のプログラムはこれを使用して操作耐性のある時間加重平均価格（TWAP）を導出できます：
+
+```rust
+// A simplified TWAP: average of (current, N slots ago).
+let obs_now  = load_observation(pool, Clock::slot());
+let obs_past = load_observation(pool, Clock::slot() - 300);  // ~2 min ago
+let twap = (obs_now.price_cumulative - obs_past.price_cumulative)
+         / (obs_now.slot - obs_past.slot);
+```
+
+これはUniswap V3が使用するパターンと同じです。短期的な価格操作（クジラが一時的にプールを押し上げる）は、TWAPを破壊しません。なぜなら数百のスロットにわたって平均化されているからです。
+
+CLMM mintに対してより安全な価格フィードが必要なプログラム（清算オラクル、オプション価格付けなど）は、即時価格ではなくObservationState TWAPを使用してください。
+
+**コンポーザビリティにCLMMの即時価格を使用しないでください。** 単一の大きなswapが浅いプールでスポット価格を10%以上動かす可能性があります；TWAPはこれを緩和します。データレイアウトについては[`products/clmm/accounts#observation-state`](/ja/products/clmm/accounts)を参照してください。
+
+### 外部：フロントエンド/APIのUSD価格
+
+Raydiumのフロントエンドと`api-v3.raydium.io`はUSD値（TVL、手数料APR、$ボリューム）を表示します。これらは以下から取得されます：
+
+- **Pyth** — 主要mintのプライマリオラクル。
+- **Jupiterのアグリゲーター価格** — フォールバック。
+- **プール派生価格** — 外部オラクルカバレッジがないロングテールmint用。
+
+USD表示は純粋に装飾的なものです — オンチェーンの操作がPythを読み取ることはなく、プールの数学にUSDは使用されません。PythがあるmintのデータExpの提供を停止した場合、UIは「—」を表示します；プールは機能し続けます。
+
+### Raydiumプールにはオラクル操作は適用されない
+
+プールの状態がオラクルであるため、バグバウンティの文脈で言われるような「オラクル攻撃」は存在しません — 攻撃者が破壊できる外部の操作可能なデータソースがないからです。プールの状態に対する経済的な攻撃（フラッシュローン式の操作）については[`security/attack-vectors`](/ja/security/attack-vectors)を参照してください。
+
+## Token-2022拡張機能のリスク
+
+SPL Token-2022（別名「Token Extensions」）は拡張機能を通じてmintに設定可能な動作を追加します。一部の拡張機能は、それを含むプールの信頼プロパティを変えます。Raydiumプログラムは一部を自動的に処理し、その他をユーザー警告として表示します。
+
+### Transfer fee
+
+**概要：** 送信者がすべての転送時にmint authorityに支払う設定可能な手数料（転送額のパーセンテージ、絶対値での`maximum_fee`上限あり）。
+
+**リスク：** 手数料はmintの手数料設定authorityによって変更される可能性があります。手数料1%の時に流動性を預けても、authorityが50%に引き上げた場合、その後のswapの受取額は期待より大幅に少なくなります。
+
+**Raydiumでの緩和策：** プールはswap時に現在の`transferFeeConfig`を読み取り、数学を調整します。プール自体は破壊されませんが、ユーザーは受取額が悪化します。手数料authorityは遅延手数料変更をスケジュールすることもできます；RaydiumのUIは差し迫った手数料変更があるプールにフラグを立てます。
+
+**残存リスク：** 悪意のある手数料authorityが実行中のswap中に手数料を変更した場合、`minimumAmountOut`がダウンサイドを保護します — txはリバートします。mint発行者を信頼するなら問題ありません；信頼しないなら、LPをしないでください。
+
+### Transfer hook
+
+**概要：** 転送がカスタムバリデーションや副作用を実行するために別のプログラム（「フック」）を呼び出します。
+
+**リスク：** フックはswap中のプール内部転送を含む任意の転送をブロックできます。アップグレード可能なフックは後で悪意のあるものになる可能性があります — デポジット時に安全だったものが引き出し時にswap不能になる場合があります。
+
+**Raydiumでの緩和策：** Raydiumはプールの状態にフックプログラムIDを記載します。インテグレーションはフックプログラムIDをユーザーに表示し、期待される（アップグレード不可能で監査済みの）プログラムであることを確認できるようにする必要があります。
+
+**残存リスク：** フックがアップグレード可能でそのauthorityが敵対的になった場合、プールはフリーズされる可能性があります。Raydiumはtransfer hookのあるプールをブロックしませんが、フラグを立てます。transfer hookプールへのLPは、フックが安全と確認された場合のみにしてください。
+
+### Freeze authority
+
+**概要：** mintのfreeze authorityはそのmintを保有する任意のトークンアカウントをフリーズし、すべての転送を防止できます。
+
+**リスク：** プールのvaultアカウントをフリーズできるfreeze authorityは実質的にプールをシャットダウンします — ユーザーは引き出せず、トレーダーはswapできません。これはSPL Token *と* Token-2022の両方に適用されます；Token-2022で新しく生じたリスクではありませんが、依然としてリスクです。
+
+**Raydiumでの緩和策：** プログラムレベルでの対策なし — SPL Tokenのフリーズはプールに対して不透明です。RaydiumのUIはフリーズ可能なmintを持つプールに警告を表示します。デポジットするユーザーはfreeze authorityがnullであるか、信頼できるマルチシグであることを確認してください（USDCにはfreeze authorityがあります；それは発行者のCircleです）。
+
+**残存リスク：** フリーズ可能なmintはフリーズされる可能性があることを受け入れてください。主要なmint（USDC、USDT、USDY）は発行者が保持するfreeze authorityを持ち、規制遵守のためにのみ使用されます；これは通常許容範囲内です。
+
+### Permanent delegate
+
+**概要：** 承認なしに任意のホルダーからトークンを転送できるpermanent delegateを指定するToken-2022拡張機能。
+
+**リスク：** Permanent delegateはいつでもプールのvaultを空にできます。
+
+**Raydiumでの緩和策：** CPMMとCLMMは、permanent delegateを持つmintのプール**作成を拒否します**。初期化はリバートします。既存のRaydiumプールにpermanent-delegate mintはありません。
+
+**残存リスク：** ゼロ（チェックが正しい限り、両方の監査で確認済み）。
+
+### Non-transferable
+
+**概要：** ホルダーが転送できないmint。
+
+**リスク：** プールはユーザーのATAとプールのvault間でトークンを移動するために転送可能性に依存しています。Non-transferable mintはプールを自明に壊します。
+
+**Raydiumでの緩和策：** non-transferable mintではプール作成がリバートします。Farmもnon-transferableのステーキングmintを拒否します。
+
+### Default-frozen / close-authority / interest-bearing
+
+Raydiumが処理する影響が小さい拡張機能：
+
+- **Default-frozen**: 新しいトークンアカウントは使用前にthawが必要です。RaydiumはATA作成時にこれを透過的に処理します。
+- **Close-authority**: 指定されたauthorityがトークンアカウントを閉じることができます。プールのvaultはプールのプログラム派生authorityが所有しているため、*mint*のclose-authorityはvaultには適用されません。
+- **Interest-bearing**: 表示残高が利息を積算します；`amount`は固定のままですが`uiAmount`は増加します。Raydiumプールの数学は`amount`を使用し、利息積算ではありません；表示は別途調整されます。
+
+### Mint authority
+
+Token-2022固有のリスクではありませんが、注目に値します：mintがmint authorityを保持している場合、保持者は自由に供給を増やすことができます。ローンチ済みトークンの場合、これはプールの現在の価格でLPを希薄化します。LaunchLabはmint authorityがnullでない限りローンチの作成を拒否します。
+
+## UIにおけるリスクラベル
+
+Raydiumのフロントエンドは各プールに該当するリスクタグを付けます：
+
+- **TRANSFER_FEE** — ゼロ以外のtransfer fee。
+- **TRANSFER_HOOK** — transfer hook拡張機能が有効。
+- **FREEZE** — mintにfreeze authorityがある。
+- **MINT** — mintにmint authorityがある（供給が膨張する可能性がある）。
+- **CLOSE** — mintにclose authorityがある。
+
+RaydiumのAPIを使用するアグリゲーターはこれらのラベルをユーザーに表示する必要があります。
+
+## インテグレーターチェックリスト
+
+Raydiumプールとコンポーズする前に：
+
+- [ ] `getMint(mint, TOKEN_2022_PROGRAM_ID)`を使用して各mintの拡張機能を確認する。
+- [ ] いずれかのmintにpermanent_delegateまたはnon_transferableがあるプールをスキップする（Raydiumには存在しないはずですが、多層防御として）。
+- [ ] 両方のmintのfreeze authorityを確認する；nullまたは信頼できるauthorityのみ。
+- [ ] Transfer hookプールの場合、フックプログラムIDをホワイトリストと照合して確認する。
+- [ ] Transfer feeシナリオに対してエクスポージャーをサイジングする（手数料が最大になった場合は？）。
+- [ ] デリバティブ価格付けにはスポット価格ではなくCLMM TWAP（ObservationState）を使用する。
+
+## 残存リスク受け入れに関する声明
+
+Raydiumのプログラムはプログラムレベルで実施できることを実施します：
+
+- プール作成はpermanent-delegate / non-transferable mintを拒否します。
+- Swapの数学は現在のtransfer feeに対して正しく調整されます。
+- ObservationStateは操作耐性のあるオラクルを提供します。
+
+ユーザーが受け入れなければならない残存リスク：
+
+- mintのfreeze authorityがプールをフリーズできます。
+- mintの手数料authorityがtransfer feeをいつでも（`maximum_fee`の上限まで）引き上げることができます。
+- Transfer hookプログラムが悪意のあるコードにアップグレードされる可能性があります。
+- Interest-bearing mintの積算レートが変更される可能性があります。
+
+適切な防御策はLP前のデューデリジェンスです：信頼していない集中したauthorityを持つmintのプールにデポジットしないでください。Raydiumはその信頼をあなたの代わりに決めることはできません；関連する事実を表示することしかできません。
+
+## 参照リンク
+
+- [`algorithms/token-2022-transfer-fees`](/ja/algorithms/token-2022-transfer-fees) — transfer-fee mintの数学的調整。
+- [`security/attack-vectors`](/ja/security/attack-vectors) — これらのリスクが具体的な攻撃としてどのように現れるか。
+- [`integration-guides/wallet-integration`](/ja/integration-guides/wallet-integration) — Token-2022リスクラベルの表示。
+- [`products/clmm/accounts`](/ja/products/clmm/accounts) — ObservationStateレイアウト。
+
+出典：
+
+- [SPL Token-2022拡張機能ドキュメント](https://spl.solana.com/token-2022/extensions)。
+- プール初期化バリデーションロジック：`src/raydium/cpmm/instrument.ts`、`src/raydium/clmm/instrument.ts`。
+- [Pyth](https://pyth.network) — フロントエンドで使用される外部価格オラクル。

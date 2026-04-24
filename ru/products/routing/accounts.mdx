@@ -1,0 +1,104 @@
+---
+title: "Аккаунты роутинга"
+description: "Как аккаунты передаются на каждом хопе в программе AMM Routing: пользовательские ATA для каждого промежуточного токена, затем блок аккаунтов для каждого участка маршрута."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/products/routing/accounts)
+</Info>
+
+## Структура аккаунтов: пользовательские ATA на всём протяжении маршрута
+
+Каждый активный вариант свопа направляет промежуточные токены через **ATA, контролируемые пользователем**. Пользователь владеет входящим ATA, каждым промежуточным ATA и итоговым выходящим ATA. В активной поверхности нет общего / принадлежащего роутеру промежуточного токен-аккаунта.
+
+Свойства:
+
+- Пользователь владеет одним ATA на каждый промежуточный токен.
+- Пользователь предоставляет каждый ATA в списке аккаунтов.
+- Каждый промежуточный ATA должен уже существовать (инициализируйте его с помощью `CreateSyncNative` для wSOL или через программу SPL Associated Token Account для любого другого mint перед роутингом).
+- Роутер переводит средства из одного ATA в vault следующего пула на каждом хопе.
+- Каждый промежуточный ATA завершает маршрут с тем же балансом, с которого начал — маршрут потребляет то, что произвёл предыдущий хоп.
+
+Пример потока для маршрута `USDC → SOL → STEP`:
+
+```
+Accounts list:
+  [
+    USDC_input_ata (user, signer),
+    SOL_intermediate_ata (user),
+    STEP_output_ata (user),
+    token_program,
+
+    amm_program_1, *amm1_accounts,    // hop 1: USDC → SOL
+    amm_program_2, *amm2_accounts,    // hop 2: SOL → STEP
+  ]
+
+Hop 1: USDC_input_ata → AMM1 → SOL_intermediate_ata
+Hop 2: SOL_intermediate_ata → AMM2 → STEP_output_ata
+```
+
+## Структура аккаунтов на каждом хопе
+
+Аккаунты каждого хопа передаются последовательно. Роутер определяет дочернюю программу, считывая первый аккаунт в блоке каждого хопа (ID программы), затем направляет вызов к нужному обработчику.
+
+Для каждого хопа роутер ожидает аккаунты, сгруппированные следующим образом:
+
+```
+[
+  program_id,         // Identifies which pool program (AMM v4, CPMM, CLMM, Stable)
+  *child_accounts,    // All accounts required by that pool's swap instruction
+]
+```
+
+Дочерние аккаунты различаются в зависимости от типа пула:
+
+### Хоп AMM v4
+
+Около 18 аккаунтов: pool, authority, vaults, mints, аккаунты рынка OpenBook (сохранены в списке аккаунтов для обратной совместимости, хотя интеграция AMM v4 с OpenBook более не активна), token programs. Полный список см. в [`products/amm-v4/accounts`](/ru/products/amm-v4/accounts).
+
+### Хоп CPMM
+
+Около 11–13 аккаунтов: pool state, authority, vaults (2), mints (2), token programs, system program, associated token program. См. [`products/cpmm/accounts`](/ru/products/cpmm/accounts).
+
+### Хоп CLMM
+
+Около 15+ аккаунтов: pool, tick arrays, vaults, mints, observation state, signer, token programs. См. [`products/clmm/accounts`](/ru/products/clmm/accounts).
+
+### Хоп Stable
+
+Аналогично AMM v4. См. [`products/stable/accounts`](/ru/products/stable/accounts).
+
+## Поток токенов и владение ATA
+
+- Вызывающая сторона подписывает с помощью `user_input_ata`.
+- Вызывающая сторона **должна владеть** всеми входящими, промежуточными и выходящими ATA. Роутер отклонит транзакцию, если владелец любого промежуточного ATA не является подписантом.
+- Баланс `user_input_ata` вызывающей стороны должен быть достаточен для входных данных первого хопа (`amount_in` для тегов 0 / 8 или `maximum_amount_in` для тегов 1 / 9).
+- Каждый промежуточный ATA должен уже существовать в сети. Если его нет — создайте его заблаговременно, как правило через [программу SPL Associated Token Account](https://spl.solana.com/associated-token-account) или с помощью `CreateSyncNative` (тег 5) для wSOL ATA.
+
+## Инструкция CreateSyncNative
+
+Если вам нужно маршрутизировать через wrapped SOL и вы не хотите вручную создавать и синхронизировать wSOL ATA, используйте [`CreateSyncNative`](/ru/products/routing/instructions#createsyncnative-tag-5) (тег 5):
+
+```
+CreateSyncNative(amount)
+```
+
+Это создаёт wSOL ATA в кошельке вызывающей стороны, переводит `amount` SOL в него через System Program и синхронизирует — всё в одной инструкции. Удобно для инициализации нового wSOL ATA перед роутингом.
+
+## Инструкция CloseTokenAccount
+
+После завершения маршрута вы можете закрыть любой промежуточный ATA — чаще всего wSOL ATA — чтобы вернуть аренду. Используйте [`CloseTokenAccount`](/ru/products/routing/instructions#closetokenaccount-tag-6) (тег 6):
+
+```
+CloseTokenAccount
+```
+
+Перед закрытием токен-аккаунт должен иметь нулевой баланс токенов; роутер не опустошит его автоматически.
+
+## Что дальше
+
+- [`products/routing/instructions`](/ru/products/routing/instructions) — форматы аргументов и порядок списка аккаунтов для каждой инструкции.
+- [`products/routing/code-demos`](/ru/products/routing/code-demos) — построение маршрута на TypeScript.
+- [`reference/program-addresses`](/ru/reference/program-addresses) — ID дочерних программ.

@@ -1,0 +1,371 @@
+---
+title: "CLMM 账户"
+description: "CLMM 池涉及的每个账户：PoolState、AmmConfig、TickArrayState、TickArrayBitmapExtension、PersonalPositionState、ProtocolPositionState 和 Observation。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/clmm/accounts)
+</Info>
+
+<Info>
+  本页描述每个账户的**布局和作用**。种子地址为规范形式，列于 [`reference/program-addresses`](/zh/reference/program-addresses)。CLMM 池比 CPMM 池涉及更多账户，因为流动性是稀疏地存储在 tick 范围内的；理解这种稀疏性是本页的核心内容。
+</Info>
+
+## 账户清单
+
+一个运行中的 CLMM 池由以下账户族描述。除两个 mint 及其 vault 外，所有账户均由 CLMM 程序拥有。
+
+| 账户 | 用途 | 每个池的数量 |
+|---------|---------|----------------|
+| `AmmConfig` | 费率档位：交易费率、协议分成、基金分成、默认 tick 间距。在该档位的所有池之间共享。 | 1（共享） |
+| `PoolState` | 当前 `sqrt_price_x64`、当前 tick、总流动性、费用增长全局变量、奖励信息、观测指针。 | 1 |
+| `TickArrayState` | 一组 `TICK_ARRAY_SIZE` 个相邻 tick 的块。仅按需初始化。 | 0 ≤ N ≤ 范围 |
+| `TickArrayBitmapExtension` | 溢出位图，追踪超出 `PoolState` 内联位图范围的 tick 数组是否存在。 | 0 或 1 |
+| `PersonalPositionState` | 每个 LP 仓位一个。存储范围、流动性以及上次更新时的费用/奖励增长快照。授权 = NFT 持有者。 | 每个仓位 1 个 |
+| `ProtocolPositionState` | 每个 `(pool, tick_lower, tick_upper)` 组合一个。聚合同一范围内的所有个人仓位。 | 每个唯一范围 1 个 |
+| 仓位 NFT mint | 供应量为 1 的 Mint，与 `PersonalPositionState` 关联。转移 NFT 即转移仓位。 | 每个仓位 1 个 |
+| `ObservationState` | 用于 TWAP 的价格观测环形缓冲区。 | 1 |
+| `token_0_vault`、`token_1_vault` | 持有池余额的代币账户。由池授权地址拥有。 | 2 |
+
+## `PoolState`
+
+池的实时状态，每次 swap 和每次仓位变更时均会读取。
+
+```rust
+// programs/amm/src/states/pool.rs
+pub struct PoolState {
+    pub bump:           [u8; 1],
+    pub amm_config:     Pubkey,            // fee tier binding
+    pub owner:          Pubkey,            // admin (multisig)
+    pub token_mint_0:   Pubkey,
+    pub token_mint_1:   Pubkey,
+    pub token_vault_0:  Pubkey,
+    pub token_vault_1:  Pubkey,
+    pub observation_key: Pubkey,
+
+    pub mint_decimals_0: u8,
+    pub mint_decimals_1: u8,
+    pub tick_spacing:   u16,               // inherited from amm_config at init
+
+    pub liquidity:      u128,              // total active (in-range) liquidity
+    pub sqrt_price_x64: u128,              // Q64.64 of sqrt(price)
+    pub tick_current:   i32,               // current tick index
+
+    pub padding3:       u16,
+    pub padding4:       u16,
+
+    // Global fee growth per unit of liquidity, Q64.64.
+    pub fee_growth_global_0_x64: u128,
+    pub fee_growth_global_1_x64: u128,
+
+    // Accrued-but-not-swept protocol fees (per mint).
+    pub protocol_fees_token_0: u64,
+    pub protocol_fees_token_1: u64,
+
+    // Cumulative directional swap volume — informational, not used in math.
+    pub swap_in_amount_token_0:  u128,
+    pub swap_out_amount_token_1: u128,
+    pub swap_in_amount_token_1:  u128,
+    pub swap_out_amount_token_0: u128,
+
+    // Status bitmask: bit0 disables open-position / increase-liquidity,
+    // bit1 disables decrease-liquidity, bit2 disables collect-fee,
+    // bit3 disables collect-reward, bit4 disables swap.
+    pub status:  u8,
+    pub padding: [u8; 7],
+
+    // Live reward streams (up to REWARD_NUM = 3).
+    pub reward_infos: [RewardInfo; 3],
+
+    // Inline bitmap tracking initialized tick-arrays in the primary range.
+    pub tick_array_bitmap: [u64; 16],
+
+    pub total_fees_token_0: u64,           // lifetime counters (informational)
+    pub total_fees_claimed_token_0: u64,
+    pub total_fees_token_1: u64,
+    pub total_fees_claimed_token_1: u64,
+
+    pub fund_fees_token_0: u64,
+    pub fund_fees_token_1: u64,
+
+    pub open_time:    u64,                 // currently disabled by the program
+    pub recent_epoch: u64,
+
+    // Reserved for future upgrades.
+    pub padding1: [u64; 24],
+    pub padding2: [u64; 32],
+}
+```
+
+你实际会用到的字段：
+
+- **`sqrt_price_x64`** 和 **`tick_current`** 是池的价格状态。每次 swap 时会同步更新。`tick_current` 是 `log_{1.0001}(price)` 的向下取整值。
+- **`liquidity`** 是**活跃**流动性——所有范围包含 `tick_current` 的仓位的 `L` 值之和。每当 swap 穿越一个 tick，以及每当仓位开仓/关仓/调整时都会变化。
+- **`fee_growth_global_{0,1}_x64`** 是整个池历史中每单位流动性累计赚取的费用。仓位通过读取该值来计算其应得收益。
+- **`tick_spacing`** 在初始化时锁定至 `AmmConfig`，之后不再变化。它决定哪些 tick 索引可以作为仓位端点。
+- **`tick_array_bitmap`** 是一个**内联**位图，覆盖当前价格附近常用的 tick 范围。对于仓位范围延伸很远的池，溢出追踪存储在单独的 `TickArrayBitmapExtension` 账户中。
+
+## `AmmConfig`
+
+```rust
+pub struct AmmConfig {
+    pub bump: u8,
+    pub index: u16,                       // uses "amm_config"+u16 seed
+
+    pub owner:             Pubkey,        // admin
+    pub protocol_fee_rate: u32,           // fraction of trade fee to protocol, denom 1e6
+    pub trade_fee_rate:    u32,           // trade fee in 1e6ths of volume
+    pub tick_spacing:      u16,           // default spacing for pools using this config
+    pub fund_fee_rate:     u32,           // fraction of trade fee to fund, denom 1e6
+    pub padding_u32: u32,
+
+    pub fund_owner: Pubkey,
+    pub padding: [u64; 3],
+}
+```
+
+一组典型的已发布 CLMM 费率档位（请通过 `GET https://api-v3.raydium.io/main/clmm-config` 确认）：
+
+| 索引 | `trade_fee_rate` | Tick 间距 | 典型用途 |
+|-------|------------------|--------------|-------------|
+| 0 | `100`（0.01%） | 1 | 稳定币对，USDC/USDT |
+| 1 | `500`（0.05%） | 10 | 相关性强的蓝筹资产 |
+| 2 | `2_500`（0.25%） | 60 | 标准交易对 |
+| 3 | `10_000`（1.00%） | 200 | 高波动或长尾资产 |
+
+`protocol_fee_rate` 和 `fund_fee_rate` 是交易费的分成比例；约定与 CPMM 相同。参见 [`products/clmm/fees`](/zh/products/clmm/fees)。
+
+## `TickArrayState`
+
+CLMM 不为每个 tick 单独存储一条记录，那样会产生数十亿个账户。它将 **`TICK_ARRAY_SIZE` 个相邻的已初始化或未初始化的 tick**（通常为 60 或 88，取决于程序版本）分组到一个 `TickArrayState` 中，在首次使用时懒加载创建。
+
+```rust
+pub const TICK_ARRAY_SIZE: usize = 60;
+pub const TICK_ARRAY_SIZE_USIZE: usize = 60;
+
+pub struct TickArrayState {
+    pub pool_id:                Pubkey,
+    pub start_tick_index:       i32,                            // lowest tick in this array
+    pub ticks:                  [TickState; TICK_ARRAY_SIZE],   // 60 entries
+    pub initialized_tick_count: u8,
+    pub recent_epoch:           u64,
+    pub padding:                [u8; 107],
+}
+
+pub struct TickState {
+    pub tick:                       i32,
+    pub liquidity_net:              i128,                       // ΔL when crossing this tick upward
+    pub liquidity_gross:            u128,                       // total L referencing this tick
+    pub fee_growth_outside_0_x64:   u128,                       // see math.mdx
+    pub fee_growth_outside_1_x64:   u128,
+    pub reward_growths_outside_x64: [u128; 3],
+    pub padding:                    [u32; 13],
+}
+```
+
+规则：
+
+- 仓位端点 tick *t* 必须满足 `t % tick_spacing == 0`。程序会拒绝不符合间距要求的仓位。
+- tick 所在的**数组**位于 `floor(t / (TICK_ARRAY_SIZE * tick_spacing)) * (TICK_ARRAY_SIZE * tick_spacing)`。
+- tick 数组是懒加载初始化的：第一个触及未初始化数组的仓位或 swap 会创建它，并支付租金。
+- tick 数组**只有在** `initialized_tick_count == 0` 时才可关闭——即其中没有任何 tick 被引用。SDK 通过清理辅助函数间接将此操作暴露为 `ClosePosition`。
+
+### `TickArrayBitmapExtension`
+
+`PoolState.tick_array_bitmap`（内联）覆盖"接近当前价格"的范围——±1,024 个 tick 数组。超出该范围（极端 tick 值）时，程序维护一个扩展账户：
+
+```rust
+pub struct TickArrayBitmapExtension {
+    pub pool_id: Pubkey,
+    pub positive_tick_array_bitmap: [[u64; 8]; 14],
+    pub negative_tick_array_bitmap: [[u64; 8]; 14],
+}
+```
+
+如果你的仓位范围是"正常"的，则无需关心扩展账户。全范围仓位（例如 `(MIN_TICK, MAX_TICK)`）需要它；SDK 会自动解析。
+
+## 仓位
+
+一个 CLMM 仓位是由三个账户加一个 mint 组成的**捆绑包**：
+
+### 仓位 NFT mint
+
+一个供应量为 1 的 SPL Token mint。mint 的地址是确定性 PDA；持有者钱包中的仓位 NFT 只是持有该单一代币的 ATA。转移 NFT 是仓位易手的方式——程序将授权绑定到**当前持有 NFT ATA 余额的账户**，而不是状态中存储的某个 Pubkey。
+
+### `PersonalPositionState`
+
+每个开放仓位一个。以 NFT mint 为索引键。
+
+```rust
+pub struct PersonalPositionState {
+    pub bump: [u8; 1],
+    pub nft_mint: Pubkey,                 // this position's NFT mint
+    pub pool_id:  Pubkey,
+
+    pub tick_lower_index: i32,
+    pub tick_upper_index: i32,
+
+    pub liquidity: u128,                  // this position's L
+
+    // Fee-growth snapshots at last time the position was touched.
+    pub fee_growth_inside_0_last_x64: u128,
+    pub fee_growth_inside_1_last_x64: u128,
+    pub token_fees_owed_0: u64,           // accrued since last collect
+    pub token_fees_owed_1: u64,
+
+    pub reward_infos: [PositionRewardInfo; 3],
+    pub recent_epoch: u64,
+    pub padding: [u64; 7],
+}
+
+pub struct PositionRewardInfo {
+    pub growth_inside_last_x64: u128,
+    pub reward_amount_owed: u64,
+}
+```
+
+### `ProtocolPositionState`
+
+每个 `(pool, tick_lower, tick_upper)` 组合一个。相同范围的多个个人仓位共享它；tick 映射实际引用的是它来进行聚合流动性记账。
+
+```rust
+pub struct ProtocolPositionState {
+    pub bump: u8,
+    pub pool_id: Pubkey,
+    pub tick_lower_index: i32,
+    pub tick_upper_index: i32,
+    pub liquidity: u128,                  // sum of all personal position Ls in this range
+
+    pub fee_growth_inside_0_last_x64: u128,
+    pub fee_growth_inside_1_last_x64: u128,
+    pub token_fees_owed_0: u64,
+    pub token_fees_owed_1: u64,
+
+    pub reward_growth_inside: [u128; 3],
+    pub padding: [u64; 7],
+}
+```
+
+为什么要两层结构？池级别的数学运算基于**范围**，而不是单个仓位。协议仓位是 tick 所引用的对象。每个个人仓位则是对其协议仓位的分数权益主张，在收取时结算。
+
+## Observation
+
+```rust
+pub const OBSERVATION_NUM: usize = 100;
+
+pub struct Observation {
+    pub block_timestamp: u32,
+    pub tick_cumulative: i64,                            // Σ tick_current × Δt
+    pub padding:         [u64; 4],
+}
+
+pub struct ObservationState {
+    pub initialized:       bool,
+    pub recent_epoch:      u64,
+    pub observation_index: u16,
+    pub pool_id:           Pubkey,
+    pub observations:      [Observation; OBSERVATION_NUM], // 100 entries
+    pub padding:           [u64; 4],
+}
+```
+
+CLMM 的观测缓冲区存储的是**累积 tick**，而非累积价格。外部消费者通过 `(tick_cumulative[t1] − tick_cumulative[t0]) / (t1 − t0)` 计算某时间段内的几何平均价格，再用 `price = 1.0001 ** tick` 换算。参见 [`algorithms/clmm-math`](/zh/algorithms/clmm-math)。
+
+## 推导关键账户
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+
+const CLMM_PROGRAM_ID = new PublicKey(
+  "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
+); // see reference/program-addresses
+
+function i32ToBytes(n: number): Buffer {
+  const b = Buffer.alloc(4);
+  b.writeInt32BE(n);
+  return b;
+}
+
+export function deriveClmmAccounts(
+  ammConfig: PublicKey,
+  token0Mint: PublicKey,           // must already be sorted
+  token1Mint: PublicKey,
+) {
+  const [poolState] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool"), ammConfig.toBuffer(),
+     token0Mint.toBuffer(), token1Mint.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  const [observation] = PublicKey.findProgramAddressSync(
+    [Buffer.from("observation"), poolState.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  const [tickArrayBitmapExtension] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_tick_array_bitmap_extension"), poolState.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  return { poolState, observation, tickArrayBitmapExtension };
+}
+
+export function deriveTickArray(
+  pool: PublicKey,
+  startTickIndex: number,
+) {
+  const [tickArray] = PublicKey.findProgramAddressSync(
+    [Buffer.from("tick_array"), pool.toBuffer(), i32ToBytes(startTickIndex)],
+    CLMM_PROGRAM_ID,
+  );
+  return tickArray;
+}
+
+export function derivePositionAccounts(
+  nftMint: PublicKey,
+  pool: PublicKey,
+  tickLower: number,
+  tickUpper: number,
+) {
+  const [personalPosition] = PublicKey.findProgramAddressSync(
+    [Buffer.from("position"), nftMint.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  const [protocolPosition] = PublicKey.findProgramAddressSync(
+    [Buffer.from("position"),
+     pool.toBuffer(),
+     i32ToBytes(tickLower),
+     i32ToBytes(tickUpper)],
+    CLMM_PROGRAM_ID,
+  );
+  return { personalPosition, protocolPosition };
+}
+```
+
+种子字符串应始终与链上 IDL 及 [`reference/program-addresses`](/zh/reference/program-addresses) 进行交叉核对。
+
+## 生命周期快速参考
+
+| 事件 | 创建的账户 | 销毁的账户 |
+|-------|------------------|---------------------|
+| `CreatePool` | `poolState`、`observation`、`token_0_vault`、`token_1_vault` | — |
+| `OpenPosition[WithToken22Nft]` | NFT mint + ATA、`personalPosition`、（通常）`protocolPosition`、可能新建 `tickArrayState`、若尚不存在则创建 `tickArrayBitmapExtension` | — |
+| `IncreaseLiquidity` | 可能新建 `tickArrayState` | — |
+| `DecreaseLiquidity` | — | 可能关闭 tick 条目（但不关闭数组） |
+| `ClosePosition` | — | NFT mint、`personalPosition` |
+| `SwapV2` | 可能新建 `tickArrayState` | — |
+| `CollectRewards` | — | — |
+| `UpdateRewardInfos` | — | — |
+
+Tick 数组和位图扩展账户会持续存在，直到其中没有任何 tick 被引用为止。SDK 和 UI 提供"清理"辅助功能，用于关闭未被引用的账户并退还租金。
+
+## 各主题的阅读指引
+
+- **Tick 数学与范围机制**：[`products/clmm/ticks-and-positions`](/zh/products/clmm/ticks-and-positions)。
+- **Swap 遍历与费用增长数学**：[`products/clmm/math`](/zh/products/clmm/math)。
+- **指令账户列表**：[`products/clmm/instructions`](/zh/products/clmm/instructions)。
+- **费用与奖励累计**：[`products/clmm/fees`](/zh/products/clmm/fees)。
+- **规范程序 ID 与种子**：[`reference/program-addresses`](/zh/reference/program-addresses)。
+
+来源：
+
+- [`raydium-io/raydium-clmm` — `programs/amm/src/states`](https://github.com/raydium-io/raydium-clmm)

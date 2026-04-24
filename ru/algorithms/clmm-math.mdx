@@ -1,0 +1,253 @@
+---
+title: "Математика концентрированной ликвидности"
+description: "Представление sqrt-price, формулы перевода ликвидности в количество, шаги свопа на одном и нескольких тиках, учёт накопленных комиссий — математика Raydium CLMM."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/algorithms/clmm-math)
+</Info>
+
+<Info>
+  Эта страница содержит вывод формул, лежащих в основе CLMM. Об on-chain реализации см. [`products/clmm/math`](/ru/products/clmm/math) (ссылается на эту страницу) и [`products/clmm/ticks-and-positions`](/ru/products/clmm/ticks-and-positions) (объясняет мотивацию тиковой решётки).
+</Info>
+
+## Почему sqrt-price, а не price
+
+CLMM семейства Uniswap v3 представляют цену как её квадратный корень, хранящийся в формате с фиксированной точкой `Q64.64`:
+
+```
+sqrt_price_x64 = floor(sqrt(price) · 2^64)
+```
+
+Три причины:
+
+1. **Линейная математика ликвидности.** Количество token0 или token1 в диапазоне цен оказывается линейной функцией `sqrt_price`, а не `price`. Хранение `sqrt_price` позволяет шагу свопа использовать эти линейные формулы без вычисления квадратного корня.
+2. **Контроль переполнения.** `sqrt_price · L` помещается в `u256` при всех разумных параметрах; `price · L` может переполниться значительно быстрее.
+3. **Единообразная математика тиков.** Поскольку тики определены как `1.0001^i`, `sqrt(price) = 1.00005^i` является точной степенью лестницы 1.00005. Каждый переход через тик сводится к небольшому умножению в пространстве `sqrt_price_x64`.
+
+Цена и sqrt-price взаимно однозначно связаны: `price = (sqrt_price_x64 / 2^64)^2`.
+
+## Тиковая решётка
+
+Цены дискретизируются на сетке:
+
+```
+price(tick_i) = 1.0001^i
+```
+
+`tick_i` — это `i32`. Допустимый диапазон: `[MIN_TICK, MAX_TICK] = [−443636, 443636]`, что даёт диапазон цен примерно `[2^−128, 2^128]`. Параметр `tick_spacing` каждого пула задаётся его уровнем комиссии: меньший шаг для узких пар (например, стейблкоин-тир 0.01% использует шаг 1), больший — для волатильных пар (тир 0.25% использует 60, тир 1% — 200).
+
+У позиций `tick_lower` и `tick_upper` должны быть кратны `tick_spacing`. Активными тиками пула (теми, где ликвидность начинается или заканчивается) являются единственные тики, которые учитываются в шаге свопа.
+
+## Перевод ликвидности в количество
+
+Для позиции с ликвидностью `L` и диапазоном цен `[sqrt_lo, sqrt_hi]` (все значения `sqrt_price`):
+
+| Состояние пула | Количество token0 | Количество token1 |
+|----------------|-------------------|-------------------|
+| Цена выше диапазона (`sqrt_p ≥ sqrt_hi`) | 0 | `L · (sqrt_hi − sqrt_lo)` |
+| Цена в диапазоне | `L · (sqrt_hi − sqrt_p) / (sqrt_p · sqrt_hi)` | `L · (sqrt_p − sqrt_lo)` |
+| Цена ниже диапазона (`sqrt_p ≤ sqrt_lo`) | `L · (sqrt_hi − sqrt_lo) / (sqrt_lo · sqrt_hi)` | 0 |
+
+Вывод: локальное дифференцирование инварианта CPMM. Внутри любого одного тикового диапазона позиция ведёт себя как CPMM с виртуальными резервами `(x_v, y_v)`, подобранными так, чтобы текущее состояние пула `(sqrt_p, L)` было согласовано с `L = sqrt(x_v · y_v)`. Интегрирование от `sqrt_p` до границы диапазона даёт указанные выше количества.
+
+**Обратные формулы** (используются при минтинге позиции на заданный `amount0` или `amount1`):
+
+```
+L_from_amount0(amount0, sqrt_lo, sqrt_hi, sqrt_p) =
+    amount0 · sqrt_p · sqrt_hi / (sqrt_hi − sqrt_p)
+
+L_from_amount1(amount1, sqrt_lo, sqrt_hi, sqrt_p) =
+    amount1 / (sqrt_p − sqrt_lo)
+
+// Для симметричного депозита в позицию в диапазоне берём минимум.
+L = min(L_from_amount0, L_from_amount1)
+```
+
+## Шаг свопа на одном тике
+
+Внутри одного тикового диапазона пул ведёт себя как CPMM. При текущем `sqrt_p` и целевом `sqrt_target`:
+
+```
+Δamount0_step = L · (sqrt_target − sqrt_p) / (sqrt_p · sqrt_target)     // при свопе в token0
+Δamount1_step = L · (sqrt_target − sqrt_p)                              // при свопе в token1
+```
+
+### Шаг с точным входом
+
+При заданном `Δin_remaining`:
+
+```
+// Кандидат нового sqrt_p при заполнении до границы тика:
+sqrt_after_full = sqrt_target
+amount_to_full  = Δamount_in_to_reach(sqrt_p → sqrt_target)
+
+if Δin_remaining ≥ amount_to_full:
+    // расходуем остаток корзины
+    sqrt_p'         = sqrt_target
+    Δin_consumed    = amount_to_full
+    Δout            = amount_out_at_boundary
+else:
+    // не пересекаем тик; вычисляем конечный sqrt_p
+    sqrt_p'         = L · sqrt_p / (L + Δin_remaining · sqrt_p)      // для свопов 0→1
+    Δin_consumed    = Δin_remaining
+    Δout            = L · (sqrt_p − sqrt_p')                          // пропорционально Δsqrt
+```
+
+Своп `0→1` понижает `sqrt_p` (цена падает при продаже token0). Своп `1→0` её повышает. Формулы симметричны при перестановке `sqrt_p` и `sqrt_target`.
+
+### Шаг с точным выходом
+
+Аналогичная структура, только решается задача для `Δin`.
+
+## Цикл свопа на нескольких тиках
+
+Своп итерирует по тикам до тех пор, пока входное количество не исчерпается или не достигнется лимит цены:
+
+```
+while Δin_remaining > 0 and sqrt_p != sqrt_price_limit:
+    next_tick = find_next_initialized_tick(pool.tick_current, direction)
+    sqrt_target = min(next_tick.sqrt_price, sqrt_price_limit)       // направленно
+
+    (Δin, Δout, sqrt_p') = single_step(sqrt_p, sqrt_target, L, Δin_remaining)
+
+    Δin_remaining -= Δin
+    accumulated_out += Δout
+
+    if sqrt_p' == next_tick.sqrt_price:
+        // пересечение тика
+        L += next_tick.liquidity_net * direction_sign
+        flip_fee_growth_outside(next_tick)
+        pool.tick_current = next_tick.tick_index
+    sqrt_p = sqrt_p'
+```
+
+Каждый `single_step` использует текущее значение `L` пула. `L` изменяется **только** при пересечении инициализированного тика. Ликвидность между тиками постоянна — именно это делает математику шага замкнутой.
+
+`liquidity_net` тика — это знаковая сумма ликвидностей позиций, начинающихся на этом тике, минус позиции, заканчивающиеся на нём. Пересечение вверх прибавляет `liquidity_net`; пересечение вниз вычитает его.
+
+## Аккумуляторы роста комиссий
+
+CLMM отслеживает комиссии на единицу активной ликвидности по каждому токену — глобально и по тикам:
+
+```
+fee_growth_global_0_x64     // Q64.64, монотонно возрастает
+fee_growth_global_1_x64
+tick.fee_growth_outside_0_x64   // «комиссии, накопленные пока этот тик был вне активного диапазона»
+tick.fee_growth_outside_1_x64
+```
+
+На каждом `single_step`:
+
+```
+step_lp_fee = (Δin · fee_rate) · (1 − protocol_fraction − fund_fraction)
+fee_growth_global += step_lp_fee · 2^64 / L     // только для стороны входного токена
+```
+
+(Значение `fee_growth_global` другого токена на этом шаге не меняется, так как на вход подаётся только один токен.)
+
+При пересечении тика программа **инвертирует** `fee_growth_outside`:
+
+```
+tick.fee_growth_outside_0_x64 = fee_growth_global_0_x64 − tick.fee_growth_outside_0_x64
+tick.fee_growth_outside_1_x64 = fee_growth_global_1_x64 − tick.fee_growth_outside_1_x64
+```
+
+«Outside» — относительно `tick_current`. Когда `tick_current` выше тика, outside означает «ниже». Когда ниже — означает «выше». Инверсия меняет интерпретацию.
+
+### `fee_growth_inside` для позиции
+
+Для позиции `[tick_lower, tick_upper]` и текущего `tick_current`:
+
+```
+if tick_current >= tick_upper:
+    inside = tick_lower.fee_growth_outside − tick_upper.fee_growth_outside
+else if tick_current < tick_lower:
+    inside = tick_upper.fee_growth_outside − tick_lower.fee_growth_outside
+else:     // позиция в диапазоне
+    inside = fee_growth_global
+           − tick_lower.fee_growth_outside
+           − tick_upper.fee_growth_outside
+```
+
+Невостребованные комиссии позиции по стороне токена `s`:
+
+```
+tokens_owed_s += L · (fee_growth_inside_s − fee_growth_inside_last_s) / 2^64
+fee_growth_inside_last_s = fee_growth_inside_s
+```
+
+Это обновление выполняется при каждом взаимодействии с позицией (`IncreaseLiquidity`, `DecreaseLiquidity`, `CollectFees`).
+
+## Разобранный пример — пересечение одного тика
+
+Пул (упрощённо):
+
+- `sqrt_p_x64 = 2^64 · 1.0 = 2^64` (цена = 1.0)
+- `L = 1_000_000`
+- `tick_current = 0`
+- Следующий инициализированный тик снизу: `tick = −60`, `sqrt_price = 1.0001^(−30) ≈ 0.99700`, `liquidity_net = −400_000` (этот тик завершает позицию, поэтому пересечение вниз убирает 400k)
+- Ставка комиссии: 0.25%
+
+Своп: `Δin = 10_000` token0, направление = 0→1.
+
+**Шаг 1 — до `sqrt_target = 0.99700 · 2^64`**:
+
+```
+amount_in_to_target = L · (1/sqrt_target − 1/sqrt_p)
+                    = 1_000_000 · (1/0.99700 − 1/1.0)
+                    ≈ 1_000_000 · 0.003009
+                    ≈ 3_009
+```
+
+3 009 < 10 000, поэтому заполняем этот шаг полностью:
+
+```
+Δin_step  = 3_009 / (1 − 0.0025)  = 3_017    // с учётом комиссии
+Δout_step = L · (sqrt_p − sqrt_target) ≈ 1_000_000 · 0.00299 ≈ 2_990
+sqrt_p    = 0.99700 · 2^64
+tick_current = −60
+L         = 1_000_000 + (−400_000)  = 600_000         // пересечение тика
+fee_growth_outside для тика −60 инвертируется
+Δin_remaining = 10_000 − 3_017 = 6_983
+```
+
+**Шаг 2 — с новым `L = 600_000`**:
+
+Следующий инициализированный тик (допустим, `tick = −120`) находится при `sqrt = 0.99402`. Пересчитываем `amount_in_to_target`:
+
+```
+amount_in_to_target = 600_000 · (1/0.99402 − 1/0.99700)
+                    ≈ 600_000 · 0.003010
+                    ≈ 1_806
+```
+
+Всё ещё меньше `Δin_remaining`. Снова пересекаем. Продолжаем, пока `Δin_remaining` не достигнет нуля.
+
+Полная последовательность `Δout` накапливается до итогового выхода свопа.
+
+## Инициализация и защита от переполнения
+
+- `MIN_SQRT_PRICE_X64` и `MAX_SQRT_PRICE_X64` соответствуют `tick = ±443636`. Любой своп, который вывел бы `sqrt_p` за этот диапазон, завершается с ошибкой.
+- Параметр `sqrt_price_limit` пользователя должен лежать в том же интервале; программа это проверяет.
+- Произведения `L · Δsqrt` вычисляются в `u256`, затем сдвигаются обратно в `u128` во избежание переполнения.
+
+## Отличия от Uniswap v3
+
+- **Oracle.** `ObservationState` в Raydium хранит кольцевой буфер `(block_timestamp, tick_cumulative, seconds_per_liquidity_cumulative)` — формат немного отличается от Uniswap, но математика TWAP та же.
+- **Token-2022.** Raydium CLMM поддерживает минты Token-2022; вариант с transfer-fee требует дополнительных корректировок сумм до и после свопа. См. [`algorithms/token-2022-transfer-fees`](/ru/algorithms/token-2022-transfer-fees).
+- **Tick bitmap.** Raydium упаковывает bitmap инициализированных тиков в `[u64; 16]` на пул для быстрого `find_next_initialized_tick`; Uniswap использует on-chain маппинг по словам. Компромисс между рентой и стоимостью поиска.
+- **Слоты наград.** Raydium поддерживает 3 потока наград на пул с отдельными счётчиками `reward_growth_global_x64`; структура аналогична аккумулятору роста комиссий.
+
+## Ссылки
+
+- [`products/clmm/math`](/ru/products/clmm/math) — on-chain реализация и разобранный пример с реальными полями структур CLMM.
+- [`products/clmm/ticks-and-positions`](/ru/products/clmm/ticks-and-positions) — тиковая решётка, `liquidity_net`/`gross`, семантика активного диапазона.
+- [`products/clmm/fees`](/ru/products/clmm/fees) — аккумулятор роста комиссий в действии.
+
+Источники:
+
+- Whitepaper Uniswap v3 (канонический вывод математики sqrt-price).
+- Исходный код программы Raydium CLMM.

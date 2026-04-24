@@ -1,0 +1,92 @@
+---
+title: "Aperçu de l'AMM v4"
+description: "L'AMM à produit constant original de Raydium. Conçu à l'origine comme un système hybride reflétant la courbe sous forme d'ordres limites sur OpenBook ; l'intégration OpenBook a été désactivée et les pools fonctionnent désormais comme des AMM purs."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/products/amm-v4/overview)
+</Info>
+
+<Warning>
+  **L'AMM v4 ne partage plus de liquidité avec OpenBook.** Les pools ont été retirés du chemin hybride carnet d'ordres/grille ; les swaps en cours s'exécutent exclusivement contre la courbe AMM via `SwapBaseInV2` / `SwapBaseOutV2`. Le crank `MonitorStep`, la grille d'ordres limites on-chain, et les comptes de marché OpenBook associés restent dans le programme pour des raisons de compatibilité ascendante, mais ne sont plus maintenus comme source de liquidité active. Considérez l'AMM v4 aujourd'hui comme un AMM à produit constant pur ; les éléments hybrides ci-dessous sont conservés pour le contexte et pour les intégrateurs qui lisent des déploiements plus anciens.
+</Warning>
+
+## Résumé en un paragraphe
+
+L'AMM v4 est le programme avec lequel Raydium a été lancé. Il maintient un invariant à produit constant (`x · y = k`). Il a été conçu à l'origine comme un **AMM hybride** : chaque pool reposait sur un marché à carnet d'ordres OpenBook (anciennement Serum) et reflétait des portions de sa courbe sous forme d'ordres limites sur ce carnet, permettant aux utilisateurs et aux agrégateurs de swapper directement contre le pool (chemin AMM) ou contre les ordres limites détenus par le pool sur OpenBook (chemin CLOB). **Le côté OpenBook a depuis été désactivé** — les pools ne publient plus ni ne maintiennent d'ordres sur OpenBook, et tout le trafic de swap actuel transite par les points d'entrée de swap V2 uniquement AMM. Token-2022 n'est pas pris en charge. L'AMM v4 est **toujours entièrement opérationnel en tant qu'AMM à produit constant** — chaque pool continue de trader, les frais continuent de s'accumuler, les LP continuent de gagner — mais l'interface utilisateur et le SDK orientent par défaut la création de nouveaux pools vers [CPMM](/fr/products/cpmm) car CPMM est moins coûteux et prend en charge davantage de types de mints.
+
+## Historique hybride (contexte)
+
+Au lancement, créer un pool aux côtés du carnet d'ordres de Serum risquait de fragmenter la liquidité. La conception hybride publiait la courbe de l'AMM sur le carnet sous forme d'ordres limites, de sorte que les routeurs de carnets d'ordres voyaient gratuitement la profondeur du pool. Après qu'OpenBook a forké Serum fin 2022, le programme a continué à fonctionner avec OpenBook avec des modifications minimales. Au fur et à mesure que CPMM et les agrégateurs on-chain ont mûri, l'avantage du côté carnet d'ordres s'est estompé, et l'intégration OpenBook de l'AMM v4 a finalement été désactivée — la courbe est désormais la seule surface d'exécution du pool.
+
+## Ce que l'AMM v4 vous offre (que CPMM n'offre pas)
+
+- **Liquidité profonde pour les paires historiques.** Les paires majeures (SOL-USDC, mSOL-USDC, etc.) avec une TVL AMM v4 élevée restent le venue le plus profond pour ces trades.
+
+(Historiquement, l'AMM v4 offrait également une visibilité côté carnet d'ordres via le mécanisme hybride OpenBook, mais ce chemin n'est plus actif. Tout intégrateur qui routait auparavant via les ordres OpenBook de l'AMM devrait désormais router directement via les points d'entrée de swap AMM.)
+
+## Ce que l'AMM v4 ne vous offre pas
+
+- **Token-2022.** Non pris en charge. L'AMM v4 a été écrit avant que Token-2022 n'existe ; ses structures de comptes supposent le Token SPL classique.
+- **Faible nombre de comptes.** Un swap touche le pool, l'autorité, les vaults, plus l'intégralité des files d'événements/requêtes OpenBook et des côtés bids/asks. Même un swap AMM direct (contournant le CLOB) entraîne tous les comptes OpenBook car l'instruction les valide.
+- **Faible utilisation de compute.** La validation des comptes seule coûte plus qu'un swap CPMM complet.
+- **Flux de création de nouveau pool par défaut.** Le programme est toujours fonctionnel et accepte toujours `Initialize`, mais l'interface utilisateur Raydium, le SDK, et `api-v3.raydium.io` n'exposent plus de bouton "créer un pool AMM v4" — le chemin par défaut pour les nouveaux pools est CPMM.
+
+## En quoi l'AMM v4 diffère du CPMM
+
+| Dimension | AMM v4 | CPMM |
+|-----------|--------|------|
+| Courbe | Produit constant | Produit constant |
+| Dépendance OpenBook | Inerte (à l'origine oui ; maintenant désactivée) | Non |
+| Token-2022 | Non | Oui |
+| Nombre de comptes par swap V2 | ~9 | ~11 |
+| Unités de compute par swap | ~80k–120k (chemin V2) | ~60k–100k |
+| Frais LP | 0,22% du volume | Varie selon `AmmConfig` |
+| Frais de protocole | 0,03% du volume (fixe) | Varie selon `AmmConfig` |
+| Frais de fonds | Aucun | Oui |
+| Oracle TWAP | Pas de compte d'observation natif | Tampon circulaire `observation` |
+| Par défaut pour les nouveaux pools | Non (toujours accepté) | Oui |
+
+Plus de détails sur les frais : [`products/amm-v4/fees`](/fr/products/amm-v4/fees) et [`reference/fee-comparison`](/fr/reference/fee-comparison).
+
+## Modèle mental
+
+Un pool AMM v4 aujourd'hui est un AMM `x · y = k` à produit constant. Les deux vaults sont entièrement disponibles pour la courbe — aucune fraction n'est engagée dans des ordres OpenBook, car l'intégration OpenBook n'est plus active. Les opérations sont **swap** (utilisateur ↔ pool, via `SwapBaseInV2` / `SwapBaseOutV2`), **dépôt** / **retrait** (opérations LP), et un **crank** désormais vestigial (`MonitorStep`, conservé on-chain mais plus nécessaire et non publié par le keeper de Raydium).
+
+*Modèle mental historique (avant désactivation) :* une fraction de chaque vault était mise en séquestre sous forme d'ordres open-book ; le règlement des ordres exécutés avait lieu lors des opérations de swap et LP ; les swaps routés pouvaient s'exécuter contre les propres ordres OpenBook du pool. Rien de tout cela n'est en opération aujourd'hui.
+
+## Pourquoi CPMM est la valeur par défaut recommandée
+
+CPMM supprime la dépendance à OpenBook. Les compromis :
+
+- Les transactions CPMM sont 2×–3× moins coûteuses en compute.
+- CPMM prend en charge les mints Token-2022.
+- Les agrégateurs intègrent désormais CPMM directement via le SDK Raydium, donc l'avantage de visibilité côté carnet d'ordres est largement obsolète.
+- Risque opérationnel : les pannes ou pauses d'OpenBook dégradent les pools AMM v4 (`CrankError`, ordres obsolètes). CPMM n'a pas un tel couplage.
+
+Voir [`protocol-overview/versions-and-migration`](/fr/protocol-overview/versions-and-migration) pour les conseils de migration.
+
+## Quand l'AMM v4 est le bon choix
+
+- Vous routez un swap et l'un des pools candidats est un pool AMM v4 avec le meilleur prix.
+- Vous fournissez ou gérez de la liquidité dans un pool AMM v4 existant — la migration est un choix, pas une obligation ; le pool continue de fonctionner comme un AMM pur.
+- Vous maintenez une intégration construite contre l'AMM v4 et n'avez aucune raison de migrer.
+
+(La visibilité du carnet d'ordres sur OpenBook n'est plus une raison de choisir l'AMM v4 — cette intégration est désactivée.)
+
+Pour un nouveau pool à produit constant, [CPMM](/fr/products/cpmm) est la valeur par défaut la plus simple.
+
+## Par où aller ensuite
+
+- [Comptes](/fr/products/amm-v4/accounts) — les comptes de l'AMM **ainsi que** les comptes OpenBook qu'il dessert.
+- [Mathématiques](/fr/products/amm-v4/math) — les mathématiques du swap à produit constant avec la convention de frais de l'AMM v4.
+- [Instructions](/fr/products/amm-v4/instructions) — la surface d'instruction : `Initialize`, `Swap`, `Deposit`, `Withdraw`, helpers de crank.
+- [Frais](/fr/products/amm-v4/fees) — la répartition à 0,25% et la façon dont elle est collectée.
+- [Démos de code](/fr/products/amm-v4/code-demos) — exemples TypeScript pour les flux de swap et LP.
+
+Sources :
+
+- [`reference/program-addresses`](/fr/reference/program-addresses) pour l'ID de programme canonique
+- Dépôt du programme OpenBook pour les comptes de contrepartie référencés sur cette page

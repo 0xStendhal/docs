@@ -1,0 +1,267 @@
+---
+title: "Инструкции Farm / Staking"
+description: "CreateFarm, Deposit, Withdraw, Harvest, AddReward / SetRewards / RestartRewards, WithdrawReward — полный набор инструкций для farm v3, v5 и v6."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/products/farm-staking/instructions)
+</Info>
+
+<Info>
+  Инструкции Farm зависят от версии. `Deposit` на v6 нельзя вызвать на ферме v5, и наоборот. SDK определяет версию, считывая владельца программы фермы; при CPI на цепочке необходимо заранее выбрать правильный program ID.
+</Info>
+
+## Список инструкций
+
+| Назначение | v3 | v5 | v6 |
+|---------|----|----|----|
+| Создать ферму | `CreateFarm` | `CreateFarm` | `CreateFarm` |
+| Добавить пользовательский ledger (может быть неявным) | `CreateUserLedger` | `CreateAssociatedLedger` | Неявно в `Deposit` |
+| Застейкать | `Deposit` | `Deposit` | `Deposit` |
+| Снять стейк | `Withdraw` | `Withdraw` | `Withdraw` |
+| Только получить награды | Нет (используйте `Deposit 0`) | Нет (используйте `Deposit 0`) | `Harvest` |
+| Добавить поток наград после создания | Нет | `AddReward` | `AddReward` |
+| Изменить существующий поток наград | Нет | `SetRewards` | `SetRewards` |
+| Перезапустить поток наград после end_time | Нет | `RestartRewards` | `RestartRewards` |
+| Вывести невостребованный бюджет наград (admin) | Нет | `WithdrawReward` | `WithdrawReward` |
+
+На v3 и v5 стандартный способ получить награды без изменения стейка — вызвать `Deposit` с `amount = 0`. Программа обрабатывает это как чистое урегулирование. В v6 для ясности добавлена явная инструкция `Harvest`.
+
+SDK скрывает всё это за `raydium.farm.deposit({ ... })` и т.д. Разделы ниже документируют список аккаунтов для интеграторов, которым нужно строить инструкции вручную (агрегаторы, инструменты мониторинга, расширения SDK).
+
+## `CreateFarm` (v6)
+
+Создаёт новую ферму v6.
+
+**Аргументы**
+
+```
+reward_info_count: u8               // number of reward streams at creation (1..=5)
+reward_infos: [
+  {
+    open_time:            u64,
+    end_time:             u64,
+    emission_per_second_x64: u128,   // Q64.64
+    mint:                 Pubkey,    // reward mint
+    token_program:        Pubkey,    // SPL or Token-2022
+  }
+]
+```
+
+**Аккаунты** (сокращённо, для `reward_info_count = 1`)
+
+| # | Название | W | S | Примечания |
+|---|------|---|---|-------|
+| 1 | `creator` | W | S | Оплачивает ренту, владеет фермой. |
+| 2 | `farm_state` | W |   | Новый аккаунт `FarmState`. |
+| 3 | `farm_authority` |   |   | PDA `[farm_id]`. |
+| 4 | `staking_mint` |   |   | |
+| 5 | `staking_vault` | W |   | Создаётся как ATA authority или PDA vault. |
+| 6 | `staking_token_program` |   |   | |
+| 7 | `reward_mint` |   |   | |
+| 8 | `reward_vault` | W |   | Получит начальный бюджет. |
+| 9 | `reward_token_program` |   |   | |
+| 10 | `reward_sender_ata` | W |   | ATA создателя на reward mint; опустошается этой инструкцией. |
+| 11 | `system_program` |   |   | |
+| 12 | `token_program` |   |   | |
+| 13 | `associated_token_program` |   |   | |
+| 14 | `rent` |   |   | |
+
+**Предусловия**
+
+- `open_time > now`, `end_time > open_time`.
+- ATA `creator` содержат не менее `emission_per_second_x64 × (end_time − open_time) / 2^64` reward mint.
+- У `staking_mint` нет freeze authority, или она отключена.
+
+**Постусловия**
+
+- `FarmState` инициализирован, `total_staked = 0`.
+- Vault(ы) наград пополнены полным бюджетом потока.
+- ATA наград создателя опустошён на соответствующую сумму.
+
+## `Deposit` (v6)
+
+Застейкать `amount` единиц staking mint.
+
+**Аргументы**
+
+```
+amount: u64
+```
+
+**Аккаунты**
+
+| # | Название | W | S |
+|---|------|---|---|
+| 1 | `user` | W | S |
+| 2 | `user_ledger` | W |   |
+| 3 | `farm_state` | W |   |
+| 4 | `farm_authority` |   |   |
+| 5 | `staking_vault` | W |   |
+| 6 | `user_staking_ata` | W |   |
+| 7..(7+n) | `reward_vault_{i}` | W |   |
+| ... | `user_reward_ata_{i}` | W |   |
+| last−2 | `system_program` |   |   |
+| last−1 | `token_program` |   |   |
+| last | `associated_token_program` |   |   |
+
+Если `user_ledger` не существует, SDK добавляет инструкцию в стиле `CreateAccount` перед основной; программа v6 также может создать его лениво при наличии аккаунта system program. Паттерн remaining accounts: для каждого активного потока наград добавить `(reward_vault, user_reward_ata)`, чтобы урегулирование могло выплатить средства.
+
+**Эффект**
+
+1. Обновить `reward_per_share_x64[i]` для каждого активного потока наград по формуле ленивого обновления.
+2. Вычислить `pending_i = user_ledger.deposited × reward_per_share_x64[i] / 2^64 − user_ledger.reward_debts[i]`.
+3. Перевести `pending_i` из `reward_vault_{i}` в `user_reward_ata_{i}`.
+4. Перевести `amount` staking mint из `user_staking_ata` в `staking_vault`.
+5. Обновить `user_ledger.deposited += amount` и заново зафиксировать `reward_debts[i]`.
+6. Обновить `farm_state.total_staked += amount`.
+
+**Предусловия**
+
+- `amount > 0` для реального стейка (v6 запрещает `amount = 0` — для получения наград без стейка используйте `Harvest`).
+- `user_staking_ata` содержит не менее `amount`.
+- Каждый активный vault наград содержит не менее причитающихся этому пользователю pending-наград.
+
+## `Withdraw` (v6)
+
+Снять `amount` из стейка.
+
+**Аргументы**
+
+```
+amount: u64
+```
+
+**Аккаунты** — идентичны `Deposit`.
+
+**Эффект** — такое же урегулирование, как в `Deposit`, затем staking mint возвращается пользователю: `staking_vault → user_staking_ata`. `total_staked` и `user_ledger.deposited` уменьшаются.
+
+**Предусловия**
+
+- `amount ≤ user_ledger.deposited`.
+- Ферма не приостановлена.
+
+## `Harvest` (v6)
+
+Получить pending-награды без изменения стейка.
+
+**Аргументы** — отсутствуют.
+
+**Аккаунты** — аналогичны `Deposit`, без движения по staking-стороне.
+
+**Эффект** — обновить `reward_per_share_x64[i]`, выплатить `pending_i`, заново зафиксировать `reward_debts[i]`. `total_staked` и `deposited` не изменяются.
+
+## `AddReward` (v5/v6)
+
+Добавить новый поток наград к существующей ферме со свободным слотом.
+
+**Аргументы**
+
+```
+reward_info: {
+  open_time:            u64,
+  end_time:             u64,
+  emission_per_second_x64: u128,
+  mint:                 Pubkey,
+  token_program:        Pubkey,
+}
+```
+
+**Предусловия**
+
+- Существует свободный слот (`reward_info_count < 5` на v6, `< 2` на v5).
+- `open_time ≥ now` (может быть в будущем) или `open_time < now` допускается только если версия программы позволяет — v6 допускает, v5 нет.
+
+**Постусловия**
+
+- Новый поток инициализирован по индексу `reward_info_count`, `reward_info_count++`.
+- Vault наград пополнен полным бюджетом потока из ATA вызывающего.
+
+**Распространённая ошибка** — `RewardAlreadyExists`, если mint совпадает с уже существующим слотом.
+
+## `SetRewards` (v5/v6)
+
+Продлить или пополнить существующий поток наград. Нельзя изменить mint; нельзя уменьшить `end_time`; нельзя снизить `emission_per_second_x64` во время работы потока.
+
+**Аргументы**
+
+```
+reward_index:         u8
+new_open_time:        u64,
+new_end_time:         u64,
+new_emission_per_second_x64: u128,
+```
+
+**Предусловия**
+
+- Поток ещё выполняется (`reward_state == 1`).
+- `new_end_time ≥ current end_time`.
+- Необходимый дополнительный бюджет `(new_emission × new_duration − already_emissioned)` присутствует в ATA отправителя и переводится в vault наград данной инструкцией.
+
+На v5 эквивалентный вызов — `SetRewards` с меньшим набором аргументов (изменение per-second недоступно для работающих потоков).
+
+## `RestartRewards` (v5/v6)
+
+Перезапустить поток после истечения `end_time`. Концептуально аналогично `AddReward` для mint, у которого уже есть слот.
+
+**Аргументы** — идентичны по форме `AddReward` для данного индекса.
+
+**Предусловия**
+
+- `reward_state == 2` (завершён).
+- Вызывающий является `reward_sender` слота (v6) или `owner` фермы (v5).
+
+## `WithdrawReward` (v5/v6)
+
+Административный вывод невостребованного остатка vault наград после завершения потока, когда все стейкеры успели получить свои награды.
+
+**Аргументы**
+
+```
+reward_index: u8
+```
+
+**Предусловия**
+
+- Поток завершён (`reward_state == 2`).
+- `reward_total_emissioned == reward_claimed + vault_balance` (никому ничего не должно).
+
+**Эффект** — переводит остаток в `reward_sender_ata`. Программа не препятствует выводу, пока у стейкеров ещё есть pending-клеймы; ожидается, что администратор сначала получит награды за запаздывающих стейкеров (или даст им самим это сделать). При преждевременном выводе пользователи теряют доступ к невостребованным наградам. **Не вызывайте это преждевременно.**
+
+## Особенности v5
+
+- `Deposit` / `Withdraw` имеют ту же форму, что в v6, но используют до 2 слотов наград, а `reward_per_share` — `u128` (с фиксированной точкой, но с другим основанием).
+- `CreateAssociatedLedger` — обязательный отдельный вызов перед первым `Deposit`; в v6 он объединён.
+- `AddReward` доступен, `Harvest` — нет (используйте `Deposit 0`).
+
+## Особенности v3
+
+- Один поток наград. Нет `AddReward`, нет второго слота.
+- `Deposit 0` — единственный способ получить награды.
+- `CreateUserLedger` должен быть вызван перед первым `Deposit`.
+
+## Матрица изменения состояния
+
+| Инструкция | `total_staked` | `user.deposited` | `reward_per_share` | Vault наград |
+|-------------|----------------|------------------|---------------------|----------------|
+| `CreateFarm` | 0 | — | 0 | пополнен создателем |
+| `Deposit(n)` | +n | +n | обновлён | −pending (выплачено) |
+| `Withdraw(n)` | −n | −n | обновлён | −pending |
+| `Harvest` | — | — | обновлён | −pending |
+| `AddReward` | — | — | — | +новый бюджет |
+| `SetRewards` | — | — | — | +дельта бюджета |
+| `RestartRewards` | — | — | — | +бюджет |
+| `WithdrawReward` | — | — | — | −остаток |
+
+## Что изучить дальше
+
+- [`products/farm-staking/code-demos`](/ru/products/farm-staking/code-demos) — примеры на TypeScript.
+- [`products/farm-staking/accounts`](/ru/products/farm-staking/accounts) — схемы `FarmState` / `UserLedger` / `UserStake`.
+- [`reference/error-codes`](/ru/reference/error-codes) — перечень ошибок farm.
+
+Источники:
+
+- [Raydium SDK v2, модуль `Farm`](https://github.com/raydium-io/raydium-sdk-V2)
+- Исходный код программы Raydium farm (v3 / v5 / v6)

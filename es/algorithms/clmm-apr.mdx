@@ -1,0 +1,160 @@
+---
+title: "Estimación del APR de CLMM"
+description: "Cómo Raydium calcula los números de APR que se muestran en los pools CLMM, cómo estimar tu propio APR para un rango hipotético antes de abrir una posición, y los casos extremos que hacen que el APR histórico resulte engañoso."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/algorithms/clmm-apr)
+</Info>
+
+<Info>
+  El **APR que muestra la interfaz de Raydium** para un pool CLMM es el APR de comisiones realizado de la **liquidez dentro del rango** durante las últimas 24 horas, proyectado a un año. No es el APR que *tu posición* habría obtenido — eso depende de tu rango, tu tiempo dentro del rango y tu participación en la liquidez que estuvo activa durante la ventana de trading.
+</Info>
+
+## La fórmula principal
+
+Para un pool CLMM, el APR diario de comisiones que muestra Raydium se calcula como:
+
+```
+apr_24h = (fees_24h / tvl_in_range_24h) · 365
+```
+
+Donde:
+
+- `fees_24h` es la suma de las comisiones de swap del lado LP acumuladas en las últimas 24 horas (en USD).
+- `tvl_in_range_24h` es el valor USD promedio ponderado en el tiempo de la liquidez que estuvo **dentro del rango** durante la ventana.
+
+El denominador es lo que distingue el APR de CLMM del APR de CPMM. CPMM usa el TVL total del pool porque cada dólar siempre está contribuyendo. CLMM usa únicamente el subconjunto dentro del rango, porque los dólares fuera del rango no generan nada.
+
+## Cuál será tu APR real
+
+El APR principal es una estadística del pool, no de tu posición. Tu APR depende de cuatro multiplicadores:
+
+```
+your_APR = headline_APR
+         · (your_in_range_fraction / pool_in_range_fraction)     # bonificación por concentración
+         · time_in_range                                          # disciplina de rango
+         · (1 − transfer_fee_haircut)                             # comisión Token-2022
+         · compounding_factor                                     # si reaplicas automáticamente
+```
+
+- **Bonificación por concentración.** Si tu rango es más estrecho que el promedio del pool, cada tick activo tiene más de tu liquidez por dólar que el LP promedio. Más estrecho = mayor bonificación (y una amplificación de IL proporcionalmente mayor).
+- **Tiempo dentro del rango.** Si solo estás dentro del rango el 40% del tiempo, multiplica por 0.40.
+- **Descuento por comisión de transferencia.** Para mints de Token-2022 con comisiones de transferencia, cada cobro de comisión pasa por una transferencia que por sí misma pierde basis points.
+- **Reinversión compuesta.** Si ejecutas `collectFee` y vuelves a desplegar en el mismo rango semanalmente, el APR efectivo es aproximadamente `(1 + daily_APR)^365 − 1`. Sin reinversión compuesta es lineal.
+
+### Ejemplo práctico
+
+Supón que un pool CLMM de SOL/USDC tiene:
+
+- Volumen en 24h: \$120M
+- Nivel de comisión: 0.05% (participación LP del 88% de las comisiones tras el recorte del protocolo)
+- TVL total: \$40M
+- TVL dentro del rango: \$18M (el 45% del pool está actualmente dentro del rango)
+
+```
+fees_24h = 120M · 0.0005 · 0.88 = $52,800
+apr_24h  = (52,800 / 18,000,000) · 365 = 107%
+```
+
+La interfaz de Raydium muestra **107% APR** para el pool. (Este ejemplo utiliza un pool profundo y de alto volumen para mantener los números concretos; los pools CLMM típicos muestran entre el 10% y el 50% APR, con los pools de bajo volumen muy por debajo del 10%.)
+
+Ahora estás considerando abrir una posición:
+
+- Tu rango: lo suficientemente estrecho como para tener 2× la concentración promedio.
+- Tiempo esperado dentro del rango: 70% (lo revisarás semanalmente).
+- Sin comisiones de Token-2022. Sin reinversión compuesta automática.
+
+```
+your_APR ≈ 107% · 2 · 0.70 = 150%
+```
+
+Eso es una estimación, no una garantía. El volumen realizado puede reducirse a la mitad o duplicarse en una semana.
+
+## Por qué el APR histórico es una señal rezagada
+
+El APR de CLMM se mueve **rápido** en comparación con el APR de CPMM porque el denominador del TVL dentro del rango se mueve rápido:
+
+- Un gran movimiento de precio empuja partes de las posiciones fuera del rango, reduciendo el denominador. De repente, tu TVL restante dentro del rango parece tener "mayor APR" — pero solo porque los competidores se fueron, y típicamente el volumen también cae.
+- Un pool que alcanza un nuevo ATH puede mostrar temporalmente 500–1000% APR durante una hora, ya que la mayoría de las posiciones estaban calibradas para precios más bajos y solo unos pocos LPs agresivos siguen dentro del rango.
+- Una vez que el mercado se estabiliza, los LPs reequilibran y el APR vuelve a su media.
+
+Reglas prácticas:
+
+- **Ignora el APR de menos de 24h.** Demasiado ruido.
+- **Prefiere las ventanas de 7d y 30d.** Raydium las expone a través de [`GET /pools/info/ids`](/es/sdk-api/rest-api) — campos `week.apr` y `month.apr`.
+- **Haz backtesting de tu rango específico** con datos históricos de volumen y precio antes de comprometer capital significativo.
+
+## Cómo funciona la matemática (paso de un solo tick)
+
+Dentro de un solo tick, el CLMM se comporta como un CPMM sobre la cantidad de liquidez `L` activa en ese tick. Las comisiones se acumulan en `fee_growth_global_X` y `fee_growth_global_Y` por unidad de liquidez. Para una posición con liquidez `Lₚ` que abarca rangos de ticks `[i_lo, i_hi]`:
+
+```
+fees_earned_X = Lₚ · (fee_growth_inside_X(i_lo, i_hi, now) − fee_growth_inside_X(i_lo, i_hi, t_open))
+fees_earned_Y = Lₚ · (fee_growth_inside_Y(i_lo, i_hi, now) − fee_growth_inside_Y(i_lo, i_hi, t_open))
+```
+
+Donde `fee_growth_inside` resta el crecimiento de comisiones por debajo de `i_lo` y por encima de `i_hi` del acumulador global. Detalles en [`algorithms/clmm-math`](/es/algorithms/clmm-math).
+
+Para calcular las comisiones *esperadas* durante un período futuro para un rango prospectivo, estima:
+
+```
+expected_fees_per_day = Σ_ticks_in_range (volume_at_tick · fee_rate · your_share_at_tick)
+```
+
+El SDK de Raydium expone `getEstimateAprFromPositionAndPool`, que realiza esta estimación usando el histograma reciente de volumen por tick.
+
+## Función auxiliar del SDK
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+
+const raydium = await Raydium.load({ owner, connection });
+const pool = await raydium.clmm.getPoolInfoFromRpc({ poolId });
+
+const apr = await raydium.clmm.estimatedApr({
+  poolInfo: pool.poolInfo,
+  poolKeys: pool.poolKeys,
+  tickLower: -100,   // your intended range
+  tickUpper:  100,
+  volumeUsd24h: pool.poolInfo.day.volume, // or a custom estimate
+});
+
+console.log(`Expected APR: ${apr.feeApr * 100}% (fee-only, excludes farm incentives)`);
+```
+
+El método también devuelve por separado el APR del farm si el pool tiene un farm asociado. Tu "APR de LP" completo es `feeApr + farmApr`.
+
+## Dónde encaja el APR del farm
+
+Los pools CLMM de Raydium pueden tener emisiones de Farm v6 superpuestas. Las recompensas del farm se pagan en un **reward mint** (generalmente RAY o un token de socio) independiente de las comisiones de swap. La interfaz de Raydium normalmente muestra:
+
+```
+Total APR = Fee APR + Farm APR [in $X, Y, Z reward mints]
+```
+
+El APR del farm se calcula de forma similar, pero usando el calendario de emisión de recompensas y el precio actual del reward mint en USD. A diferencia del APR de comisiones, no depende de la volatilidad — es un calendario fijo.
+
+Consulta [`products/farm-staking/overview`](/es/products/farm-staking/overview) para la matemática de emisión del farm.
+
+## Errores comunes
+
+- **"El APR se reinvierte automáticamente."** No. Las comisiones deben reclamarse mediante `collectFee` y luego redesplegarse manualmente. Raydium no reinvierte automáticamente las comisiones de CLMM.
+- **"Mi APR = APR principal."** Solo si tu concentración es promedio, tu tiempo dentro del rango es del 100%, y reinviertes con la misma frecuencia. Las tres condiciones suelen ser falsas.
+- **"Mayor nivel de comisión = mayor APR."** Solo si el volumen se mantiene con la comisión más alta. Al 1%, un par puede mostrar 50% APR pero hacer 1/10 del volumen; el resultado neto es menor que al 0.25% con 120% × 0.1 = 12%.
+- **"Las posiciones fuera del rango no tienen riesgo."** Tienen cero ingresos por comisiones pero IL completo en la composición de tokens existente — la posición ahora es "100% del lado que corresponda".
+
+## Referencias
+
+- [`algorithms/clmm-math`](/es/algorithms/clmm-math) — derivación completa del acumulador de crecimiento de comisiones.
+- [`algorithms/impermanent-loss`](/es/algorithms/impermanent-loss) — el lado de pérdidas de la ecuación LP.
+- [`user-flows/choosing-a-pool-type`](/es/user-flows/choosing-a-pool-type) — marco de decisión que utiliza esta estimación de APR.
+- [`sdk-api/rest-api`](/es/sdk-api/rest-api) — endpoints en vivo de volumen / APR.
+
+Fuentes:
+
+- Implementación de `estimatedApr` del SDK v2 de Raydium.
+- Página de pool de la interfaz de Raydium (campos de APR en vivo).
+- Derivación de fee-growth de Uniswap V3.

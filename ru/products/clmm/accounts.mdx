@@ -1,0 +1,371 @@
+---
+title: "Аккаунты CLMM"
+description: "Каждый аккаунт, задействованный в пуле CLMM: PoolState, AmmConfig, TickArrayState, TickArrayBitmapExtension, PersonalPositionState, ProtocolPositionState и Observation."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/products/clmm/accounts)
+</Info>
+
+<Info>
+  На этой странице описываются **структура и роль** каждого аккаунта. Сиды являются каноническими и перечислены в [`reference/program-addresses`](/ru/reference/program-addresses). Пул CLMM использует больше аккаунтов, чем пул CPMM, поскольку ликвидность хранится разреженно по диапазону тиков; понимание этой разреженности — главная тема данной страницы.
+</Info>
+
+## Перечень аккаунтов
+
+Активный пул CLMM описывается следующими семействами аккаунтов. Все они принадлежат программе CLMM, за исключением двух минтов и их вотлов.
+
+| Аккаунт | Назначение | Количество на пул |
+|---------|-----------|------------------|
+| `AmmConfig` | Уровень комиссии: ставка торговой комиссии, доля протокола, доля фонда, шаг тиков по умолчанию. Общий для всех пулов данного уровня. | 1 (общий) |
+| `PoolState` | Текущий `sqrt_price_x64`, текущий тик, общая ликвидность, глобальный рост комиссий, информация о наградах, указатель на наблюдение. | 1 |
+| `TickArrayState` | Блок из `TICK_ARRAY_SIZE` смежных тиков. Инициализируется только по требованию. | 0 ≤ N ≤ range |
+| `TickArrayBitmapExtension` | Переполняющий битмап, отслеживающий массивы тиков за пределами встроенного битмапа в `PoolState`. | 0 или 1 |
+| `PersonalPositionState` | По одному на каждую позицию LP. Хранит диапазон, ликвидность и последние зафиксированные значения роста комиссий/наград. Authority = владелец NFT. | 1 на позицию |
+| `ProtocolPositionState` | По одному на каждую комбинацию `(pool, tick_lower, tick_upper)`. Агрегирует все персональные позиции с одинаковым диапазоном. | 1 на уникальный диапазон |
+| Position NFT mint | Минт с запасом 1, связанный с `PersonalPositionState`. Передача NFT переносит позицию. | 1 на позицию |
+| `ObservationState` | Кольцевой буфер ценовых наблюдений для TWAP. | 1 |
+| `token_0_vault`, `token_1_vault` | Токен-аккаунты, хранящие балансы пула. Принадлежат authority пула. | 2 |
+
+## `PoolState`
+
+Живое состояние пула, считываемое при каждом свопе и каждом изменении позиции.
+
+```rust
+// programs/amm/src/states/pool.rs
+pub struct PoolState {
+    pub bump:           [u8; 1],
+    pub amm_config:     Pubkey,            // fee tier binding
+    pub owner:          Pubkey,            // admin (multisig)
+    pub token_mint_0:   Pubkey,
+    pub token_mint_1:   Pubkey,
+    pub token_vault_0:  Pubkey,
+    pub token_vault_1:  Pubkey,
+    pub observation_key: Pubkey,
+
+    pub mint_decimals_0: u8,
+    pub mint_decimals_1: u8,
+    pub tick_spacing:   u16,               // inherited from amm_config at init
+
+    pub liquidity:      u128,              // total active (in-range) liquidity
+    pub sqrt_price_x64: u128,              // Q64.64 of sqrt(price)
+    pub tick_current:   i32,               // current tick index
+
+    pub padding3:       u16,
+    pub padding4:       u16,
+
+    // Global fee growth per unit of liquidity, Q64.64.
+    pub fee_growth_global_0_x64: u128,
+    pub fee_growth_global_1_x64: u128,
+
+    // Accrued-but-not-swept protocol fees (per mint).
+    pub protocol_fees_token_0: u64,
+    pub protocol_fees_token_1: u64,
+
+    // Cumulative directional swap volume — informational, not used in math.
+    pub swap_in_amount_token_0:  u128,
+    pub swap_out_amount_token_1: u128,
+    pub swap_in_amount_token_1:  u128,
+    pub swap_out_amount_token_0: u128,
+
+    // Status bitmask: bit0 disables open-position / increase-liquidity,
+    // bit1 disables decrease-liquidity, bit2 disables collect-fee,
+    // bit3 disables collect-reward, bit4 disables swap.
+    pub status:  u8,
+    pub padding: [u8; 7],
+
+    // Live reward streams (up to REWARD_NUM = 3).
+    pub reward_infos: [RewardInfo; 3],
+
+    // Inline bitmap tracking initialized tick-arrays in the primary range.
+    pub tick_array_bitmap: [u64; 16],
+
+    pub total_fees_token_0: u64,           // lifetime counters (informational)
+    pub total_fees_claimed_token_0: u64,
+    pub total_fees_token_1: u64,
+    pub total_fees_claimed_token_1: u64,
+
+    pub fund_fees_token_0: u64,
+    pub fund_fees_token_1: u64,
+
+    pub open_time:    u64,                 // currently disabled by the program
+    pub recent_epoch: u64,
+
+    // Reserved for future upgrades.
+    pub padding1: [u64; 24],
+    pub padding2: [u64; 32],
+}
+```
+
+Поля, с которыми вы будете работать на практике:
+
+- **`sqrt_price_x64`** и **`tick_current`** — это ценовое состояние пула. Они обновляются вместе при каждом свопе. `tick_current` — это целая часть `log_{1.0001}(price)`.
+- **`liquidity`** — это **активная** ликвидность: сумма значений `L` всех позиций, диапазон которых содержит `tick_current`. Она изменяется каждый раз, когда своп пересекает тик, а также при открытии/закрытии/изменении позиции.
+- **`fee_growth_global_{0,1}_x64`** — накопленные комиссии на единицу ликвидности за всю историю пула. Позиции считывают это значение для вычисления причитающейся им суммы.
+- **`tick_spacing`** фиксируется к `AmmConfig` при инициализации и никогда не меняется. Он определяет, какие индексы тиков вообще допускаются в качестве границ позиции.
+- **`tick_array_bitmap`** — это **встроенный** битмап, охватывающий часто используемый диапазон тиков вокруг текущей цены. Для пулов, позиции которых выходят далеко за этот диапазон, отслеживание переполнения ведётся в отдельном аккаунте `TickArrayBitmapExtension`.
+
+## `AmmConfig`
+
+```rust
+pub struct AmmConfig {
+    pub bump: u8,
+    pub index: u16,                       // uses "amm_config"+u16 seed
+
+    pub owner:             Pubkey,        // admin
+    pub protocol_fee_rate: u32,           // fraction of trade fee to protocol, denom 1e6
+    pub trade_fee_rate:    u32,           // trade fee in 1e6ths of volume
+    pub tick_spacing:      u16,           // default spacing for pools using this config
+    pub fund_fee_rate:     u32,           // fraction of trade fee to fund, denom 1e6
+    pub padding_u32: u32,
+
+    pub fund_owner: Pubkey,
+    pub padding: [u64; 3],
+}
+```
+
+Типичный опубликованный набор уровней комиссий CLMM (проверяйте актуальность на `GET https://api-v3.raydium.io/main/clmm-config`):
+
+| Индекс | `trade_fee_rate` | Шаг тиков | Типичное применение |
+|--------|-----------------|-----------|---------------------|
+| 0 | `100` (0.01%) | 1 | Стабильные пары, USDC/USDT |
+| 1 | `500` (0.05%) | 10 | Коррелированные blue-chip токены |
+| 2 | `2_500` (0.25%) | 60 | Стандартные пары |
+| 3 | `10_000` (1.00%) | 200 | Волатильные или низколиквидные |
+
+`protocol_fee_rate` и `fund_fee_rate` — это доли от торговой комиссии; соглашение такое же, как в CPMM. См. [`products/clmm/fees`](/ru/products/clmm/fees).
+
+## `TickArrayState`
+
+CLMM не хранит отдельную запись для каждого тика — это потребовало бы миллиарды аккаунтов. Вместо этого **`TICK_ARRAY_SIZE` смежных тиков** (как инициализированных, так и нет; обычно 60 или 88 в зависимости от версии программы) объединяются в `TickArrayState`, который создаётся лениво при первом обращении.
+
+```rust
+pub const TICK_ARRAY_SIZE: usize = 60;
+pub const TICK_ARRAY_SIZE_USIZE: usize = 60;
+
+pub struct TickArrayState {
+    pub pool_id:                Pubkey,
+    pub start_tick_index:       i32,                            // lowest tick in this array
+    pub ticks:                  [TickState; TICK_ARRAY_SIZE],   // 60 entries
+    pub initialized_tick_count: u8,
+    pub recent_epoch:           u64,
+    pub padding:                [u8; 107],
+}
+
+pub struct TickState {
+    pub tick:                       i32,
+    pub liquidity_net:              i128,                       // ΔL when crossing this tick upward
+    pub liquidity_gross:            u128,                       // total L referencing this tick
+    pub fee_growth_outside_0_x64:   u128,                       // see math.mdx
+    pub fee_growth_outside_1_x64:   u128,
+    pub reward_growths_outside_x64: [u128; 3],
+    pub padding:                    [u32; 13],
+}
+```
+
+Правила:
+
+- Тик-граница позиции *t* должна удовлетворять условию `t % tick_spacing == 0`. Программа отклоняет позиции с несоответствующим шагом.
+- **Массив** тика находится по адресу `floor(t / (TICK_ARRAY_SIZE * tick_spacing)) * (TICK_ARRAY_SIZE * tick_spacing)`.
+- Массив тиков инициализируется лениво: первая позиция или своп, которые касаются неинициализированного массива, создают его, оплачивая ренту.
+- Массив тиков можно **закрыть** только когда `initialized_tick_count == 0` — то есть ни один тик в нём не используется. SDK предоставляет это через вспомогательные функции очистки, вызываемые косвенно через `ClosePosition`.
+
+### `TickArrayBitmapExtension`
+
+`PoolState.tick_array_bitmap` (встроенный) охватывает диапазон «вблизи текущей цены» — ±1 024 массива тиков. За пределами этого диапазона (для экстремальных значений тиков) программа ведёт отдельный аккаунт-расширение:
+
+```rust
+pub struct TickArrayBitmapExtension {
+    pub pool_id: Pubkey,
+    pub positive_tick_array_bitmap: [[u64; 8]; 14],
+    pub negative_tick_array_bitmap: [[u64; 8]; 14],
+}
+```
+
+Если диапазон вашей позиции «нормальный», вы никогда не задумываетесь об аккаунте расширения. Позиции на весь диапазон (например, `(MIN_TICK, MAX_TICK)`) требуют его; SDK разрешает это за вас.
+
+## Позиции
+
+Позиция CLMM — это **связка** из трёх аккаунтов плюс минт:
+
+### Position NFT mint
+
+Минт SPL Token с запасом 1. Адрес минта является детерминированным PDA; NFT позиции в кошельке владельца — это просто ATA, хранящий этот единственный токен. Передача NFT — это способ сменить владельца позиции: программа проверяет авторизацию через **текущего держателя баланса ATA NFT**, а не через Pubkey, хранящийся в состоянии.
+
+### `PersonalPositionState`
+
+По одному на каждую открытую позицию. Ключ привязан к минту NFT.
+
+```rust
+pub struct PersonalPositionState {
+    pub bump: [u8; 1],
+    pub nft_mint: Pubkey,                 // this position's NFT mint
+    pub pool_id:  Pubkey,
+
+    pub tick_lower_index: i32,
+    pub tick_upper_index: i32,
+
+    pub liquidity: u128,                  // this position's L
+
+    // Fee-growth snapshots at last time the position was touched.
+    pub fee_growth_inside_0_last_x64: u128,
+    pub fee_growth_inside_1_last_x64: u128,
+    pub token_fees_owed_0: u64,           // accrued since last collect
+    pub token_fees_owed_1: u64,
+
+    pub reward_infos: [PositionRewardInfo; 3],
+    pub recent_epoch: u64,
+    pub padding: [u64; 7],
+}
+
+pub struct PositionRewardInfo {
+    pub growth_inside_last_x64: u128,
+    pub reward_amount_owed: u64,
+}
+```
+
+### `ProtocolPositionState`
+
+По одному на каждую комбинацию `(pool, tick_lower, tick_upper)`. Несколько персональных позиций с одинаковым диапазоном разделяют его; именно к нему обращается карта тиков для агрегированного учёта ликвидности.
+
+```rust
+pub struct ProtocolPositionState {
+    pub bump: u8,
+    pub pool_id: Pubkey,
+    pub tick_lower_index: i32,
+    pub tick_upper_index: i32,
+    pub liquidity: u128,                  // sum of all personal position Ls in this range
+
+    pub fee_growth_inside_0_last_x64: u128,
+    pub fee_growth_inside_1_last_x64: u128,
+    pub token_fees_owed_0: u64,
+    pub token_fees_owed_1: u64,
+
+    pub reward_growth_inside: [u128; 3],
+    pub padding: [u64; 7],
+}
+```
+
+Зачем два уровня? Математика на уровне пула оперирует **диапазонами**, а не отдельными позициями. Протокольная позиция — это то, на что ссылаются тики. Каждая персональная позиция является долевым требованием к своей протокольной позиции, рассчитываемым в момент сбора.
+
+## Observation
+
+```rust
+pub const OBSERVATION_NUM: usize = 100;
+
+pub struct Observation {
+    pub block_timestamp: u32,
+    pub tick_cumulative: i64,                            // Σ tick_current × Δt
+    pub padding:         [u64; 4],
+}
+
+pub struct ObservationState {
+    pub initialized:       bool,
+    pub recent_epoch:      u64,
+    pub observation_index: u16,
+    pub pool_id:           Pubkey,
+    pub observations:      [Observation; OBSERVATION_NUM], // 100 entries
+    pub padding:           [u64; 4],
+}
+```
+
+Буфер наблюдений CLMM хранит **накопленный тик**, а не накопленную цену. Внешние потребители вычисляют цену как среднегеометрическую за интервал из `(tick_cumulative[t1] − tick_cumulative[t0]) / (t1 − t0)`, а затем `price = 1.0001 ** tick`. См. [`algorithms/clmm-math`](/ru/algorithms/clmm-math).
+
+## Получение ключевых аккаунтов
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+
+const CLMM_PROGRAM_ID = new PublicKey(
+  "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
+); // see reference/program-addresses
+
+function i32ToBytes(n: number): Buffer {
+  const b = Buffer.alloc(4);
+  b.writeInt32BE(n);
+  return b;
+}
+
+export function deriveClmmAccounts(
+  ammConfig: PublicKey,
+  token0Mint: PublicKey,           // must already be sorted
+  token1Mint: PublicKey,
+) {
+  const [poolState] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool"), ammConfig.toBuffer(),
+     token0Mint.toBuffer(), token1Mint.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  const [observation] = PublicKey.findProgramAddressSync(
+    [Buffer.from("observation"), poolState.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  const [tickArrayBitmapExtension] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_tick_array_bitmap_extension"), poolState.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  return { poolState, observation, tickArrayBitmapExtension };
+}
+
+export function deriveTickArray(
+  pool: PublicKey,
+  startTickIndex: number,
+) {
+  const [tickArray] = PublicKey.findProgramAddressSync(
+    [Buffer.from("tick_array"), pool.toBuffer(), i32ToBytes(startTickIndex)],
+    CLMM_PROGRAM_ID,
+  );
+  return tickArray;
+}
+
+export function derivePositionAccounts(
+  nftMint: PublicKey,
+  pool: PublicKey,
+  tickLower: number,
+  tickUpper: number,
+) {
+  const [personalPosition] = PublicKey.findProgramAddressSync(
+    [Buffer.from("position"), nftMint.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  const [protocolPosition] = PublicKey.findProgramAddressSync(
+    [Buffer.from("position"),
+     pool.toBuffer(),
+     i32ToBytes(tickLower),
+     i32ToBytes(tickUpper)],
+    CLMM_PROGRAM_ID,
+  );
+  return { personalPosition, protocolPosition };
+}
+```
+
+Точные строки сидов всегда следует проверять по on-chain IDL и [`reference/program-addresses`](/ru/reference/program-addresses).
+
+## Краткий справочник по жизненному циклу
+
+| Событие | Созданные аккаунты | Уничтоженные аккаунты |
+|---------|-------------------|-----------------------|
+| `CreatePool` | `poolState`, `observation`, `token_0_vault`, `token_1_vault` | — |
+| `OpenPosition[WithToken22Nft]` | NFT mint + ATA, `personalPosition`, (часто) `protocolPosition`, возможно новые `tickArrayState`(s), `tickArrayBitmapExtension` если ещё не существует | — |
+| `IncreaseLiquidity` | Возможно новые `tickArrayState`(s) | — |
+| `DecreaseLiquidity` | — | Возможно закрывает записи тиков (но не массив) |
+| `ClosePosition` | — | NFT mint, `personalPosition` |
+| `SwapV2` | Возможно новый `tickArrayState` | — |
+| `CollectRewards` | — | — |
+| `UpdateRewardInfos` | — | — |
+
+Массивы тиков и расширение битмапа сохраняются до тех пор, пока в них есть хотя бы одна ссылка. SDK и UI предоставляют вспомогательные инструменты «очистки», которые закрывают неиспользуемые аккаунты и возвращают ренту.
+
+## Что читать и где
+
+- **Математика тиков и механика диапазонов**: [`products/clmm/ticks-and-positions`](/ru/products/clmm/ticks-and-positions).
+- **Обход свопа и математика роста комиссий**: [`products/clmm/math`](/ru/products/clmm/math).
+- **Списки аккаунтов инструкций**: [`products/clmm/instructions`](/ru/products/clmm/instructions).
+- **Комиссии и начисление наград**: [`products/clmm/fees`](/ru/products/clmm/fees).
+- **Канонические ID программ и сиды**: [`reference/program-addresses`](/ru/reference/program-addresses).
+
+Источники:
+
+- [`raydium-io/raydium-clmm` — `programs/amm/src/states`](https://github.com/raydium-io/raydium-clmm)

@@ -1,0 +1,149 @@
+---
+title: "生态系统定位"
+description: "Raydium 在更广泛的 Solana DeFi 生态中的位置——与 OpenBook、聚合器、钱包、预言机及 Token-2022 生态的关系，以及依赖各方在实践中意味着什么。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/introduction/ecosystem-position)
+</Info>
+
+<Info>
+  Raydium 并非孤立存在。它消费来自其他 Solana 协议的输入，也为这些协议产生输出。本页梳理这些关系，帮助你理解 Raydium 的职责边界，以及其他协议的行为如何影响你——无论你是用户还是集成方。
+</Info>
+
+## 上游依赖
+
+### OpenBook（前身为 Serum）
+
+- **角色**：中央限价订单簿。AMM v4 池最初与 OpenBook 混合运作——交易可以由池的 AMM 曲线或匹配的 OpenBook 市场成交——但 **OpenBook 集成此后已停用**。AMM v4 池不再在 OpenBook 上挂单或维持订单。
+- **影响范围**：历史上仅限 AMM v4 池；如今 Raydium 的任何产品均不再有 OpenBook 的实时依赖。
+- **风险面**：此前，OpenBook 升级或中断会影响 AMM v4 的行为（2023 年 1 月曾发生此类事件）。集成关闭后，该耦合已解除。CPMM 和 CLMM 从未依赖 OpenBook。
+- **现状**：OpenBook 仍在 Solana 上运行；Raydium 当前的任何 swap 流量均不依赖它。现有 AMM v4 池引用的 OpenBook 市场账户作为惰性状态保留在链上，以保持向后兼容。
+
+### Solana 运行时
+
+- **角色**：所有 Raydium 程序的执行基底。
+- **影响范围**：无处不在。Solana 的最终性时间（约 1 秒）、计算预算限制（每笔交易 1.4M CU）以及地址查找表均直接影响 Raydium 的用户体验。
+- **现状**：Solana 会定期升级；Raydium 跟踪验证者客户端版本（Agave、Firedancer），并在行为变化时作出调整。
+
+### Token 程序（SPL Token 与 Token-2022）
+
+- **角色**：所有 Raydium 池持有的 token 基元。
+- **SPL Token**：旧版程序；适用于所有产品。
+- **Token-2022**：扩展功能程序；适用于 CPMM、CLMM、Farm v6，不适用于 AMM v4。
+- **风险面**：扩展行为（转账费用、hook 等）可能影响池的功能。参见 [`security/oracle-and-token-risks`](/zh/security/oracle-and-token-risks)。
+
+## 下游集成
+
+### Jupiter 及其他聚合器
+
+- **角色**：跨多个 Solana DEX 路由交易，包括 Raydium。
+- **集成方式**：Jupiter 通过 Raydium 的 REST API 和直接链上调用读取池状态，然后通过 Raydium SDK（有时直接）组合 swap 指令。
+- **成交量占比**：Jupiter 约 60% 的成交量至少经过一次 Raydium 池。
+- **集成路径**：通用聚合器模式见 [`integration-guides/aggregator`](/zh/integration-guides/aggregator)。
+
+### 钱包
+
+- **角色**：让用户无需离开钱包即可进行 swap、追踪 LP 仓位并参与 Farm。
+- **集成方式**：
+  - Swap：通过 Jupiter 或直接通过 Raydium SDK 路由。
+  - 仓位展示：枚举用户的 ATA 和 NFT 持仓，与 Raydium 的池列表交叉核对（[`integration-guides/wallet-integration`](/zh/integration-guides/wallet-integration)）。
+  - Farm 展示：调用 Raydium 的 `/positions/staking` 接口。
+- **用户影响**：任何内置 swap 功能的钱包都可能在你不知情的情况下通过 Raydium 路由。
+
+### 借贷协议（Kamino、Marginfi、Drift）
+
+- **角色**：需要预言机价格和清算执行场所的借/贷协议。
+- **集成方式**：使用 CLMM ObservationState TWAP 作为预言机；通过 Raydium 直接 swap 进行清算抵押品转换。
+- **风险**：若借贷协议使用 Raydium 的现货价格而非 TWAP，可能遭受类似闪电贷的操纵攻击（见 [`security/attack-vectors`](/zh/security/attack-vectors)）。
+
+### 期权协议（Zeta、PsyOptions）
+
+- **角色**：基于 Raydium 池现货价格的衍生品定价。
+- **集成模式**：与借贷协议类似——消费 TWAP 预言机，通过 swap 执行对冲流量。
+
+### MEV 搜索者与套利者
+
+- **角色**：维持 Raydium、Orca、Phoenix 及中心化交易所之间的价格一致性。
+- **对用户的影响**：大多数时候价格紧密；对保护不足的 swap 存在三明治攻击风险。见 [`integration-guides/routing-and-mev`](/zh/integration-guides/routing-and-mev)。
+
+### 机器人（做市商、DCA 执行器、清算机器人）
+
+- **角色**：提供流动性（在浅池上做 LP）、执行定时交易、平仓。
+- **集成路径**：通常为 Python 或 Rust 机器人，使用 [`sdk-api/python-integration`](/zh/sdk-api/python-integration) 或 Rust CPI 封装。
+
+## 同类 DEX
+
+Raydium 是 Solana 上多个 DEX 之一。了解生态格局：
+
+### Orca
+
+最相近的同类。Orca 的 Whirlpools 是 CLMM，概念上与 Raydium CLMM 类似。Orca 历来注重用户体验的精致度；Raydium 注重广度（多种产品）。许多 LP 在两者上同时持有仓位。
+
+### Phoenix
+
+Solana 上的原生订单簿。架构不同——交易者挂限价单，而非与 AMM 进行 swap。MEV 暴露更低（没有可操纵的池价格）；做市商的操作复杂度更高。Raydium 与 Phoenix 没有直接竞争：Phoenix 以订单簿为核心，Raydium 以 AMM 为核心。
+
+### Meteora
+
+多产品平台，包括 DLMM（一种分箱设计更灵活的 CLMM 变体）。按 TVL 计算小于 Raydium 或 Orca，但富有创新性。
+
+### Openbook v2
+
+AMM v4 最初集成的订单簿。该集成已停用，但 OpenBook 仍作为独立的 Solana CLOB 程序运行——如今仅通过专用订单簿客户端访问，不通过 Raydium。
+
+### 长尾 DEX
+
+存在许多专业 DEX（稳定币 swap 协议、杠杆 LP 金库等）。大多数通过 Raydium/Orca 获取底层流动性，而非直接竞争。
+
+## 在聚合成交量中的地位
+
+截至 2026 年 4 月：
+
+- Raydium 在任意给定日期处理 Solana 全网 DEX 成交量的约 35–45%。
+- 峰值市场份额约 55%，出现在 memecoin 活动集中于 LaunchLab 及毕业池期间。
+- 低谷约 25%，出现在订单簿驱动活动旺盛期间（大型机构流量可用时流向 Phoenix）。
+
+这些数据会波动；关键点在于 Raydium 按成交量计始终是排名前二的场所之一。
+
+## 监管立场
+
+Raydium 是一个无需许可的协议，任何人均可无阻碍地创建池、做 LP 或进行 swap。团队在美国以外运营。
+
+- **上架/下架**：Raydium 前端可以隐藏池（例如针对受制裁代币），但池仍在链上，可直接访问。
+- **地域限制**：前端在某些司法管辖区设有地理封锁（随时间变化）；在协议层面，直接链上访问从不受限。
+- **合规代币**：Raydium 池可以持有带监管控制的 Token-2022 铸币厂（例如阻止未 KYC 钱包的转账 hook）。特定铸币厂是否执行此类控制，由铸币厂发行方决定，与 Raydium 无关。
+
+## Token-2022 生态
+
+Raydium 是最早原生支持 Token-2022 的主要 DEX 之一。其意义在于：
+
+- 带转账费用的新铸币厂（例如版税、费用归发行方的代币）可以做 LP。
+- 带转账 hook 的铸币厂可以存在（但有风险注意事项）。
+- 不可转让和永久委托铸币厂被禁止。
+
+随着越来越多的项目在 Token-2022 下启动——尤其是使用受监管铸币厂的"机构"群体——Raydium 的支持使其成为该类流动性的场所。
+
+## 前瞻性依赖
+
+可能改变 Raydium 生态定位的关注事项：
+
+- **Solana 验证者多元化**：若 Firedancer 取得主导地位，性能特性可能发生变化。
+- **跨链桥接**：Raydium 一直在研究向其他 L1/L2 的扩展。尚无部署；关注 DAO 投票。
+- **Jito 的演进**：区块引擎与 DeFi 之间持续的整合可能改变 MEV 动态。
+- **链上订单簿（Phoenix）**：持续成熟可能将部分类 AMM 流量转向订单簿。
+
+## 参考链接
+
+- [`introduction/what-is-raydium`](/zh/introduction/what-is-raydium) — 简介。
+- [`integration-guides/aggregator`](/zh/integration-guides/aggregator) — 聚合器集成。
+- [`integration-guides/wallet-integration`](/zh/integration-guides/wallet-integration) — 钱包集成。
+- [`security/oracle-and-token-risks`](/zh/security/oracle-and-token-risks) — 预言机与代币依赖。
+
+数据来源：
+
+- [DefiLlama](https://defillama.com/chain/Solana) — 市场份额统计。
+- [Jupiter 文档](https://docs.jup.ag) — 聚合器路由。
+- Raydium API 集成观察（2021–2026）。

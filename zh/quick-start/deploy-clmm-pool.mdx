@@ -1,0 +1,195 @@
+---
+title: "部署 CLMM 池"
+description: "可直接运行的 Node 脚本，用于创建新的 CLMM 池并开设初始集中流动性仓位。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/quick-start/deploy-clmm-pool)
+</Info>
+
+<Info>
+  **此脚本的作用：** 以您选择的费率档创建一个新的 CLMM 池，然后在当前价格的 ±20% 范围内开设一个集中流动性仓位。两个操作，一个脚本。
+</Info>
+
+## 准备工作
+
+请确保您已阅读 [快速入门前置条件](/zh/quick-start)，并已配置好 `RPC_URL`、`KEYPAIR` 及相关依赖。
+
+CLMM 池还需要一次性创建费（主网约 0.15 SOL）。您的钱包中需要同时持有两种代币。
+
+## 脚本
+
+保存为 `create-clmm.mjs`：
+
+```ts
+// create-clmm.mjs
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+import Decimal from "decimal.js";
+import fs from "node:fs";
+
+// ── Config from env ──────────────────────────────────────────────
+const RPC_URL    = process.env.RPC_URL    ?? "https://api.mainnet-beta.solana.com";
+const KEYPAIR    = process.env.KEYPAIR    ?? `${process.env.HOME}/.config/solana/id.json`;
+const MINT_A     = process.env.MINT_A;     // required
+const MINT_B     = process.env.MINT_B;     // required
+const INIT_PRICE = process.env.INIT_PRICE; // required, decimal price of B per A (e.g. "160" for 160 USDC/SOL)
+const AMOUNT_A   = process.env.AMOUNT_A;   // required, raw units of mint A to deposit
+const FEE_TIER   = process.env.FEE_TIER ?? "0.0025"; // 0.0001 / 0.0005 / 0.0025 / 0.01
+
+if (!MINT_A || !MINT_B || !INIT_PRICE || !AMOUNT_A) {
+  console.error("Set MINT_A, MINT_B, INIT_PRICE, AMOUNT_A env vars.");
+  process.exit(1);
+}
+
+// ── Setup ────────────────────────────────────────────────────────
+const connection = new Connection(RPC_URL, "confirmed");
+const owner = Keypair.fromSecretKey(
+  new Uint8Array(JSON.parse(fs.readFileSync(KEYPAIR, "utf8"))),
+);
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: false,
+  blockhashCommitment: "finalized",
+});
+
+// ── Pick the matching fee tier ──────────────────────────────────
+const ammConfigs = await raydium.api.getClmmConfigs();
+const ammConfig  = ammConfigs.find(
+  (c) => Math.abs(c.tradeFeeRate / 1e6 - parseFloat(FEE_TIER)) < 1e-9,
+);
+if (!ammConfig) throw new Error(`No CLMM config for fee tier ${FEE_TIER}`);
+
+// ── Resolve mints ───────────────────────────────────────────────
+const mintA = await raydium.token.getTokenInfo(new PublicKey(MINT_A));
+const mintB = await raydium.token.getTokenInfo(new PublicKey(MINT_B));
+
+// ── Create pool ─────────────────────────────────────────────────
+const { execute: executeCreate, extInfo } = await raydium.clmm.createPool({
+  mint1:           mintA,
+  mint2:           mintB,
+  ammConfig,
+  initialPrice:    new Decimal(INIT_PRICE),
+  startTime:       new BN(0),
+  txVersion:       TxVersion.V0,
+});
+
+const { txId: createTxId } = await executeCreate({ sendAndConfirm: true });
+const poolId = extInfo.address.id;
+
+console.log(`Pool ID:    ${poolId.toBase58()}`);
+console.log(`Create tx:  https://solscan.io/tx/${createTxId}`);
+
+// ── Open initial position: ±20% around current price ────────────
+const { poolInfo, poolKeys } = await raydium.clmm.getPoolInfoFromRpc(poolId);
+
+const currentPrice = new Decimal(poolInfo.price);
+const lowerPrice   = currentPrice.mul(0.8);
+const upperPrice   = currentPrice.mul(1.2);
+
+const { tickLower, tickUpper } = raydium.clmm.getPriceAndTick({
+  poolInfo,
+  baseIn: true,
+  price: lowerPrice,
+});
+const { tickLower: _t, tickUpper: tickUpperFromUpper } = raydium.clmm.getPriceAndTick({
+  poolInfo,
+  baseIn: true,
+  price: upperPrice,
+});
+
+const { execute: executePosition, extInfo: posInfo } =
+  await raydium.clmm.openPositionFromBase({
+    poolInfo,
+    poolKeys,
+    tickLower,
+    tickUpper: tickUpperFromUpper,
+    base:     "MintA",
+    baseAmount: new BN(AMOUNT_A),
+    otherAmountMax: new BN("18446744073709551615"), // u64::MAX as cap
+    txVersion: TxVersion.V0,
+  });
+
+const { txId: posTxId } = await executePosition({ sendAndConfirm: true });
+
+console.log(`Position NFT: ${posInfo.nftMint.toBase58()}`);
+console.log(`Position tx:  https://solscan.io/tx/${posTxId}`);
+```
+
+## 运行脚本
+
+示例：以 0.25% 费率创建 SOL/USDC CLMM 池，初始价格 160 USDC/SOL，存入 1 SOL 的仓位流动性：
+
+```bash
+export MINT_A="So11111111111111111111111111111111111111112"
+export MINT_B="EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+export INIT_PRICE="160"
+export AMOUNT_A="1000000000"   # 1 SOL
+export FEE_TIER="0.0025"       # 0.25%
+
+node create-clmm.mjs
+```
+
+预期输出：
+
+```
+Pool ID:      Bz1k...4Mqr
+Create tx:    https://solscan.io/tx/7Yp...
+Position NFT: 9Hc2...vY3X
+Position tx:  https://solscan.io/tx/2Jw...
+```
+
+## 发生了什么
+
+脚本依次执行了两笔交易：
+
+**交易 1 — `createPool`** 初始化了：
+- 基于 `(mintA, mintB, ammConfig)` 的规范 PDA 处的池状态账户，
+- 两种代币的 vault 账户，
+- tick 数组位图，
+- 价格预言机，
+
+并根据您设置的 `INIT_PRICE` 确定了初始 sqrt-price。
+
+**交易 2 — `openPositionFromBase`** 开设了一个集中流动性仓位：
+- 向您的钱包铸造了一个 Position NFT（NFT 即仓位本身；转移 NFT 即转移仓位），
+- 在上下界分配了 tick 数组（若该区间首次使用，需支付一次性租金），
+- 存入了 `AMOUNT_A` 数量的 mint A，以及 SDK 根据价格区间与当前价格计算出的对应 mint B 数量，
+- 按区间宽度比例为仓位记录了流动性。
+
+价格区间越窄，资本效率越高。代价是无常损失：区间越紧，价格偏离区间时损失越大。对于 SOL/USDC 这类稳定币-波动币组合，以当前价格 ±20% 作为起点是合理的；可根据波动率适当收紧或放宽。
+
+## 选择费率档
+
+| `FEE_TIER` | 适用场景 |
+|---|---|
+| `0.0001`（1bp） | 稳定币/稳定币，预期无常损失极低 |
+| `0.0005`（5bp） | 高度相关资产（如流动性质押代币与底层资产） |
+| `0.0025`（25bp） | 标准代币对，蓝筹 + 稳定币 |
+| `0.01`（1%） | 高波动或流动性较差的交易对，无常损失风险较高 |
+
+完整决策矩阵请参见 [`user-flows/choosing-a-pool-type`](/zh/user-flows/choosing-a-pool-type)。
+
+## 常见错误
+
+- **`Pool already exists for this config`** — 该 `(mintA, mintB, fee_tier)` 组合已存在 CLMM 池，请直接查找使用。
+- **`Insufficient funds for amount B`** — 您的钱包有足够的 mint A，但没有足够的对应 mint B。当价格在区间内时，CLMM 开仓需要两种代币。
+- **`Tick out of range`** — 您的 `lowerPrice` 或 `upperPrice` 超出了 CLMM 可表示的价格范围（sqrt-price 边界）。请相对当前价格使用更合理的区间。
+
+## 注意事项
+
+- **Position NFT 是您的唯一凭证。** 丢失 NFT（或转出后），即失去对仓位的访问权限。请像保管密钥一样保管它。
+- **超出区间的仓位不赚取手续费。** 如果价格移动到 `[lowerPrice, upperPrice]` 区间之外，您的仓位将全部转换为价值较低的资产，并停止获得手续费，直到您再平衡。
+- **Tick 数组租金。** 在从未使用过的 tick 数组中首次开仓，需为该数组支付约 0.005 SOL 的租金。此租金归数组账户所有，与 Raydium 无关。
+
+## 下一步
+
+- [`products/clmm/overview`](/zh/products/clmm/overview) — CLMM 完整机制说明。
+- [`products/clmm/ticks-and-positions`](/zh/products/clmm/ticks-and-positions) — tick 背后的数学原理。
+- [`algorithms/impermanent-loss`](/zh/algorithms/impermanent-loss) — 量化 CLMM 无常损失放大效应。
+- [`user-flows/create-clmm-pool`](/zh/user-flows/create-clmm-pool) — 通过 Raydium UI 完成相同流程。

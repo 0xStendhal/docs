@@ -1,0 +1,241 @@
+---
+title: "LaunchLab 歸屬（Vesting）"
+description: "鎖定代幣、斷崖期與線性解鎖排程、每位受益人的 VestingRecord 帳戶，以及創作者與平台在畢業後用於分發保留供應量的 create / claim 指令。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/launchlab/vesting)
+</Info>
+
+<Info>
+  Vesting 在 LaunchLab 上是**選用的**。在 `Initialize` 時設定 `vesting_param.total_locked_amount = 0`，以下章節即不適用。一旦啟用，排程在該 launch 的存續期間內固定不變；斷崖期與解鎖期無法在事後更改。
+</Info>
+
+## 為何需要 Vesting
+
+bonding curve 在募資期間出售 `base_supply_graduation` 個代幣，並以剩餘部分為畢業後的流動池提供流動性。Vesting 從供應量中額外切割一個部分，在可配置的斷崖期內鎖定，然後線性釋放給一位或多位受益人——通常是創作者的團隊、顧問或平台合作夥伴。
+
+實際應用場景：
+
+- **團隊分配。** 創作者為創始團隊保留（例如）5% 的供應量，鎖定 6 個月後在接下來的 12 個月內線性解鎖。
+- **平台分配。** 一個 launch 平台透過 `CreatePlatformVestingAccount` 以相同排程取得其所上架之每個代幣的一定份額。
+- **顧問 / 貢獻者授予。** 多個受益人各自擁有 `VestingRecord` 帳戶，各自獨立追蹤其已領取的金額。
+
+鎖定的代幣永遠不會進入曲線，也不屬於畢業 LP 的一部分。它們靜靜地存放在池子的 `base_vault` 中，直到每位受益人呼叫 `ClaimVestedToken`。
+
+## 排程結構
+
+某次 launch 的 Vesting 由三個數字描述，於 `Initialize` 時一次性記錄：
+
+| 欄位 | 類型 | 意義 |
+|------|------|------|
+| `total_locked_amount` | `u64` | 所有受益人（創作者 + 平台）鎖定的基礎代幣總和。必須滿足 `total_locked_amount <= supply * max_lock_rate / 1_000_000`（來自綁定的 `GlobalConfig`）。 |
+| `cliff_period` | `u64`（秒） | 募資結束後到任何代幣解鎖前的等待時間。 |
+| `unlock_period` | `u64`（秒） | 斷崖期結束後線性解鎖窗口的持續時間。`0` 表示所有代幣在斷崖期結束時立即解鎖。 |
+
+這三個值存放在 `PoolState.vesting_schedule`（一個 `VestingSchedule` 結構體）中，加上鏈上的 `start_time`——程式在募資成功結束時（首次達到畢業條件時）將其記錄為 `block_time + cliff_period`。
+
+```rust
+// states/pool.rs
+pub struct VestingSchedule {
+    pub total_locked_amount:     u64,
+    pub cliff_period:            u64,
+    pub unlock_period:           u64,
+    pub start_time:              u64,   // set by the program at fundraising end
+    pub allocated_share_amount:  u64,   // running sum of allocations to vesting records
+}
+```
+
+`allocated_share_amount` 是透過 `CreateVestingAccount` / `CreatePlatformVestingAccount` 已分配給 `VestingRecord` 帳戶的總金額。它永遠不得超過 `total_locked_amount`。若創作者過度分配，下一次 `CreateVestingAccount` 呼叫將以 `InvalidTotalLockedAmount` 回滾。
+
+## 線性解鎖公式
+
+募資結束後，程式為每個 `VestingRecord` 計算累計解鎖金額如下：
+
+```
+elapsed         = min(now, start_time + unlock_period) − start_time
+unlocked_amount = token_share_amount × elapsed / unlock_period
+```
+
+若 `unlock_period == 0`，整個 `token_share_amount` 在 `start_time` 時一次性可領取。否則曲線為從 `start_time` 的 0 到 `start_time + unlock_period` 的 `token_share_amount` 的直線，之後上限為 `token_share_amount`。
+
+每次 `ClaimVestedToken` 呼叫所轉移的金額，是新計算的累計解鎖金額與紀錄中持續累計的 `claimed_amount` 欄位之差值。
+
+```
+delta_amount    = unlocked_amount − vesting_record.claimed_amount
+vesting_record.claimed_amount = unlocked_amount
+```
+
+在 `start_time` 之前領取將以 `VestingNotStarted` 回滾。在 `start_time + unlock_period` 之後領取則結算全部剩餘金額。
+
+## 帳戶結構
+
+### `VestingSchedule`
+
+內嵌於 `PoolState`。請參閱 [`accounts`](/zh-Hant/products/launchlab/accounts)。
+
+### `VestingRecord`
+
+每位受益人的紀錄。PDA 推導方式如下：
+
+```
+seeds = [
+  b"pool_vesting",
+  pool_state.key(),
+  beneficiary.key(),
+]
+program = LaunchLab program
+```
+
+```rust
+// states/vesting.rs
+#[account]
+pub struct VestingRecord {
+    pub epoch:               u64,         // recent_epoch tracker
+    pub pool:                Pubkey,      // back-pointer to PoolState
+    pub beneficiary:         Pubkey,      // who can call ClaimVestedToken
+    pub claimed_amount:      u64,         // cumulative claimed
+    pub token_share_amount:  u64,         // total allocated to this beneficiary
+    pub padding:             [u64; 8],
+}
+```
+
+一位受益人在每次 launch 中只能擁有**一個** `VestingRecord`。在同一次 launch 中再次對同一受益人進行分配將回滾，因為 PDA 已存在。
+
+## 指令
+
+### `CreateVestingAccount`
+
+僅限創作者。透過初始化新的 `VestingRecord` PDA，將池子 `total_locked_amount` 的一部分分配給新受益人。
+
+**參數**
+
+```
+share_amount: u64    // tokens to assign to this beneficiary
+```
+
+**帳戶**
+
+| # | 名稱 | W | S | 說明 |
+|---|------|---|---|------|
+| 1 | `creator` | W | S | 必須等於 `pool_state.creator`；支付新帳戶的租金。 |
+| 2 | `beneficiary` | W |   | 稍後接收解鎖的代幣。公鑰在此鎖定——無法更改。 |
+| 3 | `pool_state` | W |   | 被修改以增加 `vesting_schedule.allocated_share_amount`。 |
+| 4 | `vesting_record` | W |   | `init`；PDA `[b"pool_vesting", pool_state, beneficiary]`。 |
+| 5 | `system_program` |   |   | 帳戶建立所需。 |
+
+**前置條件**
+
+- `share_amount > 0`。
+- `pool_state.vesting_schedule.allocated_share_amount + share_amount <= total_locked_amount`。
+- 該 `beneficiary` 公鑰在此池子中尚無現有的 `VestingRecord`。
+
+**後置條件**
+
+- `vesting_record` 以 `token_share_amount = share_amount`、`claimed_amount = 0` 初始化。
+- `pool_state.vesting_schedule.allocated_share_amount += share_amount`。
+
+**常見錯誤** — `InvalidTotalLockedAmount`、`InvalidInput`。
+
+### `CreatePlatformVestingAccount`
+
+`CreateVestingAccount` 的平台管理員變體。平台的 vesting 錢包（儲存於 `PlatformConfig.platform_vesting_wallet`）為受益人，份額受 `PlatformConfig.platform_vesting_scale` 限制。
+
+簽署者必須等於 `platform_config.platform_vesting_wallet`。其他帳戶與 `CreateVestingAccount` 相同。當平台合約規定在其所上架的每次 launch 中接收固定 vesting 份額時使用此指令。
+
+### `ClaimVestedToken`
+
+僅限受益人。將任何新解鎖的代幣從池子的 `base_vault` 轉移到受益人的 ATA。
+
+**參數**
+
+無（程式從排程計算領取金額）。
+
+**帳戶**
+
+| # | 名稱 | W | S | 說明 |
+|---|------|---|---|------|
+| 1 | `beneficiary` | W | S | 必須等於 `vesting_record.beneficiary`。 |
+| 2 | `authority` |   |   | PDA `[b"vault_auth_seed"]`；簽署 vault 轉帳。 |
+| 3 | `pool_state` | W |   | 僅在需要重新驗證排程時才被修改。 |
+| 4 | `vesting_record` | W |   | `claimed_amount` 被更新。 |
+| 5 | `base_vault` | W |   | 池子的基礎代幣 vault；被扣款。 |
+| 6 | `beneficiary_ata` | W |   | 接收解鎖的代幣；`init_if_needed`。 |
+| 7 | `base_mint` |   |   | 池子的基礎 mint。 |
+| 8 | `token_program` |   |   | SPL Token 或 Token-2022 程式。 |
+| 9 | `associated_token_program` |   |   | 如需建立 ATA 時使用。 |
+| 10 | `system_program` |   |   | 帳戶建立所需。 |
+
+**前置條件**
+
+- `block_time >= pool_state.vesting_schedule.start_time`（否則 `VestingNotStarted`）。
+- `pool_state.status == PoolStatus::Migrated` — 必須已完成畢業。在畢業前呼叫將回滾。
+- 解鎖金額差值大於零。無操作的呼叫（計算的差值為 0）將回滾。
+
+**後置條件**
+
+- `vesting_record.claimed_amount` 推進至新的累計解鎖金額。
+- 將 `delta_amount` 的基礎代幣轉移至 `beneficiary_ata`。
+
+**常見錯誤** — `VestingNotStarted`、`NoAssetsToCollect`、`MathOverflow`。
+
+## 操作範例
+
+某次 launch 設定：
+
+- `supply = 1_000_000_000`
+- `total_locked_amount = 100_000_000`（供應量的 10%）
+- `cliff_period = 180 * 86400`（180 天）
+- `unlock_period = 365 * 86400`（斷崖期後線性 1 年）
+
+創作者在 `Initialize` 後立即分配兩個 `VestingRecord` 帳戶：
+
+- 受益人 A（團隊）：`share_amount = 70_000_000`
+- 受益人 B（顧問）：`share_amount = 30_000_000`
+
+`allocated_share_amount = 100_000_000`，等於 `total_locked_amount` — 無法再進行進一步分配。
+
+募資於 `2027-01-01T00:00Z` 完成。程式設定 `start_time = 2027-01-01 + 180 days = 2027-06-30`。
+
+在 `2027-09-30`（`start_time` 後 90 天），受益人 A 呼叫 `ClaimVestedToken`：
+
+```
+elapsed         = min(now, start_time + 365·86400) − start_time
+                = 90 · 86400
+unlocked_amount = 70_000_000 × (90 / 365) ≈ 17_260_274
+delta_amount    = 17_260_274 − 0 = 17_260_274
+```
+
+A 的錢包收到 17.26M 個基礎代幣。`vesting_record.claimed_amount` 推進至 17_260_274。
+
+六個月後（`2028-03-31`，`start_time` 後 270 天），A 再次領取：
+
+```
+unlocked_amount = 70_000_000 × (270 / 365) ≈ 51_780_822
+delta_amount    = 51_780_822 − 17_260_274 = 34_520_548
+```
+
+A 再收到 34.52M 個代幣。在 `2028-06-30`（`unlock_period` 結束）之後，下一次領取將轉移剩餘的約 18.22M，並使 `claimed_amount == token_share_amount`。
+
+## 邊界情況
+
+- **受益人遺失其私鑰。** `VestingRecord.beneficiary` 上的公鑰是唯一能呼叫 `ClaimVestedToken` 的簽署者。沒有恢復路徑。若恢復很重要，請將受益人設為多簽帳戶。
+- **Token-2022 轉帳費用。** 若基礎 mint 是具有轉帳費用擴充功能的 Token-2022 mint，受益人收到的是 `delta_amount − transfer_fee`，而非完整差值。池子的 vault 仍將總金額記錄為已轉移——差額累積至 mint 的已扣留費用帳戶。
+- **池子未畢業。** 在畢業前呼叫 `ClaimVestedToken` 將回滾。Vesting 時鐘僅在募資實際完成時才開始計時；中止的 launch（從未設定 `start_time`）將使鎖定的代幣永遠無法從 vault 中取出。
+- **過度分配嘗試。** 程式在每次 `CreateVestingAccount` 時強制執行 `allocated_share_amount <= total_locked_amount`。`total_locked_amount` 中未分配的剩餘部分（如有）將**永久失去**——這些代幣在 launch 畢業後將永遠留在 vault 中。除非有意為之，否則請分配完整金額。
+
+## 相關連結
+
+- [`products/launchlab/accounts`](/zh-Hant/products/launchlab/accounts) — 包含 `VestingSchedule` 的完整 `PoolState` 結構。
+- [`products/launchlab/instructions`](/zh-Hant/products/launchlab/instructions) — 畢業生命週期。
+- [`products/launchlab/platform-config`](/zh-Hant/products/launchlab/platform-config) — 平台分配的 `platform_vesting_scale` 語義。
+- [`products/launchlab/global-config`](/zh-Hant/products/launchlab/global-config) — 限制 `total_locked_amount` 上限的 `max_lock_rate`。
+
+來源：
+
+- `raydium-launch/programs/launchpad/src/states/vesting.rs` — `VestingRecord`。
+- `raydium-launch/programs/launchpad/src/states/pool.rs` — `VestingSchedule`、`VestingParams`、`is_vesting_started`、`vesting_end_time`。
+- `raydium-launch/programs/launchpad/src/instructions/create_vesting_account.rs`。
+- `raydium-launch/programs/launchpad/src/instructions/claim_vested_token.rs`。

@@ -1,0 +1,260 @@
+---
+title: "Rust CPI"
+description: "Appeler les programmes Raydium depuis un autre programme Solana — construction de la liste de comptes, seeds de signataire, budget de calcul, et schémas de propagation d'erreurs pour CPMM, CLMM, farm v6, et LaunchLab. AMM v4 est traité séparément car il n'a pas de crate Anchor."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/sdk-api/rust-cpi)
+</Info>
+
+<Info>
+  CPI (« cross-program invocation ») est le mécanisme par lequel un programme Solana en appelle un autre. Les programmes Anchor de Raydium fournissent des crates CPI qui font ressembler le site d'appel à un appel de fonction typé — des structs de comptes avec des noms de champs validés et des helpers `cpi::<ix>()`. Cette page documente le schéma général ; pour des extraits spécifiques à chaque produit, consultez la page code-demos du chapitre de chaque produit.
+</Info>
+
+## Dépendances Cargo
+
+```toml
+[dependencies]
+anchor-lang            = "0.29"
+anchor-spl             = "0.29"
+raydium_cp_swap        = { git = "https://github.com/raydium-io/raydium-cp-swap", features = ["cpi"] }
+raydium_amm_v3         = { git = "https://github.com/raydium-io/raydium-clmm",    features = ["cpi"] }
+# AMM v4 and farm v6: no published Anchor CPI crate. See "AMM v4 / farm v6" below.
+```
+
+Le flag de feature `cpi` fait compiler les crates uniquement sur la surface CPI (structs de comptes + invocateurs) plutôt que sur le programme complet, ce qui permet de garder votre binaire léger.
+
+Pour des exemples CPI fonctionnels qui câblent les structs de comptes de bout en bout, consultez [`raydium-io/raydium-cpi-example`](https://github.com/raydium-io/raydium-cpi-example) (couvre AMM v4, CPMM et CLMM).
+
+## Construction de la liste de comptes
+
+Chaque CPI Raydium nécessite une struct `Accounts` dans le programme appelant. Les champs correspondent à l'ordre des comptes de l'instruction du programme, un pour un, avec des validateurs au niveau des champs :
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_spl::token::{Token, TokenAccount, Mint};
+
+#[derive(Accounts)]
+pub struct MyProxySwap<'info> {
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    /// CHECK: validated by CPMM
+    #[account(mut)]
+    pub pool_state: UncheckedAccount<'info>,
+
+    /// CHECK: ditto
+    pub amm_config: UncheckedAccount<'info>,
+
+    /// CHECK: ditto
+    pub pool_authority: UncheckedAccount<'info>,
+
+    #[account(mut)]
+    pub input_vault: Account<'info, TokenAccount>,
+    #[account(mut)]
+    pub output_vault: Account<'info, TokenAccount>,
+
+    pub input_mint: Account<'info, Mint>,
+    pub output_mint: Account<'info, Mint>,
+
+    #[account(mut)]
+    pub user_input_ata:  Account<'info, TokenAccount>,
+    #[account(mut)]
+    pub user_output_ata: Account<'info, TokenAccount>,
+
+    pub cpmm_program: Program<'info, raydium_cp_swap::program::RaydiumCpSwap>,
+    pub token_program: Program<'info, Token>,
+    pub token_program_2022: Program<'info, anchor_spl::token_2022::Token2022>,
+    /// CHECK: observation PDA
+    #[account(mut)]
+    pub observation_state: UncheckedAccount<'info>,
+}
+```
+
+La plupart des comptes côté Raydium sont des `UncheckedAccount` car c'est le programme appelé (Raydium) qui est responsable de la validation. Votre programme appelant ne valide strictement que les comptes *que vous* possédez — les ATAs utilisateur, vos propres PDAs. Le commentaire doc `/// CHECK:` supprime l'avertissement d'Anchor concernant l'absence de vérifications.
+
+## Construction de l'appel CPI
+
+Anchor génère un helper par instruction :
+
+```rust
+use raydium_cp_swap::cpi::{self, accounts::Swap as CpmmSwap};
+
+pub fn my_proxy_swap(
+    ctx: Context<MyProxySwap>,
+    amount_in: u64,
+    minimum_amount_out: u64,
+) -> Result<()> {
+    let cpi_accounts = CpmmSwap {
+        payer:                ctx.accounts.user.to_account_info(),
+        authority:            ctx.accounts.user.to_account_info(),
+        amm_config:           ctx.accounts.amm_config.to_account_info(),
+        pool_state:           ctx.accounts.pool_state.to_account_info(),
+        input_token_account:  ctx.accounts.user_input_ata.to_account_info(),
+        output_token_account: ctx.accounts.user_output_ata.to_account_info(),
+        input_vault:          ctx.accounts.input_vault.to_account_info(),
+        output_vault:         ctx.accounts.output_vault.to_account_info(),
+        input_token_program:  ctx.accounts.token_program.to_account_info(),
+        output_token_program: ctx.accounts.token_program.to_account_info(),
+        input_token_mint:     ctx.accounts.input_mint.to_account_info(),
+        output_token_mint:    ctx.accounts.output_mint.to_account_info(),
+        observation_state:    ctx.accounts.observation_state.to_account_info(),
+    };
+    let cpi_ctx = CpiContext::new(
+        ctx.accounts.cpmm_program.to_account_info(),
+        cpi_accounts,
+    );
+
+    cpi::swap_base_input(cpi_ctx, amount_in, minimum_amount_out)?;
+    Ok(())
+}
+```
+
+`cpi::swap_base_input` est généré à partir de l'IDL ; sa liste d'arguments reflète celle de l'instruction Anchor.
+
+## Seeds de signataire (CPI signé par PDA)
+
+Lorsque votre programme signe le CPI au nom d'un PDA (courant pour les vaults, les escrows, etc.), utilisez `CpiContext::new_with_signer` :
+
+```rust
+let bump         = ctx.accounts.my_authority_bump;
+let signer_seeds: &[&[&[u8]]] = &[&[b"my_authority", &[bump]]];
+
+let cpi_ctx = CpiContext::new_with_signer(
+    ctx.accounts.cpmm_program.to_account_info(),
+    cpi_accounts,
+    signer_seeds,
+);
+
+cpi::swap_base_input(cpi_ctx, amount_in, minimum_amount_out)?;
+```
+
+Les seeds de signataire doivent correspondre à la dérivation du PDA. Pour tout compte passé en tant qu'`authority` (ou rôle de signataire similaire), le runtime Solana vérifie que le PDA signe via ces seeds.
+
+## Remaining accounts (comptes supplémentaires)
+
+Certaines instructions Raydium acceptent des **remaining accounts** — une liste de longueur variable ajoutée après les comptes fixes. Les exemples canoniques :
+
+- **CLMM `SwapV2`** : ajoute 1 à 8 comptes `TickArrayState` correspondant aux tableaux de ticks que le swap pourrait traverser.
+- **Farm v6 `Deposit`** : ajoute des paires `(reward_vault, user_reward_ata)` pour chaque flux de récompense actif.
+
+Les helpers CPI d'Anchor ne vérifient pas le type des remaining accounts. Passez-les via `.with_remaining_accounts(...)` :
+
+```rust
+let cpi_ctx = CpiContext::new(program, accounts)
+    .with_remaining_accounts(ctx.remaining_accounts.to_vec());
+```
+
+L'ordre est important : le programme récepteur itère les remaining accounts dans l'ordre où vous les passez. Pour CLMM, les tableaux de ticks doivent être ordonnés dans la direction du swap (le premier tableau dans la direction du swap en premier). Pour farm v6, les slots de récompense vont dans l'ordre d'index des slots.
+
+## Propagation des erreurs
+
+Les programmes Raydium retournent leurs propres enums d'erreur. Anchor les encapsule ; votre programme appelant les voit sous la forme `Err(ProgramError::Custom(code))`. Pour gérer des erreurs spécifiques :
+
+```rust
+use raydium_cp_swap::error::ErrorCode as CpmmErr;
+
+match cpi::swap_base_input(cpi_ctx, amount_in, minimum_amount_out) {
+    Ok(_) => Ok(()),
+    Err(e) => {
+        msg!("CPMM swap failed: {:?}", e);
+        // Re-raise, or convert to your own error type.
+        Err(e)
+    }
+}
+```
+
+Le numéro de code d'erreur est stable selon la politique IDL ([`sdk-api/anchor-idl`](/fr/sdk-api/anchor-idl)). Vous pouvez tester des codes spécifiques en comparant avec la valeur numérique.
+
+## Budget de calcul dans les CPI composés
+
+Chaque frame CPI a une surcharge (~1 500 CU pour l'appel lui-même), et la consommation CU propre du programme appelé s'ajoute à la vôtre. Une transaction qui appelle un swap CPMM depuis votre programme dépense :
+
+```
+your_program_cu
++ ~1_500       (CPI overhead)
++ ~150_000     (CPMM swap, SPL-token variant)
++ ~200_000     (if Token-2022 with transfer fee)
++ ~10_000      (observation update)
+```
+
+Pour un routage empilé (votre programme → agrégateur → CPMM + CLMM + farm harvest), prévoyez ≥500k CU. Définissez toujours une instruction explicite `ComputeBudgetProgram::set_compute_unit_limit(...)` dans la transaction — la limite par défaut de 200k CU s'épuisera silencieusement.
+
+## AMM v4 — construction manuelle d'Instruction
+
+AMM v4 n'a pas de crate Anchor. Construisez l'`Instruction` à la main :
+
+```rust
+use anchor_lang::solana_program::program::invoke_signed;
+use anchor_lang::solana_program::instruction::{Instruction, AccountMeta};
+
+const AMM_V4_PROGRAM_ID: Pubkey = pubkey!("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8");
+
+// SwapBaseIn discriminator is 9.
+let mut data = vec![9u8];
+data.extend_from_slice(&amount_in.to_le_bytes());
+data.extend_from_slice(&minimum_amount_out.to_le_bytes());
+
+let ix = Instruction {
+    program_id: AMM_V4_PROGRAM_ID,
+    accounts: vec![
+        AccountMeta::new_readonly(token_program_id, false),
+        AccountMeta::new(amm_id, false),
+        AccountMeta::new_readonly(amm_authority, false),
+        // ... remaining accounts per products/amm-v4/instructions ...
+    ],
+    data,
+};
+invoke_signed(&ix, &account_infos, signer_seeds)?;
+```
+
+Consultez [`products/amm-v4/code-demos`](/fr/products/amm-v4/code-demos) pour la liste complète des comptes.
+
+## Farm v6 — remaining accounts de paires de récompenses
+
+Les instructions `Deposit` / `Withdraw` / `Harvest` de farm v6 utilisent le schéma de paires `(reward_vault_i, user_reward_ata_i)` dans les remaining accounts. Séquence exacte :
+
+```
+remaining_accounts = [
+    reward_vault_0, user_reward_ata_0,
+    reward_vault_1, user_reward_ata_1,
+    ...
+]
+```
+
+Une paire par slot de récompense **actif** (en cours ou terminé mais non réclamé). Omettez les slots inutilisés ; le programme dispatche sur `farm_state.reward_infos[i].reward_state`.
+
+## Tester un flux CPI
+
+Le développement local nécessite que les programmes Raydium soient disponibles dans votre validateur de test. Options :
+
+1. **`anchor test` avec clonage de programme** — dans `Anchor.toml` :
+
+   ```toml
+   [test.validator]
+   clone = [
+     { address = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK" },  # CPMM
+     { address = "CLMM...program-id..." },                          # CLMM
+     { address = "farm-v6-program-id..." },                         # farm v6
+   ]
+   ```
+
+   Cela récupère le bytecode déployé depuis le mainnet dans votre validateur local.
+
+2. **Devnet** — Raydium déploie tous les programmes sur le devnet avec les mêmes IDs de programme que le mainnet. Exécutez `anchor test --provider.cluster devnet` pour utiliser le code en production.
+
+3. **Déploiement local** — clonez les dépôts Raydium et faites `anchor deploy` vers un validateur local. Ajoute une surcharge de cycle de test mais vous permet de modifier le programme appelé pour le débogage.
+
+## Références
+
+- [`products/cpmm/code-demos`](/fr/products/cpmm/code-demos), [`products/clmm/code-demos`](/fr/products/clmm/code-demos), [`products/amm-v4/code-demos`](/fr/products/amm-v4/code-demos), [`products/farm-staking/code-demos`](/fr/products/farm-staking/code-demos) — exemples CPI spécifiques à chaque produit.
+- [`sdk-api/anchor-idl`](/fr/sdk-api/anchor-idl) — récupération de l'IDL et régénération du client.
+- [`integration-guides/cpi-integration`](/fr/integration-guides/cpi-integration) — schémas de niveau supérieur : escrows, vaults, composition d'agrégateur.
+
+Sources :
+
+- [raydium-cp-swap](https://github.com/raydium-io/raydium-cp-swap)
+- [raydium-clmm](https://github.com/raydium-io/raydium-clmm)
+- [Documentation Anchor CPI](https://www.anchor-lang.com/docs/cross-program-invocations)

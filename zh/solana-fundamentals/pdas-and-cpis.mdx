@@ -1,0 +1,279 @@
+---
+title: "PDA 与 CPI"
+description: "程序派生地址（Program-derived addresses）与跨程序调用（Cross-program invocation）——Raydium 用于确定性管理状态并与其他程序组合的两个基础原语。涵盖 seeds、bumps、invoke 与 invoke_signed 的区别，以及 Raydium 代码所遵循的模式。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/solana-fundamentals/pdas-and-cpis)
+</Info>
+
+<Info>
+  **PDA**（程序派生地址）和 **CPI**（跨程序调用）是使 Raydium 成为可能的两个基础原语。PDA 让程序能够"拥有"确定性地址而无需私钥——这正是池权限（pool authority）和 vault 的工作原理。CPI 让一个程序能够调用另一个程序——这正是 Raydium 通过 SPL Token 程序交换代币的方式，也是集成方将 Raydium 组合进自己流程的方式。在阅读 Raydium 源码之前，这两者都值得深入理解。
+</Info>
+
+## PDA：没有私钥的地址
+
+**程序派生地址（Program-Derived Address）** 是一种公钥，其特点是：
+
+- 不在 ed25519 曲线上（不存在对应私钥）。
+- 由程序 ID 和一组 seeds 确定性派生。
+- 只能由派生该地址的程序通过 `invoke_signed` 进行签名。
+
+Raydium 中的每个池权限（pool authority）、每个池状态账户（pool state account）、每个 vault、每个 farm 状态——都是 PDA。
+
+### 派生方式
+
+PDA 通过将程序 ID 与 seeds 进行哈希运算来计算，然后找到一个使结果偏离曲线的"bump"字节。第一个能产生离曲线地址的 bump（通常从 255 开始递减）即为胜出者；这就是**规范 bump（canonical bump）**。
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+
+const [poolAuthority, bump] = PublicKey.findProgramAddressSync(
+  [Buffer.from("authority"), poolId.toBuffer()],
+  CPMM_PROGRAM_ID,
+);
+```
+
+Seeds 可以是任何内容——字符串、其他公钥、以小端字节表示的 `u64` 值。Raydium 的惯例是使用人类可读的前缀后跟唯一标识符。
+
+### Raydium PDA 模式
+
+Raydium 程序中的常见 PDA：
+
+| PDA | Seeds | 程序 |
+|-----|-------|------|
+| AMM authority（AMM v4） | `[b"amm authority"]` + bump | AMM v4 |
+| Pool state（CPMM） | `[b"pool", amm_config, mint_a, mint_b]` | CPMM |
+| Pool vault（CPMM） | `[b"pool_vault", pool, mint]` | CPMM |
+| Authority（CPMM） | `[b"vault_and_lp_mint_auth_seed"]` | CPMM |
+| Pool state（CLMM） | `[b"pool", amm_config, mint_0, mint_1]` | CLMM |
+| Tick array（CLMM） | `[b"tick_array", pool, start_tick_index]` | CLMM |
+| Observation（CLMM） | `[b"observation", pool]` | CLMM |
+| Personal position（CLMM） | `[b"position", position_nft_mint]` | CLMM |
+| Farm state（Farm v6） | `[b"pool_farm_state", farm_id]` | Farm v6 |
+| User ledger（Farm v6） | `[b"user_ledger", farm, user]` | Farm v6 |
+
+用户和集成方无需获取任何数据即可计算这些 PDA——给定公开输入（pool ID、farm ID、用户密钥），PDA 是确定性的。
+
+### 规范 bump
+
+尽管理论上可能存在多个能产生离曲线地址的 bump，Raydium 的程序始终使用**规范 bump**（从 255 开始递减找到的第一个）。该值存储在 PDA 的账户数据中，以便后续交易传入时可以跳过（开销较大的）派生循环：
+
+```rust
+#[account]
+pub struct PoolState {
+    pub bump: [u8; 1],
+    // ... rest of pool state
+}
+```
+
+在后续交易中，bump 从池状态中读取而非重新计算。
+
+## CPI：调用其他程序
+
+**跨程序调用（Cross-Program Invocation）** 允许一个程序在单笔交易中内联调用另一个程序的指令。Raydium 广泛使用 CPI：
+
+- Swap 指令调用 SPL Token 程序来移动代币。
+- CLMM 调用 Metaplex 来铸造仓位 NFT。
+- 创建池子时调用 System Program 来分配账户。
+- Farm v6 调用 SPL Token 来转移奖励。
+
+集成方也使用 CPI 来调用 Raydium——这正是 vault 策略、杠杆 LP 协议和自动复利器的工作方式。参见 [`integration-guides/cpi-integration`](/zh/integration-guides/cpi-integration)。
+
+### invoke 与 invoke_signed
+
+Solana 运行时提供两种 CPI 原语：
+
+- **`invoke`**：调用另一个程序；被调用程序继承外层交易的签名者。
+- **`invoke_signed`**：*代表某个 PDA* 调用另一个程序；运行时验证 PDA 的 seeds 并授权签名。
+
+`invoke_signed` 正是让程序无需管理私钥即可持有账户权限的关键机制。
+
+### 示例：Raydium 从池 vault 转移代币
+
+池 vault 是一个 Token Account，其权限归属于池程序的一个 PDA。在 swap 过程中转出代币时，池程序必须以该 PDA 的身份签名：
+
+```rust
+// Seeds for the pool authority
+let authority_seeds: &[&[u8]] = &[
+    b"vault_and_lp_mint_auth_seed",
+    &[authority_bump],
+];
+let signer_seeds: &[&[&[u8]]] = &[authority_seeds];
+
+// Build CPI context
+let cpi_accounts = Transfer {
+    from:      input_vault.to_account_info(),
+    to:        user_ata.to_account_info(),
+    authority: pool_authority.to_account_info(),
+};
+let cpi_program = token_program.to_account_info();
+let cpi_ctx     = CpiContext::new_with_signer(cpi_program, cpi_accounts, signer_seeds);
+
+// Execute
+token::transfer(cpi_ctx, amount)?;
+```
+
+运行时看到 `invoke_signed` 由 CPMM 程序调用，验证 `vault_and_lp_mint_auth_seed + bump` 在与 CPMM 程序 ID 哈希后能派生出 `pool_authority` 的地址，并允许对代币转移进行权限签名。全程无需私钥。
+
+### 示例：集成方调用 Raydium CPMM
+
+集成方程序（例如托管合约）可以通过 CPI 调用 Raydium 的 `swap_base_input`：
+
+```rust
+use raydium_cpmm::cpi::{self, accounts::Swap};
+
+let cpi_accounts = Swap {
+    payer:                order.to_account_info(),      // PDA, will sign
+    authority:            pool_authority_info,
+    amm_config:           amm_config_info,
+    pool_state:           pool_info,
+    input_token_account:  order_input_ata,
+    output_token_account: order_output_ata,
+    input_vault:          input_vault_info,
+    output_vault:         output_vault_info,
+    input_token_program:  input_token_program_info,
+    output_token_program: output_token_program_info,
+    input_token_mint:     input_mint_info,
+    output_token_mint:    output_mint_info,
+    observation_state:    observation_info,
+};
+
+let seeds = &[b"order", user.key.as_ref(), &[order.bump]];
+let cpi_ctx = CpiContext::new_with_signer(
+    cpmm_program.to_account_info(),
+    cpi_accounts,
+    &[seeds],
+);
+
+cpi::swap_base_input(cpi_ctx, amount_in, min_out)?;
+```
+
+这是标准的集成模式——完整的托管示例请参见 [`integration-guides/cpi-integration`](/zh/integration-guides/cpi-integration)。
+
+## CPI 深度限制
+
+Solana 将 CPI 深度上限设为 **4 层**。交易的顶层指令计为第 0 层；每次 CPI 调用递增一层。
+
+实际影响：Raydium 自身的 swap 已使用 1-2 层 CPI（Raydium → SPL Token）。调用 Raydium 的集成方使用 2 层。如果该集成方被另一个集成方调用，则为 3 层。第 4 层是上限。
+
+大多数组合场景很容易保持在此限制以内，但深层嵌套（聚合器 → 路由器 → Raydium → hook）可能触达上限。设计时应优先选择扁平结构而非深层嵌套。
+
+## Remaining accounts
+
+当 Raydium 指令需要可变数量的账户时（例如 CLMM swap 跨越未知数量的 tick array），额外账户以 **remaining accounts** 的形式传入——追加到固定账户列表之后，按位置解析。
+
+CPMM 的 `SwapV2` 将 remaining accounts 用于 transfer-hook 程序所需的额外账户。客户端负责获取所需账户并追加：
+
+```ts
+const swapIx = await raydium.cpmm.swap({
+  /* ... */
+  // SDK handles remaining accounts automatically
+});
+```
+
+在 CPI 层面，集成方必须在自己的指令中转发 remaining accounts：
+
+```rust
+pub struct Swap<'info> {
+    // ... fixed accounts
+    // Plus Remaining accounts forwarded via ctx.remaining_accounts
+}
+
+// Forward remaining_accounts into the CPI
+cpi::swap_base_input(
+    cpi_ctx.with_remaining_accounts(ctx.remaining_accounts.to_vec()),
+    amount_in,
+    min_out,
+)?;
+```
+
+## PDA 常见陷阱
+
+### Seeds 错误 → 地址错误
+
+Seeds 顺序错误、编码错误，或多/少包含一个字节，都会静默地产生不同的 PDA。交易失败的错误信息通常含糊不清（程序尝试读取一个不存在的账户）。务必对 seed 派生进行单元测试，并与已知的黄金值进行比对。
+
+### 未存储 bump
+
+如果每笔交易都重新派生 bump，你需要为派生循环消耗算力。请将规范 bump 存储在 PDA 的数据中并从中读取。
+
+### 混淆规范 bump 与非规范 bump
+
+非规范 bump（如果有人找到能产生离曲线结果的值）虽然被 `invoke_signed` 允许，但 Raydium 程序会通过 `assert_eq!(bump, canonical_bump)` 加以拒绝。如果有人尝试以非规范 bump 声明 PDA，交易将失败。
+
+### 将 PDA 作为签名者传入，但你不是拥有该 PDA 的程序
+
+只有程序 ID 包含在 PDA 派生中的程序才能以其 seeds 调用 `invoke_signed`。若尝试其他方式，运行时将拒绝。
+
+## CPI 常见陷阱
+
+### 忘记转发 `remaining_accounts`
+
+如果你的外层指令在 `remaining_accounts` 中传入了 transfer-hook 账户，但对 Raydium 的 CPI 没有转发这些账户，Raydium 将因找不到 hook 账户而失败。在需要时，CPI 中务必包含 `with_remaining_accounts`。
+
+### writable 标志不匹配
+
+外层指令标记为可写的账户，如果被调用程序打算对其写入，在 CPI 调用中也必须标记为可写。不匹配将导致运行时拒绝。
+
+### 未考虑租金（rent）
+
+对创建账户的程序发起 CPI（例如创建 ATA）要求付款方拥有足够的 SOL 用于租金。租金检查失败通常表现为晦涩的错误信息。
+
+## 实例：计算 Raydium CPMM PDA
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+
+const CPMM_PROGRAM_ID = new PublicKey("CPMMoo8L3F4NbTegBCKVNunggL7H1Zpdmwpwh8KMoZ0F");
+
+function computeCpmmPdas(ammConfig, mintA, mintB) {
+  const [poolState, poolBump] = PublicKey.findProgramAddressSync(
+    [
+      Buffer.from("pool"),
+      ammConfig.toBuffer(),
+      mintA.toBuffer(),
+      mintB.toBuffer(),
+    ],
+    CPMM_PROGRAM_ID,
+  );
+
+  const [authority] = PublicKey.findProgramAddressSync(
+    [Buffer.from("vault_and_lp_mint_auth_seed")],
+    CPMM_PROGRAM_ID,
+  );
+
+  const [vaultA] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_vault"), poolState.toBuffer(), mintA.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+
+  const [vaultB] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_vault"), poolState.toBuffer(), mintB.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+
+  const [observation] = PublicKey.findProgramAddressSync(
+    [Buffer.from("observation"), poolState.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+
+  return { poolState, authority, vaultA, vaultB, observation, poolBump };
+}
+```
+
+这正是 Raydium SDK 在你调用 `getPoolInfoFromRpc({ poolId })` 时底层所做的事情——它无需额外的网络请求即可派生出关联的 PDA。
+
+## 相关链接
+
+- [`solana-fundamentals/account-model`](/zh/solana-fundamentals/account-model) — PDA 在账户模型中的位置。
+- [`solana-fundamentals/programs-and-anchor`](/zh/solana-fundamentals/programs-and-anchor) — Anchor 用于声明 PDA 的辅助工具。
+- [`integration-guides/cpi-integration`](/zh/integration-guides/cpi-integration) — 构建 CPI 调用 Raydium 的集成方案。
+- [`sdk-api/rust-cpi`](/zh/sdk-api/rust-cpi) — Raydium 的 Rust CPI 类型。
+
+参考资料：
+
+- [Solana PDA 文档](https://docs.solana.com/developing/programming-model/calling-between-programs)。
+- [Anchor PDA 与 CPI 文档](https://www.anchor-lang.com/docs/pdas-and-cpis)。

@@ -1,0 +1,170 @@
+---
+title: "Anchor IDL"
+description: "在哪里找到每个 Raydium 程序的 IDL、如何从中重新生成 TS / Rust / Python 客户端，以及协议的 IDL 变更策略。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/sdk-api/anchor-idl)
+</Info>
+
+## 什么是 IDL
+
+Solana 上的 Anchor 程序会发布一个 **IDL**（接口定义语言）文件，描述其指令、账户布局、错误枚举和结构体模式。IDL 是客户端代码生成的权威来源——TS SDK、Rust CPI crate 以及第三方客户端都是从中生成（或手动编写）的。
+
+Raydium 为 CPMM、CLMM 和 farm v6 发布了 IDL。AMM v4 和 farm v3 / v5 早于 Anchor，没有官方 IDL——它们的账户结构在 SDK 中手动维护。
+
+## 在哪里找到它们
+
+IDL 文件位于 SDK 仓库中：
+
+```
+https://github.com/raydium-io/raydium-sdk-V2/tree/master/src/raydium/*/idl/
+```
+
+具体如下：
+
+| 程序 | IDL 文件 |
+|---------|----------|
+| CPMM | `src/raydium/cpmm/idl/cpmm.json` |
+| CLMM | `src/raydium/clmm/idl/clmm.json` |
+| Farm v6 | `src/raydium/farm/idl/farmV6.json` |
+| LaunchLab | `src/raydium/launchpad/idl/launchpad.json` |
+| AMM v4 | 无官方 IDL——手动编写的布局请参阅 `src/raydium/liquidity/layout.ts` |
+
+IDL 与 SDK 版本一起发布；在依赖中锁定某个 SDK 版本即可锁定 IDL。
+
+如果程序发布者启用了 Anchor 的**链上 IDL** 功能，也可以直接从已部署的程序中拉取 IDL：
+
+```bash
+anchor idl fetch <PROGRAM_ID> --provider.cluster mainnet
+```
+
+CPMM、CLMM、farm v6 和 LaunchLab 都有链上 IDL。AMM v4 没有（pre-Anchor 程序）。
+
+## 重新生成 TypeScript 客户端
+
+Anchor 的代码生成工具可从 IDL 生成带类型的客户端：
+
+```bash
+# Using the anchor CLI
+anchor build
+anchor idl parse \
+  --file target/idl/cpmm.json \
+  --out target/types/cpmm.ts
+
+# Or with the `@coral-xyz/anchor` TS helpers at runtime:
+```
+
+```ts
+import { Program, AnchorProvider } from "@coral-xyz/anchor";
+import cpmmIdl from "@raydium-io/raydium-sdk-v2/dist/raydium/cpmm/idl/cpmm.json";
+
+const provider = new AnchorProvider(connection, wallet, {});
+const program  = new Program(cpmmIdl as any, CPMM_PROGRAM_ID, provider);
+
+// Typed method builders auto-generated:
+await program.methods
+  .swapBaseInput(new BN(amountIn), new BN(minAmountOut))
+  .accounts({ ... })
+  .rpc();
+```
+
+大多数集成者**不会**这样做——他们使用更高层的 `raydium.cpmm.swap(...)` 辅助方法，该方法封装了 Anchor 方法及所有的账务处理（ATA 创建、转账费用调整、compute budget、Token-2022 程序路由）。只有在需要绕过 SDK 直接操作底层时，才需要重新生成。
+
+## 重新生成 Rust 客户端（CPI crate）
+
+Raydium 为有 IDL 的程序发布了 Anchor crate：
+
+```toml
+# Cargo.toml
+[dependencies]
+raydium_cp_swap = { git = "https://github.com/raydium-io/raydium-cp-swap", branch = "main", features = ["cpi"] }
+raydium_amm_v3 = { git = "https://github.com/raydium-io/raydium-clmm",    branch = "main", features = ["cpi"] }
+```
+
+`cpi` feature 暴露了 `cpi::accounts::<Ix>` 账户结构体和 `cpi::<ix>()` 调用器——即开即用的 CPI 包装器。用法模式请参阅 [`sdk-api/rust-cpi`](/zh/sdk-api/rust-cpi)。
+
+如果你希望从头生成绑定：
+
+```bash
+# From the IDL, using anchor-client
+anchor idl parse \
+  --file src/raydium/cpmm/idl/cpmm.json \
+  --out src/generated/cpmm_bindings.rs
+```
+
+## 重新生成 Python 客户端
+
+Raydium 没有官方 Python SDK。第三方生成工具包括：
+
+- **`anchorpy`** — `@coral-xyz/anchor` 的 Python 移植版，可从 IDL 生成带类型的方法构建器。
+- **`solders`** — 基于 Rust 绑定的底层 Solana 原语（交易、密钥对、公钥），在 `anchorpy` 底层使用。
+
+```bash
+pip install anchorpy solders solana
+```
+
+```python
+from anchorpy import Program, Provider
+from solana.rpc.async_api import AsyncClient
+from pathlib import Path
+import json
+
+idl = json.loads(Path("cpmm.json").read_text())
+provider = Provider(AsyncClient("https://api.mainnet-beta.solana.com"), wallet)
+program  = Program(idl, CPMM_PROGRAM_ID, provider)
+
+await program.rpc["swap_base_input"](amount_in, min_amount_out, ctx=Context(accounts={...}))
+```
+
+完整演示请参阅 [`sdk-api/python-integration`](/zh/sdk-api/python-integration)。
+
+## IDL 变更策略
+
+Raydium 遵循以下 IDL 稳定性规则：
+
+1. **指令判别器永不改变。** 新增指令在枚举末尾追加；现有判别器保持稳定。
+2. **账户结构体布局仅允许追加扩展。** 新字段添加在末尾，并在链上模式中同步更新大小。现有字段的偏移量保持不变。
+3. **错误枚举代码只增不减。** 现有错误代码的含义永远不变。
+4. **破坏性变更通过新程序发布。** 当需要重新设计时，团队会部署新的程序 ID（例如 CPMM 作为全新程序而非升级 AMM v4）。旧 pool 继续在旧程序上运行；新 pool 进入新程序。
+
+此策略使重新生成的客户端向后兼容：针对两个版本前的 IDL 生成的客户端仍能正确解码当前状态（多出的尾部字节视为填充）。
+
+## IDL 变更后的处理步骤
+
+1. **更新 SDK。** `npm update @raydium-io/raydium-sdk-v2`。
+2. **重新生成客户端代码**（如果你直接使用 Anchor 代码生成）。
+3. **对比账户布局差异。** 新布局末尾新增的字段是你的代码此前未见过的；确认是否需要用到它们。
+4. **不要认为旧的指令判别器已失效。** 根据规则 1，它们仍然有效。
+5. **在上线 mainnet 之前，先在 devnet 上重新运行集成测试。**
+
+## IDL 故障排查
+
+### "Invalid discriminator" 错误
+
+通常意味着使用 IDL 版本 N 构建的客户端试图调用仅存在于程序预部署版本中的指令。重新从线上程序拉取 IDL：
+
+```bash
+anchor idl fetch <PROGRAM_ID>
+```
+
+### 账户解码失败
+
+如果 `program.account.<Name>.fetch(pubkey)` 抛出 "Invalid account discriminator" 错误，说明该账户由旧版程序创建，Anchor 拒绝了其 8 字节判别器。解决方法是使用 SDK 中的原始布局解析器（`PoolInfoLayout.decode(accountData)`），它不强制校验 Anchor 判别器。
+
+### 生成的客户端中缺少指令
+
+Anchor 的 TS 代码生成只为 IDL 条目中 `name` 能解析为有效标识符的指令生成方法。Raydium 的所有指令都满足此要求，但如果发现不匹配，请检查 IDL 文件是否来自当前 SDK 版本。
+
+## 相关链接
+
+- [`sdk-api/rust-cpi`](/zh/sdk-api/rust-cpi) — 使用 Rust CPI crate。
+- [`sdk-api/python-integration`](/zh/sdk-api/python-integration) — 通过 `anchorpy` 使用 Python。
+- [`sdk-api/typescript-sdk`](/zh/sdk-api/typescript-sdk) — 更高层的 TS 客户端。
+
+参考资料：
+
+- [Raydium SDK v2 IDL 目录](https://github.com/raydium-io/raydium-sdk-V2/tree/master/src/raydium)
+- [Anchor IDL 规范](https://www.anchor-lang.com/docs/idl)

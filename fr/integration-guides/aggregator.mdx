@@ -1,0 +1,202 @@
+---
+title: "Intégration agrégateur"
+description: "Comment découvrir les pools Raydium, obtenir des devis sur CPMM / CLMM / AMM v4, et router des swaps atomiques à travers les bons programmes. Écrit pour les agrégateurs DEX et les interfaces de swap de portefeuilles."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/integration-guides/aggregator)
+</Info>
+
+<Info>
+  Le rôle d'un agrégateur est de donner à l'utilisateur le meilleur prix possible sur de nombreux pools, en fractionnant éventuellement une entrée unique sur plusieurs routes, et de l'exécuter atomiquement. Cette page documente les éléments spécifiques à Raydium dans ce travail : découverte, calcul de devis et construction de transactions.
+</Info>
+
+## Découverte
+
+### Inventaire des pools
+
+Vous avez besoin de la liste complète des pools Raydium actifs pour chaque produit. Trois options :
+
+1. **API REST** (la plus simple) : `GET https://api-v3.raydium.io/pools/info/list?poolType=all&pageSize=1000&page=1` retourne les pools par lots de 1000. Paginez jusqu'à les avoir tous. Mettez en cache pendant 1–5 minutes.
+2. **Scan on-chain** : `getProgramAccounts` sur les identifiants de programme CPMM, CLMM et AMM v4, filtrés par le discriminant du compte d'état. Donne environ tous les pools actifs avec environ 10s de temps RPC. Utile quand l'API est indisponible ou limitée en débit.
+3. **Hybride** : utilisez l'API comme source principale ; lancez un scan on-chain quotidien comme contrôle de cohérence. L'équipe s'engage à maintenir l'API exhaustive, mais les pools créés par CPI directe (sans frontend) peuvent parfois être en retard.
+
+### Recherche de paire de mints
+
+Pour une paire `(mintA, mintB)` spécifique, utilisez `GET /pools/info/mint?mint1=...&mint2=...&poolType=all&sort=liquidity`. Retourne tous les pools à n'importe quel niveau de frais et type de produit. Jusqu'à ~10 résultats par paire est courant sur les mints très fréquentés ; triez par TVL et prenez les premiers pour le routing.
+
+## Calcul de devis
+
+Le calcul des devis diffère selon le produit. Utilisez les fonctions mathématiques pures du SDK pour ne pas les réimplémenter :
+
+```ts
+// CPMM
+const cpmmQuote = raydium.cpmm.computeAmountOut({
+  poolInfo: cpmmPool,
+  amountIn,
+  mintIn,
+  mintOut,
+  slippage: 0,        // compute exact expected; layer slippage at route level
+});
+
+// CLMM — crosses ticks; deterministic but more expensive.
+// `computeAmountOutFormat` is the canonical helper exposed via `PoolUtils` in
+// raydium-sdk-v2: the `*Format` suffix signals that it returns the output
+// pre-shaped for transaction building (including `remainingAccounts` for tick arrays).
+const { output: clmmOut, remainingAccounts } = PoolUtils.computeAmountOutFormat({
+  poolInfo:  clmmPool,
+  poolState: clmmPoolState,
+  tickArrayCache,
+  amountIn,
+  tokenIn:   mintIn,
+  slippage:  0,
+});
+
+// AMM v4
+const ammV4Quote = raydium.liquidity.computeAmountOut({
+  poolInfo: ammV4Pool,
+  amountIn,
+  mintIn: mintIn,
+  mintOut: mintOut,
+  slippage: 0,
+});
+```
+
+Retourne pour les trois : `{ amountOut, fee, priceImpact, minAmountOut }`. Pour la comparaison dans l'agrégateur, utilisez `amountOut` (avant slippage).
+
+### Fraîcheur du cache
+
+L'état des pools devient obsolète rapidement. Cibles de fraîcheur recommandées :
+
+| Type de pool | Fréquence de récupération | Pourquoi |
+|-----------|---------------------|-----|
+| CPMM avec `<$100k` TVL | `<10s` | Les réserves bougent à chaque trade. |
+| CPMM avec `>$10M` TVL | 30–60s | Les réserves dominent ; les petits trades sont du bruit. |
+| CLMM | `<30s` | Limites de ticks ; un seul gros trade peut reconfigurer la liquidité. |
+| AMM v4 | `<30s` | Les mouvements du côté OpenBook ne sont pas capturés dans les vaults. |
+
+Pour un agrégateur prenant des devis à latence interactive, abonnez-vous aux mises à jour de compte WebSocket (`accountSubscribe`) sur chaque état de pool concerné. Cela transforme le modèle du polling en push.
+
+### Ajustements Token-2022
+
+Si un mint dans la route a des frais de transfert Token-2022, le calcul des devis doit ajuster les entrées et sorties selon [`algorithms/token-2022-transfer-fees`](/fr/algorithms/token-2022-transfer-fees). Le SDK gère cela si `poolInfo.mintA.extensions.transferFeeConfig` est renseigné. Vérifiez en consultant le champ `.extensions` avant de faire confiance au devis.
+
+## Routing
+
+### Routes à pool unique
+
+La plupart des routes sont à pool unique. Choisissez le pool dont `amountOut` est le plus élevé. Si plusieurs sont proches, départagez par niveau de frais (plus bas est mieux), puis par TVL (plus élevé est plus sûr).
+
+### Routing fractionné
+
+Pour les gros trades où un seul pool a >5% d'impact de prix, fractionnez sur plusieurs pools. Un algorithme glouton simple :
+
+```
+remaining = amountIn
+routes    = []
+while remaining > 0:
+    best_pool, best_size = argmax over pools of:
+        marginal_out_per_in(pool, current_size_toward_pool + epsilon)
+    size = min(remaining, best_pool.max_size_at_target_impact)
+    routes.append((best_pool, size))
+    remaining -= size
+```
+
+Cela produit un vecteur de routing `[(pool_A, 0.6), (pool_B, 0.3), (pool_C, 0.1)]` qui minimise l'impact agrégé. Une solution d'optimisation convexe appropriée (par exemple égaliser les prix marginaux entre les pools) est à ~1% du résultat glouton en pratique.
+
+### Routes multi-hops
+
+`USDC → RAY → SOL` via deux pools séparés est courant quand aucun pool direct `USDC-SOL` ne donne un bon devis (rare). Appliquez des limites de slippage par hop ; chaque hop impose son propre `minAmountOut`. Voir [`algorithms/slippage-and-price-impact`](/fr/algorithms/slippage-and-price-impact).
+
+Le multi-hop sur le même pool (par exemple deux hops CLMM sur `SOL-USDC`) est toujours sous-optimal par rapport à un seul hop — ne générez pas de telles routes.
+
+## Construction de transactions
+
+### Single-hop, pool unique
+
+Utilisez directement `raydium.trade.swap` du SDK :
+
+```ts
+const { execute } = await raydium.trade.swap({
+  poolKeys:        poolInfo,
+  amountIn,
+  amountOut:       quote.minAmountOut,
+  fixedSide:       "in",
+  inputMint:       mintIn,
+  txVersion:       TxVersion.V0,
+  computeBudgetConfig: {
+    units:         250_000,
+    microLamports: priorityFee,
+  },
+});
+```
+
+### Fractionné et multi-hop
+
+Composez les ATAs et instructions manuellement. Modèle :
+
+```
+[1] ComputeBudget set_compute_unit_limit
+[2] ComputeBudget set_compute_unit_price
+[3] createATA (if needed, once per mint the user doesn't hold)
+[4..N] SwapInstruction for each (pool, size) in routes
+[N+1] CloseAccount (if you wrap/unwrap SOL)
+```
+
+Tout dans une seule transaction pour l'atomicité. Pour un fractionnement sur 3 pools en V0 avec des tables de recherche d'adresses, cela tient généralement en ~1100 octets. Pour 4+ pools, la limite de taille de transaction impose soit plusieurs transactions soit une consolidation sur un mint central.
+
+### Atomicité
+
+Les agrégateurs doivent garantir l'atomicité : soit la route complète est exécutée, soit aucune ne l'est. Les instructions de swap de Raydium font un revert sur `ExceededSlippage`, donc une route multi-pool où un hop échoue provoque le revert de toute la transaction. Gratuit.
+
+L'unique exception : si votre route passe par Raydium + un DEX tiers, assurez-vous que ce DEX a aussi un modèle de revert-on-slippage. Certains programmes ignorent les limites de slippage (rare).
+
+## Pièges
+
+### 1. Devis obsolètes
+
+Entre le moment où l'utilisateur voit « Vous recevez 125.43 RAY » et l'atterrissage de la transaction, les réserves peuvent évoluer. Récupérez l'état du pool immédiatement avant la soumission ; recalculez le devis ; si le nouveau devis est >1% moins bon, faites une pause et reconfirmez avec l'utilisateur.
+
+### 2. Listes noires de pools
+
+Certains pools Raydium contiennent des tokens scam avec des frais de transfert à 99% ou des extensions non transférables. L'API REST les signale (voir le champ `tags`) ; ignorez tout pool tagué `scam` ou `honeypot`. Faire tourner vos propres vérifications de sécurité en plus des tags Raydium est prudent.
+
+### 3. Exigence d'observation-state sur CLMM
+
+Le `SwapV2` CLMM prend un compte `observation_state`. Le SDK le renseigne pour vous ; les instructions construites à la main l'oublient souvent, ce qui fait que le programme fait un revert avec `AccountNotFound`. Incluez-le toujours.
+
+### 4. Tables de recherche d'adresses
+
+Raydium maintient des tables de recherche publiques pour ses comptes les plus utilisés (mints principaux, identifiants de programme, AmmConfigs). Les agrégateurs devraient les consommer — cela économise ~100 octets par transaction et permet aux routes plus grandes de tenir en V0. Récupération des adresses LUT :
+
+```ts
+const raydiumLUTs = await raydium.getRaydiumLutAddresses();
+```
+
+### 5. Gestion de la congestion
+
+Pendant les périodes à fort volume, les transactions peuvent rester en attente pendant plusieurs blocs. Une relance agressive à l'expiration des TX (pas sur les reverts — les reverts sont déterministes) est recommandée. L'option `sendAndConfirm` du SDK effectue des relances basiques ; les agrégateurs en production ajoutent leur propre logique par-dessus (bundles Jito, diffusion multi-RPC).
+
+## Liste de vérification
+
+Avant de mettre en production, vérifiez :
+
+- [ ] La découverte de pools couvre CPMM + CLMM + AMM v4 de manière exhaustive.
+- [ ] Les devis correspondent aux devis de l'interface Raydium à 1 point de base près sur quelques trades de test.
+- [ ] Le routing fractionné s'active pour les trades >5% d'impact sur un seul pool.
+- [ ] Les frais de priorité sont calibrés par rapport aux frais récents des programmes de pool (voir [`integration-guides/priority-fee-tuning`](/fr/integration-guides/priority-fee-tuning)).
+- [ ] Les frais de transfert Token-2022 sont calculés et affichés à l'utilisateur.
+- [ ] Les transactions font un revert proprement quand le slippage est dépassé.
+- [ ] La logique de relance distingue l'expiration de tx (relancer) du revert (ne pas relancer).
+
+## Références
+
+- [`integration-guides/routing-and-mev`](/fr/integration-guides/routing-and-mev) — résistance aux sandwiches, bundles.
+- [`integration-guides/priority-fee-tuning`](/fr/integration-guides/priority-fee-tuning) — calibrage des instructions compute-budget.
+- [`sdk-api/rest-api`](/fr/sdk-api/rest-api) — endpoints de liste de pools.
+
+Sources :
+
+- [Module `trade` du SDK Raydium v2](https://github.com/raydium-io/raydium-sdk-V2)

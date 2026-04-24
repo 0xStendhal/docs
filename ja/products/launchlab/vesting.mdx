@@ -1,0 +1,241 @@
+---
+title: "LaunchLab ベスティング"
+description: "ロックされたトークン、クリフと線形アンロックスケジュール、受益者ごとの VestingRecord アカウント、および卒業後に予約済みサプライを配布するためにクリエイターとプラットフォームが使用する create / claim インストラクション。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/launchlab/vesting)
+</Info>
+
+<Info>
+  ベスティングは LaunchLab ローンチでは**任意**です。`Initialize` 時に `vesting_param.total_locked_amount = 0` を設定すれば、以下のセクションは適用されません。一度有効にすると、スケジュールはローンチの存続期間中固定されます。クリフとアンロック期間は遡って変更できません。
+</Info>
+
+## ベスティングの目的
+
+ボンディングカーブは資金調達中に `base_supply_graduation` トークンを販売し、残りを卒業後のプールにシードします。ベスティングはサプライから追加のスライスを切り出し、設定可能なクリフの間ロックし、その後1人以上の受益者（通常はクリエイターのチーム、アドバイザー、またはプラットフォームパートナー）に対して線形でリリースします。
+
+実際のユースケース:
+
+- **チームアロケーション。** クリエイターがサプライの5%を創設チームのために予約し、6ヶ月間ロックして、その後12ヶ月かけて線形アンロックします。
+- **プラットフォームアロケーション。** ローンチプラットフォームが `CreatePlatformVestingAccount` を通じて、同じスケジュールで、リストする各トークンのスライスを受け取ります。
+- **アドバイザー/コントリビューター付与。** 複数の受益者がそれぞれ独自の `VestingRecord` アカウントを持ち、各自がクレーム済み金額を独立して追跡します。
+
+ロックされたトークンはカーブに入ることはなく、卒業 LP の一部でもありません。各受益者が `ClaimVestedToken` を呼び出すまで、プールの `base_vault` 内で休眠状態になります。
+
+## スケジュールの形状
+
+ローンチのベスティングは `Initialize` 時に一度記録された3つの数値で記述されます:
+
+| フィールド | 型 | 意味 |
+|-------|------|---------|
+| `total_locked_amount` | `u64` | すべての受益者（クリエイター+プラットフォーム）にわたってロックされたすべてのベーストークンの合計。バインディング `GlobalConfig` から `total_locked_amount <= supply * max_lock_rate / 1_000_000` を満たす必要があります。 |
+| `cliff_period` | `u64`（秒） | 資金調達終了後、トークンがアンロックされるまでの待機時間。 |
+| `unlock_period` | `u64`（秒） | クリフ後の線形アンロックウィンドウの期間。`0` はクリフ終了時にすべてが即座にアンロックされることを意味します。 |
+
+これら3つの値は `PoolState.vesting_schedule`（`VestingSchedule` 構造体）とオンチェーンの `start_time` に存在し、プログラムは資金調達が正常に終了した瞬間（卒業条件が最初に満たされたとき）に `block_time + cliff_period` として記録します。
+
+```rust
+// states/pool.rs
+pub struct VestingSchedule {
+    pub total_locked_amount:     u64,
+    pub cliff_period:            u64,
+    pub unlock_period:           u64,
+    pub start_time:              u64,   // set by the program at fundraising end
+    pub allocated_share_amount:  u64,   // running sum of allocations to vesting records
+}
+```
+
+`allocated_share_amount` は `CreateVestingAccount` / `CreatePlatformVestingAccount` を通じて `VestingRecord` アカウントにすでに割り当てられた合計金額です。`total_locked_amount` を超えることはできません。クリエイターが過剰割り当てした場合、次の `CreateVestingAccount` 呼び出しは `InvalidTotalLockedAmount` でリバートします。
+
+## 線形アンロック計算式
+
+資金調達終了後、プログラムは各 `VestingRecord` の累積アンロック済み金額を次のように計算します:
+
+```
+elapsed         = min(now, start_time + unlock_period) − start_time
+unlocked_amount = token_share_amount × elapsed / unlock_period
+```
+
+`unlock_period == 0` の場合、`token_share_amount` 全体が `start_time` に一度にクレーム可能になります。それ以外の場合、カーブは `start_time` の0から `start_time + unlock_period` の `token_share_amount` への直線で、その後 `token_share_amount` でキャップされます。
+
+各 `ClaimVestedToken` 呼び出しで転送される金額は、新たに再計算された累積アンロック済み金額とレコードの実行中の `claimed_amount` フィールドとのデルタです。
+
+```
+delta_amount    = unlocked_amount − vesting_record.claimed_amount
+vesting_record.claimed_amount = unlocked_amount
+```
+
+`start_time` 前のクレームは `VestingNotStarted` でリバートします。`start_time + unlock_period` 後のクレームは全残額を精算します。
+
+## アカウントレイアウト
+
+### `VestingSchedule`
+
+`PoolState` にインラインで存在します。[`accounts`](/ja/products/launchlab/accounts)を参照してください。
+
+### `VestingRecord`
+
+受益者ごとのレコード。PDA の導出:
+
+```
+seeds = [
+  b"pool_vesting",
+  pool_state.key(),
+  beneficiary.key(),
+]
+program = LaunchLab program
+```
+
+```rust
+// states/vesting.rs
+#[account]
+pub struct VestingRecord {
+    pub epoch:               u64,         // recent_epoch tracker
+    pub pool:                Pubkey,      // back-pointer to PoolState
+    pub beneficiary:         Pubkey,      // who can call ClaimVestedToken
+    pub claimed_amount:      u64,         // cumulative claimed
+    pub token_share_amount:  u64,         // total allocated to this beneficiary
+    pub padding:             [u64; 8],
+}
+```
+
+受益者は1つのローンチにつき**1つ**の `VestingRecord` しか持てません。同じローンチの同じ受益者に再度割り当てると、PDA がすでに存在するためリバートします。
+
+## インストラクション
+
+### `CreateVestingAccount`
+
+クリエイター専用。新しい受益者に対して新しい `VestingRecord` PDA を初期化することで、プールの `total_locked_amount` のスライスを割り当てます。
+
+**引数**
+
+```
+share_amount: u64    // tokens to assign to this beneficiary
+```
+
+**アカウント**
+
+| # | 名前 | W | S | 備考 |
+|---|------|---|---|-------|
+| 1 | `creator` | W | S | `pool_state.creator` と一致する必要があります。新しいアカウントのレントを支払います。 |
+| 2 | `beneficiary` | W |   | 後でアンロックされたトークンを受け取ります。公開鍵はここにロックされ、変更できません。 |
+| 3 | `pool_state` | W |   | `vesting_schedule.allocated_share_amount` をバンプするために変更されます。 |
+| 4 | `vesting_record` | W |   | `init`; PDA `[b"pool_vesting", pool_state, beneficiary]`。 |
+| 5 | `system_program` |   |   | アカウント作成に必要です。 |
+
+**事前条件**
+
+- `share_amount > 0`。
+- `pool_state.vesting_schedule.allocated_share_amount + share_amount <= total_locked_amount`。
+- `beneficiary` 公開鍵がこのプールに既存の `VestingRecord` を持たない。
+
+**事後条件**
+
+- `vesting_record` が `token_share_amount = share_amount`、`claimed_amount = 0` で初期化されます。
+- `pool_state.vesting_schedule.allocated_share_amount += share_amount`。
+
+**一般的なエラー** — `InvalidTotalLockedAmount`、`InvalidInput`。
+
+### `CreatePlatformVestingAccount`
+
+`CreateVestingAccount` のプラットフォーム管理者バリアント。プラットフォームのベスティングウォレット（`PlatformConfig.platform_vesting_wallet` に保存）が受益者であり、シェアは `PlatformConfig.platform_vesting_scale` で制限されます。
+
+署名者は `platform_config.platform_vesting_wallet` と一致する必要があります。他のアカウントは `CreateVestingAccount` を踏襲します。プラットフォームがリストするすべてのローンチで固定のベスティングシェアを受け取る契約を結んでいる場合に使用します。
+
+### `ClaimVestedToken`
+
+受益者専用。新たにアンロックされたトークンをプールの `base_vault` から受益者の ATA に転送します。
+
+**引数**
+
+なし（プログラムがスケジュールからクレーム金額を計算します）。
+
+**アカウント**
+
+| # | 名前 | W | S | 備考 |
+|---|------|---|---|-------|
+| 1 | `beneficiary` | W | S | `vesting_record.beneficiary` と一致する必要があります。 |
+| 2 | `authority` |   |   | PDA `[b"vault_auth_seed"]`; ボールト転送に署名します。 |
+| 3 | `pool_state` | W |   | スケジュールの再検証が必要な場合のみ変更されます。 |
+| 4 | `vesting_record` | W |   | `claimed_amount` が更新されます。 |
+| 5 | `base_vault` | W |   | プールのベーストークンボールト; デビットされます。 |
+| 6 | `beneficiary_ata` | W |   | アンロックされたトークンを受け取ります; `init_if_needed`。 |
+| 7 | `base_mint` |   |   | プールのベースミント。 |
+| 8 | `token_program` |   |   | SPL Token または Token-2022 プログラム。 |
+| 9 | `associated_token_program` |   |   | 必要に応じて ATA 作成用。 |
+| 10 | `system_program` |   |   | アカウント作成に必要です。 |
+
+**事前条件**
+
+- `block_time >= pool_state.vesting_schedule.start_time`（そうでない場合は `VestingNotStarted`）。
+- `pool_state.status == PoolStatus::Migrated` — 卒業がすでに完了している必要があります。卒業前に呼び出すとリバートします。
+- アンロック済み金額のデルタが0より大きい。計算されたデルタが0のノーオペレーション呼び出しはリバートします。
+
+**事後条件**
+
+- `vesting_record.claimed_amount` が新しい累積アンロック済み金額に進みます。
+- `delta_amount` のベーストークンが `beneficiary_ata` に転送されます。
+
+**一般的なエラー** — `VestingNotStarted`、`NoAssetsToCollect`、`MathOverflow`。
+
+## 動作例
+
+ローンチの設定:
+
+- `supply = 1_000_000_000`
+- `total_locked_amount = 100_000_000`（サプライの10%）
+- `cliff_period = 180 * 86400`（180日）
+- `unlock_period = 365 * 86400`（クリフ後1年間の線形アンロック）
+
+クリエイターは `Initialize` 直後に2つの `VestingRecord` アカウントを割り当てます:
+
+- 受益者 A（チーム）: `share_amount = 70_000_000`
+- 受益者 B（アドバイザー）: `share_amount = 30_000_000`
+
+`allocated_share_amount = 100_000_000`、`total_locked_amount` と等しい — これ以上の割り当ては不可能。
+
+資金調達は `2027-01-01T00:00Z` に完了します。プログラムは `start_time = 2027-01-01 + 180日 = 2027-06-30` を設定します。
+
+`2027-09-30`（`start_time` から90日後）に受益者 A が `ClaimVestedToken` を呼び出します:
+
+```
+elapsed         = min(now, start_time + 365·86400) − start_time
+                = 90 · 86400
+unlocked_amount = 70_000_000 × (90 / 365) ≈ 17_260_274
+delta_amount    = 17_260_274 − 0 = 17_260_274
+```
+
+A のウォレットは 17.26M のベーストークンを受け取ります。`vesting_record.claimed_amount` は 17_260_274 に進みます。
+
+6ヶ月後（`2028-03-31`、`start_time` から270日後）、A が再度クレームします:
+
+```
+unlocked_amount = 70_000_000 × (270 / 365) ≈ 51_780_822
+delta_amount    = 51_780_822 − 17_260_274 = 34_520_548
+```
+
+A はさらに 34.52M トークンを受け取ります。`2028-06-30`（`unlock_period` の終了）以降、次のクレームで残りの約18.22M が転送され、`claimed_amount == token_share_amount` になります。
+
+## エッジケース
+
+- **受益者が鍵を紛失した場合。** `VestingRecord.beneficiary` の公開鍵だけが `ClaimVestedToken` を呼び出せる署名者です。リカバリーパスはありません。リカバリーが重要な場合は、受益者をマルチシグに設定してください。
+- **Token-2022 の転送手数料。** ベースミントが転送手数料エクステンションを持つ Token-2022 ミントの場合、受益者はフルデルタではなく `delta_amount − transfer_fee` を受け取ります。プールのボールトはグロス金額を転送済みとして記録します — 差額はミントのウィズヘルド手数料アカウントに蓄積されます。
+- **プールが卒業していない場合。** 卒業前に `ClaimVestedToken` を呼び出すとリバートします。ベスティングクロックは資金調達が実際に完了したときにのみ開始されます。中止されたローンチ（`start_time` が設定されないもの）では、ロックされたトークンがボールト内で到達不能のままになります。
+- **過剰割り当ての試み。** プログラムはすべての `CreateVestingAccount` で `allocated_share_amount <= total_locked_amount` を強制します。割り当てられていない `total_locked_amount` の残余（もしあれば）は**失われます** — これらのトークンはローンチが卒業するとボールト内に永遠に残ります。その意図でない限り、全額を割り当ててください。
+
+## 関連リンク
+
+- [`products/launchlab/accounts`](/ja/products/launchlab/accounts) — `VestingSchedule` を含む完全な `PoolState` レイアウト。
+- [`products/launchlab/instructions`](/ja/products/launchlab/instructions) — 卒業ライフサイクル。
+- [`products/launchlab/platform-config`](/ja/products/launchlab/platform-config) — プラットフォームアロケーションの `platform_vesting_scale` セマンティクス。
+- [`products/launchlab/global-config`](/ja/products/launchlab/global-config) — `total_locked_amount` を制限する `max_lock_rate` 上限。
+
+ソース:
+
+- `raydium-launch/programs/launchpad/src/states/vesting.rs` — `VestingRecord`。
+- `raydium-launch/programs/launchpad/src/states/pool.rs` — `VestingSchedule`、`VestingParams`、`is_vesting_started`、`vesting_end_time`。
+- `raydium-launch/programs/launchpad/src/instructions/create_vesting_account.rs`。
+- `raydium-launch/programs/launchpad/src/instructions/claim_vested_token.rs`。

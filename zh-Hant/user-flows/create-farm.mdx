@@ -1,0 +1,258 @@
+---
+title: "建立農場（Farm）"
+description: "部署 Raydium 農場以激勵 LP 持有者：版本選擇、獎勵排程、金庫資金注入，以及上線後監控。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/user-flows/create-farm)
+</Info>
+
+<Info>
+  農場（Farm）會向質押特定代幣（通常是 LP 代幣）的用戶分發獎勵代幣。本頁完整介紹農場部署流程：選擇正確的農場版本、設計獎勵排程、注入金庫資金，以及上線後監控農場。Farm v6 是現行版本，也是唯一接受新農場建立的版本。
+</Info>
+
+## 何時建立農場
+
+農場是一種激勵工具。在以下情況下可考慮部署：
+
+- 你的流動性需要吸引到特定池子（例如：你以 CPMM 池子發行了代幣，想要啟動 TVL）。
+- 你希望在池子原有的 swap 手續費之外，額外獎勵 LP 提供者。
+- 你是 DAO，想將國庫代幣分發給協議的支持用戶。
+
+如果池子的 swap 手續費本身已能提供具吸引力的 APR，就不必多此一舉建立農場。這種情況下讓池子自行運作即可——額外的激勵只是將你的國庫價值轉移給傭兵流動性。
+
+## 所需條件
+
+- **質押代幣（Staking mint）**：現有 CPMM/AMM v4 池子的 LP 代幣、CLMM 倉位 NFT 程式，或任何你希望讓用戶質押的 SPL 代幣。
+- **獎勵代幣（Reward mint(s)）**：1–5 個分發代幣。通常是你的項目代幣，也可包含合作項目代幣或穩定幣。
+- **獎勵預算**：數量 × 時長。一個 30 天的農場每天分發約 3,333 個代幣，總計需要 100,000 個代幣事先存放在錢包中。
+- **錢包**：約 0.1 SOL，用於農場建立租金 + ATA 建立 + 優先費用。
+
+Farm v6 支援 Token-2022 代幣（質押與獎勵皆可）。Farm v3/v5 不支援。
+
+## 農場版本選擇
+
+| 版本 | 狀態 | 用途 |
+|------|------|------|
+| v3 | 舊版 | 不接受新農場；現有農場仍可進行收割/提款 |
+| v5 | 舊版 | 不接受新農場；現有農場仍可運行 |
+| v6 | 現行 | 所有新農場 |
+
+**一律使用 v6。** 介面只建立 v6；SDK 建立輔助函式預設為 v6。
+
+## 設計獎勵排程
+
+對每個獎勵代幣：
+
+- **發行速率**（每秒獎勵量）。根據預期總質押量和目標 APR 進行調整。
+- **開始時間**：Unix 秒數；可以是「現在」或排程時間。
+- **結束時間**：開始時間 + 持續時長。一般為 30–90 天。短時長（1 週）效果有限；長時長（1 年）會佔用大量資本。
+- **獎勵總量**：`發行速率 × 持續時長`。
+
+### APR 計算
+
+目標 APR = `年化獎勵價值 / 預期 TVL`。反向推算：
+
+```
+預期 TVL：           $1,000,000
+目標 APR：           20%
+年化獎勵價值：       $200,000
+農場時長：           60 天
+60 天獎勵價值：      $200,000 × 60/365 = $32,877
+獎勵代幣價格 $0.50，即 60 天共 65,753 個代幣。
+發行速率：           65,753 / (60 × 86400) ≈ 0.0127 tokens/sec
+```
+
+若預期 TVL 有誤（過高或過低），實際 APR 將有所不同。多數農場上線時高估 TVL，最終 APR 高於預期——不一定是壞事，但會增加預算消耗。
+
+### 多重獎勵流
+
+Farm v6 每個農場最多支援 5 個同步獎勵流，適用於：
+
+- **雙重激勵**（你的代幣 + 合作方代幣）：各自有獨立的發行速率、開始/結束時間和代幣。
+- **分階段激勵**：稍後才啟動的獎勵流，用於在不提高當前 APR 的情況下延長農場。
+
+每個獎勵流是獨立的——開始/結束時間不需要對齊。
+
+## 介面操作流程
+
+前往 [raydium.io/farms/create](https://raydium.io/farms/create/)：
+
+1. **選擇質押代幣。** 貼上 LP mint 地址；介面會自動查詢對應的池子。
+2. **獎勵代幣。** 新增 1–5 個。每個需要地址、獎勵總量、開始時間和結束時間。
+3. **確認。** 介面顯示以當前 TVL 估算的 APR、總預算及各獎勵明細。
+4. **簽署。** 簽署兩筆交易：第一筆建立農場和獎勵金庫；第二筆從錢包注入資金至金庫。
+5. **索引。** 農場將在 5 分鐘內出現在 Raydium 的農場頁面。
+
+## 程式化操作流程
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({ connection, owner, cluster: "mainnet" });
+
+// 1. The staking mint — an LP token, for example.
+const stakingMint = new PublicKey("FbJpd8yhrGGayv73jg2JcfnfE6fVwhZ2g4PQEjVUXdxF");
+
+// 2. Reward configurations.
+const rewardMint1 = await raydium.token.getTokenInfo("4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R"); // RAY
+const rewardMint2 = await raydium.token.getTokenInfo("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"); // USDC
+
+const now     = Math.floor(Date.now() / 1000);
+const oneDay  = 86400;
+
+const rewardInfos = [
+  {
+    mint:          rewardMint1,
+    openTime:      new BN(now + 60),                  // start in 1 min
+    endTime:       new BN(now + 30 * oneDay),         // 30 days
+    perSecond:     new BN("10000"),                   // 0.00001 RAY/sec (assuming 9 decimals)
+  },
+  {
+    mint:          rewardMint2,
+    openTime:      new BN(now + 60),
+    endTime:       new BN(now + 60 * oneDay),         // 60 days
+    perSecond:     new BN("100"),                     // 0.0001 USDC/sec (6 decimals)
+  },
+];
+
+// 3. Create farm.
+const { execute, extInfo } = await raydium.farm.create({
+  poolInfo:       { lpMint: { address: stakingMint.toBase58(), decimals: 6 } } as any,
+  rewardInfos,
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 600_000, microLamports: 50_000 },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Farm ID:", extInfo.farmId.toBase58());
+```
+
+SDK 會處理：
+
+- 建立 FarmState PDA
+- 推導獎勵金庫 PDA
+- 建立金庫並將獎勵代幣存入（從你的錢包注資）
+- 將 reward_per_share 狀態初始化為零
+
+## 監控農場
+
+### 質押進度
+
+```ts
+const farm = await raydium.farm.fetchFarmInfo({ farmId });
+console.log("Total staked:",     farm.totalStaked.toString());
+console.log("Live rewards:");
+for (const r of farm.rewardInfos) {
+  if (r.rewardState !== 1) continue;
+  const remainingSec = Number(r.endTime) - Math.floor(Date.now() / 1000);
+  console.log("  ", r.rewardMint.toBase58(), "ends in", remainingSec, "s");
+}
+```
+
+### 實際 APR
+
+```ts
+const stakeTvl = Number(farm.totalStaked) * lpPriceUsd / 1e<decimals>;
+let apr = 0;
+for (const r of farm.rewardInfos) {
+  if (r.rewardState !== 1) continue;
+  const annualRewardTokens = Number(r.perSecond) * 365 * 86400 / 1e<decimals>;
+  const annualRewardUsd    = annualRewardTokens * rewardPriceUsd(r.rewardMint);
+  apr += annualRewardUsd / stakeTvl;
+}
+console.log("Current APR:", (apr * 100).toFixed(2), "%");
+```
+
+### 剩餘獎勵餘額
+
+```ts
+const rewardVault = farm.rewardInfos[0].rewardVault;
+const balance     = await connection.getTokenAccountBalance(rewardVault);
+console.log("Rewards remaining:", balance.value.uiAmountString);
+```
+
+## 補充與延長
+
+若要延長正在運行的農場：
+
+```ts
+await raydium.farm.addReward({
+  farmId,
+  rewardMint: mint1,
+  extraAmount: new BN(1_000_000_000),   // 1 reward token
+  newEndTime: new BN(currentEndTime + 30 * oneDay),  // extend 30 days
+  txVersion: TxVersion.V0,
+});
+```
+
+這會增加金庫餘額並延長結束時間。每秒發行量保持不變，除非你透過 `setRewards` 明確修改。
+
+若農場已**結束**（所有獎勵流均超過結束時間），請使用 `restartRewards`：
+
+```ts
+await raydium.farm.restartRewards({
+  farmId,
+  newRewardInfos: [
+    { mint: mint1, openTime: ..., endTime: ..., perSecond: ... },
+    // ...
+  ],
+  txVersion: TxVersion.V0,
+});
+```
+
+## 取回未使用的獎勵
+
+若金庫注資超過實際發放量（例如因所有質押者提款導致農場提前結束），你可以取回剩餘部分：
+
+```ts
+await raydium.farm.withdrawReward({
+  farmId,
+  rewardMint: mint1,
+  txVersion:  TxVersion.V0,
+});
+```
+
+只有農場管理員（建立該農場的錢包）可呼叫此方法，且只能在獎勵流的 `endTime` 之後執行。
+
+## 常見陷阱
+
+### 1. 金庫資金不足
+
+若 `perSecond × duration > 金庫餘額`，農場會在結束時間前耗盡。鏈上帳務仍會繼續（顯示理論待發獎勵），但由於金庫為空，用戶的收割會失敗。請務必在一開始就按完整預算注入金庫資金。
+
+### 2. 質押代幣錯誤
+
+若針對錯誤的 LP mint 建立農場，在不關閉農場的情況下無法撤銷。請仔細確認：質押代幣應為你想激勵的池子的 LP 代幣。
+
+### 3. 農場不等於池子
+
+部分新手農場建立者誤以為農場也能提供流動性。事實並非如此——農場只向*已*質押的用戶分發獎勵。質押代幣必須對應外部池子。
+
+### 4. 以秒計算，非以區塊計算
+
+Farm v6 使用基於時間戳的帳務機制。發行量單位為 `代幣/秒`；基於 slot 的推算不適用。一個 24 小時的天就是恰好 86400 秒的發行量。
+
+### 5. 含轉帳手續費的代幣
+
+若你的獎勵代幣設有轉帳手續費，每次收割都需支付該費用。用戶實際 APR 為 `apr × (1 - 轉帳手續費)`。請在農場描述中明確告知；用戶往往對此感到意外。
+
+### 6. CLMM 倉位不使用農場
+
+CLMM 有自己內建的獎勵機制（參見 [`products/clmm/fees`](/zh-Hant/products/clmm/fees)）。請勿針對 CLMM 倉位 NFT mint 建立 v6 農場——這不會如預期運作。如需 CLMM 激勵，請使用 `raydium.clmm.initRewards`。
+
+## 相關資源
+
+- [`products/farm-staking/overview`](/zh-Hant/products/farm-staking/overview) — 農場概念說明。
+- [`products/farm-staking/instructions`](/zh-Hant/products/farm-staking/instructions) — 指令層級參考。
+- [`user-flows/claim-rewards`](/zh-Hant/user-flows/claim-rewards) — 用戶端收割流程。
+- [`algorithms/constant-product`](/zh-Hant/algorithms/constant-product) — LP 份額經濟學（用於 APR 計算）。
+
+來源：
+
+- Raydium SDK v2 `farm.create`。
+- 透過 `api-v3.raydium.io` 端點列出農場。

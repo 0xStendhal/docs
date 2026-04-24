@@ -1,0 +1,109 @@
+---
+title: "Farm / Staking 概要"
+description: "Raydium の farm プログラムがステーカーへリポートトークンを配布する仕組み — per-share 会計、farm バージョン世代（v3、v5、v6）、および farm が AMM / CLMM プールと関連しつつも独立している点について。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/farm-staking/overview)
+</Info>
+
+## Farm とは何か
+
+**Farm** は、**ステーキングミント**をステークしたアカウントに対して 1 つ以上の**リワードミント**を配布する、独立したオンチェーンプログラムです。ステーキングミントはほぼ常に CPMM、AMM v4、またはレガシーペアプールが発行する LP トークンですが、シングルアセット farm（SOL、RAY、またはガバナンスミントを直接ステークする）もサポートされており、少数の長期稼働プログラムで使用されています。
+
+主要な特性：
+
+- **エミッションベースであり、手数料ベースではない。** CLMM の組み込みリワードストリームとは異なり、farm リワードはスワップ量やプール活動に連動しません。farm の予算はクリエイターが事前に預け入れ、なくなるまで一定の per-second レートで放出されます。
+- **プールから独立している。** プールは farm の存在を知りません。ウォレット間で LP を移動しても farm には通知されません。ユーザーはまず farm から `Withdraw` する必要があります。同様に、プールからの `Withdraw` は farm からの引き出しを行いません。
+- **ユーザーごと・リワードごとの台帳。** 各ステーカーは farm ごとに `UserStake`（または「Ledger」）アカウントを持ち、ステーク額と farm の各リワードストリームに対する reward-per-share カウンターのスナップショットを追跡します。
+- **マルチリワード。** Farm v5 は最大 2 つのリワードをサポートし、v6 は最大 5 つをサポートします。各リワードには独自の vault、per-second レート、開始時刻、終了時刻があります。
+
+## 3 つの稼働バージョン
+
+Raydium は 3 つの farm プログラムバージョンをリリースしています。すべて稼働中であり、それぞれ独自の PDA スキームと命令セットを持ちます。インテグレーターはこれらを、概念的モデルを共有する 3 つの異なるプログラムとして扱う必要があります。
+
+| バージョン | プログラム ID の場所 | 最大リワード数 | 主な違い |
+|---------|---------------------|-------------|----------------------|
+| **v3** | [`reference/program-addresses`](/ja/reference/program-addresses) を参照 | 1 | 最初期のスキーマ。最古の farm（RAY-USDC、SOL-USDC）は今もここを通る。 |
+| **v5** | [`reference/program-addresses`](/ja/reference/program-addresses) を参照 | 2 | 第 2 リワードスロットと `AddReward` スタイルの追加補充を追加。 |
+| **v6** | [`reference/program-addresses`](/ja/reference/program-addresses) を参照 | 5 | 現行バージョン。スロット拡張、クリーンな管理、v6 固有のアダプター経由での CLMM ポジション farming をサポート（実際にはまれ）。 |
+
+SDK は `raydium.farm` を単一のファサードとして公開しており、バージョンは farm アカウントのオーナーから推論されます。オンチェーン統合を構築する際は手動でディスパッチする必要があります。
+
+## Reward-per-share 会計
+
+farm プログラムは DeFi の yield コントラクト全般で見られる標準的な「master-chef」パターンを使用しています：
+
+```
+reward_per_share := total_rewards_distributed_by_stream / total_staked
+pending(user)    := user.staked × (reward_per_share − user.reward_debt)
+```
+
+- **`reward_per_share`** は farm アカウントに固定小数点カウンター（v5 以降は Q64.64、v3 は Q56.8）として格納されます。増加のみします。
+- **`user.reward_debt`** は、ユーザーの最後のインタラクション時点での `reward_per_share` のスナップショットです。ユーザーが負う負債ではなく、将来の発生額を計算するためのオフセットです。
+- `Deposit` および `Withdraw` の際、farm はまず未払いリワードを決済し（バージョンによってはユーザーの ATA に直接送信）、その後 `user.reward_debt` を現在のカウンターに更新します。
+- `Harvest` の際、farm は `pending_reward` を支払い、再び `reward_debt` をスナップショットします。
+
+per-second エミッションレートは遅延更新を経て会計に組み込まれます：
+
+```
+elapsed        := min(now, reward.end_time) − reward.last_update_time
+new_emissions  := reward.per_second × elapsed
+if total_staked > 0:
+    reward_per_share += new_emissions / total_staked
+reward.last_update_time := now
+```
+
+遅延方式：「毎秒」命令が発行されるわけではありません。カウンターは誰かが farm に触れるたびに更新されます（`Deposit`、`Withdraw`、`Harvest`、管理者更新）。アクティビティのない farm は成長するギャップが蓄積し、次のインタラクション時に解消されます。
+
+## ステーキングミント vs リワードミント
+
+**ステーキングミントはエスクローに保持されており、バーンされません。** ユーザーが 100 LP をステークすると、farm はユーザーの ATA から farm のステーキング vault へ 100 LP を移動します。`Withdraw` の際、farm は 100 LP を返します。farm はプールを呼び出しません。
+
+**リワードミントはクリエイターが事前に資金を入れた vault から支払われます。** クリエイターが farm を立ち上げる際、全リワード予算（例：1,000,000 RAY + 500,000 USDC）を 2 つのリワード vault に預け入れます。farm プログラムは新しいトークンをミントせず、vault にある分をストリームの期間にわたって配布するだけです。`end_time` 前に vault が枯渇した場合、エミッションは停止します。
+
+## エミッションスケジュール
+
+各リワードストリームには 3 つの時間パラメーターがあります：
+
+- **`start_time`** — エミッションが開始される UNIX タイムスタンプ。これ以前は発生しません。
+- **`end_time`** — エミッションが停止するタイムスタンプ。これ以降、このストリームから `reward_per_share` は増加しません。
+- **`per_second`** — `start_time ≤ now < end_time` の間のエミッションレート。
+
+リワードは v5 / v6 の `AddReward` / `SetRewards` によって延長（`end_time` を延ばし、vault に補充）できます。`end_time` 後は `RestartRewards` により再起動できます。管理者の協力なしに短縮することはできません。
+
+## Farm ではないもの
+
+- **手数料配布機能ではありません。** CPMM と CLMM はプールステートに直接取引手数料を収集します。Farm はプール手数料に触れません。プール手数料からトークン保有者へのパスは LP 償還または CLMM の `CollectFee` のみです。
+- **自動ではありません。** farm リワードを得るには LP を明示的にステークする必要があります。ウォレットにトークンを置いたままの LP 保有者は farm から何も得られません。
+- **代替不可能です。** 各 `UserStake` アカウントは 1 つの `(farm, user)` ペアに紐付けられています。先にアンステークしなければ、ステークを別のウォレットに移転できません。
+- **CLMM ポジションと直接互換性はありません。** Farm v6 は CLMM アダプターを導入しましたが、実際には CLMM プールは farm エミッションではなく独自の組み込みリワードストリームを使用しています（[`products/clmm/fees`](/ja/products/clmm/fees) を参照）。
+
+## Farm が適切なツールである場合
+
+farm を使うべき場面：
+
+- 自プロジェクトの CPMM または AMM v4 プールの LP に外部トークン（ガバナンストークン、パートナーのトークンなど）でインセンティブを与えたい場合。
+- 独自コントラクトをデプロイせずにシングルアセットミントでステーキングプログラムを実行したい場合（クラシックな「RAY をステークして RAY を稼ぐ」）。
+- そのプールへの管理者アクセスなしに既存プールの上に追加リワードを重ねたい場合。
+
+プールが CLMM の場合は、代わりに CLMM の組み込みリワードストリームを使用してください。経済的には同一ですが、ポジションの fee-growth-inside 会計に参加し（in-range ポジションは按分で稼ぎ、out-of-range ポジションは稼がない）、ユーザーがポジション NFT を移動する必要がありません。
+
+## 章の内容
+
+- [`accounts`](/ja/products/farm-staking/accounts) — バージョンごとの完全なオンチェーン状態レイアウト。
+- [`instructions`](/ja/products/farm-staking/instructions) — すべての farm 命令とそのアカウントリストおよび事前・事後条件。
+- [`code-demos`](/ja/products/farm-staking/code-demos) — ステーキング、ハーベスト、新しい farm 作成のための TypeScript サンプル。
+
+## 次に進む場所
+
+- [`products/clmm/fees`](/ja/products/clmm/fees) — farm エミッションと CLMM の組み込みリワードモデルを比較する。
+- [`reference/program-addresses`](/ja/reference/program-addresses) — 3 つの farm プログラム ID。
+- [`protocol-overview/versions-and-migration`](/ja/protocol-overview/versions-and-migration) — 各 farm バージョンをいつ使うか。
+
+出典：
+
+- SDK にバンドルされた Farm v6 IDL: [`raydium-io/raydium-sdk-V2`](https://github.com/raydium-io/raydium-sdk-V2) の `src/raydium/farm/` 以下。
+- [Raydium SDK v2 `Farm` モジュール](https://github.com/raydium-io/raydium-sdk-V2)

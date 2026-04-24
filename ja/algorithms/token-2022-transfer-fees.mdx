@@ -1,0 +1,179 @@
+---
+title: "スワップにおける Token-2022 転送手数料"
+description: "Token-2022 の転送手数料拡張がスワップ前後の金額計算にどう影響するか、Raydium の各プロダクトがどこまで対応しているか、そしてインテグレーターが注意すべきエッジケース（非対称手数料、手数料更新、上限キャップ、譲渡不可拡張）について解説します。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/algorithms/token-2022-transfer-fees)
+</Info>
+
+<Info>
+  サポート状況: **CPMM** は転送手数料 mint を含む Token-2022 を完全サポートします。**CLMM** は明示的な `SwapV2` アカウントを通じて転送手数料付き Token-2022 をサポートします。**AMM v4** は Token-2022 を一切サポートしません。**LaunchLab** はベース mint に Token-2022 をサポートしません（クラシックな SPL mint を作成します）。**Farm v6** はステーキング mint とリワード mint の両方で Token-2022 をサポートします。
+</Info>
+
+## 転送手数料とは
+
+Token-2022 は第2の SPL Token プログラムです（`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` → `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`）。その拡張機能のひとつである**転送手数料（transfer-fee）**拡張は、token mint に対する `TransferChecked` のたびに、転送額から手数料を差し引きます。手数料は mint authority が指定した受取先にルーティングされ、authority によって（一定の範囲内で）更新できます。
+
+転送手数料を持つ mint には、2 つの関連パラメーターがあります。
+
+- **`transfer_fee_basis_points`** — レート（例: 100 = 1%）。
+- **`maximum_fee`** — 1 回の転送あたりの絶対上限（大口ユーザーが無制限の手数料を支払わないようにするため）。
+
+mint は同時に**2つ**のアクティブな転送手数料設定を持てます。「新しい」設定（現在有効）と「古い」設定（段階的廃止中）です。これが「エポック遷移」設計であり、進行中のトランザクションに不意打ちを与えないよう、転送手数料の変更はエポック境界をまたいで有効になります。
+
+## スワップにとって重要な理由
+
+プールの vault は実際の残高を保持しています。ユーザーが Raydium のスワップを呼び出すと:
+
+1. ユーザーはプール vault に `amount_in` を送ります。**in-mint** に転送手数料がある場合、vault が受け取るのは `amount_in − fee_in` であり、`amount_in` ではありません。
+2. スワップの計算は vault が受け取った金額に対して行われます。
+3. プールはユーザーの ATA に `amount_out` を送ります。**out-mint** に転送手数料がある場合、ユーザーが受け取るのは `amount_out − fee_out` であり、`amount_out` ではありません。
+
+スワッププログラムが素朴に生の `amount_in` 引数を使うと、vault がプログラムの想定より少ない金額しか受け取っていないため不変条件チェックが失敗します。逆に、アウトバウンドの転送手数料を引かずに `amount_out` を計算すると、ユーザーには不足が生じ、プログラムへの不信につながります。
+
+Raydium の CPMM と CLMM（`SwapV2` 経由）は以下のように対処しています:
+
+- **スワップ前**: `in_after_fee = amount_in − transfer_fee_on(amount_in, in_mint)` を計算し、`in_after_fee` をカーブ計算に使用します。
+- **スワップ後**: カーブから `out_gross = amount_out_from_curve` を計算し、`out_gross` をユーザーに `TransferChecked` 経由で送ります。Token-2022 プログラム自身が転送手数料を差し引きます。
+
+ユーザーの `minAmountOut` スリッページ境界は `out_gross`（プールが送る金額）に対してチェックされ、ユーザーが受け取る金額に対してではありません。これはあらゆる主要な Solana DEX が Token-2022 を扱う方法であり、重要な理由は以下の通りです:
+
+- プールがポスト手数料でチェックすると、クォートと執行の間に手数料が更新された場合にトレードがリバートします。
+- プレ手数料でチェックすることで、失敗の原因がクォート自体の品質に固定され、ユーザーの帯域外の手数料変更には依存しません。
+
+UI は「受け取り金額」をユーザーに表示する際、Token-2022 の想定転送手数料を差し引くべきです。
+
+## Token-2022 手数料の計算
+
+SPL Token-2022 プログラムは決定論的なヘルパーを公開しています。Rust での例:
+
+```rust
+use spl_token_2022::extension::transfer_fee::TransferFeeConfig;
+use spl_token_2022::extension::StateWithExtensions;
+
+let mint_data = ...;
+let state = StateWithExtensions::<Mint>::unpack(&mint_data)?;
+let config = state.get_extension::<TransferFeeConfig>()?;
+
+let epoch = Clock::get()?.epoch;
+let fee_bp = config.get_epoch_fee(epoch).transfer_fee_basis_points;
+let max_fee = u64::from(config.get_epoch_fee(epoch).maximum_fee);
+
+let fee = (amount as u128 * fee_bp as u128 / 10_000).min(max_fee as u128) as u64;
+```
+
+TypeScript（`@solana/spl-token` 経由）での例:
+
+```ts
+import { getTransferFeeConfig, getTransferFeeAmount } from "@solana/spl-token";
+
+const config = getTransferFeeConfig(mintAccount);
+const currentEpochFee = config.olderTransferFee.epoch <= currentEpoch
+  ? config.newerTransferFee
+  : config.olderTransferFee;
+
+const rate   = currentEpochFee.transferFeeBasisPoints;
+const maxFee = currentEpochFee.maximumFee;
+const fee    = Math.min(Math.floor(amount * rate / 10_000), Number(maxFee));
+```
+
+## 調整済みスワップ計算式（CPMM、exact-input）
+
+`f_pool` をプール手数料率、`f_in` を in-mint の転送手数料率、`max_in` をその上限キャップ、`f_out` を out-mint の転送手数料率、`max_out` をその上限キャップとします。
+
+```
+transfer_fee_in  = min(amount_in · f_in / 10_000, max_in)
+vault_received   = amount_in − transfer_fee_in
+
+pool_fee         = ceil(vault_received · f_pool / 1_000_000)
+amount_after     = vault_received − pool_fee
+amount_out_gross = y · amount_after / (x + amount_after)
+
+transfer_fee_out = min(amount_out_gross · f_out / 10_000, max_out)
+user_receives    = amount_out_gross − transfer_fee_out
+```
+
+スリッページチェック: `amount_out_gross ≥ min_amount_out`（`user_receives ≥ min_amount_out` ではありません）。SDK はユーザーの `minAmountOut` を `expected_gross · (1 − slippage)` に設定します。境界は「受け取り側」ではなく「送り側」に置きます。
+
+## 調整済み計算式（CPMM、exact-output）
+
+SDK は `user_receives = amount_out_exact` となる `amount_in` を反復して求めます:
+
+```
+# user wants to receive amount_out_exact after transfer fee
+amount_out_gross = amount_out_exact + transfer_fee_out_for(amount_out_exact)
+
+# then solve CPMM exact-output for amount_after:
+amount_after     = ceil(x · amount_out_gross / (y − amount_out_gross))
+
+# then add pool fee:
+vault_received   = ceil(amount_after · 1_000_000 / (1_000_000 − f_pool))
+
+# then add in transfer fee:
+amount_in = ceil(vault_received · 10_000 / (10_000 − f_in))
+# (or iterate — see fee-cap edge case below)
+```
+
+`max_in` / `max_out` キャップが上限に達すると手数料の増加が止まるため、計算は非線形になります。SDK の `computeAmountIn` / `computeAmountOut` は、素朴な計算式がキャップを超える場合に反復で対処します。
+
+## エッジケース
+
+### 非対称手数料（片側だけ手数料がある場合）
+
+実際によくあるケースです。上記の計算式はすでにこれを処理しています。片側が `f_in = 0` であれば、該当する項は消えます。プログラム側で特別なケース分岐はありません。
+
+### スワップ途中での手数料更新
+
+クォート時と執行時の間に mint の転送手数料が変わった場合、スワップはスリッページ許容範囲内でわずかに不利な条件で成立するか、またはリバートします（グロス出力が `minAmountOut` を下回った場合）。スリッページ境界がこれを吸収するため、追加の保護は不要です。
+
+### 上限キャップ（maximum-fee cap）
+
+取引が `maximum_fee` に達するほど大きくなると、手数料が飽和してそれ以上増加しなくなります。これにより、非常に大きな取引では実効レートが漸近的にゼロに近づき、流動性が極端に低いマーケットでは奇妙な価格カーブが生じる可能性があります。SDK の `computeAmountOut` はこれを考慮しています。
+
+### 譲渡不可（NonTransferable）拡張
+
+一部の Token-2022 mint は `NonTransferable` 拡張を使用しており、mint authority との間を除くすべての `Transfer` 呼び出しを拒否します。このような mint は **Raydium のプールでは使用できません**。`CreatePool` は初期化時にこれらを拒否します。
+
+### 利息付き（Interest-bearing）mint
+
+Token-2022 は `InterestBearingConfig` 拡張もサポートしており、残高が時間とともに増加するように見えます。Raydium のプールは生の vault 残高を読み取ります（利息の発生は無視されます）。そのため、利息付き mint のプールでは、LP が償還する際に vault 残高が LP 供給量の表現より速く増えているため、純粋な利得として発生利息を受け取ることになります。インテグレーターはこれを実質的な問題なしと扱って構いませんが、LP 側のドキュメントには記載すべきです。
+
+### 転送フック（Transfer hooks）
+
+Token-2022 の `TransferHook` 拡張はすべての転送において任意の CPI を可能にします。Raydium CPMM はこれをサポートしており、スワップ命令がフックアカウントを転送します。ただし CU オーバーヘッドが増加し、フックが適切に動作することが前提です。CLMM の `SwapV2` もフックをサポートします。AMM v4 は Token-2022 をサポートしないため、この問題は生じません。
+
+## 計算例
+
+CPMM プール、`x = 1_000_000 USDY, y = 1_000_000 USDC`、プール手数料 0.25%。
+
+- USDY は 1% の転送手数料、`max_fee = 10_000`（小数点以下 6 桁で 0.01 USDY）。
+- USDC は転送手数料なし。
+
+ユーザーが `amount_in = 1_000 USDY` を USDC にスワップ（exact-input）。
+
+```
+transfer_fee_in = min(1_000 · 100 / 10_000, 10_000)  = 10     // 1%, well under cap
+vault_received  = 1_000 − 10 = 990
+
+pool_fee        = ceil(990 · 2_500 / 1_000_000)  = 3    // 0.25%
+amount_after    = 990 − 3 = 987
+
+amount_out_gross = 1_000_000 · 987 / (1_000_000 + 987) = 986_027 / ...  ≈ 985.97
+```
+
+≈ 985.97 USDC。アウトバウンドの転送手数料はないため、ユーザーは 985.97 USDC を受け取ります。
+
+## 関連リンク
+
+- [`products/cpmm/overview`](/ja/products/cpmm/overview) — CPMM の Token-2022 サポート。
+- [`products/clmm/instructions`](/ja/products/clmm/instructions) — Token-2022 ルーティングにおける `SwapV2` と `Swap` の違い。
+- [`solana-fundamentals/spl-token-and-token-2022`](/ja/solana-fundamentals/spl-token-and-token-2022) — Token-2022 拡張モデルの概要。
+
+参考資料:
+
+- [SPL Token-2022 転送手数料拡張ドキュメント](https://spl.solana.com/token-2022/extensions#transfer-fees)
+- Raydium CPMM プログラムソース（`SwapBaseInput` / `SwapBaseOutput` の Token-2022 処理）。
+- Raydium CLMM プログラムソース（`SwapV2`）。

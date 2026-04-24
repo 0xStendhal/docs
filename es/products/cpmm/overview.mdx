@@ -1,0 +1,88 @@
+---
+title: "Descripción general de CPMM"
+description: "Qué es el CPMM (Standard AMM) de Raydium, en qué se diferencia de AMM v4 y cuándo elegirlo."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/cpmm/overview)
+</Info>
+
+## Resumen en un párrafo
+
+CPMM — **C**onstant **P**roduct **M**arket **M**aker, denominado oficialmente "Standard AMM" en la interfaz de Raydium — es una implementación nativa en Solana del AMM clásico `x · y = k`. Sin libro de órdenes de OpenBook, sin legado de Serum, sin dependencias externas más allá de SPL Token y Token-2022. Cada pool es una terna de (dos bóvedas de tokens, un LP mint) gobernada por una PDA de autoridad propiedad del programa, con precio determinado por el producto de los saldos de las bóvedas. Es el AMM que Raydium recomienda para todos los nuevos pools de producto constante, y es el que el endpoint `/pools/create` y el flujo "Create pool" de la interfaz web utilizan por defecto.
+
+## Qué te ofrece CPMM
+
+- **Token-2022 de primera clase.** Las extensiones de transfer-fee, permanent-delegate, transfer-hook, default-account-state e interest-bearing están todas soportadas. Las comisiones de transferencia en particular afectan la matemática del swap y se aplican en el lado correcto de la operación — consulta [`algorithms/token-2022-transfer-fees`](/es/algorithms/token-2022-transfer-fees).
+- **Comisiones predecibles con cuatro niveles.** Cada pool referencia un `AmmConfig` seleccionado en el momento de creación. La configuración incluye una tasa de comisión de trading, una parte de comisión de protocolo, una parte de comisión de fondo y (opcionalmente) una parte de comisión para el creador. Los valores predeterminados y la matemática completa del reparto están en [`products/cpmm/fees`](/es/products/cpmm/fees).
+- **TWAP on-chain mediante un ring buffer de observaciones.** Cada swap actualiza una cuenta `observation`. Los contratos externos pueden leer una observación de precio acumulado para calcular un TWAP sin necesidad de un oráculo personalizado.
+- **Diseño de cuentas plano.** Un pool queda completamente descrito por seis PDAs (authority, pool state, LP mint, dos vaults, observation). Sin cuenta de OpenBook por mercado, sin cola de eventos, sin cola de solicitudes. Las transacciones son más baratas tanto en cómputo como en número de cuentas que AMM v4.
+- **Compatible con Burn-and-earn.** Los tokens LP se pueden bloquear bajo el programa [LP Lock](/es/reference/program-addresses) para que el creador del pool pueda seguir reclamando comisiones sin conservar el derecho a retirar liquidez. Se utiliza para lanzamientos de liquidez "permanente".
+
+## Lo que CPMM no es
+
+- **No es concentrado.** La liquidez se distribuye uniformemente en todo el rango de precios, como Uniswap v2. Si necesitas market making eficiente en capital — es decir, concentrar liquidez cerca del precio actual — usa [CLMM](/es/products/clmm).
+- **No es híbrido.** A diferencia de [AMM v4](/es/products/amm-v4), los pools CPMM no colocan órdenes en reposo en un mercado OpenBook. El enrutamiento a través de pools CPMM ocurre mediante el programa [AMM Routing](/es/reference/program-addresses), no a través de un CLOB.
+- **No es lanzable para curvas arbitrarias.** La curva está codificada de forma fija como producto constante. Si quieres una bonding curve para el lanzamiento de un token, usa [LaunchLab](/es/products/launchlab), que se gradúa a un pool CPMM cuando se completa.
+
+## Cómo se diferencia CPMM de AMM v4
+
+| Dimensión | AMM v4 | CPMM |
+|-----------|--------|------|
+| Curva | Producto constante | Producto constante |
+| Dependencia de OpenBook | Inactiva (originalmente colocaba órdenes en un mercado OpenBook; integración desactivada) | No |
+| Soporte de Token-2022 | No (solo SPL Token) | **Sí** (incluidas comisiones de transferencia) |
+| Número de cuentas por swap V2 | ~9 | ~11 |
+| Unidades de cómputo por swap | ~80k–120k (ruta V2) | ~60k–100k |
+| Oráculo TWAP | Sin cuenta de oráculo nativa | Ring buffer `observation` |
+| Creación de nuevos pools hoy | No es el predeterminado (el programa aún lo acepta) | Predeterminado |
+| Estado | Totalmente operativo | Activo, recomendado |
+
+Un tratamiento más profundo de la historia de migración está en [`protocol-overview/versions-and-migration`](/es/protocol-overview/versions-and-migration).
+
+## Modelo conceptual
+
+Un pool CPMM es un objeto propiedad del programa que contiene tres saldos: `vault0` (token0), `vault1` (token1) y el supply del LP mint. El supply del LP mint registra la participación de los depositantes en el pool; las bóvedas de tokens contienen los activos reales. Todo lo demás — la PDA de autoridad, la cuenta de observación, el puntero de configuración de comisiones — es contabilidad para hacer que esa relación de tres variables sea negociable, recolectora de comisiones y observable.
+
+Cada operación orientada al usuario se reduce a una transición de estado bien definida:
+
+- **Depósito:** transferir token0 y token1 hacia adentro, mintear LP al usuario, sin cambio de precio.
+- **Retiro:** quemar LP del usuario, transferir token0 y token1 hacia afuera en la proporción actual del pool, sin cambio de precio.
+- **Swap:** transferir un token hacia adentro, transferir el otro hacia afuera; la proporción se desplaza a lo largo de la curva `x · y = k` (menos comisiones); la cuenta de observación registra el nuevo precio.
+
+La recolección de comisiones (`CollectProtocolFee`, `CollectFundFee`) es una transacción separada firmada por la autoridad correspondiente; no ocurre en cada swap. La matemática se detalla en [`products/cpmm/math`](/es/products/cpmm/math) y el conjunto de instrucciones en [`products/cpmm/instructions`](/es/products/cpmm/instructions).
+
+## Cuándo elegir CPMM
+
+Elige CPMM cuando:
+
+- Estás lanzando un nuevo token o un nuevo par y no tienes preferencias claras sobre qué rango verá actividad de trading.
+- Uno o ambos tokens utilizan extensiones de Token-2022.
+- Quieres un modelo simple de comisión por operación en lugar de uno dinámico basado en ticks.
+- Estás integrando y quieres enrutar a través de Raydium sin asumir la complejidad de las posiciones de CLMM.
+
+Prefiere [CLMM](/es/products/clmm) cuando:
+
+- El par es estable o altamente correlacionado (stablecoin-stablecoin, LST-SOL) y quieres concentrar liquidez alrededor de la paridad.
+- Eres un equipo de market making dispuesto a gestionar activamente los rangos para obtener mayor APR de comisiones por dólar de TVL.
+
+Prefiere [AMM v4](/es/products/amm-v4) cuando:
+
+- Estás migrando herramientas existentes de AMM v4 y no estás creando un nuevo pool.
+
+(Nota: El modo híbrido OpenBook de AMM v4 ya no está activo — esa no es una razón para elegir AMM v4 actualmente.)
+
+## A dónde ir a continuación
+
+- [Cuentas](/es/products/cpmm/accounts) — las seis PDAs de un pool CPMM y cómo derivarlas.
+- [Matemática](/es/products/cpmm/math) — `SwapBaseInput` vs `SwapBaseOutput`, manejo de comisiones de transferencia de Token-2022, actualizaciones de observación.
+- [Instrucciones](/es/products/cpmm/instructions) — la superficie de instrucciones completa con listas de cuentas.
+- [Comisiones](/es/products/cpmm/fees) — el reparto de comisiones en cuatro vías y cómo recolectarlas.
+- [Demos de código](/es/products/cpmm/code-demos) — fragmentos de TypeScript ejecutables para create / swap / deposit / withdraw.
+
+Fuentes:
+
+- [Código fuente de Raydium CP-Swap — `raydium-io/raydium-cp-swap`](https://github.com/raydium-io/raydium-cp-swap)
+- [`reference/program-addresses`](/es/reference/program-addresses) para los IDs de programa canónicos

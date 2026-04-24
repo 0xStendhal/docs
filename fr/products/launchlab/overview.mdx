@@ -1,0 +1,146 @@
+---
+title: "Aperçu de LaunchLab"
+description: "Comment fonctionne la plateforme de lancement à courbe de liaison de Raydium de bout en bout : trading pré-graduation contre une courbe déterministe, le seuil de financement déclenchant la graduation, et la migration automatique vers un pool CPMM standard."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/products/launchlab/overview)
+</Info>
+
+## Le problème que LaunchLab résout
+
+Avant LaunchLab, lancer un nouveau token sur Raydium nécessitait que le créateur alimente un pool AMM avec les deux côtés de la paire dès le départ — ce qui signifiait que l'équipe devait fournir la liquidité du côté devis (SOL ou USDC) de sa propre poche. Cela favorisait les projets bien financés et conditionnait l'accès au mécanisme de launchpad à un capital initial.
+
+LaunchLab remplace cette étape d'ouverture par une **courbe de liaison (bonding curve)** : le token est déployé contre une courbe dont le prix est libellé dans un mint de devis (généralement SOL ou USDC). Les acheteurs acquièrent le token en envoyant du devis à la courbe, qui frappe ou libère atomiquement des unités de token de base à un prix déterminé par la formule de la courbe et l'offre courante. Aucune liquidité pré-alimentée n'est requise.
+
+Une fois que la courbe collecte suffisamment de devis pour satisfaire la formule de liquidité d'un pool AMM réel, elle effectue sa **graduation** : le programme crée un pool CPMM sur le mainnet alimenté par la réserve de base et la réserve de devis de la courbe, et à partir de ce moment le trading bascule sur l'AMM.
+
+## Cycle de vie
+
+```
+             ┌───────────────────────┐
+creator  ──▶ │  Initialize (Launch)  │   ▸ mints the base token, funds the curve vaults,
+             │                        │     sets curve params and graduation threshold
+             └───────────┬────────────┘
+                         │
+                         ▼
+             ┌───────────────────────┐       repeated N times
+             │   Buy  /  Sell        │ ◀─── traders interact with the curve
+             └───────────┬────────────┘
+                         │ curve quote_reserve
+                         │ crosses threshold
+                         ▼
+             ┌───────────────────────┐   ▸ snapshots curve state
+             │      Graduate         │   ▸ deploys CPMM pool seeded with curve reserves
+             │                        │   ▸ locks / burns remaining base supply per policy
+             └───────────┬────────────┘
+                         │
+                         ▼
+             ┌───────────────────────┐
+             │   CPMM pool live      │   ▸ standard CPMM behavior going forward
+             └───────────────────────┘
+```
+
+Chaque lancement suit cette séquence exactement une fois. `Buy` et `Sell` sont les seules instructions appelables par l'utilisateur pendant la phase intermédiaire ; `Graduate` est sans permission (n'importe qui peut l'appeler une fois le seuil franchi), mais en pratique le SDK l'appelle automatiquement dans la transaction qui franchit le seuil.
+
+## Deux parties fixes
+
+Un état LaunchLab comporte deux comptes distingués :
+
+- **Le mint de base** — le token en cours de lancement. Son autorité de mint est détenue par le programme LaunchLab jusqu'à la graduation ; après la graduation, elle est révoquée.
+- **Le mint de devis** — le collatéral. Toujours un mint courant (SOL / USDC / RAY). La configuration du lancement en choisit un à l'`Initialize` ; il ne peut pas être modifié.
+
+Plus deux vaults :
+
+- **`base_vault`** — détient la portion de l'offre de base qui a été pré-frappée vers la courbe mais pas encore vendue. Diminue à mesure que les utilisateurs achètent.
+- **`quote_vault`** — accumule le devis versé par les acheteurs. Augmente à mesure que les utilisateurs achètent. C'est ce solde qui est comparé au seuil de graduation.
+
+## Modèle de tarification
+
+LaunchLab prend en charge plusieurs formules de courbe (voir [`bonding-curve`](/fr/products/launchlab/bonding-curve)). La plus courante est une courbe de liaison **quadratique** analogue à la lignée Pump.fun / Curve.fi / Bancor :
+
+```
+price(s) = k × (s / S_max)²     (or similar — exact formula is curve-config dependent)
+```
+
+où `s` est la quantité de base déjà vendue aux utilisateurs et `S_max` est l'offre maximale de la courbe. Le prix augmente de façon monotone à chaque achat et baisse à chaque vente. Étant donné que le programme calcule exactement le coût intégré par l'AMM, un achat de n'importe quelle taille retourne le montant intégré correct ; il n'y a pas de slippage par trade au-delà de la convexité naturelle de la courbe.
+
+## Graduation
+
+Un lancement effectue sa graduation lorsque `quote_vault.balance ≥ graduation_threshold`. Le seuil est défini à l'`Initialize` et est généralement choisi de sorte qu'à la graduation, le prix implicite de la courbe corresponde au prix d'ouverture du pool AMM avec les réserves collectées. Concrètement :
+
+```
+threshold ≈ S_graduate × price(S_graduate) × f
+```
+
+où `S_graduate` est la quantité de base déjà vendue, `price(S_graduate)` est le prix marginal de la courbe à ce point, et `f` est un petit facteur pour tenir compte de la ligne de frais (1–2%).
+
+À la graduation :
+
+1. Le programme prend un snapshot de `(base_vault_remaining, quote_vault)`.
+2. Il appelle le CPI CPMM `CreatePool` avec ces deux réserves, en frappant le LP initial vers une autorité détenue par le programme (généralement brûlée / verrouillée selon la politique).
+3. Il révoque l'autorité de mint du mint de base (de sorte qu'aucun token de base supplémentaire ne pourra jamais être frappé).
+4. `LaunchState.status` passe à `Graduated`.
+
+Après la graduation, `Buy` et `Sell` sont rejetés. Le trading continue sur le pool CPMM résultant, qui est indiscernable de tout autre pool CPMM Raydium.
+
+## Frais
+
+Pendant la phase de courbe, chaque `Buy` et `Sell` entraîne des frais répartis entre :
+
+- **Côté LP de la courbe** — augmente le `k` implicite de la courbe, ce qui bénéficie aux acheteurs ultérieurs (prix plus serré).
+- **Protocole** — s'accumule vers l'admin LaunchLab, collecté via `CollectFees`.
+- **Créateur** — optionnel, configurable à l'`Initialize`. Certains lancements dirigent une part vers le créateur en tant que flux de revenus continu.
+
+Les taux par défaut sont documentés sur [`bonding-curve`](/fr/products/launchlab/bonding-curve). La répartition exacte est stockée sur `LaunchState.fees` et peut différer selon le lancement.
+
+Les frais post-graduation suivent la configuration CPMM avec laquelle le pool a été créé (généralement `AmmConfig[0]`, le palier 0,25%).
+
+## Qui détient le LP après la graduation ?
+
+LaunchLab prend en charge plusieurs politiques de LP post-graduation :
+
+- **Burn** — le LP est frappé vers une adresse morte. Le pool devient permanent ; personne ne peut retirer la liquidité.
+- **Lock** — le LP est frappé vers un escrow à durée déterminée qui se libère au créateur après une période de vesting.
+- **Remis immédiatement au créateur** — utilisé uniquement pour les lancements avec permission.
+
+La politique est définie à l'`Initialize` et ne peut pas être modifiée. La plupart des lancements ouverts utilisent **burn** — une fois le pool créé, sa liquidité est là pour toujours.
+
+## Invariants importants
+
+- **Le mint de base est sans inflation après la graduation.** Son `mint_authority` est révoquée ; la `freeze_authority` n'a jamais été définie.
+- **Token-2022 est pris en charge via `initialize_with_token_2022`.** Les instructions `Initialize` / `InitializeV2` standard créent des lancements SPL Token ; l'instruction dédiée `InitializeWithToken2022` crée un lancement dont le mint de base est Token-2022 (avec `TransferFeeConfig` optionnel). Les lancements Token-2022 doivent effectuer leur graduation vers un pool CPMM — ils ne peuvent pas effectuer leur graduation vers AMM v4, qui est uniquement SPL Token.
+- **L'état de la courbe est monotone dans une direction.** `base_sold` n'augmente que lors d'un Buy, `quote_vault` n'augmente que lors d'un Buy (diminue lors d'un Sell — ce qui réduit symétriquement `base_sold`). Le programme ne laisse jamais la courbe devenir négative.
+- **La graduation est un portail à sens unique.** Même si le trading post-graduation ramène le prix du pool AMM en dessous du prix de graduation, le lancement ne revient pas à la courbe.
+
+## Quand utiliser LaunchLab
+
+- Vous lancez un nouveau token sans marché préexistant.
+- Vous voulez que le marché détermine le prix d'ouverture du CPMM plutôt que de le déclarer à l'avance.
+- Vous voulez permettre à tout le monde — y compris l'équipe elle-même — d'acheter aux mêmes prix déterminés par la courbe, plutôt que de pré-allouer à des initiés à prix réduit.
+
+N'utilisez **pas** LaunchLab pour :
+
+- Les tokens existants avec des marchés établis (utilisez `CreatePool` directement sur CPMM).
+- Les lancements où vous avez besoin d'un contrôle précis sur le prix d'ouverture de l'AMM (vous pouvez l'approximer avec une configuration de courbe soigneuse, mais le mécanisme reste piloté par la courbe).
+- Les tokens nécessitant des extensions Token-2022 que LaunchLab n'autorise pas (le programme de lancement rejette les extensions comme `TransferHook` et `PermanentDelegate` même sur le chemin Token-2022).
+
+## Contenu du chapitre
+
+- [`bonding-curve`](/fr/products/launchlab/bonding-curve) — la formule de la courbe, les mathématiques des coûts et des produits, la dérivation du seuil de graduation.
+- [`accounts`](/fr/products/launchlab/accounts) — `LaunchConfig`, `LaunchState`, vaults, PDAs d'autorité.
+- [`instructions`](/fr/products/launchlab/instructions) — `Initialize`, `Buy`, `Sell`, `Graduate`, `CollectFees`, `SetParams`.
+- [`code-demos`](/fr/products/launchlab/code-demos) — exemples TypeScript de bout en bout.
+
+## Où aller ensuite
+
+- [`products/cpmm/overview`](/fr/products/cpmm/overview) — ce qui se passe après la graduation d'un lancement.
+- [`user-flows/create-cpmm-pool`](/fr/user-flows/create-cpmm-pool) — chemin alternatif pour les tokens qui n'ont pas besoin d'une courbe.
+- [`reference/program-addresses`](/fr/reference/program-addresses) — identifiant du programme LaunchLab.
+
+Sources :
+
+- [Module `LaunchLab` du SDK Raydium v2](https://github.com/raydium-io/raydium-sdk-V2) (IDL sous `src/raydium/launchpad/`).
+- Le code source du programme LaunchLab n'est pas actuellement publié en tant que dépôt autonome. L'IDL fourni avec le SDK ci-dessus est l'interface canonique.

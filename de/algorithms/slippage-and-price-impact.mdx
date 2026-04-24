@@ -1,0 +1,158 @@
+---
+title: "Slippage und Preisauswirkung"
+description: "Präzise Definitionen von Slippage vs. Preisauswirkung, wie Raydiums SDK minAmountOut und maxAmountIn berechnet, Unterschiede zwischen AMM-Typen und MEV-Überlegungen für produktives Routing."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/algorithms/slippage-and-price-impact)
+</Info>
+
+## Zwei unterschiedliche Konzepte
+
+**Preisauswirkung** und **Slippage** werden in UIs häufig gleichgesetzt, beziehen sich aber auf verschiedene Dinge.
+
+- **Preisauswirkung** ist eine deterministische Eigenschaft eines Trades gegen einen bestimmten Pool-Zustand. Gegeben `(Δin, reserves)`, ist die Preisauswirkung vollständig berechenbar, bevor der Trade eingereicht wird.
+
+- **Slippage** ist die realisierte Differenz zwischen dem Preis, den du zum Zeitpunkt der Kursstellung *erwartet* hast, und dem Preis, den du bei der Ausführung *tatsächlich erhalten* hast. Sie ist eine Funktion von Latenz, gleichzeitigen Transaktionen und der Reihenfolge der Block-Aufnahme — nicht der Pool-Mathematik.
+
+Ein 1%-Quote gegen einen ansonsten ruhigen Pool hat 0% Slippage, wenn er im nächsten Block landet; die 1% waren die Preisauswirkung. Derselbe Quote landet 0,2% schlechter, wenn ein anderer Trade den Pool zuerst trifft — die zusätzlichen 0,2% sind Slippage.
+
+## Formale Definitionen
+
+### Preisauswirkung
+
+```
+p_before = pool.spot_price()
+p_after  = pool.spot_price_if_trade(Δin) applied
+impact   = (p_before − p_after) / p_before       // can be signed
+```
+
+Für ein CPMM: `impact ≈ 2 · Δin / reserve_in` für kleine Trades. Für CLMM: hängt davon ab, wie viele Ticks der Trade überquert; oft flach innerhalb der aktuellen Tick-Range, mit Sprüngen bei jedem Tick-Übergang.
+
+### Realisierte Slippage
+
+```
+quoted_out = amount_out computed at quote time
+actual_out = amount_out observed on-chain
+slippage   = (quoted_out − actual_out) / quoted_out
+```
+
+Slippage ist immer nicht-negativ (oder null), vorausgesetzt, der Quote war korrekt. Ein negativer Wert würde bedeuten, dass du *mehr* als quotiert bekommen hast — möglich, wenn sich der Pool-Zustand zwischen Quote und Ausführung zu deinen Gunsten verändert hat.
+
+## Berechnung von `minAmountOut` und `maxAmountIn`
+
+Jeder Raydium-Swap nimmt eine Slippage-Schutzgrenze entgegen:
+
+- `SwapBaseInput(amount_in, min_amount_out)` — exakter Input, untere Schranke für den Output.
+- `SwapBaseOutput(max_amount_in, amount_out)` — exakter Output, obere Schranke für den Input.
+
+Das SDK berechnet diese wie folgt:
+
+```ts
+const computed = raydium.<pool_type>.computeAmountOut({
+  poolInfo,
+  amountIn,
+  mintIn,
+  mintOut,
+  slippage: 0.005,     // 0.5% tolerance
+});
+
+// computed.amountOut         — the "expected" quote
+// computed.minAmountOut      — amountOut × (1 − slippage), used as the on-chain bound
+// computed.priceImpact       — deterministic, pool-state-only
+// computed.fee               — total fee charged (all components summed)
+```
+
+Die Slippage-Toleranz ist ein **Puffer um die Preisauswirkung herum**, nicht die Preisauswirkung selbst. Eine Toleranz von 0,5% bedeutet „akzeptiere höchstens 0,5% schlechter als mein Quote" — unabhängig davon, ob die Preisauswirkung 0,01% (ein kleiner Trade) oder 2% (ein großer Trade) war. Bei einem Trade mit 2% Preisauswirkung und 0,5% Toleranz liegt `minAmountOut` `2,5%` unter dem Pre-Trade-Spot — im Wesentlichen die Summe aus Auswirkung und Toleranz.
+
+## Empfohlene Slippage-Toleranzen
+
+Es gibt keine einzelne richtige Zahl; die richtige Schranke hängt ab von:
+
+1. **Pair-Stabilität.** Stablecoin-Stablecoin-Pools können sicher 0,1% verwenden. Volatile Meme-Pair-Pools benötigen oft 3–5%, um zuverlässig zu landen.
+2. **Trade-Größe.** Größere Trades haben größere Preisauswirkungen, daher muss die Toleranz mit ihnen skalieren, um Revertierungen zu vermeiden. Die Auto-Slippage-Standardwerte des SDK liegen aus diesem Grund bei etwa `max(0.5%, 2 × price_impact)`.
+3. **Block-Aufnahme-Latenz.** Transaktionen, die mehrere Blöcke im Mempool liegen, sind mehr gleichzeitigen Trades ausgesetzt. Jito-Bundles und Priority Fees reduzieren dies.
+
+Faustregeln (Raydium-UI-Standardwerte):
+
+| Pair-Typ | Standardtoleranz |
+|-----------|-------------------|
+| Stable-Stable (USDC-USDT, USDC-USDS) | 0,1% |
+| Stable-Major (USDC-SOL, USDC-BTC) | 0,5% |
+| Major-Major (SOL-BTC, SOL-ETH) | 1% |
+| Volatil (Meme-Token, illiquide Long-Tail) | 3–5% |
+
+## Unterschiede zwischen AMM-Typen
+
+### CPMM
+
+Die Preisauswirkung ist glatt und kontinuierlich (geschlossene Form `2 · Δin / reserve_in`). Die Slippage-Toleranz skaliert linear mit der Trade-Größe.
+
+### AMM v4
+
+Gleiche Kurven-Mathematik wie CPMM, aber die „effektiven Reserven" umfassen die im Pool auf OpenBook platzierten Limit Orders. In der Praxis bedeutet das:
+
+- Das Quoting auf Basis roher Vault-Balancen *unterschätzt* die Reserven und überschätzt daher die Auswirkung.
+- Das SDK holt `AmmInfo` und summiert `vault + on_book.free + on_book.locked`, um die richtige Zahl zu erhalten.
+- Veralteter OpenBook-Zustand (Crank blockiert) kann dazu führen, dass die quotierte Auswirkung von der On-Chain-Realität abweicht. Aggregatoren cranken routinemäßig vor (permissionless `MonitorStep`) vor einem großen AMM-v4-Trade.
+
+### CLMM
+
+Die Preisauswirkung ist **stückweise**. Innerhalb der aktuellen Tick-Range ist die Auswirkung näherungsweise linear in `Δin / L`. Das Überqueren einer Tick-Grenze kann `L` diskret verändern und einen plötzlichen Sprung im Marginalpreis verursachen. Ein Trade, der mehrere dünn besetzte Ticks überquert, kann eine viel höhere Auswirkung haben, als die Faustformel `2 · Δin / reserve` nahelegt.
+
+Das CLMM-Quote des SDK iteriert den Swap-Schritt deterministisch, um ein exaktes erwartetes `amountOut` zurückzugeben, sodass `minAmountOut = amountOut · (1 − slippage)` korrekt ist. Aber der **priceImpact**-Rückgabewert sollte als „die Spanne zwischen Pre-Trade-Spot und Post-Trade-Spot" interpretiert werden, was bei CLMM viel größer sein kann als die effektive Slippage des Swaps für einen Nutzer, dem es nur auf `amount_out` ankommt.
+
+### LaunchLab-Kurve
+
+Ähnlich wie CPMM, aber mit einer asymmetrischen Kurve (quadratisch oder virtuelle Reserven). Die Auswirkung wächst für späte Käufer schneller, da die Kurve bei der Annäherung an den Graduation-Punkt steiler wird. UIs für Frühkäufer sollten warnen, wenn erwartet wird, dass ein Kauf die Kurve um mehr als ~5% von `quote_reserve_target` in einer Transaktion verschiebt.
+
+## MEV-Überlegungen
+
+Auf Solana nimmt die MEV-Extraktion gegen Swaps hauptsächlich die Form von **Sandwich-Angriffen** an: Ein Bot platziert eine Back-Run-Transaktion, die nach deiner handelt, plus einen Front-Run, der davor handelt, beide im gleichen Slot. Dein Trade wird zu einem schlechteren Preis ausgeführt, als er ohne den Sandwich gewesen wäre; der Back-Run erfasst die Differenz.
+
+Gegenmaßnahmen:
+
+1. **Enges `minAmountOut`.** Aggressive Slippage-Grenzen bewirken, dass die Opfer-Transaktion revertiert, wenn sie stark sandwiched wird, was Gelder schützt (aber Gas verschwendet). Auf Solana ist das gängige Praxis — Ablehnung ist günstig.
+2. **Jito-Bundles.** Das Einreichen über Jito mit einem gebündelten Tip schließt Mittelsmänner davon aus, deine Tx neu zu ordnen. Bundles landen als atomare Blöcke.
+3. **Priority Fees.** Eine hohe Priority Fee erhöht die Chance, dass dein Trade im aktuellen Block des Leaders landet, bevor ein Sandwicher reagieren kann. Weniger robust als Bundles, aber gängiger.
+4. **Private RPC.** Das Einreichen über einen privaten RPC (oder über den direkten Endpunkt eines Validators) reduziert das Zeitfenster, in dem ein Mempool-Sandwicher deine Transaktion beobachten kann.
+
+Raydiums SDK bündelt nicht; Integratoren schichten Jito typischerweise obendrauf. Siehe [`integration-guides/routing-and-mev`](/de/integration-guides/routing-and-mev) für Muster.
+
+## Slippage für Multi-Hop-Routen
+
+Wenn ein Swap über mehrere Pools geroutet wird (z. B. `USDC → SOL → RAY`), sollte die Slippage-Toleranz pro Hop angewendet werden, nicht nur end-to-end:
+
+```ts
+// Bad: 0.5% applied at the end only, so any intermediate hop sliding fails the second hop.
+const finalMin = finalAmount * (1 - 0.005);
+
+// Better: each hop enforces its own bound.
+const hop1Min  = hop1Amount * (1 - 0.005);
+const hop2Min  = hop2Amount * (1 - 0.005);
+// End-to-end this is tighter (compound), but atomic — if either hop degrades, the tx reverts early.
+```
+
+Der Router des SDK wendet automatisch Per-Hop-Grenzen an, wenn du `raydium.trade.swap` aufrufst. Für eigene Router repliziere das Muster.
+
+## Anzeige für Nutzer
+
+Faustregeln für eine gute Swap-UI:
+
+- Zeige **beide** — erwartete Preisauswirkung und Slippage-Toleranz — separat an.
+- Hebe hervor, wenn die Preisauswirkung ~2% überschreitet — „hohe Auswirkung"-Warnung.
+- Hebe hervor, wenn die Preisauswirkung die Toleranz überschreitet — die Transaktion wird fast sicher revertieren.
+- Biete für volatile Pairs einen „hoher Slippage-Modus" an, der die Grenze lockert und eine stärkere Warnung anzeigt.
+
+## Weiterführende Hinweise
+
+- [`products/cpmm/math`](/de/products/cpmm/math), [`products/amm-v4/math`](/de/products/amm-v4/math), [`products/clmm/math`](/de/products/clmm/math) — Auswirkungsableitungen pro Pool-Typ.
+- [`integration-guides/routing-and-mev`](/de/integration-guides/routing-and-mev) — Multi-Hop-Routing + MEV-Abwehrmaßnahmen.
+- [`integration-guides/priority-fee-tuning`](/de/integration-guides/priority-fee-tuning) — Größenbestimmung von Priority Fees zur Reduzierung von Slippage.
+
+Quellen:
+
+- Raydium SDK v2 Slippage / Impact-Implementierung.
+- Flashbots / Jito auf Solana MEV.

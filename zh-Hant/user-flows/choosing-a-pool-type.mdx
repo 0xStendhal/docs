@@ -1,0 +1,114 @@
+---
+title: "選擇流動池類型（LP 決策指南）"
+description: "流動性提供者的實用決策指南：CPMM vs CLMM vs AMM v4。依據您的風險承受度與資本規模，找到最適合的 Raydium 流動池程式。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/user-flows/choosing-a-pool-type)
+</Info>
+
+<Info>
+  **重點摘要。** 如果您只想提供流動性後不再管理，請選擇 **CPMM**。如果您願意主動管理價格區間以換取更高的每美元手續費收益，請選擇 **CLMM**。除非您明確需要 OpenBook 訂單簿與現有交易對的整合，否則請勿新開 **AMM v4** 倉位。
+</Info>
+
+## 三種流動池一段話說清楚
+
+Raydium 同時運行三個 AMM 程式。**CPMM** 是標準的 `xy=k` 恆定乘積流動池——簡單、穩健、支援 Token-2022，提供 0.01% / 0.25% / 1% 手續費率。**CLMM** 是 Uniswap V3 風格的集中流動性流動池——您自訂價格區間，資本只在價格位於該區間內時才賺取手續費。**AMM v4** 是 Raydium 原始的混合型流動池，將恆定乘積曲線與 OpenBook 訂單簿結合；程式仍接受此類型，但已不再是新流動池的預設選項。目前所有全新交易對的上線均使用 CPMM 或 CLMM。
+
+如需產品層面的並排比較，請參閱 [`products/index`](/zh-Hant/products/index) 與 [`reference/fee-comparison`](/zh-Hant/reference/fee-comparison)。本頁為 LP 面向的決策指南。
+
+## 決策矩陣
+
+| 您的情況 | 建議流動池 | 原因 |
+|---|---|---|
+| 首次提供流動性，希望日常管理成本低 | **CPMM 0.25%** | 單次存入，無需管理區間，手續費自動複利進儲備。 |
+| 穩定幣對穩定幣（USDC/USDT、wSOL/stSOL） | **CLMM 0.01% 緊窄區間** | 緊窄區間以極小的無常損失獲取大部分手續費，資本效率遠優於 CPMM。 |
+| 相關但有偏移（SOL/JitoSOL、橋接 ETH/WETH） | **CLMM 0.05% 寬區間** | 能獲取手續費、容忍漂移，效率仍遠高於 CPMM。 |
+| 主流高波動資產（SOL/USDC、BTC/USDC） | **CLMM 0.25% 中等區間** 或 **CPMM 0.25%** | 願意主動管理選 CLMM；設定後不管選 CPMM。 |
+| 長尾 Memecoin 或低流動性交易對 | **CPMM 1%** | 寬範圍 CLMM 在此類交易對上幾乎不優於 CPMM；CPMM 更簡單的計算邏輯更具優勢。 |
+| 需要在 AMM 之上疊加訂單簿流動性 | **AMM v4** | 唯一與 OpenBook 訂單簿整合的程式。 |
+| 發行新代幣聯結曲線 | **LaunchLab**（畢業後進入 CPMM） | 嚴格來說不是「流動池類型」的決策——LaunchLab 產品會自動為您選擇 CPMM。 |
+
+## 真正重要的三個問題
+
+### 1. 我願意主動再平衡嗎？
+
+CLMM 回報主動管理；CPMM 回報被動持有。如果您每週能查看一次倉位、在價格偏移到邊界時移動區間，CLMM 在相同交易對、相同名義手續費率下，每美元的手續費收益比 CPMM 高 4–40 倍。如果您做不到，CLMM 倉位將悄悄地處於區間外而停止收益，而 CPMM LP 持續賺取。請選擇 CPMM。
+
+### 2. 兩種代幣的相關性如何？
+
+無常損失隨兩個價格的**乖離程度**增大。對緊密相關的資產（穩定幣/穩定幣、LST/SOL），無常損失極小，窄範圍 CLMM 非常有效。對弱相關資產（例如 Memecoin/SOL），無常損失在整整一年內可能輕易超過手續費收入；建議放寬區間或使用 CPMM。
+
+數學推導與實際範例請見 [`algorithms/impermanent-loss`](/zh-Hant/algorithms/impermanent-loss)。
+
+### 3. 哪個手續費率符合我的交易對波動性？
+
+波動性越高 → 每 TVL 的已實現交易量越高 → 越高的手續費率是可持續的。粗略參考：
+
+- 穩定幣/穩定幣 → 0.01%
+- 主流/主流相關 → 0.05%
+- 主流/主流高波動 → 0.25%
+- 長尾 / Memecoin → 1%
+
+在 0.25% 手續費率下有大量套利流量的交易對，實際上可能比同一交易對在 1% 手續費率下為 LP 帶來更多收益，因為過高的手續費會壓縮交易量。在投入資金前，請先從 `api-v3.raydium.io/pools/info/mint` 讀取即時的 24 小時交易量對 TVL 比率。端點格式詳見 [`sdk-api/rest-api`](/zh-Hant/sdk-api/rest-api)。
+
+## CPMM vs CLMM 實務比較
+
+### CPMM
+
+- **存入：** 依當前價格比例存入兩種代幣，獲得可替換的 LP 代幣。
+- **收益：** 手續費複利進入流動池儲備；您的 LP 份額價值增加。
+- **提取：** 銷毀 LP 代幣，按比例取回儲備份額及已賺取的手續費。
+- **無常損失特徵：** 標準 `xy=k` 無常損失——詳見 [`algorithms/impermanent-loss`](/zh-Hant/algorithms/impermanent-loss)。
+- **最適合：** 被動 LP、長尾交易對、有轉帳手續費的 Token-2022 Mint（CPMM 透過 `SwapV2` 原生支援）。
+
+### CLMM
+
+- **存入：** 在特定 `[tick_lower, tick_upper]` 區間內存入兩種代幣（若價格處於區間邊界則只需一種），獲得**倉位 NFT**，而非可替換的 LP 代幣。
+- **收益：** 手續費按倉位累積，必須透過 `collectFee` 明確**領取**，不會自動複利。
+- **提取：** 銷毀或部分減少倉位，取回剩餘代幣及任何未領取的手續費。
+- **無常損失特徵：** 區間內的無常損失被放大（相當於加了槓桿），但價格離開區間後您也停止暴露於風險。詳見 [`algorithms/impermanent-loss`](/zh-Hant/algorithms/impermanent-loss#clmm-specific-il)。
+- **最適合：** 主動 LP、相關資產、您對價格分布有判斷的交易對。
+
+### AMM v4
+
+- **存入：** 依當前價格比例存入兩種代幣。流動池同時在 OpenBook 市場上登記，部分池子資產位於訂單簿上。
+- **收益：** 來自曲線上 swap 的手續費，以及透過 OpenBook 的掛單/吃單互動收益。
+- **提取：** 與 CPMM 相同，但程式在結算前必須先撤回訂單簿上的訂單。
+- **何時選擇：** 僅當您需要 OpenBook 整合以支援現有的長期交易對時。新交易對應使用 CPMM。
+
+完整混合模型說明請見 [`products/amm-v4/overview`](/zh-Hant/products/amm-v4/overview)。
+
+## 實際案例：以 SOL/USDC 為例
+
+假設資金 \$10,000，SOL 價格 \$160，預估每個流動池 30 天交易量 \$150M。
+
+| 流動池 | 您的 TVL | 預估手續費 APR* | 再平衡工作量 |
+|---|---|---|---|
+| CPMM 0.25% | \$10k 在 \$50M 流動池中 | ~27% | 無 |
+| CLMM 0.25%，±5% 區間 | \$10k 集中 | ~110%（在區間內時） | 每週查看，偏移 ±4% 時再平衡 |
+| CLMM 0.05%，±2% 區間 | \$10k 集中 | ~180%（在區間內時） | 每日查看 |
+| AMM v4 0.25% | \$10k 在 \$30M 流動池中 | ~18% | 無 |
+
+*APR 數字僅供示意；實際數字取決於交易量、已實現波動率、您的在區間時間及手續費複利。請使用 [`algorithms/clmm-apr`](/zh-Hant/algorithms/clmm-apr) 針對您的具體參數進行估算。
+
+## 常見錯誤
+
+- **「CLMM 永遠賺更多。」** 只有在區間內才是如此。區間外的 CLMM 收益為零；CPMM 在任何價格下都持續賺取。
+- **「區間越窄 = 手續費越多。」** 在區間內確實如此——但若您不再平衡，則越容易跑出區間。高波動交易對的窄區間適合主動管理者。
+- **「手續費率越高 = 手續費收入越多。」** 如果費率對該交易對而言過高而壓縮了交易量，則並非如此。選擇前請務必查詢每個費率的交易量對 TVL 比率。
+- **「LP 代幣和倉位 NFT 可以互換使用。」** CPMM LP 代幣是可替換的 SPL 代幣（可參與農場）。CLMM 倉位 NFT 是不可替換的，攜帶您的特定區間設定。Farm v6 只質押 CPMM / AMM v4 LP 代幣，不接受 CLMM 倉位 NFT。
+
+## 下一步去哪裡
+
+- [`user-flows/add-remove-liquidity`](/zh-Hant/user-flows/add-remove-liquidity) — 存入與提取流動性的操作說明。
+- [`algorithms/impermanent-loss`](/zh-Hant/algorithms/impermanent-loss) — 無常損失數學推導與情境分析。
+- [`algorithms/clmm-apr`](/zh-Hant/algorithms/clmm-apr) — 開倉前估算 CLMM 手續費 APR。
+- [`reference/fee-comparison`](/zh-Hant/reference/fee-comparison) — 各產品手續費率對照表。
+
+資料來源：
+
+- Raydium 流動池資訊端點 `api-v3.raydium.io`。
+- 2026 年 4 月 Raydium 前 100 大 CLMM 流動池的實證手續費分布數據。

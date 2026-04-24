@@ -1,0 +1,92 @@
+---
+title: "Descripción general de AMM v4"
+description: "El AMM de producto constante original de Raydium. Originalmente un diseño híbrido que reflejaba la curva como órdenes límite en OpenBook; la integración con OpenBook ha sido desactivada y los pools ahora operan como AMMs puros."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/amm-v4/overview)
+</Info>
+
+<Warning>
+  **AMM v4 ya no comparte liquidez con OpenBook.** Los pools han sido desviados del camino híbrido de orderbook-grid; los swaps en vivo se ejecutan exclusivamente contra la curva del AMM mediante `SwapBaseInV2` / `SwapBaseOutV2`. El crank `MonitorStep`, la cuadrícula de órdenes límite on-chain y las cuentas de mercado de OpenBook vinculadas permanecen en el programa por compatibilidad retroactiva, pero ya no se mantienen como fuente de liquidez activa. Trata AMM v4 hoy como un AMM de producto constante puro; el material híbrido que aparece a continuación se conserva por contexto y para los integradores que lean implementaciones más antiguas.
+</Warning>
+
+## Resumen en un párrafo
+
+AMM v4 es el programa con el que Raydium se lanzó. Mantiene un invariante de producto constante (`x · y = k`). Originalmente fue diseñado como un **AMM híbrido**: cada pool se asentaba sobre un mercado de libro de órdenes de OpenBook (anteriormente Serum) y reflejaba porciones de su curva como órdenes límite en ese libro, de modo que los usuarios y los agregadores podían hacer swap directamente contra el pool (vía AMM) o contra las órdenes límite que el pool tenía en OpenBook (vía CLOB). **El lado de OpenBook fue desactivado desde entonces** — los pools ya no publican ni mantienen órdenes en OpenBook, y todo el tráfico de swaps actual fluye a través de los puntos de entrada de swap V2 exclusivos del AMM. Token-2022 no está soportado. AMM v4 **sigue siendo completamente operativo como un AMM de producto constante** — cada pool sigue negociando, las comisiones siguen acumulándose, los LPs siguen ganando — pero la UI y el SDK establecen por defecto la creación de nuevos pools en [CPMM](/es/products/cpmm) porque CPMM es más económico y admite más tipos de mint.
+
+## Historia híbrida (contexto)
+
+En el lanzamiento, crear un pool junto al libro de órdenes de Serum conllevaba el riesgo de fragmentar la liquidez. El diseño híbrido publicaba la curva del AMM en el libro como órdenes límite, de modo que los routers del libro de órdenes podían ver la profundidad del pool sin coste adicional. Después de que OpenBook hiciera un fork de Serum a finales de 2022, el programa continuó funcionando contra OpenBook con cambios mínimos. A medida que CPMM y los agregadores on-chain maduraron, el beneficio del lado del orderbook se diluyó, y la integración de AMM v4 con OpenBook fue finalmente desactivada — la curva es ahora la única superficie de ejecución del pool.
+
+## Qué te ofrece AMM v4 (que CPMM no ofrece)
+
+- **Liquidez profunda para pares heredados.** Los pares principales (SOL-USDC, mSOL-USDC, etc.) con gran TVL en AMM v4 siguen siendo el venue más profundo para esas operaciones.
+
+(Históricamente, AMM v4 también ofrecía visibilidad en el lado del orderbook mediante el mecanismo híbrido de OpenBook, pero ese camino ya no está activo. Cualquier integrador que previamente enrutara a través de las órdenes de OpenBook del AMM debe ahora enrutar directamente a través de los puntos de entrada de swap del AMM.)
+
+## Qué no te ofrece AMM v4
+
+- **Token-2022.** No está soportado. AMM v4 fue escrito antes de que existiera Token-2022; sus layouts de cuentas presuponen el SPL Token clásico.
+- **Bajo número de cuentas.** Un swap toca el pool, la autoridad, las vaults, más toda la cola de eventos/solicitudes de OpenBook y los lados de bids/asks. Incluso un swap directo de AMM (sin pasar por CLOB) arrastra todas las cuentas de OpenBook porque la instrucción las valida.
+- **Bajo uso de compute.** La validación de cuentas por sí sola cuesta más que un swap completo de CPMM.
+- **Flujo predeterminado para nuevos pools.** El programa sigue siendo funcional y sigue aceptando `Initialize`, pero la UI de Raydium, el SDK y `api-v3.raydium.io` ya no muestran un botón de "crear pool AMM v4" — el camino predeterminado para nuevos pools es CPMM.
+
+## En qué se diferencia AMM v4 de CPMM
+
+| Dimensión | AMM v4 | CPMM |
+|-----------|--------|------|
+| Curva | Producto constante | Producto constante |
+| Dependencia de OpenBook | Inerte (originalmente sí; ahora desactivada) | No |
+| Token-2022 | No | Sí |
+| Número de cuentas por swap V2 | ~9 | ~11 |
+| Unidades de compute por swap | ~80k–120k (vía V2) | ~60k–100k |
+| Comisión de LP | 0.22% del volumen | Varía según `AmmConfig` |
+| Comisión de protocolo | 0.03% del volumen (fija) | Varía según `AmmConfig` |
+| Comisión de fondo | Ninguna | Sí |
+| Oráculo TWAP | Sin cuenta de observación nativa | Buffer circular `observation` |
+| Predeterminado para nuevos pools | No (todavía aceptado) | Sí |
+
+Más detalles sobre comisiones: [`products/amm-v4/fees`](/es/products/amm-v4/fees) y [`reference/fee-comparison`](/es/reference/fee-comparison).
+
+## Modelo mental
+
+Un pool de AMM v4 hoy es un AMM de producto constante `x · y = k`. Ambas vaults están completamente disponibles para la curva — ninguna fracción está comprometida con órdenes de OpenBook, porque la integración con OpenBook ya no está activa. Las operaciones son **swap** (usuario ↔ pool, mediante `SwapBaseInV2` / `SwapBaseOutV2`), **depósito** / **retiro** (operaciones de LP), y un **crank** ahora vestigial (`MonitorStep`, retenido on-chain pero ya no necesario y no publicado por el keeper de Raydium).
+
+*Modelo mental histórico (antes de la desactivación):* una fracción de cada vault estaba en garantía como órdenes abiertas en el libro; la liquidación de órdenes ejecutadas ocurría durante las operaciones de swap y LP; los swaps enrutados podían ejecutarse contra las propias órdenes de OpenBook del pool. Nada de esto está en operación hoy.
+
+## Por qué CPMM es el predeterminado recomendado
+
+CPMM elimina la dependencia de OpenBook. Los tradeoffs:
+
+- Las transacciones de CPMM son 2×–3× más baratas en compute.
+- CPMM admite mints de Token-2022.
+- Los agregadores ahora integran CPMM directamente a través del SDK de Raydium, por lo que el beneficio de visibilidad en el orderbook es en gran medida irrelevante.
+- Riesgo operacional: las interrupciones o pausas de OpenBook degradan los pools de AMM v4 (`CrankError`, órdenes obsoletas). CPMM no tiene ese acoplamiento.
+
+Consulta [`protocol-overview/versions-and-migration`](/es/protocol-overview/versions-and-migration) para la guía de migración.
+
+## Cuándo AMM v4 es la elección correcta
+
+- Estás enrutando un swap y uno de los pools candidatos es un pool AMM v4 con el mejor precio.
+- Estás proporcionando o gestionando liquidez en un pool AMM v4 existente — la migración es una opción, no es obligatoria; el pool sigue funcionando como un AMM puro.
+- Mantienes una integración construida contra AMM v4 y no tienes razón para migrar.
+
+(La visibilidad en el orderbook de OpenBook ya no es una razón para elegir AMM v4 — esa integración está desactivada.)
+
+Para un pool de producto constante nuevo, [CPMM](/es/products/cpmm) es la opción predeterminada más sencilla.
+
+## Dónde ir a continuación
+
+- [Cuentas](/es/products/amm-v4/accounts) — las cuentas del AMM **más** las cuentas de OpenBook que utiliza.
+- [Matemáticas](/es/products/amm-v4/math) — matemáticas de swap de producto constante con la convención de comisiones de AMM v4.
+- [Instrucciones](/es/products/amm-v4/instructions) — la superficie de instrucciones: `Initialize`, `Swap`, `Deposit`, `Withdraw`, helpers de crank.
+- [Comisiones](/es/products/amm-v4/fees) — la división del 0.25% y cómo se recauda.
+- [Demos de código](/es/products/amm-v4/code-demos) — ejemplos en TypeScript para flujos de swap y LP.
+
+Fuentes:
+
+- [`reference/program-addresses`](/es/reference/program-addresses) para el ID de programa canónico
+- Repositorio del programa OpenBook para las cuentas de contraparte a las que hace referencia esta página

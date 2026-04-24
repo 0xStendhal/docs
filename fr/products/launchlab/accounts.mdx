@@ -1,0 +1,219 @@
+---
+title: "Comptes LaunchLab"
+description: "PoolState (racine par lancement), les vaults de base et de quote, le PDA d'autorité, et le graphe de comptes par lancement. GlobalConfig au niveau protocole et PlatformConfig au niveau plateforme ont leurs propres pages."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/products/launchlab/accounts)
+</Info>
+
+<Info>
+  Cette page documente le graphe de comptes **par lancement** : le `PoolState` (le compte d'état racine pour un lancement), ses deux vaults, le PDA d'autorité, et les références post-graduation qu'il acquiert lorsque le lancement se finalise.
+
+  Pour la configuration au niveau protocole qui encadre chaque lancement, voir [`products/launchlab/global-config`](/fr/products/launchlab/global-config). Pour la configuration par plateforme, voir [`products/launchlab/platform-config`](/fr/products/launchlab/platform-config). Pour les comptes de vesting (`VestingSchedule` sur `PoolState`, `VestingRecord` par bénéficiaire), voir [`products/launchlab/vesting`](/fr/products/launchlab/vesting).
+</Info>
+
+## Inventaire des comptes
+
+| Compte | Propriétaire | Rôle |
+|---------|-------|---------|
+| [`GlobalConfig`](/fr/products/launchlab/global-config) | Programme LaunchLab | Règles au niveau protocole : frais, planchers d'offre, wallets de migration. Un par `(curve_type, index)`. |
+| [`PlatformConfig`](/fr/products/launchlab/platform-config) | Programme LaunchLab | Paramètres par plateforme : branding, frais de plateforme, répartition NFT à la graduation, liste blanche de forme de courbe. |
+| `PoolState` | Programme LaunchLab | État racine par lancement : mints, vaults, paramètres de courbe, compteurs de vente, compteurs de frais, planning de vesting, statut de graduation. |
+| `authority` | Programme LaunchLab | PDA unique au seed `[b"vault_auth_seed"]` qui détient les vaults pour tous les lancements et signe le CPI post-graduation. |
+| `base_vault` | SPL Token / Token-2022 | Vault par lancement contenant les tokens de base non vendus. |
+| `quote_vault` | SPL Token | Vault par lancement contenant les tokens quote accumulés. |
+| [`VestingRecord`](/fr/products/launchlab/vesting) | Programme LaunchLab | Enregistrement de cliff + déverrouillage linéaire par bénéficiaire. Optionnel. |
+| `creator_fee_vault` | SPL Token | Vault par créateur + par quote-mint contenant les frais créateur accumulés, collecté par `ClaimCreatorFee`. |
+| `platform_fee_vault` | SPL Token | Vault par plateforme + par quote-mint contenant les frais de plateforme accumulés, collecté par `ClaimPlatformFeeFromVault`. |
+| (post-graduation) `cpmm_pool_state` *ou* `amm_pool_state` | Programme CPMM / AMM v4 | Le pool créé par `MigrateToCpswap` / `MigrateToAmm`. |
+| (post-graduation) Fee Key NFT | Programme LP-Lock | Encapsule la part de LP du créateur lors de la graduation CPMM ; donne droit au détenteur à `ClaimCreatorFee` sur le pool CPMM. |
+
+La méthode `raydium.launchpad.getLaunchById` du SDK retourne le `PoolState` ainsi qu'un indicateur signalant si le lancement a été gradué ; si c'est le cas, l'ID du pool post-migration est inclus.
+
+## `PoolState`
+
+L'état racine par lancement. Les noms de champs ci-dessous correspondent à la struct Rust on-chain (`states/pool.rs`) ; certaines valeurs sont simplifiées pour la lisibilité — consultez la source pour la disposition mémoire exacte.
+
+```rust
+// states/pool.rs (abridged)
+pub struct PoolState {
+    pub epoch:                     u64,        // recent_epoch tracker
+    pub auth_bump:                 u8,
+    pub status:                    u8,         // PoolStatus enum
+    pub base_decimals:             u8,
+    pub quote_decimals:            u8,
+    pub migrate_type:              u8,         // 0 = AMM v4, 1 = CPMM
+    pub supply:                    u64,        // total base tokens (no decimals)
+    pub total_base_sell:           u64,        // base supply allocated to the curve
+    pub virtual_base:              u64,        // virtual-reserve seed
+    pub virtual_quote:             u64,        // virtual-reserve seed
+    pub real_base:                 u64,        // base sold so far
+    pub real_quote:                u64,        // quote raised so far (excl. fees)
+    pub total_quote_fund_raising:  u64,        // graduation threshold in quote
+
+    pub quote_protocol_fee:        u64,        // accrued, pending CollectFee
+    pub platform_fee:              u64,        // accrued, pending ClaimPlatformFee
+    pub migrate_fee:               u64,        // accrued, pending CollectMigrateFee
+    pub vesting_schedule:          VestingSchedule,
+
+    pub global_config:             Pubkey,
+    pub platform_config:           Pubkey,
+    pub creator:                   Pubkey,
+    pub base_mint:                 Pubkey,
+    pub quote_mint:                Pubkey,
+    pub base_vault:                Pubkey,
+    pub quote_vault:               Pubkey,
+
+    pub amm_creator_fee_on:        u8,         // 0 = QuoteToken, 1 = BothToken (CPMM-only)
+    pub token_program_flag:        u8,         // bit flags for SPL Token vs Token-2022
+    pub padding:                   [u8; 54],
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct VestingSchedule {
+    pub total_locked_amount:    u64,
+    pub cliff_period:           u64,
+    pub unlock_period:          u64,
+    pub start_time:             u64,           // set at graduation
+    pub allocated_share_amount: u64,           // running sum across VestingRecords
+}
+```
+
+Valeurs de `PoolStatus` (d'après l'IDL Anchor) :
+
+```
+0 = Funding         — accepte les achats / ventes ; en dessous de quote_reserve_target
+1 = Migrate         — quote_reserve_target atteint ; en attente de MigrateTo*
+2 = Migrated        — MigrateTo* déjà exécuté ; horloge de vesting en cours
+```
+
+Champs orientés intégrateurs :
+
+- **`status`** — trois valeurs, monotone (Funding → Migrate → Migrated). Lecture toujours sûre ; écriture contrôlée.
+- **`real_base`**, **`real_quote`** — état courant de la courbe. Combinés avec `virtual_base` / `virtual_quote`, ils sont suffisants pour calculer le prix spot sans accéder aux vaults. Voir [`bonding-curve`](/fr/products/launchlab/bonding-curve).
+- **`total_base_sell`** vs `real_base` — ratio de « progression vers la graduation » pour les interfaces.
+- **`migrate_type`** — détermine si `MigrateToAmm` ou `MigrateToCpswap` est le chemin de graduation valide. Les lancements Token-2022 doivent utiliser CPMM.
+- **`amm_creator_fee_on`** — pertinent uniquement lors de la graduation vers CPMM. Sélectionne `creator_fee_on = OnlyQuoteToken` (`0`) ou `BothToken` (`1`) sur le pool CPMM post-graduation. *Malgré le nom, cet enum pilote aussi effectivement la cible de migration — `BothToken` est associé à `MigrateToAmm` dans la pratique opérationnelle actuelle ; `QuoteToken` avec `MigrateToCpswap`.* Voir [`creator-fees`](/fr/products/launchlab/creator-fees).
+- **`quote_protocol_fee` / `platform_fee` / `migrate_fee`** — trois compteurs de frais indépendants. Chacun a sa propre instruction de collecte ; voir [`instructions`](/fr/products/launchlab/instructions).
+- **`vesting_schedule`** — présent sur chaque `PoolState` mais inactif lorsque `total_locked_amount == 0`. Voir [`vesting`](/fr/products/launchlab/vesting) pour le cycle de vie complet.
+
+## Le PDA d'autorité
+
+LaunchLab utilise un **unique** PDA d'autorité pour tous les lancements, dérivé sans seed par lancement :
+
+```ts
+const LAUNCHLAB_PROGRAM_ID = new PublicKey("<LAUNCHLAB_ID>"); // see reference/program-addresses
+
+const [authority, bump] = PublicKey.findProgramAddressSync(
+  [Buffer.from("vault_auth_seed")],
+  LAUNCHLAB_PROGRAM_ID,
+);
+```
+
+Ce PDA unique est :
+
+- L'autorité sur le `base_vault` et le `quote_vault` de chaque lancement.
+- La `mint_authority` sur le `base_mint` de chaque lancement (avant graduation).
+- Le signataire du CPI post-graduation vers AMM v4 / CPMM (`MigrateTo*`).
+- Le signataire des transferts `ClaimVestedToken` depuis le base vault.
+
+La `mint_authority` est révoquée immédiatement après `MigrateToAmm` / `MigrateToCpswap` afin que l'offre soit définitivement fixée.
+
+Deux PDA supplémentaires contrôlent les fee vaults :
+
+```ts
+const [creatorFeeVaultAuthority] = PublicKey.findProgramAddressSync(
+  [Buffer.from("creator_fee_vault_auth_seed")],
+  LAUNCHLAB_PROGRAM_ID,
+);
+
+const [platformFeeVaultAuthority] = PublicKey.findProgramAddressSync(
+  [Buffer.from("platform_fee_vault_auth_seed")],
+  LAUNCHLAB_PROGRAM_ID,
+);
+```
+
+Ces PDA signent le transfert depuis les fee vaults correspondants lors de `ClaimCreatorFee` et `ClaimPlatformFeeFromVault`.
+
+## Base mint
+
+Créé en ligne par `Initialize` avec :
+
+- `mint_authority = authority` (révoquée à la graduation).
+- `freeze_authority = None`.
+- `supply = supply`, entièrement minté dans `base_vault`.
+- `decimals` choisi par le créateur lors de l'`Initialize` (généralement 6).
+
+Puisque l'offre totale est pré-mintée, `base_mint.supply` est constant pendant toute la durée du lancement. Les achats sur la courbe déplacent les tokens depuis `base_vault` vers l'acheteur, mais n'appellent pas `mint_to`.
+
+`Initialize` / `InitializeV2` créent des lancements SPL Token. L'instruction dédiée `InitializeWithToken2022` permet au base mint d'être un mint Token-2022 (avec `TransferFeeConfig` optionnel) ; le quote mint reste SPL Token. Les lancements Token-2022 doivent être gradués vers un pool CPMM car AMM v4 ne prend en charge que les vaults SPL Token.
+
+## Vaults
+
+`base_vault` et `quote_vault` sont des comptes SPL Token standard détenus par le PDA `authority` de LaunchLab. Les adresses sont stockées sur `PoolState` et peuvent également être dérivées :
+
+```ts
+const [baseVault] = PublicKey.findProgramAddressSync(
+  [Buffer.from("pool_vault"), poolState.toBuffer(), baseMint.toBuffer()],
+  LAUNCHLAB_PROGRAM_ID,
+);
+const [quoteVault] = PublicKey.findProgramAddressSync(
+  [Buffer.from("pool_vault"), poolState.toBuffer(), quoteMint.toBuffer()],
+  LAUNCHLAB_PROGRAM_ID,
+);
+```
+
+(Vérifiez les préfixes de seed exacts dans la struct `Initialize` accounts de la source avant de vous fier à une dérivation en production.)
+
+## Fee vaults
+
+Deux PDA agrègent les frais entre les lancements :
+
+- **Creator fee vault** — PDA aux seeds `[creator, quote_mint]`. Chaque lancement qui génère les mêmes frais créateur sur le même quote mint alimente le même vault. Le créateur le vide via `ClaimCreatorFee`.
+- **Platform fee vault** — PDA aux seeds `[platform_config, quote_mint]`. Chaque lancement acheminé par la même plateforme utilisant le même quote mint alimente le même vault. Le `platform_fee_wallet` de la plateforme le vide via `ClaimPlatformFeeFromVault`. Il existe également une variante de collecte par lancement (`ClaimPlatformFee`) qui tire directement depuis le `quote_vault` du lancement sans passer par le vault agrégé.
+
+Le pattern de vault agrégé permet à un créateur ou une plateforme à fort volume d'amortir le coût de rent de l'accumulation des frais sur de nombreux lancements.
+
+## Quote vault ↔ `real_quote`
+
+`quote_vault.balance` et `PoolState.real_quote` doivent rester synchronisés. Ils peuvent diverger d'au plus la somme des trois compteurs de frais en attente (`quote_protocol_fee`, `platform_fee`, `migrate_fee`), qui se trouvent dans le vault mais appartiennent aux compteurs de frais et non à la réserve de la courbe. Les calculs de la courbe utilisent toujours `real_quote`, jamais le solde brut du vault.
+
+Invariant pré-graduation :
+
+```
+quote_vault.balance ==
+   real_quote
+ + quote_protocol_fee
+ + platform_fee
+ + migrate_fee
+```
+
+## Transitions de comptes selon le cycle de vie
+
+| Événement | Status | `real_base` | `real_quote` | Pool post-graduation |
+|-------|--------|-------------|--------------|----------------------|
+| `Initialize` | Funding | 0 | 0 | — |
+| `BuyExactIn` / `BuyExactOut` | Funding | `+base_out` | `+quote_in_after_fee` | — |
+| `SellExactIn` / `SellExactOut` | Funding | `−base_in` | `−quote_out_before_fee` | — |
+| `MigrateToAmm` / `MigrateToCpswap` | Funding → Migrate → Migrated | (gelé) | (gelé) | créé, LP réparti selon `PlatformConfig` |
+| `ClaimCreatorFee` / `ClaimPlatformFee*` | quelconque | — | — | vide un fee vault |
+| `CreateVestingAccount` | Funding | — | — | incrémente `vesting_schedule.allocated_share_amount` |
+| `ClaimVestedToken` | Migrated uniquement | — | — | vide `base_vault` |
+
+## Pour aller plus loin
+
+- [`products/launchlab/bonding-curve`](/fr/products/launchlab/bonding-curve) — la formule mathématique derrière `real_base` ↔ `real_quote`.
+- [`products/launchlab/instructions`](/fr/products/launchlab/instructions) — listes de comptes par instruction.
+- [`products/launchlab/global-config`](/fr/products/launchlab/global-config) — contraintes au niveau protocole.
+- [`products/launchlab/platform-config`](/fr/products/launchlab/platform-config) — paramètres par plateforme.
+- [`products/launchlab/vesting`](/fr/products/launchlab/vesting) — mécaniques d'offre verrouillée.
+- [`products/cpmm/accounts`](/fr/products/cpmm/accounts) — à quoi ressemble le `cpmm_pool_state` post-graduation.
+
+Sources :
+
+- `raydium-launch/programs/launchpad/src/states/pool.rs` — `PoolState`, `PoolStatus`, `VestingSchedule`, `AmmCreatorFeeOn`.
+- `raydium-launch/programs/launchpad/src/lib.rs` — constantes de seed PDA (`AUTH_SEED`, `CREATOR_FEE_VAULT_AUTH_SEED`, `PLATFORM_FEE_VAULT_AUTH_SEED`).
+- [Module `launchpad` du SDK Raydium v2](https://github.com/raydium-io/raydium-sdk-V2).

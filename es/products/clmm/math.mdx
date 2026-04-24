@@ -1,0 +1,258 @@
+---
+title: "Matemáticas del CLMM"
+description: "Representación de sqrt-price, liquidez ↔ cantidades de tokens, el paso de swap en un solo tick, iteración multi-tick y contabilidad de crecimiento de comisiones."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/clmm/math)
+</Info>
+
+<Info>
+  Esta página es operacional: proporciona las fórmulas, convenciones de punto fijo y el proceso paso a paso utilizado por el programa CLMM. Para el razonamiento detrás de la curva de liquidez concentrada en sí — por qué importa `L = sqrt(x · y)` — consulta [`algorithms/clmm-math`](/es/algorithms/clmm-math). Esta página asume que ya has leído eso.
+</Info>
+
+## Representación de sqrt-price
+
+El CLMM almacena el precio como `sqrt_price_x64` — la raíz cuadrada del precio de token1 por token0, como un número de punto fijo Q64.64:
+
+$$
+\text{sqrt\_price\_x64} = \lfloor \sqrt{p} \cdot 2^{64} \rfloor
+$$
+
+donde `p = token1_amount / token0_amount`. Trabajar con `sqrt` en lugar de `p` linealiza la matemática del swap (los deltas de cantidad de tokens se vuelven lineales en `Δsqrt_price`), y el punto fijo `x64` mantiene la precisión a través de swaps de muchos ticks.
+
+La conversión tick ↔ sqrt-price se precalcula mediante una aproximación logarítmica `bit-by-bit`:
+
+$$
+\text{sqrt\_price\_x64}(t) \approx 2^{64} \cdot (1.0001)^{t/2}
+$$
+
+implementada como una exponenciación basada en tabla de búsqueda en `tick_math::get_sqrt_price_at_tick`.
+
+## Liquidez como unidad canónica
+
+Dentro de un rango `[sqrt_a, sqrt_b]` (con `sqrt_a < sqrt_b`), una posición de **liquidez `L`** se mapea a cantidades de tokens de la siguiente manera. Sea `sqrt_c = sqrt_price_x64` el precio actual del pool.
+
+| Caso | `amount0` | `amount1` |
+|------|-----------|-----------|
+| `sqrt_c <= sqrt_a` (precio del pool por debajo del rango) | `L · (sqrt_b - sqrt_a) / (sqrt_a · sqrt_b)` | `0` |
+| `sqrt_a < sqrt_c < sqrt_b` (dentro del rango) | `L · (sqrt_b - sqrt_c) / (sqrt_c · sqrt_b)` | `L · (sqrt_c - sqrt_a)` |
+| `sqrt_c >= sqrt_b` (precio del pool por encima del rango) | `0` | `L · (sqrt_b - sqrt_a)` |
+
+Las tres identidades provienen del invariante `x = L / sqrt_p`, `y = L · sqrt_p` que la liquidez concentrada satisface dentro de un rango.
+
+Los integradores normalmente quieren el inverso: dado un depósito de `amount0` / `amount1`, calcular la `L` máxima que cabe en el rango. El `LiquidityMath.getLiquidityFromTokenAmounts` del SDK hace esto. La fórmula para el caso dentro del rango:
+
+$$
+L_0 = \text{amount0} \cdot \frac{\text{sqrt\_c} \cdot \text{sqrt\_b}}{\text{sqrt\_b} - \text{sqrt\_c}},
+\qquad
+L_1 = \frac{\text{amount1}}{\text{sqrt\_c} - \text{sqrt\_a}},
+\qquad
+L = \min(L_0, L_1)
+$$
+
+El lado que resulte vinculante determina la proporción realmente consumida; el otro lado puede tener remanente.
+
+## Paso de swap en un solo tick
+
+Un swap avanza en **pasos**. Cada paso o bien (a) consume todo el input disponible dentro del rango de tick actual sin cruzar un tick, o (b) mueve el precio exactamente hasta el siguiente tick inicializado.
+
+Dado el estado actual `(sqrt_c, L)` y un swap **hacia arriba** (token0 entra, token1 sale, `sqrt_price` aumenta), la distancia al siguiente tick inicializado es `sqrt_t`. Dentro de este micro-intervalo, la relación entre input y precio es:
+
+$$
+\Delta\text{amount0} = L \cdot \left( \frac{1}{\text{sqrt\_c}} - \frac{1}{\text{sqrt\_t}} \right)
+= \frac{L \cdot (\text{sqrt\_t} - \text{sqrt\_c})}{\text{sqrt\_c} \cdot \text{sqrt\_t}}
+$$
+
+y
+
+$$
+\Delta\text{amount1} = L \cdot (\text{sqrt\_t} - \text{sqrt\_c})
+$$
+
+El programa hace una de dos cosas:
+
+- **¿Cabe todo el input?** Si el input restante (después de la comisión) es menor que `Δamount0` para llegar a `sqrt_t`, resuelve el nuevo `sqrt_c'` exactamente:
+
+  $$
+  \text{sqrt\_c}' = \frac{L \cdot \text{sqrt\_c}}{L + \Delta\text{input} \cdot \text{sqrt\_c}}
+  $$
+
+  (para un swap exacto-input `token0 → token1`). El swap se completa en este paso sin cruzar un tick.
+
+- **¿El input supera `Δamount0`?** Establece `sqrt_c' = sqrt_t`, cruza el tick (aplica `liquidity_net`), decrementa el input restante en `Δamount0`, incrementa el output en `Δamount1`, y repite.
+
+Para la dirección opuesta (`token1 → token0`, precio bajando), las fórmulas tienen `sqrt_c` y `sqrt_t` intercambiados y la inversión en el otro slot.
+
+La implementación completa en Rust se encuentra en `raydium-clmm/programs/amm/src/libraries/swap_math.rs`. La lógica allí coincide punto por punto con `SwapMath.computeSwapStep` de Uniswap v3.
+
+## Comisiones en cada paso
+
+Las comisiones de trading se toman del monto de **input** en cada paso, la misma convención que CPMM:
+
+```
+step_fee_amount  = ceil(step_input * trade_fee_rate / 1_000_000)
+step_net_input   = step_input - step_fee_amount
+protocol_portion = floor(step_fee_amount * protocol_fee_rate / 1_000_000)
+fund_portion     = floor(step_fee_amount * fund_fee_rate     / 1_000_000)
+lp_portion       = step_fee_amount - protocol_portion - fund_portion
+```
+
+La porción de LP se distribuye entre la liquidez actualmente en rango actualizando el acumulador global de crecimiento de comisiones:
+
+$$
+\text{fee\_growth\_global}_{\text{in}} \mathrel{+}= \text{lp\_portion} \cdot \frac{2^{64}}{L}
+$$
+
+— es decir, está denominado en *comisiones por unidad de liquidez*, Q64.64, de modo que una posición de tamaño `L_i` que se mantuvo en rango durante este swap leerá posteriormente `L_i · Δfee_growth_global / 2^{64}` tokens adeudados.
+
+Las porciones de protocolo y fondo se acumulan en `PoolState.protocol_fees_token_{0,1}` y `PoolState.fund_fees_token_{0,1}` respectivamente, idéntico al CPMM. Son retiradas por `CollectProtocolFee` / `CollectFundFee`.
+
+## Crecimiento de comisiones por fuera e interior del rango
+
+La parte complicada de la contabilidad de comisiones del CLMM: una posición gana comisiones solo mientras el precio del pool está **dentro** de su rango. El pool rastrea las comisiones acumuladas globalmente; la posición necesita conocer las comisiones acumuladas *mientras está dentro de su rango específico*.
+
+La solución es un acumulador **basado en ticks**. Cada tick almacena:
+
+```
+fee_growth_outside_0_x64
+fee_growth_outside_1_x64
+```
+
+En el momento de la inicialización del tick:
+
+- Si el precio del pool está **por encima** de este tick (`tick_current >= this_tick`), `fee_growth_outside = fee_growth_global`. (Todo lo ganado hasta ahora está "por fuera" — es decir, por debajo — de este tick, relativo al precio actual.)
+- Si no, `fee_growth_outside = 0`.
+
+Cuando el precio cruza un tick, el programa **invierte** el `fee_growth_outside` de ese tick:
+
+$$
+\text{fee\_growth\_outside} \gets \text{fee\_growth\_global} - \text{fee\_growth\_outside}
+$$
+
+El invariante que esto preserva: para cualquier tick `t`, `fee_growth_outside(t)` equivale a las comisiones que se acumularon mientras `tick_current` estaba en el lado opuesto de `t`.
+
+**El crecimiento de comisiones dentro de un rango `[tick_lower, tick_upper]`** se deriva entonces:
+
+```
+if tick_current >= tick_upper:
+    fee_growth_below = fee_growth_outside(tick_lower)
+    fee_growth_above = fee_growth_global - fee_growth_outside(tick_upper)
+elif tick_current >= tick_lower:
+    fee_growth_below = fee_growth_outside(tick_lower)
+    fee_growth_above = fee_growth_outside(tick_upper)
+else:
+    fee_growth_below = fee_growth_global - fee_growth_outside(tick_lower)
+    fee_growth_above = fee_growth_outside(tick_upper)
+
+fee_growth_inside = fee_growth_global - fee_growth_below - fee_growth_above
+```
+
+Esta es la fórmula de crecimiento de comisiones de Uniswap v3, sin cambios.
+
+## Qué almacena una posición y qué lee
+
+Un `PersonalPositionState` almacena `fee_growth_inside_0_last_x64` y `fee_growth_inside_1_last_x64`: los valores de `fee_growth_inside` en el último momento en que se tocó la posición.
+
+En cualquier toque posterior (incremento, decremento, cobro), el programa:
+
+1. Calcula el `fee_growth_inside_{0,1}_x64` actual usando la fórmula anterior.
+2. Calcula `Δ = fee_growth_inside_now − fee_growth_inside_last` (sustracción modular sobre u128).
+3. Añade `Δ × position.liquidity / 2^{64}` a `tokens_fees_owed_{0,1}`.
+4. Actualiza `fee_growth_inside_last` al nuevo valor.
+
+Los tokens realmente salen de las bóvedas solo en `CollectFees` / `DecreaseLiquidity`, contra `tokens_fees_owed`.
+
+## Recompensas
+
+Cada uno de los hasta 3 flujos de recompensa del pool utiliza la misma maquinaria de crecimiento-interior, en su propio acumulador `reward_growth_global_x64`. En el momento de emisión:
+
+$$
+\text{reward\_growth\_global} \mathrel{+}= \text{emission\_per\_second} \cdot \Delta t \cdot \frac{2^{64}}{L}
+$$
+
+— las emisiones escalan inversamente con la liquidez activa, de modo que un pool más denso paga a cada posición proporcionalmente menos por segundo, pero en más posiciones en total. La recompensa adeudada por posición es:
+
+$$
+\text{reward\_owed} = (\text{reward\_growth\_inside}_{\text{now}} - \text{reward\_growth\_inside}_{\text{last}}) \cdot L / 2^{64}
+$$
+
+y se reclama mediante `CollectReward`. Ver [`products/clmm/fees`](/es/products/clmm/fees).
+
+## Ejemplo práctico: swap de input exacto
+
+Supongamos:
+
+- `tick_spacing = 60`
+- `sqrt_price_x64 = 1 × 2^{64}` — precio = 1.0, por lo que `tick_current = 0`.
+- Liquidez activa `L = 1_000_000 × 2^{64}`.
+- Siguiente tick inicializado por encima: `t = 60` (sqrt_price_b ≈ `1.003004 × 2^{64}`).
+- Tasa de comisión de trading: 500 (0.05%).
+
+Usuario: `SwapBaseInput` input exacto de 1,000 token0.
+
+Paso 1 — comisiones:
+
+```
+trade_fee       = ceil(1000 * 500 / 1_000_000)  = 1
+step_net_input  = 999
+```
+
+Paso 2 — ¿caben 999 dentro del rango de tick actual?
+
+```
+Δ al siguiente tick (amount0):
+  L · (sqrt_t - sqrt_c) / (sqrt_c * sqrt_t)
+  ≈ 1_000_000 · (1.003004 − 1) / (1 · 1.003004)
+  ≈ 2995.5 token0
+```
+
+`999 < 2995.5`, por lo que todo el input cabe sin cruzar el tick.
+
+Paso 3 — nuevo precio:
+
+```
+sqrt_c' = L · sqrt_c / (L + Δin · sqrt_c)
+        = 1_000_000 · 1 / (1_000_000 + 999 · 1)
+        ≈ 0.999001
+```
+
+es decir, `sqrt_c'` ligeramente por debajo de `sqrt_c`. Ten en cuenta que la fórmula anterior es para un swap `token1 → token0`. El ejemplo aquí es `token0 → token1`, que mueve el precio **hacia arriba**, no hacia abajo — por lo que usamos la forma correspondiente para `token0` entrante:
+
+```
+sqrt_c' = sqrt_c + Δin / L
+        = 1 + 999 / 1_000_000
+        = 1.000999
+```
+
+(esto coincide con la dirección de swap esperada para `token0 → token1`: `sqrt_c` sube junto con el precio.)
+
+Paso 4 — cantidad de salida:
+
+```
+Δout token1 = L · (sqrt_c' − sqrt_c)
+            = 1_000_000 · 0.000999
+            = 999.00
+```
+
+Después de contabilizar el redondeo, el usuario recibe ≈ 999 token1. La comisión (1 token0) se divide entre LP, protocolo y fondo según `trade_fee_rate × protocol_fee_rate / 1e6` (y similar para el fondo); la porción de LP fluye hacia `fee_growth_global_0_x64`.
+
+## Robustez numérica
+
+- Todos los productos intermedios pasan por aritmética en forma de `u128` o `u256`. El CLMM usa helpers `U128Sqrt` y patrones `FullMath::mulDiv` portados directamente de Uniswap v3.
+- El redondeo de la división se elige por paso para hacer cumplir el invariante `k' ≥ k` localmente. `SwapBaseInput` redondea el output **hacia abajo**; `SwapBaseOutput` redondea el input **hacia arriba**.
+- Los cruces de tick que reducen `PoolState.liquidity` a cero están permitidos (el precio puede atravesar un "agujero de liquidez"), pero el swap simplemente avanza al siguiente tick inicializado sin consumir input y sin cobrar comisión.
+- Protección contra desbordamiento: `sqrt_price_x64` se mantiene en el rango inclusivo `[MIN_SQRT_PRICE_X64, MAX_SQRT_PRICE_X64]` correspondiente a `[MIN_TICK, MAX_TICK]`. Un swap que intente superar cualquiera de los límites revierte con `SqrtPriceLimitOverflow`.
+
+## Qué ver a continuación
+
+- [`products/clmm/ticks-and-positions`](/es/products/clmm/ticks-and-positions) para ver cómo el mapa de ticks participa en el recorrido.
+- [`products/clmm/fees`](/es/products/clmm/fees) para el lado de comisiones/recompensas de la matemática en detalle.
+- [`algorithms/clmm-math`](/es/algorithms/clmm-math) para las derivaciones detrás de `L = sqrt(x · y)` y las fórmulas de rango vs. liquidez.
+
+Fuentes:
+
+- [`raydium-io/raydium-clmm` — `libraries/swap_math.rs`, `libraries/tick_math.rs`](https://github.com/raydium-io/raydium-clmm)
+- "Uniswap v3 Core" whitepaper, §6–7

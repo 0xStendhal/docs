@@ -1,0 +1,149 @@
+---
+title: "Posición en el ecosistema"
+description: "Raydium en el panorama más amplio de DeFi en Solana — sus relaciones con OpenBook, agregadores, wallets, oráculos y el ecosistema Token-2022 — y qué implica en la práctica depender de cada uno."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/introduction/ecosystem-position)
+</Info>
+
+<Info>
+  Raydium no opera de forma aislada. Consume entradas de y produce salidas para una red de otros protocolos de Solana. Esta página mapea esas relaciones para que entiendas los límites de la responsabilidad de Raydium y dónde el comportamiento de otros protocolos te afecta como usuario o integrador.
+</Info>
+
+## Dependencias ascendentes
+
+### OpenBook (anteriormente Serum)
+
+- **Rol**: libro de órdenes centralizado (central limit orderbook). Los pools de AMM v4 originalmente eran híbridos con OpenBook — los swaps podían ejecutarse contra la curva AMM del pool o contra el mercado OpenBook correspondiente — pero **la integración con OpenBook ha sido desactivada**. Los pools de AMM v4 ya no publican ni mantienen órdenes en OpenBook.
+- **Dónde importa**: históricamente solo para pools de AMM v4; hoy, ninguno de los productos de Raydium tiene una dependencia activa de OpenBook.
+- **Superficie de riesgo**: anteriormente, las actualizaciones o interrupciones de OpenBook podían afectar el comportamiento de AMM v4 (un incidente así ocurrió en enero de 2023). Ahora que la integración está desactivada, ese acoplamiento se ha eliminado. CPMM y CLMM nunca tuvieron dependencia de OpenBook.
+- **Estado**: OpenBook sigue funcionando en Solana; Raydium no depende de él para ningún tráfico de swap actual. Las cuentas de mercado de OpenBook referenciadas por los pools de AMM v4 existentes permanecen en cadena como estado inerte para compatibilidad hacia atrás.
+
+### Runtime de Solana
+
+- **Rol**: el sustrato de ejecución de todos los programas de Raydium.
+- **Dónde importa**: en todas partes. El tiempo de finalidad de Solana (~1s), los límites del presupuesto de cómputo (1.4M CU por tx) y las tablas de búsqueda de direcciones afectan directamente la experiencia de usuario de Raydium.
+- **Estado**: Solana se actualiza periódicamente; Raydium hace seguimiento de las versiones de los clientes validadores (Agave, Firedancer) y se ajusta si el comportamiento cambia.
+
+### Programas de tokens (SPL Token y Token-2022)
+
+- **Rol**: los primitivos de token que todos los pools de Raydium mantienen.
+- **SPL Token**: el programa legacy; funciona en todos los productos.
+- **Token-2022**: programa con extensiones habilitadas; funciona en CPMM, CLMM, Farm v6, no en AMM v4.
+- **Superficie de riesgo**: el comportamiento de las extensiones (transfer fees, hooks, etc.) puede afectar la funcionalidad de los pools. Ver [`security/oracle-and-token-risks`](/es/security/oracle-and-token-risks).
+
+## Integraciones descendentes
+
+### Jupiter y otros agregadores
+
+- **Rol**: enrutar operaciones a través de muchos DEXes de Solana, incluyendo Raydium.
+- **Cómo se integra**: Jupiter lee el estado del pool desde la API REST de Raydium y mediante llamadas directas en cadena, luego compone instrucciones de swap a través del SDK de Raydium (o a veces directamente).
+- **Participación de volumen**: aproximadamente el 60% del volumen de Jupiter toca los pools de Raydium al menos una vez.
+- **Ruta del integrador**: el patrón general de agregadores está documentado en [`integration-guides/aggregator`](/es/integration-guides/aggregator).
+
+### Wallets
+
+- **Rol**: permiten a los usuarios hacer swaps, rastrear posiciones de LP y participar en farms sin salir de la wallet.
+- **Cómo se integran**:
+  - Swap: enrutar vía Jupiter o directamente a través del SDK de Raydium.
+  - Visualización de posiciones: enumerar las ATAs del usuario y los holdings de NFT, cruzándolos con la lista de pools de Raydium ([`integration-guides/wallet-integration`](/es/integration-guides/wallet-integration)).
+  - Visualización de farms: llamar al endpoint `/positions/staking` de Raydium.
+- **Impacto en el usuario**: cualquier wallet con swap integrado probablemente enruta a través de Raydium sin que lo notes.
+
+### Protocolos de préstamo (Kamino, Marginfi, Drift)
+
+- **Rol**: protocolos de préstamo/crédito que necesitan precios de oráculos y venues de ejecución de liquidaciones.
+- **Cómo se integran**: TWAP de ObservationState de CLMM como oráculos; swaps directos a través de Raydium para la conversión de colateral en liquidaciones.
+- **Riesgo**: si un protocolo de préstamo usa un precio spot de Raydium en lugar del TWAP, puede ser explotado mediante manipulación al estilo flash-loan (ver [`security/attack-vectors`](/es/security/attack-vectors)).
+
+### Protocolos de opciones (Zeta, PsyOptions)
+
+- **Rol**: precios de derivados contra los precios spot de los pools de Raydium.
+- **Patrón de integración**: similar a los préstamos — consumir el oráculo TWAP, ejecutar flujos de cobertura mediante swaps.
+
+### Buscadores de MEV y arbitrajistas
+
+- **Rol**: mantener los precios alineados entre Raydium, Orca, Phoenix y los exchanges centralizados.
+- **Efecto en los usuarios**: precios ajustados la mayor parte del tiempo; ataques sandwich en swaps menos protegidos. Ver [`integration-guides/routing-and-mev`](/es/integration-guides/routing-and-mev).
+
+### Bots (market makers, ejecutores de DCA, liquidadores)
+
+- **Rol**: proveer liquidez (LP en pools poco profundos), ejecutar operaciones programadas, cerrar posiciones.
+- **Ruta de integración**: típicamente bots en Python o Rust usando [`sdk-api/python-integration`](/es/sdk-api/python-integration) o wrappers de CPI en Rust.
+
+## DEXes pares
+
+Raydium es uno de varios DEXes en Solana. Para entender el panorama:
+
+### Orca
+
+El par más similar. Los Whirlpools de Orca son CLMM, conceptualmente similares al CLMM de Raydium. Orca ha enfatizado históricamente el pulido de la UX; Raydium ha enfatizado la amplitud (múltiples productos). Muchos LPs mantienen posiciones en ambos.
+
+### Phoenix
+
+Libro de órdenes nativo en Solana. Arquitectura diferente — los traders colocan órdenes límite, no hacen swap contra un AMM. Menor exposición a MEV (no hay precio de pool que manipular); mayor complejidad operativa para los market makers. Raydium y Phoenix no compiten directamente: Phoenix es primero orderbook, Raydium es primero AMM.
+
+### Meteora
+
+Múltiples productos incluyendo DLMM (una variante de CLMM con un diseño de bins más flexible). Más pequeño que Raydium u Orca por TVL, pero innovador.
+
+### Openbook v2
+
+El orderbook con el que AMM v4 se integró originalmente. La integración ha sido desactivada, pero OpenBook sigue siendo un programa CLOB independiente en Solana — al que hoy solo se accede mediante clientes de orderbook dedicados, no a través de Raydium.
+
+### DEXes de larga cola
+
+Existen muchos DEXes especializados (protocolos stableswap, vaults de LP apalancado, etc.). La mayoría enruta a través de Raydium/Orca para la liquidez subyacente en lugar de competir directamente.
+
+## Posición en el volumen agregado
+
+A partir de abril de 2026:
+
+- Raydium maneja ~35–45% del volumen DEX de toda Solana en cualquier día dado.
+- Participación de mercado máxima ~55% durante períodos en que la actividad de memecoins se concentra en LaunchLab + pools graduados.
+- Mínimo ~25% durante períodos de fuerte actividad impulsada por libros de órdenes (el flujo institucional grande va a Phoenix cuando está disponible).
+
+Estos números fluctúan; lo importante es que Raydium es de manera consistente uno de los dos principales venues por volumen.
+
+## Postura regulatoria
+
+Raydium es un protocolo sin permisos (permissionless) que no impone controles sobre quién puede crear pools, hacer LP o hacer swaps. El equipo está organizado fuera de los EE. UU.
+
+- **Listado/deslistado**: el frontend de Raydium puede ocultar pools (por ejemplo, para tokens sancionados), pero el pool permanece en cadena y puede accederse directamente.
+- **Restricciones geográficas**: el frontend ha tenido bloqueos geográficos en ciertas jurisdicciones (varía con el tiempo); el acceso directo en cadena nunca está restringido a nivel de protocolo.
+- **Tokens de cumplimiento**: los pools de Raydium pueden contener mints de Token-2022 con controles regulatorios (por ejemplo, transfer hooks que bloquean wallets sin KYC). Si mints específicos hacen cumplir esto depende del emisor del mint, no de Raydium.
+
+## Ecosistema Token-2022
+
+Raydium es uno de los primeros DEXes principales en soportar Token-2022 de forma nativa. Implicaciones:
+
+- Los nuevos mints con transfer fees (por ejemplo, royalties, tokens con fee al emisor) pueden ser LP'd.
+- Los mints con transfer-hook pueden existir (aunque con advertencias de riesgo).
+- Los mints non-transferable y permanent-delegate están bloqueados.
+
+A medida que más proyectos se lanzan bajo Token-2022 — en particular el grupo "institucional" que usa mints regulados — el soporte de Raydium lo posiciona como un venue para esa clase de liquidez.
+
+## Dependencias con visión de futuro
+
+Elementos a seguir que podrían cambiar la posición de Raydium en el ecosistema:
+
+- **Diversificación de validadores de Solana**: si Firedancer alcanza dominancia, las características de rendimiento podrían cambiar.
+- **Puentes entre cadenas**: Raydium ha estado estudiando extensiones a otras L1s/L2s. Sin despliegues aún; seguir los votos del DAO.
+- **Evolución de Jito**: la integración continua entre los motores de bloques y DeFi podría cambiar la dinámica del MEV.
+- **Libros de órdenes en cadena (Phoenix)**: la madurez continua podría desviar algún flujo tipo AMM hacia libros de órdenes.
+
+## Referencias
+
+- [`introduction/what-is-raydium`](/es/introduction/what-is-raydium) — la descripción resumida.
+- [`integration-guides/aggregator`](/es/integration-guides/aggregator) — integración de agregadores.
+- [`integration-guides/wallet-integration`](/es/integration-guides/wallet-integration) — integración de wallets.
+- [`security/oracle-and-token-risks`](/es/security/oracle-and-token-risks) — dependencias de oráculos y tokens.
+
+Fuentes:
+
+- [DefiLlama](https://defillama.com/chain/Solana) — estadísticas de participación de mercado.
+- [Documentación de Jupiter](https://docs.jup.ag) — enrutamiento de agregadores.
+- Observaciones de integración de la API de Raydium (2021–2026).

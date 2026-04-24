@@ -1,0 +1,211 @@
+---
+title: "LaunchLab GlobalConfig"
+description: "すべての LaunchLab ローンチを規定するプロトコルレベルの設定アカウント — 手数料率、供給量の最小値、ロック率の上限、卒業を制御するマイグレーションウォレット、およびカーブごとのインデックス方式。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/launchlab/global-config)
+</Info>
+
+<Info>
+  `GlobalConfig` は**プロトコルレベル**の設定アカウントです。`(curve_type, index)` をキーとして複数存在でき、すべてのローンチは `Initialize` 時にそのうちの一つを選択します。選択した `GlobalConfig` の値が、そのローンチのパラメーターに対するハード上限となります。プラットフォームレベルのカスタマイズ（プラットフォームごとの手数料率、許可されたカーブ形状、卒業時の NFT 分配）については [`products/launchlab/platform-config`](/ja/products/launchlab/platform-config) を参照してください。
+</Info>
+
+## 概要
+
+`GlobalConfig` は `(curve_type, index)` ごとのシングルトン PDA で、すべてのローンチが従うべきプロトコル側のルールを定めます：
+
+- 許可されるボンディングカーブの種類（`curve_type`）。
+- カーブがすべての買いと売りに課す取引手数料率。
+- 卒業時に課されるマイグレーション手数料。
+- 供給量、ロック率、売却率、マイグレーション率の下限。
+- クォートミント（通常はラップド SOL または USDC）— ユーザーが購入に使用するアセット。
+- 3 つのプロトコル側ウォレット：プロトコル手数料のオーナー、マイグレーション手数料のオーナー、および AMM v4 / CPMM への卒業を承認する 2 つのマイグレーション制御ウォレット。
+- このコンフィグを使用できるプラットフォームを制限するオプションフラグ（`requires_platform_auth`）。
+
+`GlobalConfig` アカウントは LaunchLab プログラムの管理者（Anchor ベースの Raydium プログラム共通のハードコードされた管理者 pubkey — [`reference/program-addresses`](/ja/reference/program-addresses) 参照）によって作成・更新されます。
+
+## レイアウト
+
+```rust
+// states/config.rs
+pub const GLOBAL_CONFIG_SEED: &str = "global_config";
+
+#[account]
+pub struct GlobalConfig {
+    pub epoch:                   u64,         // recent_epoch tracker
+    pub curve_type:              u8,          // 0 = ConstantProduct, 1 = FixedPrice, 2 = LinearPrice
+    pub index:                   u16,         // discriminator within a curve_type
+    pub migrate_fee:             u64,         // SOL paid on graduation
+    pub trade_fee_rate:          u64,         // 1/1_000_000 of volume
+    pub max_share_fee_rate:      u64,         // 100 bps cap on platform share fee
+    pub min_base_supply:         u64,         // floor on Initialize supply (no decimals)
+    pub max_lock_rate:           u64,         // ceiling on vesting locked / supply
+    pub min_base_sell_rate:      u64,         // floor on base_supply_graduation / supply
+    pub min_base_migrate_rate:   u64,         // floor on tokens that seed the post-graduation pool
+    pub min_quote_fund_raising:  u64,         // floor on quote_reserve_target (with decimals)
+    pub quote_mint:              Pubkey,
+    pub protocol_fee_owner:      Pubkey,      // claims protocol fees via CollectFee
+    pub migrate_fee_owner:       Pubkey,      // claims migration fees via CollectMigrateFee
+    pub migrate_to_amm_wallet:   Pubkey,      // can sign MigrateToAmm
+    pub migrate_to_cpswap_wallet:Pubkey,      // can sign MigrateToCpswap
+    pub requires_platform_auth:  u8,          // 0/1 flag
+    pub padding_alignment:       [u8; 7],
+    pub padding:                 [u64; 15],
+}
+```
+
+PDA 導出：
+
+```ts
+const [globalConfig] = PublicKey.findProgramAddressSync(
+  [
+    Buffer.from("global_config"),
+    Buffer.from(quoteMint.toBytes()),
+    Buffer.from([curveType]),
+    u16ToBytes(index),
+  ],
+  LAUNCHLAB_PROGRAM_ID,
+);
+```
+
+（署名前にオンチェーンアカウントで正確なシード順を確認してください — プログラムの `create_config` インストラクションが信頼できる情報源です。）
+
+## フィールドのセマンティクス
+
+### `curve_type` と `index`
+
+この 2 つを組み合わせて `GlobalConfig` を一意に識別します。`(curve_type, index)` のペアごとに 1 つの `GlobalConfig` が存在します：
+
+- `curve_type = 0` — 定積型バーチャルリザーブカーブ。デフォルトで最も多く使用されます。
+- `curve_type = 1` — 固定価格カーブ。
+- `curve_type = 2` — 線形価格カーブ。
+
+`index` は `u16` で、管理者がカーブタイプごとに複数の設定を公開できます（例：手数料を厳しく設定したもの、最低クォート調達額を高く設定したもの）。`Initialize` 時にローンチが `(curve_type, index)` のペアを指定すると、プログラムが対応する `GlobalConfig` を読み込みます。
+
+### 手数料
+
+- `trade_fee_rate` — 取引量の `1/1_000_000` 単位で表されます。カーブ上のすべての買いと売りに適用されます。`protocol_fee_owner` が `CollectFee` を通じてその分を請求します。
+- `migrate_fee` — 卒業時に一度だけ課される、ランポート（または設定によってはクォート単位）の固定手数料。`migrate_fee_owner` が `CollectMigrateFee` を通じて請求します。
+- `max_share_fee_rate` — `10_000`（100 bps）に初期化されます。バインドされた `PlatformConfig` からの**プラットフォーム**のシェア手数料率に上限を設けます（[`platform-config`](/ja/products/launchlab/platform-config) 参照）。プログラムは `trade_fee_rate + max_share_fee_rate < RATE_DENOMINATOR_VALUE` を強制します。
+
+### 供給量とレートの下限
+
+これらの下限は、ローンチが `Initialize` 時に選択できるカーブ形状パラメーターを制約します。作成者の `CurveParams` がいずれかに違反すると、`Initialize` は `InvalidInput` でリバートします。
+
+- `min_base_supply` — カーブが宣言できる最小 `supply`（小数なし）。デフォルトは `10_000_000`。
+- `max_lock_rate` — `1/1_000_000` 単位；デフォルト `300_000`（30%）。`total_locked_amount <= supply * max_lock_rate / 1_000_000` によりベスティングを制限します。
+- `min_base_sell_rate` — `1/1_000_000` 単位；デフォルト `200_000`（20%）。`base_supply_graduation / supply` の下限を設けます。
+- `min_base_migrate_rate` — `1/1_000_000` 単位；デフォルト `200_000`（20%）。卒業後のプールに供給するために残すトークン数の下限を設けます。
+- `min_quote_fund_raising` — ローンチが宣言できる最小 `quote_reserve_target`（小数あり）。クォートミントの `30_000_000_000` 単位にデフォルト設定されます。
+
+### クォートミントとプロトコルウォレット
+
+- `quote_mint` — ユーザーが購入に使用するアセット。ほとんどのローンチはラップド SOL（`So111…112`）または USDC（`EPjF…Dt1v`）を使用します。1 つの `GlobalConfig` は 1 つのクォートミントにバインドされ、異なるクォートを必要とするローンチは別の `(curve_type, index)` を対象とします。
+- `protocol_fee_owner` — `CollectFee` に署名し、このコンフィグにバインドされたすべてのローンチで累積されたプロトコル手数料を請求する pubkey。オンチェーンに保存され、管理者が `UpdateConfig` でローテーションできます。
+- `migrate_fee_owner` — `CollectMigrateFee` に署名する pubkey。
+
+### マイグレーションウォレット
+
+2 つの卒業パスにはそれぞれ異なる署名者が必要です：
+
+- `migrate_to_amm_wallet` — `MigrateToAmm` に署名する必要があります。`migrate_type = 0`（AMM v4 + OpenBook へ卒業）のローンチで使用されます。
+- `migrate_to_cpswap_wallet` — `MigrateToCpswap` に署名する必要があります。`migrate_type = 1`（CPMM へ卒業）で使用されます。Token-2022 のローンチは常にこのパスを取ります。
+
+これらは通常 Raydium が運営する卒業クランクが保持するため、カーブが閾値に達した直後に卒業が実行され、作成者が手動で呼び出すのを待つ必要がありません。
+
+### `requires_platform_auth`
+
+`u8` フラグ（`0` = 誰でもこのコンフィグを使用可能；非ゼロ = 有効な `PlatformGlobalAccess` PDA を持つプラットフォームのみがローンチ可能）。設定されている場合、この `GlobalConfig` に対するすべての `Initialize` は、プラットフォームが `CreatePlatformGlobalAccess`（管理者専用インストラクション）によって事前承認されていることを証明する `PlatformGlobalAccess` アカウントを含める必要があります。プラットフォーム側の仕組みについては [`platform-config`](/ja/products/launchlab/platform-config) を参照してください。
+
+## 初期化時のデフォルト値
+
+`CreateConfig` が呼ばれると、プログラムは多くのフィールドをハードコードされたデフォルト値で初期化します：
+
+```rust
+self.max_share_fee_rate     = 10_000;                  // 100 bps
+self.min_base_supply        = 10_000_000;              // no decimals
+self.max_lock_rate          = 300_000;                 // 30%
+self.min_base_migrate_rate  = 200_000;                 // 20%
+self.min_base_sell_rate     = 200_000;                 // 20%
+self.min_quote_fund_raising = 30_000_000_000;
+self.requires_platform_auth = 0;
+```
+
+管理者は `curve_type`、`index`、`migrate_fee`、`trade_fee_rate`、`quote_mint`、および 4 つのウォレット pubkey を作成時に明示的に設定します。その後の値は `UpdateConfig` で調整できます。
+
+## ローンチが `GlobalConfig` を選択する方法
+
+`Initialize` 時に、作成者は以下を渡します：
+
+- どの `GlobalConfig` PDA を読み込むかを選択するための `(curve_type, index)`。
+- カーブ形状を記述する `CurveParams`（`supply`、`total_base_sell`、`total_quote_fund_raising`、`migrate_type`）。
+- ロックされた供給量を記述する `VestingParams`。
+- ベースミント用の `MintParams`。
+
+プログラムは以下を強制します：
+
+- `curve_type` が `global_config.curve_type` と一致すること。
+- `supply >= global_config.min_base_supply`。
+- `total_locked_amount <= supply * max_lock_rate / 1_000_000`。
+- `total_base_sell >= supply * min_base_sell_rate / 1_000_000`。
+- `(supply − total_base_sell − total_locked_amount) >= supply * min_base_migrate_rate / 1_000_000` — 卒業後のプールに供給するのに十分なトークンが残っていること。
+- `total_quote_fund_raising >= min_quote_fund_raising`。
+- `requires_platform_auth != 0` の場合、有効な `PlatformGlobalAccess` PDA が含まれていること。
+
+`Initialize` 後、ローンチの `PoolState` は `global_config` pubkey を直接保存するため、バインディングは永続的になります。
+
+## 更新パス
+
+`UpdateConfig` は管理者専用で、`(param: u8, value: u64)` のペアを受け取ります。各 `param` 値がどのフィールドを変更するかを選択します：
+
+| `param` | 変更されるフィールド |
+|---------|---------------|
+| 0 | `migrate_fee` |
+| 1 | `trade_fee_rate` |
+| 2 | `max_share_fee_rate` |
+| 3 | `min_base_supply` |
+| 4 | `max_lock_rate` |
+| 5 | `min_base_sell_rate` |
+| 6 | `min_base_migrate_rate` |
+| 7 | `min_quote_fund_raising` |
+
+ウォレットのローテーション（`protocol_fee_owner`、`migrate_fee_owner`、`migrate_to_amm_wallet`、`migrate_to_cpswap_wallet`）は別の `Pubkey` 引数形式を取ります。管理者トランザクションを作成する前に `update_config` ソースで正確なディスパッチテーブルを確認してください。
+
+`requires_platform_auth` は `set_requires_platform_auth(bool)` で切り替えます。
+
+## クライアントからの `GlobalConfig` 読み取り
+
+```ts
+import { Raydium } from "@raydium-io/raydium-sdk-v2";
+
+// Fetch by PDA derivation:
+const [configPda] = PublicKey.findProgramAddressSync(
+  [
+    Buffer.from("global_config"),
+    quoteMint.toBytes(),
+    Buffer.from([curveType]),
+    u16ToBytes(index),
+  ],
+  LAUNCHLAB_PROGRAM_ID,
+);
+
+const config = await raydium.launchpad.getGlobalConfig(configPda);
+console.log(config.tradeFeeRate, config.minQuoteFundRaising);
+```
+
+利用可能なすべてのコンフィグを一覧表示する UI の場合は、SDK の `getAllGlobalConfigs` ヘルパーを使用するか、それらをミラーリングする LaunchLab API エンドポイントをクエリしてください。オンチェーンのアカウント数は少数です（実際には一桁程度）。
+
+## 関連ドキュメント
+
+- [`products/launchlab/platform-config`](/ja/products/launchlab/platform-config) — カーブ形状をさらに制約するプラットフォームごとのオーバーレイ。
+- [`products/launchlab/accounts`](/ja/products/launchlab/accounts) — ローンチの完全なアカウントグラフ。
+- [`products/launchlab/instructions`](/ja/products/launchlab/instructions) — `Initialize` および更新インストラクション。
+- [`reference/program-addresses`](/ja/reference/program-addresses) — 管理者 pubkey、プログラム ID、共有オーソリティ。
+
+ソース：
+
+- `raydium-launch/programs/launchpad/src/states/config.rs` — `GlobalConfig` 構造体と `initialize`。
+- `raydium-launch/programs/launchpad/src/lib.rs` — `create_config`、`update_config`。

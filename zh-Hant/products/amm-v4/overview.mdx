@@ -1,0 +1,92 @@
+---
+title: "AMM v4 概覽"
+description: "Raydium 最初的恆定乘積 AMM。最初為混合設計，將曲線作為限價單鏡射到 OpenBook 上；OpenBook 整合已停用，池現在作為純 AMM 運行。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/amm-v4/overview)
+</Info>
+
+<Warning>
+  **AMM v4 不再向 OpenBook 共享流動性。** 池已從混合訂單簿-網格路徑切換；即時 swap 僅透過 `SwapBaseInV2` / `SwapBaseOutV2` 對 AMM 曲線執行。`MonitorStep` crank、鏈上限價單網格以及綁定的 OpenBook 市場帳戶仍保留在程式中以確保向後相容性，但不再作為活躍的流動性來源維護。目前請將 AMM v4 視為純恆定乘積 AMM；以下混合內容保留供參考，並供閱讀舊部署的整合商使用。
+</Warning>
+
+## 一段話摘要
+
+AMM v4 是 Raydium 最初推出時所使用的程式。它維護恆定乘積不變量（`x · y = k`）。最初設計為**混合 AMM**：每個池建立在 OpenBook（前身為 Serum）限價訂單簿市場之上，並將其曲線的部分內容作為限價單鏡射到該訂單簿，因此用戶和聚合器可以直接對池進行 swap（AMM 路徑），或對池在 OpenBook 上擁有的限價單進行 swap（CLOB 路徑）。**OpenBook 端此後已停用** — 池不再在 OpenBook 上發布或維護訂單，所有當前 swap 流量均通過僅限 AMM 的 V2 swap 入口點流動。不支援 Token-2022。AMM v4 **仍作為恆定乘積 AMM 完全運行** — 每個池持續交易、費用持續累積、LP 持續獲得收益 — 但 UI 和 SDK 預設新池的建立採用 [CPMM](/zh-Hant/products/cpmm)，因為 CPMM 更便宜且支援更多 mint 類型。
+
+## 混合歷史（背景）
+
+上線時，在 Serum 訂單簿旁建立池有流動性碎片化的風險。混合設計將 AMM 的曲線以限價單形式發布到訂單簿上，讓訂單簿路由器可以免費看到池的深度。2022 年底 OpenBook 從 Serum 分叉後，程式繼續以最小改動對 OpenBook 運作。隨著 CPMM 和鏈上聚合器的成熟，訂單簿端的優勢逐漸消退，AMM v4 的 OpenBook 整合最終被關閉 — 曲線現在是池的唯一執行介面。
+
+## AMM v4 提供的功能（CPMM 沒有的）
+
+- **舊有交易對的深度流動性。** 擁有大量 AMM v4 TVL 的主要交易對（SOL-USDC、mSOL-USDC 等）仍然是這些交易最深的場所。
+
+（歷史上，AMM v4 還透過 OpenBook 混合機制提供訂單簿端可見性，但該路徑已不再活躍。任何先前通過 AMM 的 OpenBook 訂單路由的整合商現在應直接通過 AMM swap 入口點進行路由。）
+
+## AMM v4 不提供的功能
+
+- **Token-2022。** 不支援。AMM v4 在 Token-2022 出現之前編寫；其帳戶佈局假設使用經典 SPL Token。
+- **低帳戶數量。** 一次 swap 涉及池、authority、vaults，以及整個 OpenBook event/request queue 和 bids/asks 端。即使是直接的 AMM swap（繞過 CLOB）也會拖帶所有 OpenBook 帳戶，因為指令會對其進行驗證。
+- **低運算量。** 僅帳戶驗證的成本就超過完整的 CPMM swap。
+- **預設新池流程。** 程式仍然可用且仍接受 `Initialize`，但 Raydium UI、SDK 和 `api-v3.raydium.io` 不再顯示「建立 AMM v4 池」按鈕 — 新池的預設路徑是 CPMM。
+
+## AMM v4 與 CPMM 的差異
+
+| 維度 | AMM v4 | CPMM |
+|-----------|--------|------|
+| 曲線 | 恆定乘積 | 恆定乘積 |
+| OpenBook 依賴性 | 閒置（原本有；現已停用） | 無 |
+| Token-2022 | 否 | 是 |
+| 每次 V2 swap 的帳戶數 | ~9 | ~11 |
+| 每次 swap 的運算單元 | ~80k–120k（V2 路徑） | ~60k–100k |
+| LP 費用 | 交易量的 0.22% | 依 `AmmConfig` 而異 |
+| 協議費用 | 交易量的 0.03%（固定） | 依 `AmmConfig` 而異 |
+| 基金費用 | 無 | 有 |
+| TWAP 預言機 | 無原生觀察帳戶 | `observation` 環形緩衝區 |
+| 新池的預設選擇 | 否（仍接受） | 是 |
+
+費用詳情：[`products/amm-v4/fees`](/zh-Hant/products/amm-v4/fees) 和 [`reference/fee-comparison`](/zh-Hant/reference/fee-comparison)。
+
+## 心智模型
+
+今天的 AMM v4 池是一個恆定乘積 `x · y = k` AMM。兩個 vault 完全可供曲線使用 — 沒有任何部分被承諾給 OpenBook 訂單，因為 OpenBook 整合已不再活躍。操作包括 **swap**（用戶 ↔ 池，透過 `SwapBaseInV2` / `SwapBaseOutV2`）、**存款** / **提款**（LP 操作），以及現在已是遺留性質的 **crank**（`MonitorStep`，保留在鏈上但不再需要，Raydium 的 keeper 也不再發布）。
+
+*歷史心智模型（停用前）：* 每個 vault 的一部分被託管為開放式訂單；已成交訂單的結算在 swap 和 LP 操作期間發生；路由的 swap 可以對池自身的 OpenBook 訂單進行成交。這些目前均不在運行中。
+
+## 為什麼 CPMM 是推薦的預設選擇
+
+CPMM 放棄了 OpenBook 依賴性。其取捨如下：
+
+- CPMM 交易在運算方面便宜 2×–3×。
+- CPMM 支援 Token-2022 mint。
+- 聚合器現在直接透過 Raydium SDK 整合 CPMM，因此訂單簿可見性的優勢在很大程度上已無關緊要。
+- 運營風險：OpenBook 中斷或暫停會降低 AMM v4 池的性能（`CrankError`、過期訂單）。CPMM 沒有此類耦合。
+
+請參閱 [`protocol-overview/versions-and-migration`](/zh-Hant/protocol-overview/versions-and-migration) 以獲取遷移指導。
+
+## 什麼時候 AMM v4 是正確的選擇
+
+- 您正在路由 swap，且候選池之一是具有最佳價格的 AMM v4 池。
+- 您正在現有 AMM v4 池中提供或管理流動性 — 遷移是一個選擇，而非必須；池繼續作為純 AMM 運行。
+- 您維護著基於 AMM v4 構建的整合，且沒有理由遷移。
+
+（在 OpenBook 上的訂單簿可見性不再是選擇 AMM v4 的理由 — 該整合已關閉。）
+
+若要建立全新的恆定乘積池，[CPMM](/zh-Hant/products/cpmm) 是更簡單的預設選擇。
+
+## 後續步驟
+
+- [帳戶](/zh-Hant/products/amm-v4/accounts) — AMM 的帳戶**加上**它所服務的 OpenBook 帳戶。
+- [數學](/zh-Hant/products/amm-v4/math) — 採用 AMM v4 費用慣例的恆定乘積 swap 數學。
+- [指令](/zh-Hant/products/amm-v4/instructions) — 指令介面：`Initialize`、`Swap`、`Deposit`、`Withdraw`、crank 輔助工具。
+- [費用](/zh-Hant/products/amm-v4/fees) — 0.25% 的分拆方式及其收取方式。
+- [程式碼示例](/zh-Hant/products/amm-v4/code-demos) — swap 和 LP 流程的 TypeScript 示例。
+
+來源：
+
+- [`reference/program-addresses`](/zh-Hant/reference/program-addresses) 查看規範程式 ID
+- OpenBook 程式儲存庫，查看本頁所參考的交易對手帳戶

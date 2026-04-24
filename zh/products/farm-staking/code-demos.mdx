@@ -1,0 +1,264 @@
+---
+title: "Farm / Staking 代码示例"
+description: "用于创建 Farm、质押 LP、领取奖励以及为 Raydium Farm v6 程序补充奖励预算的 TypeScript 示例。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/farm-staking/code-demos)
+</Info>
+
+<Info>
+  **版本说明。** 所有示例均基于 `@raydium-io/raydium-sdk-v2@0.2.41-alpha`，在 Solana mainnet-beta 上验证，验证时间为 2026-04。SDK 会根据 Farm 的程序所有者在内部调度 v3 / v5 / v6；以下示例假设使用 v6 Farm。三个程序 ID 请参见 [`reference/program-addresses`](/zh/reference/program-addresses)。
+</Info>
+
+## 初始化
+
+```ts
+import { Connection, Keypair, clusterApiUrl, PublicKey } from "@solana/web3.js";
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+import fs from "node:fs";
+
+const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-beta"));
+const owner = Keypair.fromSecretKey(
+  new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
+);
+const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+```
+
+## 通过 ID 查询 Farm
+
+```ts
+const farmId = new PublicKey("<FARM_ID>");
+
+const farm = await raydium.farm.getFarmById({ farmId });
+console.log("Staking mint:", farm.symbolMint.toBase58());
+console.log("Total staked:", farm.totalStaked.toString());
+console.log("Rewards:");
+for (const r of farm.rewardInfos) {
+  console.log(
+    "  -", r.mint.toBase58(),
+    "rate(1e-" + r.decimals + "/s):", r.perSecond.toString(),
+    "open:", new Date(r.openTime * 1000).toISOString(),
+    "end: ", new Date(r.endTime * 1000).toISOString(),
+  );
+}
+```
+
+`getFarmById` 从链上拉取 `FarmState`，按程序版本解码，并将定点排放速率标准化为每秒普通 `Decimal`。
+
+## 质押 LP 代币
+
+```ts
+const amount = new BN(1_000_000_000);   // 1 LP（假设 9 位小数）
+
+const { execute } = await raydium.farm.deposit({
+  farmInfo: farm,
+  amount,
+  txVersion: TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Deposit tx:", txId);
+```
+
+SDK 会自动处理所有待结算奖励的预结算，因此如果该钱包在此 Farm 中已有质押，指令将在同一笔交易中将累积奖励支付到用户的 ATA。
+
+## 仅领取奖励（Harvest）
+
+```ts
+const { execute } = await raydium.farm.harvestAllRewards({
+  farmInfoList: [farm],
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+`harvestAllRewards` 接受一个列表——对于显示投资组合视图的 UI，可批量调用。每个 Farm 在一笔交易中通过单独的指令领取（受 1232 字节大小限制；超过约 6 个 Farm 时，需拆分为多笔交易）。
+
+对于 v6 上的单个 Farm，也可以使用显式的 `Harvest` 路径：
+
+```ts
+const { execute } = await raydium.farm.withdraw({
+  farmInfo: farm,
+  amount: new BN(0),        // 0 = 仅 harvest 路径，v6 同样适用
+  txVersion: TxVersion.V0,
+});
+await execute({ sendAndConfirm: true });
+```
+
+在 v3 和 v5 上，`amount: 0` 的用法是必须的；SDK 会正确调度。
+
+## 取消质押
+
+```ts
+const amount = new BN(500_000_000);   // 0.5 LP
+
+const { execute } = await raydium.farm.withdraw({
+  farmInfo: farm,
+  amount,
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+## 创建 v6 Farm
+
+```ts
+import { CurveCalculator } from "@raydium-io/raydium-sdk-v2"; // 可选，用于 APR 规划
+
+const stakingMint = new PublicKey("<LP_MINT>");       // 例如 CPMM LP mint
+const rewardMint  = new PublicKey("<REWARD_MINT>");   // 例如你项目的代币
+
+const now      = Math.floor(Date.now() / 1000);
+const openTime = now + 60 * 60;                       // 1 小时后开始
+const duration = 60 * 60 * 24 * 30;                   // 30 天
+const endTime  = openTime + duration;
+
+const totalBudget = new BN(1_000_000).mul(new BN(10).pow(new BN(9))); // 100 万奖励代币（9 位小数）
+const perSecond   = totalBudget.div(new BN(duration));                // 整数，SDK 提升为 Q64.64
+
+const { execute, extInfo } = await raydium.farm.create({
+  programId: /* v6 程序 ID，来自 reference/program-addresses */,
+  poolInfo: { lpMint: { address: stakingMint, decimals: 9, programId: /* SPL Token */ } as any },
+  rewardInfos: [
+    {
+      mint:           rewardMint,
+      openTime:       new BN(openTime),
+      endTime:        new BN(endTime),
+      perSecond,
+      rewardSender:   owner.publicKey,    // 支付初始预算的账户
+      mintProgramId:  /* SPL Token 或 Token-2022 */,
+    },
+  ],
+  txVersion: TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Farm:", extInfo.farmId.toBase58(), "createTx:", txId);
+```
+
+关键说明：
+
+- `perSecond` 是每秒的整数排放速率。SDK 在发送前将其打包为 Q64.64 格式。对于小数速率，需缩放并调整时长。
+- 全部预算（`perSecond × duration`）必须存在于你的奖励 ATA 中——`create` 会原子性地将其转入奖励金库。
+- 一次 `create` 调用最多可以设置 5 个奖励流。每增加一个流，账户列表增加 `(reward_mint, reward_vault, sender_ata, token_program)`；请注意 1232 字节的交易大小限制。对于 4 个或以上的奖励，先创建 1–2 个，再通过后续交易使用 `AddReward`。
+
+## 为已有奖励流补充预算
+
+```ts
+const additionalDays = 30;
+const extraSeconds   = 60 * 60 * 24 * additionalDays;
+const extraBudget    = perSecond.mul(new BN(extraSeconds));
+
+const { execute } = await raydium.farm.setRewards({
+  farmInfo: farm,
+  rewardInfos: [
+    {
+      rewardMint:  rewardMint,
+      newEndTime:  new BN(farm.rewardInfos[0].endTime + extraSeconds),
+      newPerSecond: perSecond,                   // 保持相同速率
+      payer:        owner.publicKey,
+    },
+  ],
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+`setRewards` 延长 `end_time` 并转入差额预算。该指令不能缩短奖励流，不能降低运行中奖励流的 `per_second`，也不能更改奖励 mint。若需更换 mint，请等待 `end_time` 到期后在已释放的槽位上使用 `AddReward`（如有），或创建新的 Farm。
+
+## 重启已结束的奖励流
+
+```ts
+const { execute } = await raydium.farm.restartRewards({
+  farmInfo: farm,
+  newRewardInfo: {
+    rewardMint:   rewardMint,
+    openTime:     new BN(Math.floor(Date.now() / 1000) + 60 * 60),
+    endTime:      new BN(Math.floor(Date.now() / 1000) + 60 * 60 + 60 * 60 * 24 * 14),
+    perSecond:    new BN("1000000000"),
+    payer:        owner.publicKey,
+  },
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+仅当目标槽位的 `reward_state == 2`（已结束）时有效。调用者必须是该槽位的 `reward_sender`（v6）或 Farm 所有者（v5）。
+
+## Rust CPI
+
+与 AMM v4 不同，v6 Farm 程序随 Anchor crate（`raydium_farm_v6`）一起发布，该 crate 与前端和 SDK 源码一同提供。以下是一个最简 `Deposit` 示意：
+
+```rust
+use anchor_lang::prelude::*;
+use raydium_farm_v6::{self, cpi::accounts::Deposit as RaydiumDeposit};
+
+#[derive(Accounts)]
+pub struct ProxyFarmDeposit<'info> {
+    /// CHECK:
+    pub farm_program: UncheckedAccount<'info>,
+    #[account(mut)] pub user: Signer<'info>,
+    #[account(mut)] /// CHECK:
+    pub user_ledger: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub farm_state: UncheckedAccount<'info>,
+    /// CHECK:
+    pub farm_authority: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub staking_vault: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub user_staking_ata: UncheckedAccount<'info>,
+    // remaining_accounts 中依次跟随每个活跃奖励流的 (reward_vault_i, user_reward_ata_i) 对
+    pub token_program: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+pub fn proxy_deposit<'info>(
+    ctx: Context<'_, '_, '_, 'info, ProxyFarmDeposit<'info>>,
+    amount: u64,
+) -> Result<()> {
+    let cpi_ctx = CpiContext::new(
+        ctx.accounts.farm_program.to_account_info(),
+        RaydiumDeposit {
+            user:             ctx.accounts.user.to_account_info(),
+            user_ledger:      ctx.accounts.user_ledger.to_account_info(),
+            farm_state:       ctx.accounts.farm_state.to_account_info(),
+            farm_authority:   ctx.accounts.farm_authority.to_account_info(),
+            staking_vault:    ctx.accounts.staking_vault.to_account_info(),
+            user_staking_ata: ctx.accounts.user_staking_ata.to_account_info(),
+            token_program:    ctx.accounts.token_program.to_account_info(),
+            system_program:   ctx.accounts.system_program.to_account_info(),
+        },
+    ).with_remaining_accounts(ctx.remaining_accounts.to_vec());
+
+    raydium_farm_v6::cpi::deposit(cpi_ctx, amount)
+}
+```
+
+`remaining_accounts` 切片必须与 Farm 的活跃奖励槽位一一对应（按索引顺序排列的 `reward_vault_i`、`user_reward_ata_i` 对）。遗漏或顺序错误会导致无声的记账错误——程序将转入错误的金额。
+
+## 常见陷阱
+
+- **取消质押前忘记领取奖励。** 无害——`Withdraw` 会先结算待领取奖励。但如果你的 UI 将"领取"与"取消质押"分开显示，用户可能认为 `Withdraw` 后仍有东西可以领取。实际上没有；截至该点累积的所有奖励均已支付。
+- **排放期间 `total_staked = 0`。** 没有质押时累积的排放将被没收（`reward_per_share` 更新公式除以 0，程序跳过更新）。对于设有计划 `open_time` 的程序，在 open_time 时执行一笔"种子质押"以避免此问题。
+- **Token-2022 转账手续费。** 在使用 Token-2022 奖励 mint 的 v6 Farm 中，发放时（金库 → 用户）会收取转账手续费。在 APR 报价中需将此因素考虑在内。
+- **v5 上较小的 `per_second`。** v5 的 `u64` 速率意味着任何 `per_second < 1` 代币单位/秒（对于小数位数 ≥9 的 mint，这通常是期望速率）都无法表达——流速率会舍入为 0，Farm 不会发放任何奖励。请使用 v6。
+
+## 下一步
+
+- [`products/farm-staking/instructions`](/zh/products/farm-staking/instructions) — 底层指令参考。
+- [`products/clmm/fees`](/zh/products/clmm/fees) — 与 CLMM 原生奖励流的对比。
+- [`user-flows/migrate-amm-v4-to-cpmm`](/zh/user-flows/migrate-amm-v4-to-cpmm) — 通常与创建新的 CPMM Farm 配套使用。
+
+参考资料：
+
+- [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2)
+- Farm v6 IDL 包含在 [`raydium-io/raydium-sdk-V2`](https://github.com/raydium-io/raydium-sdk-V2) 的 `src/raydium/farm/` 目录下。

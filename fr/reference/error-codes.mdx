@@ -1,0 +1,176 @@
+---
+title: "Codes d'erreur"
+description: "Enums d'erreur Anchor pour chaque programme on-chain Raydium, avec cause et message UX recommandé."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/reference/error-codes)
+</Info>
+
+<Info>
+  **Source de référence.** Les tableaux ci-dessous sont régénérés depuis le fichier `error.rs` de chaque programme dans les dépôts publics Raydium. Lorsqu'un programme est mis à jour et qu'une nouvelle variante est ajoutée, relancez l'extraction (lien en bas de chaque tableau) et ajoutez la ligne à la fin du tableau plutôt que de réorganiser — les codes d'erreur Anchor sont assignés par **ordre dans le code source**, pas par nom, donc réarranger brise la gestion des erreurs des intégrateurs.
+</Info>
+
+## Comment fonctionnent les codes d'erreur Anchor
+
+Anchor assigne à chaque variante de l'enum `ErrorCode` d'un programme un code numérique commençant à `6000`. Une transaction échouée expose :
+
+- **Code d'erreur numérique** (ex. `0x1771` = 6001) dans les logs de transaction.
+- **Nom de l'erreur** (ex. `InvalidOwner`) depuis l'IDL.
+- **Chaîne `#[msg(...)]`** qu'Anchor a émise dans `log_messages`.
+
+Les intégrateurs doivent se baser sur le **code numérique**, pas sur la chaîne de message (la chaîne peut être reformulée sans changement de version).
+
+```ts
+// Example: detect the CPMM slippage error and surface a clean UX message.
+const CPMM_EXCEEDED_SLIPPAGE = 6005;
+
+try {
+  await sdk.cpmm.swap({ ... });
+} catch (err: any) {
+  const code = err?.error?.errorCode?.number ?? err?.code;
+  if (code === CPMM_EXCEEDED_SLIPPAGE) {
+    showToast("Price moved past your slippage tolerance. Increase slippage or retry.");
+    return;
+  }
+  throw err;
+}
+```
+
+## Erreurs CPMM (AMM standard)
+
+Program ID : voir [reference/program-addresses](/fr/reference/program-addresses#on-chain-programs). Source : `raydium-cp-swap/programs/cp-swap/src/error.rs`.
+
+| Code | Variante | Chaîne `#[msg]` | Cause typique | UX recommandé |
+|------|---------|-----------------|---------------|----------------|
+| 6000 | `NotApproved` | Not approved | L'appelant n'est pas l'autorité configurée pour une instruction admin. | "Seul l'administrateur du pool peut effectuer cette action." |
+| 6001 | `InvalidOwner` | Input account owner is not the program address | Un compte transmis appartient au mauvais programme (souvent un mauvais programme de token ou un PDA de mauvais programme). | "Interne : inadéquation du propriétaire de compte — actualisez et réessayez." |
+| 6002 | `EmptySupply` | Input token account empty | Le solde du compte LP ou de token est nul à une étape nécessitant un montant positif. | "Rien à retirer." |
+| 6003 | `InvalidInput` | InvalidInput | Argument incorrect générique (montant hors plage, mauvais indicateur). | "Entrée invalide — vérifiez les montants et réessayez." |
+| 6004 | `IncorrectLpMint` | Address of the provided lp token mint is incorrect | Le compte LP mint transmis ne correspond pas à `pool_state.lp_mint`. | "Interne : mauvais LP mint — actualisez les données du pool." |
+| 6005 | `ExceededSlippage` | Exceeds desired slippage limit | Le prix exécuté est inférieur au `minAmountOut` / `maxAmountIn` de l'utilisateur. | "Le prix a dépassé votre tolérance au slippage. Augmentez le slippage ou réessayez." |
+| 6006 | `ZeroTradingTokens` | Given pool token amount results in zero trading tokens | Le calcul de dépôt / retrait a arrondi un côté à zéro (position trop petite). | "Le montant est inférieur au minimum pour ce pool." |
+| 6007 | `NotSupportMint` | Not support token_2022 mint extension *(grammaire dans la source)* | Le pool a rencontré une extension Token-2022 qu'il ne peut pas gérer de façon sûre (ex. `TransferHook`, `DefaultAccountState=Frozen`). | "Ce token possède une extension non prise en charge par Raydium dans CPMM." |
+| 6008 | `InvalidVault` | invaild vault *(faute de frappe dans la source)* | Le compte vault transmis ne correspond pas à celui enregistré dans `pool_state`. | "Interne : mauvais vault — actualisez et réessayez." |
+| 6009 | `InitLpAmountTooLess` | Init lp amount is too less(Because 100 amount lp will be locked) *(grammaire dans la source)* | À l'initialisation du pool, le supply LP calculé est inférieur au montant verrouillé de façon permanente. | "Liquidité initiale trop faible. Augmentez le dépôt." |
+| 6010 | `TransferFeeCalculateNotMatch` | TransferFee calculate not match | Le montant post-transfert observé pour un mint avec frais Token-2022 ne correspondait pas à l'attente précalculée. | "Les frais de transfert du token ont changé en cours de transaction. Réessayez." |
+| 6011 | `MathOverflow` | Math overflow | Un calcul intermédiaire de swap / dépôt / frais a débordé. | "Le montant est trop élevé pour ce pool." |
+| 6012 | `InsufficientVault` | Insufficient vault | Le solde du vault du pool est trop faible pour couvrir la sortie demandée. | "Pas assez de liquidité dans le pool pour cette taille." |
+| 6013 | `InvalidFeeModel` | Invalid fee model | L'admin a défini une combinaison de paramètres `AmmConfig` rejetée on-chain. | N/A — chemin réservé aux admins. |
+| 6014 | `NoFeeCollect` | Fee is zero | `collect_protocol_fee` / `collect_fund_fee` appelé avec zéro frais collectables. | N/A — chemin admin ; l'outillage doit l'ignorer. |
+
+Source de régénération : [github.com/raydium-io/raydium-cp-swap — error.rs](https://github.com/raydium-io/raydium-cp-swap/blob/master/programs/cp-swap/src/error.rs).
+
+## Erreurs CLMM
+
+Program ID : voir [reference/program-addresses](/fr/reference/program-addresses#on-chain-programs). Source : `raydium-clmm/programs/amm/src/error.rs`.
+
+| Code | Variante | Chaîne `#[msg]` | Cause typique | UX recommandé |
+|------|---------|-----------------|---------------|----------------|
+| 6000 | `LOK` | LOK | Violation de réentrance / verrouillage dans un swap. Ne devrait jamais survenir en utilisation normale. | "Interne : pool verrouillé — réessayez dans un instant." |
+| 6001 | `NotApproved` | Not approved | L'appelant n'est pas l'admin configuré pour cette instruction. | "Seul l'administrateur du pool peut effectuer cette action." |
+| 6002 | `InvalidUpdateConfigFlag` | invalid update amm config flag | L'admin a passé une valeur `param` non reconnue à `update_amm_config`. | N/A — chemin réservé aux admins. |
+| 6003 | `AccountLack` | Account lack | Un compte restant requis est absent de la transaction (généralement tick-array ou extension oracle). | "Interne : compte manquant — actualisez les données du pool." |
+| 6004 | `ClosePositionErr` | Remove liquidity, collect fees owed and reward then you can close position account | Tentative de fermeture d'une position qui possède encore de la liquidité, des frais ou des récompenses non collectés. | "Retirez toute la liquidité et réclamez les frais/récompenses avant de fermer la position." |
+| 6005 | `ZeroMintAmount` | Minting amount should be greater than 0 | Un dépôt a calculé zéro token d'un côté en raison de contraintes de plage/prix. | "Montant de position trop faible pour la plage choisie." |
+| 6006 | `InvalidTickIndex` | Tick out of range | `tick_lower` ou `tick_upper` est en dehors de `[-443636, 443636]`. | "Plage de prix hors limites pour ce pool." |
+| 6007 | `TickInvalidOrder` | The lower tick must be below the upper tick | `tick_lower >= tick_upper`. | "Le prix inférieur doit être en dessous du prix supérieur." |
+| 6008 | `TickLowerOverflow` | The tick must be greater, or equal to the minimum tick(-443636) | Dépassement inférieur du tick. | "Prix inférieur trop bas." |
+| 6009 | `TickUpperOverflow` | The tick must be lesser than, or equal to the maximum tick(443636) | Dépassement supérieur du tick. | "Prix supérieur trop élevé." |
+| 6010 | `TickAndSpacingNotMatch` | tick % tick_spacing must be zero | Le tick soumis n'est pas un multiple du `tick_spacing` du pool. | "Alignez le prix sur l'incrément valide le plus proche." |
+| 6011 | `InvalidTickArray` | Invalid tick array account | Mauvais PDA passé pour un slot de tick-array. | "Interne : mauvais tick array — actualisez les données du pool." |
+| 6012 | `InvalidTickArrayBoundary` | Invalid tick array boundary | Erreur de décalage d'un dans l'indexation du tick-array. | "Interne : erreur de limite de tick-array." |
+| 6013 | `SqrtPriceLimitOverflow` | Square root price limit overflow | Le `sqrt_price_limit` fourni par l'appelant est en dehors de la plage valide. | "Limite de prix hors plage." |
+| 6014 | `SqrtPriceX64` | sqrt_price_x64 out of range | Le prix sqrt actuel du pool a dérivé hors plage en cours de swap. | "Réessayez le swap." |
+| 6015 | `LiquiditySubValueErr` | Liquidity sub delta L must be smaller than before | Violation d'invariant interne sur decrease-liquidity. | "Interne : erreur de comptabilité de liquidité." |
+| 6016 | `LiquidityAddValueErr` | Liquidity add delta L must be greater, or equal to before | Violation d'invariant interne sur increase-liquidity. | "Interne : erreur de comptabilité de liquidité." |
+| 6017 | `InvalidLiquidity` | Invalid liquidity when update position | Delta de liquidité invalide (ex. zéro ou dépassement négatif). | "Montant de liquidité invalide." |
+| 6018 | `ForbidBothZeroForSupplyLiquidity` | Both token amount must not be zero while supply liquidity | Appel increase-liquidity avec `amount_0_max` et `amount_1_max` tous deux à zéro. | "Fournissez au moins un token." |
+| 6019 | `LiquidityInsufficient` | Liquidity insufficient | La position ne possède pas assez de liquidité pour satisfaire le retrait. | "Le montant de retrait dépasse la liquidité de la position." |
+| 6020 | `TransactionTooOld` | Transaction too old | Vérification de délai : l'heure du bloc a dépassé la deadline de l'appelant. | "Transaction expirée — réessayez." |
+| 6021 | `PriceSlippageCheck` | Price slippage check | Le prix d'exécution n'a pas passé la protection de slippage de l'appelant. | "Le prix a dépassé votre tolérance au slippage. Augmentez le slippage ou réessayez." |
+| 6022 | `TooLittleOutputReceived` | Too little output received | `SwapBaseInput` : montant de sortie inférieur à `other_amount_threshold`. | "Slippage dépassé — sortie minimale non atteinte." |
+| 6023 | `TooMuchInputPaid` | Too much input paid | `SwapBaseOutput` : montant d'entrée supérieur à `other_amount_threshold`. | "Slippage dépassé — entrée maximale dépassée." |
+| 6024 | `ZeroAmountSpecified` | Swap special amount can not be zero | Montant `amount` nul sur une instruction de swap. | "Entrez un montant supérieur à zéro." |
+| 6025 | `InvalidInputPoolVault` | Input pool vault is invalid | Le compte vault d'entrée du swap ne correspond pas au vault enregistré du pool. | "Interne : mauvais vault d'entrée — actualisez les données du pool." |
+| 6026 | `TooSmallInputOrOutputAmount` | Swap input or output amount is too small | Le calcul du swap a arrondi à zéro, généralement pour de très petits montants résiduels. | "Montant trop faible pour swapper dans ce pool." |
+| 6027 | `NotEnoughTickArrayAccount` | Not enought tick array account *(faute de frappe dans la source)* | Pas assez de comptes tick-array restants fournis pour la plage du swap. | "Interne : tick-arrays insuffisants — actualisez les données du pool." |
+| 6028 | `InvalidFirstTickArrayAccount` | Invalid first tick array account | Le premier compte tick-array passé ne couvre pas le tick actuel. | "Interne : mauvais premier tick array — actualisez les données du pool." |
+| 6029 | `InvalidRewardIndex` | Invalid reward index | `reward_index` en dehors de `[0, 2]`. | N/A — chemin admin. |
+| 6030 | `FullRewardInfo` | The init reward token reach to the max | Le pool possède déjà le maximum (3) de mints de récompense configurés. | N/A — chemin admin. |
+| 6031 | `RewardTokenAlreadyInUse` | The init reward token already in use | Le mint de récompense duplique un existant. | N/A — chemin admin. |
+| 6032 | `ExceptRewardMint` | The reward tokens must contain one of pool vault mint except the last reward | Avant le slot 2, le mint de récompense doit correspondre à l'un des mints du vault du pool. | N/A — chemin admin. |
+| 6033 | `InvalidRewardInitParam` | Invalid reward init param | Heure de début/fin d'émission ou taux par seconde incorrects. | N/A — chemin admin. |
+| 6034 | `InvalidRewardDesiredAmount` | Invalid collect reward desired amount | `CollectReward` appelé avec un montant ne correspondant pas au montant réclamable. | "Rien à réclamer pour le moment." |
+| 6035 | `InvalidRewardInputAccountNumber` | Invalid collect reward input account number | Mauvais nombre de comptes restants passés à `CollectReward`. | "Interne : nombre de comptes incorrect — actualisez et réessayez." |
+| 6036 | `InvalidRewardPeriod` | Invalid reward period | Période d'émission de récompense invalide (`end <= start`, durée nulle). | N/A — chemin admin. |
+| 6037 | `NotApproveUpdateRewardEmissiones` | Modification of emissiones is allowed within 72 hours from the end of the previous cycle | L'admin a tenté de modifier les émissions en dehors de la fenêtre de 72 heures autour des limites de cycle. | N/A — chemin admin. |
+| 6038 | `UnInitializedRewardInfo` | uninitialized reward info | Slot de récompense non initialisé mais référencé. | N/A — chemin admin. |
+| 6039 | `NotSupportMint` | Not support token_2022 mint extension | CLMM a rencontré une extension Token-2022 qu'il ne peut pas gérer. | "Ce token possède une extension non prise en charge par Raydium CLMM." |
+| 6040 | `MissingTickArrayBitmapExtensionAccount` | Missing tickarray bitmap extension account | Le swap a traversé une plage de tick non couverte par le bitmap de base ; un compte bitmap d'extension est requis. | "Interne : extension tick-array manquante — actualisez les données du pool." |
+| 6041 | `InsufficientLiquidityForDirection` | Insufficient liquidity for this direction | Pas assez de liquidité dans la direction du swap. | "Liquidité insuffisante pour cette taille de swap." |
+| 6042 | `MaxTokenOverflow` | Max token overflow | Le montant d'entrée/sortie a dépassé u64. | "Montant trop élevé pour ce pool." |
+| 6043 | `CalculateOverflow` | Calculate overflow | Dépassement arithmétique dans le calcul des frais / de la liquidité. | "Montant trop élevé pour ce pool." |
+| 6044 | `TransferFeeCalculateNotMatch` | TransferFee calculate not match | Le montant observé des frais de transfert Token-2022 ne correspondait pas à l'attente. | "Les frais de transfert du token ont changé en cours de transaction. Réessayez." |
+
+Source de régénération : [github.com/raydium-io/raydium-clmm — error.rs](https://github.com/raydium-io/raydium-clmm/blob/master/programs/amm/src/error.rs).
+
+## Erreurs AMM v4, Farm v3 / v5 / v6, LaunchLab
+
+Ces programmes sont documentés dans leurs chapitres respectifs (voir [`products/amm-v4/instructions`](/fr/products/amm-v4/instructions), [`products/farm-staking/instructions`](/fr/products/farm-staking/instructions), [`products/launchlab/instructions`](/fr/products/launchlab/instructions)). Comme ces programmes utilisent un mélange d'Anchor et de surfaces d'erreur Solana classiques, leurs tableaux d'erreurs se trouvent à côté de la référence des instructions plutôt qu'ici. Les codes ci-dessous sont réservés par ces chapitres :
+
+| Programme | Plage de codes (Anchor uniquement) | Référence |
+|---------|--------------------------|-----------|
+| AMM v4 | Codes u32 personnalisés, non conformes au style Anchor | [`products/amm-v4/instructions`](/fr/products/amm-v4/instructions) |
+| Farm v3 / v5 | Codes u32 personnalisés | [`products/farm-staking/instructions`](/fr/products/farm-staking/instructions) |
+| Farm v6 | 6000+ (Anchor) | [`products/farm-staking/instructions`](/fr/products/farm-staking/instructions) |
+| LaunchLab | 6000+ (Anchor) | [`products/launchlab/instructions`](/fr/products/launchlab/instructions) |
+
+## Correspondance entre erreurs SDK et erreurs de programme
+
+Le SDK TypeScript officiel encapsule les erreurs on-chain dans `SendTransactionError` et, pour les programmes Anchor, dans `AnchorError` :
+
+```ts
+import { AnchorError } from "@coral-xyz/anchor";
+
+try {
+  await sdk.cpmm.swap({ ... });
+} catch (err) {
+  if (err instanceof AnchorError) {
+    console.log(err.error.errorCode.number, err.error.errorCode.code, err.error.errorMessage);
+    // 6005 ExceededSlippage "Exceeds desired slippage limit"
+  } else {
+    // Raw SendTransactionError — inspect err.logs for the "custom program error: 0x..." line.
+  }
+}
+```
+
+Si vous n'utilisez pas Anchor côté client, analysez les logs de transaction :
+
+```
+Program <ProgramID> invoke [1]
+Program log: AnchorError caused by account: pool_state. Error Code: ExceededSlippage. Error Number: 6005. Error Message: Exceeds desired slippage limit.
+```
+
+Le motif `Error Number: (\d+)` est stable entre les versions d'Anchor et peut être utilisé de façon fiable pour la correspondance.
+
+## Régénérer ces tableaux
+
+Lorsqu'un programme est mis à jour et ajoute une nouvelle erreur, réextrayez depuis la source :
+
+```bash
+# Clone and grep the error enum in order.
+git clone --depth=1 https://github.com/raydium-io/raydium-cp-swap
+awk '/#\[msg\(/{ gsub(/^[ \t]*#\[msg\("|"\)\][ \t]*/,""); m=$0; getline; gsub(/,/,""); gsub(/^[ \t]+/,""); print "6000+++\t" $0 "\t" m }' \
+  raydium-cp-swap/programs/cp-swap/src/error.rs
+# Replace 6000+++ with monotonically-increasing 6000,6001,... Append new rows to the table above.
+```
+
+Mettez toujours à jour [`reference/changelog`](/fr/reference/changelog) lorsqu'une nouvelle variante est ajoutée, afin que les intégrateurs qui mettent à niveau le SDK sachent qu'ils doivent actualiser leurs gestionnaires d'erreurs.
+
+Sources :
+
+- [raydium-cp-swap error.rs (CPMM mainnet)](https://github.com/raydium-io/raydium-cp-swap/blob/master/programs/cp-swap/src/error.rs)
+- [raydium-clmm error.rs (CLMM mainnet)](https://github.com/raydium-io/raydium-clmm/blob/master/programs/amm/src/error.rs)

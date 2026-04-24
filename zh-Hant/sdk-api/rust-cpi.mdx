@@ -1,0 +1,260 @@
+---
+title: "Rust CPI"
+description: "從另一個 Solana 程式呼叫 Raydium 程式——帳戶列表建構、signer seeds、compute budget 以及針對 CPMM、CLMM、farm v6 和 LaunchLab 的錯誤傳播模式。AMM v4 因無 Anchor crate 而另行說明。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/sdk-api/rust-cpi)
+</Info>
+
+<Info>
+  CPI（"cross-program invocation"，跨程式呼叫）是一個 Solana 程式呼叫另一個程式的機制。Raydium 的 Anchor 程式附帶 CPI wrapper crate，使呼叫點看起來像一個有型別的函式呼叫——帶有已驗證欄位名稱的帳戶結構體與 `cpi::<ix>()` 輔助函式。本頁說明一般模式；各產品專屬的程式碼範例請見各產品章節的 code-demos 頁面。
+</Info>
+
+## Cargo 相依套件
+
+```toml
+[dependencies]
+anchor-lang            = "0.29"
+anchor-spl             = "0.29"
+raydium_cp_swap        = { git = "https://github.com/raydium-io/raydium-cp-swap", features = ["cpi"] }
+raydium_amm_v3         = { git = "https://github.com/raydium-io/raydium-clmm",    features = ["cpi"] }
+# AMM v4 and farm v6: no published Anchor CPI crate. See "AMM v4 / farm v6" below.
+```
+
+`cpi` feature flag 使 crate 只編譯 CPI 介面（帳戶結構體 + invoker），而非完整程式，讓您的二進位檔保持精簡。
+
+若要查看完整連接帳戶結構體的 CPI 範例，請參考 [`raydium-io/raydium-cpi-example`](https://github.com/raydium-io/raydium-cpi-example)（涵蓋 AMM v4、CPMM 和 CLMM）。
+
+## 帳戶列表建構
+
+每個 Raydium CPI 在呼叫程式中都需要一個 `Accounts` 結構體。欄位與程式的指令帳戶順序一一對應，並帶有欄位層級的驗證器：
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_spl::token::{Token, TokenAccount, Mint};
+
+#[derive(Accounts)]
+pub struct MyProxySwap<'info> {
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    /// CHECK: validated by CPMM
+    #[account(mut)]
+    pub pool_state: UncheckedAccount<'info>,
+
+    /// CHECK: ditto
+    pub amm_config: UncheckedAccount<'info>,
+
+    /// CHECK: ditto
+    pub pool_authority: UncheckedAccount<'info>,
+
+    #[account(mut)]
+    pub input_vault: Account<'info, TokenAccount>,
+    #[account(mut)]
+    pub output_vault: Account<'info, TokenAccount>,
+
+    pub input_mint: Account<'info, Mint>,
+    pub output_mint: Account<'info, Mint>,
+
+    #[account(mut)]
+    pub user_input_ata:  Account<'info, TokenAccount>,
+    #[account(mut)]
+    pub user_output_ata: Account<'info, TokenAccount>,
+
+    pub cpmm_program: Program<'info, raydium_cp_swap::program::RaydiumCpSwap>,
+    pub token_program: Program<'info, Token>,
+    pub token_program_2022: Program<'info, anchor_spl::token_2022::Token2022>,
+    /// CHECK: observation PDA
+    #[account(mut)]
+    pub observation_state: UncheckedAccount<'info>,
+}
+```
+
+大多數 Raydium 端的帳戶都是 `UncheckedAccount`，因為被呼叫方（Raydium）負責驗證。您的呼叫程式只嚴格驗證*您*所擁有的帳戶——使用者 ATA、您自己的 PDA。`/// CHECK:` 文件注釋可抑制 Anchor 關於缺少檢查的警告。
+
+## 建構 CPI 呼叫
+
+Anchor 為每個指令產生一個輔助函式：
+
+```rust
+use raydium_cp_swap::cpi::{self, accounts::Swap as CpmmSwap};
+
+pub fn my_proxy_swap(
+    ctx: Context<MyProxySwap>,
+    amount_in: u64,
+    minimum_amount_out: u64,
+) -> Result<()> {
+    let cpi_accounts = CpmmSwap {
+        payer:                ctx.accounts.user.to_account_info(),
+        authority:            ctx.accounts.user.to_account_info(),
+        amm_config:           ctx.accounts.amm_config.to_account_info(),
+        pool_state:           ctx.accounts.pool_state.to_account_info(),
+        input_token_account:  ctx.accounts.user_input_ata.to_account_info(),
+        output_token_account: ctx.accounts.user_output_ata.to_account_info(),
+        input_vault:          ctx.accounts.input_vault.to_account_info(),
+        output_vault:         ctx.accounts.output_vault.to_account_info(),
+        input_token_program:  ctx.accounts.token_program.to_account_info(),
+        output_token_program: ctx.accounts.token_program.to_account_info(),
+        input_token_mint:     ctx.accounts.input_mint.to_account_info(),
+        output_token_mint:    ctx.accounts.output_mint.to_account_info(),
+        observation_state:    ctx.accounts.observation_state.to_account_info(),
+    };
+    let cpi_ctx = CpiContext::new(
+        ctx.accounts.cpmm_program.to_account_info(),
+        cpi_accounts,
+    );
+
+    cpi::swap_base_input(cpi_ctx, amount_in, minimum_amount_out)?;
+    Ok(())
+}
+```
+
+`cpi::swap_base_input` 由 IDL 產生；其參數列表與 Anchor 指令的參數列表一致。
+
+## Signer seeds（PDA 簽署 CPI）
+
+當您的程式代表 PDA 簽署 CPI（常見於 vault、escrow 等情境）時，請使用 `CpiContext::new_with_signer`：
+
+```rust
+let bump         = ctx.accounts.my_authority_bump;
+let signer_seeds: &[&[&[u8]]] = &[&[b"my_authority", &[bump]]];
+
+let cpi_ctx = CpiContext::new_with_signer(
+    ctx.accounts.cpmm_program.to_account_info(),
+    cpi_accounts,
+    signer_seeds,
+);
+
+cpi::swap_base_input(cpi_ctx, amount_in, minimum_amount_out)?;
+```
+
+Signer seeds 必須與 PDA 的衍生方式一致。對於任何以 `authority`（或類似簽署者角色）傳入的帳戶，Solana runtime 會透過這些 seeds 驗證 PDA 的簽署。
+
+## Remaining accounts
+
+部分 Raydium 指令接受 **remaining accounts**——附加在固定帳戶之後的可變長度列表。典型範例：
+
+- **CLMM `SwapV2`**：附加 1–8 個 `TickArrayState` 帳戶，對應 swap 可能經過的 tick array。
+- **Farm v6 `Deposit`**：為每個活躍獎勵流附加 `(reward_vault, user_reward_ata)` 配對。
+
+Anchor 的 CPI 輔助函式不對 remaining accounts 進行型別檢查。透過 `.with_remaining_accounts(...)` 傳入：
+
+```rust
+let cpi_ctx = CpiContext::new(program, accounts)
+    .with_remaining_accounts(ctx.remaining_accounts.to_vec());
+```
+
+順序很重要：接收程式依您傳入的順序迭代 remaining accounts。對於 CLMM，tick array 必須依方向排序（swap 方向的第一個 array 排在最前）。對於 farm v6，獎勵槽位依槽位索引順序排列。
+
+## 錯誤傳播
+
+Raydium 程式回傳各自的錯誤列舉。Anchor 會進行包裝；您的呼叫程式收到的是 `Err(ProgramError::Custom(code))`。若要處理特定錯誤：
+
+```rust
+use raydium_cp_swap::error::ErrorCode as CpmmErr;
+
+match cpi::swap_base_input(cpi_ctx, amount_in, minimum_amount_out) {
+    Ok(_) => Ok(()),
+    Err(e) => {
+        msg!("CPMM swap failed: {:?}", e);
+        // Re-raise, or convert to your own error type.
+        Err(e)
+    }
+}
+```
+
+錯誤碼編號依 IDL 政策（[`sdk-api/anchor-idl`](/zh-Hant/sdk-api/anchor-idl)）保持穩定。您可以透過比對數值來針對特定錯誤碼進行測試。
+
+## 組合 CPI 中的 Compute budget
+
+每個 CPI frame 都有額外開銷（呼叫本身約 ~1,500 CU），被呼叫方自身的 CU 消耗也會疊加在您的之上。一個在您的程式內部呼叫 CPMM swap 的交易消耗：
+
+```
+your_program_cu
++ ~1_500       (CPI overhead)
++ ~150_000     (CPMM swap, SPL-token variant)
++ ~200_000     (if Token-2022 with transfer fee)
++ ~10_000      (observation update)
+```
+
+對於堆疊路由（您的程式 → aggregator → CPMM + CLMM + farm harvest），budget 應 ≥500k CU。請務必在交易中設定明確的 `ComputeBudgetProgram::set_compute_unit_limit(...)` 指令——預設的 200k CU 限制會靜默耗盡。
+
+## AMM v4 — 手動建構 Instruction
+
+AMM v4 沒有 Anchor crate。請手動建構 `Instruction`：
+
+```rust
+use anchor_lang::solana_program::program::invoke_signed;
+use anchor_lang::solana_program::instruction::{Instruction, AccountMeta};
+
+const AMM_V4_PROGRAM_ID: Pubkey = pubkey!("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8");
+
+// SwapBaseIn discriminator is 9.
+let mut data = vec![9u8];
+data.extend_from_slice(&amount_in.to_le_bytes());
+data.extend_from_slice(&minimum_amount_out.to_le_bytes());
+
+let ix = Instruction {
+    program_id: AMM_V4_PROGRAM_ID,
+    accounts: vec![
+        AccountMeta::new_readonly(token_program_id, false),
+        AccountMeta::new(amm_id, false),
+        AccountMeta::new_readonly(amm_authority, false),
+        // ... remaining accounts per products/amm-v4/instructions ...
+    ],
+    data,
+};
+invoke_signed(&ix, &account_infos, signer_seeds)?;
+```
+
+完整帳戶列表請見 [`products/amm-v4/code-demos`](/zh-Hant/products/amm-v4/code-demos)。
+
+## Farm v6 — reward-pair remaining accounts
+
+Farm v6 的 `Deposit` / `Withdraw` / `Harvest` 在 remaining accounts 中使用 `(reward_vault_i, user_reward_ata_i)` 配對模式。確切順序：
+
+```
+remaining_accounts = [
+    reward_vault_0, user_reward_ata_0,
+    reward_vault_1, user_reward_ata_1,
+    ...
+]
+```
+
+每個**活躍**（執行中或已結束但未領取）獎勵槽位一個配對。省略未使用的槽位；程式依 `farm_state.reward_infos[i].reward_state` 進行調度。
+
+## 測試 CPI 流程
+
+本地開發需要在您的測試 validator 中提供 Raydium 程式。選項如下：
+
+1. **`anchor test` 搭配 program clone** — 在 `Anchor.toml` 中：
+
+   ```toml
+   [test.validator]
+   clone = [
+     { address = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK" },  # CPMM
+     { address = "CLMM...program-id..." },                          # CLMM
+     { address = "farm-v6-program-id..." },                         # farm v6
+   ]
+   ```
+
+   這會將 mainnet 上已部署的位元組碼拉取到您的本地 validator。
+
+2. **Devnet** — Raydium 以與 mainnet 相同的 program ID 將所有程式部署到 devnet。執行 `anchor test --provider.cluster devnet` 以連接至線上程式碼。
+
+3. **本地部署** — clone Raydium 倉庫並 `anchor deploy` 到本地 validator。增加測試循環的額外負擔，但允許您修改被呼叫方以進行除錯。
+
+## 相關連結
+
+- [`products/cpmm/code-demos`](/zh-Hant/products/cpmm/code-demos)、[`products/clmm/code-demos`](/zh-Hant/products/clmm/code-demos)、[`products/amm-v4/code-demos`](/zh-Hant/products/amm-v4/code-demos)、[`products/farm-staking/code-demos`](/zh-Hant/products/farm-staking/code-demos) — 各產品專屬 CPI 範例。
+- [`sdk-api/anchor-idl`](/zh-Hant/sdk-api/anchor-idl) — IDL 擷取與客戶端重新產生。
+- [`integration-guides/cpi-integration`](/zh-Hant/integration-guides/cpi-integration) — 更高層次的模式：escrow、vault、aggregator 組合。
+
+資料來源：
+
+- [raydium-cp-swap](https://github.com/raydium-io/raydium-cp-swap)
+- [raydium-clmm](https://github.com/raydium-io/raydium-clmm)
+- [Anchor CPI 文件](https://www.anchor-lang.com/docs/cross-program-invocations)

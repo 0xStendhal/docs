@@ -1,0 +1,235 @@
+---
+title: "AMM v4 账户"
+description: "AMM v4 池的完整账户清单——AmmInfo、TargetOrders、OpenOrders、金库、LP mint、authority——以及池所绑定的 OpenBook 账户。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/amm-v4/accounts)
+</Info>
+
+<Info>
+  AMM v4 的账户数量远多于 CPMM 或 CLMM，因为每次操作都会涉及 OpenBook 状态。本页将账户分为"池自有"和"OpenBook 所有"两个部分，方便集成者快速区分。
+</Info>
+
+## 账户清单
+
+AMM v4 池在创建时绑定到唯一一个 OpenBook 市场。完整的实时账户结构如下：
+
+| 类别 | 账户 | 所有者 | 作用 |
+|------|------|--------|------|
+| Pool | `AmmInfo` | AMM v4 program | 池状态：已累计费用、状态、金库引用及 OpenBook 市场引用。 |
+| Pool | `amm_authority` | AMM v4 program | 程序拥有的 PDA，用于签署金库转账。所有 AMM v4 池共享。 |
+| Pool | `amm_open_orders` | OpenBook | 该池在此市场上的 OpenBook `OpenOrders` 账户。 |
+| Pool | `amm_target_orders` | AMM v4 program | 池侧目标限价单网格，用于向 OpenBook 挂单。 |
+| Pool | `pool_coin_token_account` | SPL Token | 池的 coin 侧金库（`amm_authority` 的 ATA）。 |
+| Pool | `pool_pc_token_account` | SPL Token | 池的 pc 侧金库。 |
+| Pool | `lp_mint` | SPL Token | 可替换的 LP mint。 |
+| Pool | `pool_withdraw_queue` | AMM v4 program | 延迟提款的历史队列；当前保持零长度。 |
+| Pool | `pool_temp_lp` | AMM v4 program | `Initialize` 期间使用的辅助 LP 账户。 |
+| Market (OpenBook) | `serum_market` | OpenBook | 市场本身（base/quote mint、vault signer 等）。 |
+| Market | `serum_bids`, `serum_asks` | OpenBook | 买卖挂单队列。 |
+| Market | `serum_event_queue` | OpenBook | 待处理事件（成交、撤单）。 |
+| Market | `serum_coin_vault`, `serum_pc_vault` | SPL Token | OpenBook 市场级金库。 |
+| Market | `serum_vault_signer` | OpenBook | 市场级 PDA，用于签署 `serum_*_vault` 转账。 |
+
+注意：为保持向后兼容性，AMM v4 的 IDL 和字段名中仍保留"serum"前缀。在当前语境中，它指代 OpenBook 市场。
+
+## `AmmInfo`
+
+池的根状态账户。体积较大（约 752 字节），因为它内联存储了池和 OpenBook 的引用。
+
+```rust
+// programs/amm/src/state.rs (abridged; field order / names follow the IDL)
+pub struct AmmInfo {
+    pub status: u64,           // bitmask: swap/deposit/withdraw/crank enabled
+    pub nonce:  u64,           // bump used to derive amm_authority
+    pub order_num: u64,
+    pub depth: u64,
+    pub coin_decimals: u64,
+    pub pc_decimals:   u64,
+    pub state:         u64,    // internal state machine
+    pub reset_flag:    u64,
+    pub min_size:      u64,
+    pub vol_max_cut_ratio: u64,
+    pub amount_wave: u64,
+    pub coin_lot_size: u64,    // mirrors OpenBook market
+    pub pc_lot_size:   u64,
+    pub min_price_multiplier: u64,
+    pub max_price_multiplier: u64,
+    pub sys_decimal_value: u64,
+
+    pub fees: Fees,            // trade/protocol/fund fee rates
+    pub state_data: StateData,
+
+    // Pool-owned accounts:
+    pub coin_vault: Pubkey,
+    pub pc_vault:   Pubkey,
+    pub coin_vault_mint: Pubkey,
+    pub pc_vault_mint:   Pubkey,
+    pub lp_mint:  Pubkey,
+    pub open_orders: Pubkey,   // pool's OpenOrders on OpenBook
+    pub market: Pubkey,        // OpenBook market
+    pub market_program: Pubkey, // OpenBook program ID
+    pub target_orders: Pubkey,
+    pub withdraw_queue: Pubkey,
+    pub lp_vault:       Pubkey, // = pool_temp_lp
+    pub owner: Pubkey,          // admin (multisig)
+    pub lp_reserve: u64,
+    pub padding: [u64; 3],
+}
+
+pub struct Fees {
+    pub min_separate_numerator:   u64,     // 5
+    pub min_separate_denominator: u64,     // 10_000
+    pub trade_fee_numerator:      u64,     // 25  → used by OpenBook integration
+    pub trade_fee_denominator:    u64,     // 10_000
+    pub pnl_numerator:            u64,     // 12  → protocol's share OF the swap fee
+    pub pnl_denominator:          u64,     // 100 → so 12/100 = 12% of fee, = 0.03% of volume
+    pub swap_fee_numerator:       u64,     // 25  → 0.25% gross swap fee
+    pub swap_fee_denominator:     u64,     // 10_000
+}
+
+pub struct StateData {
+    pub need_take_pnl_coin: u64,
+    pub need_take_pnl_pc:   u64,
+    pub total_pnl_pc:   u64,
+    pub total_pnl_coin: u64,
+    pub pool_open_time: u64,
+    pub punish_pc_amount: u64,
+    pub punish_coin_amount: u64,
+    pub orderbook_to_init_time: u64,
+    pub swap_coin_in_amount: u128,
+    pub swap_pc_out_amount:  u128,
+    pub swap_acc_pc_fee:    u64,
+    pub swap_pc_in_amount:  u128,
+    pub swap_coin_out_amount: u128,
+    pub swap_acc_coin_fee:  u64,
+}
+```
+
+面向集成者的关键字段：
+
+- **`coin_vault`**、**`pc_vault`** — 池的 SPL Token 金库。按 Serum/OpenBook 惯例，`coin` 为 `token_0`（base），`pc` 为 `token_1`（quote）。
+- **`coin_decimals`**、**`pc_decimals`** — 与对应 mint 的精度一致。
+- **`open_orders`**、**`target_orders`**、**`market`** — 必须传入每条 swap/deposit/withdraw 指令。
+- **`fees.swap_fee_numerator / swap_fee_denominator`** — 综合交易费率。默认值 `25 / 10_000 = 0.25%`。
+- **`status`** — 操作开关的位掩码，可由管理员通过 `AdminSetStatus` 设置。
+- **`state_data.need_take_pnl_*`** — 已累计费用与已划拨金额之间的差值。`TakePnl` 会将其清零。
+
+## OpenBook 连接
+
+<Note>
+  **已不再活跃。** AMM v4 池不再向 OpenBook 共享流动性——限价单网格已停用。本节描述的 OpenBook 账户仍存在于每个池的 `AmmInfo` 中，并且 V1 swap 入口（以及 `Initialize`、`Deposit`、`Withdraw`）仍会对其进行验证以保持向后兼容，但这些账户在链上实际处于空状态。请使用 **V2 swap 入口**（[`SwapBaseInV2` / `SwapBaseOutV2`](/zh/products/amm-v4/instructions)），这些入口完全跳过上述账户，是当前的规范执行路径。
+</Note>
+
+当你对 AMM v4 池调用任何 **V1** 读写指令时，必须传入 OpenBook 账户。程序会重新推导并验证这些账户，传入不匹配的账户集会导致回滚。（V2 swap 变体完全不需要这些账户。）
+
+```ts
+const market = ...;  // OpenBook market PublicKey
+
+// Fields OpenBook exposes on its market account:
+const marketDecoded = OpenBookMarket.decode(marketAccountData);
+const {
+  bids:           serumBids,
+  asks:           serumAsks,
+  eventQueue:     serumEventQueue,
+  requestQueue:   serumRequestQueue,
+  baseVault:      serumCoinVault,
+  quoteVault:     serumPcVault,
+  vaultSignerNonce,
+} = marketDecoded;
+
+const serumVaultSigner = PublicKey.createProgramAddressSync(
+  [market.toBuffer(), u64ToBytes(vaultSignerNonce)],
+  OPENBOOK_PROGRAM_ID,
+);
+```
+
+AMM 的 `amm_open_orders` 是 OpenBook 拥有的账户，持有池在该市场上的限价单状态：活跃订单、已结算余额、推荐人等。`amm_target_orders` 是 AMM 侧账户：它存储 AMM *预期*的网格（每个订单槽的价格/数量），程序可据此快速比对当前已挂单状态，并下单/撤单补差。
+
+## Authority PDA
+
+整个 AMM v4 程序只有一个 `amm_authority` PDA。其种子简单（`["amm authority"]`），bump 存储在每个 `AmmInfo` 上。该 authority 为所有 AMM v4 池的所有代币转移签名。
+
+```ts
+const AMM_V4_PROGRAM_ID = new PublicKey(
+  "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
+);
+const [ammAuthority] = PublicKey.findProgramAddressSync(
+  [Buffer.from("amm authority")],
+  AMM_V4_PROGRAM_ID,
+);
+```
+
+此外还有一个**池级别**的 authority，按池推导，用于签署 OpenBook 操作（在本程序的设计中，上述 `amm_authority` 实际上同时覆盖了两者；不同版本使用不同的推导方式，请在代码中确认具体池的 `AmmInfo.nonce`）。
+
+## 金库
+
+池的 SPL Token 金库是标准代币账户，其 `owner` 为 `amm_authority`。这些账户不是 ATA——它们的地址是特定的 PDA，在 `Initialize` 时使用种子 `["amm_associated_seed", coin_mint_or_pc_mint, market, amm_id]` 推导而来。地址存储在 `AmmInfo` 中；推导过程属于一次性操作。
+
+**不**支持 Token-2022。程序对所有金库操作硬编码了 SPL Token 的 program ID。尝试将 AMM v4 池绑定到 Token-2022 mint 会在 `Initialize` 时失败。
+
+## LP mint
+
+经典的 SPL Token mint，其 authority 为 `amm_authority`。总供应量反映 LP 对池的所有权份额；燃烧 LP 将按比例从两个金库返还代币。由于 AMM v4 早于 CPMM，池状态中没有 `lp_supply` 镜像字段——请直接读取 mint 的链上供应量。
+
+## Status 位掩码
+
+`AmmInfo.status` 控制各项操作的开关。各位含义如下（位置可能因程序版本而异，请以源代码为准）：
+
+| 位 | 标志 | 效果 |
+|----|------|------|
+| 0 | `SWAP_DISABLED` | `Swap*` 拒绝执行。 |
+| 1 | `DEPOSIT_DISABLED` | `Deposit` 拒绝执行。 |
+| 2 | `WITHDRAW_DISABLED` | `Withdraw` 拒绝执行。 |
+| 3 | `CLMM_LIKE_MIGRATE` | 运维使用的迁移开关标志。 |
+
+Raydium 多签通过 `AdminCancelOrders`、`AdminSetParams` 等指令设置这些位。
+
+## 观测 / 预言机
+
+**AMM v4 没有专用的观测账户。** 其他需要链上 TWAP 的协议通常间接消费 OpenBook 的成交价，或读取链下数据。如果你需要有程序支持的 Raydium TWAP，请使用 CPMM 或 CLMM。
+
+## 从零推导池的账户
+
+由于 AMM v4 并非为确定性的逐对 PDA 设计（早于该 Solana 惯例），规范的 `amm_id` 是一个**种子密钥对**，推导方式如下：
+
+```
+ammId = createWithSeed(
+  owner: ammAuthority,
+  seed:  marketPubkey.toBase58().slice(0, 32),
+  programId: AMM_V4_PROGRAM_ID,
+)
+```
+
+同样的种子密钥模式适用于 `amm_open_orders`、`amm_target_orders`、`amm_withdraw_queue`、`pool_temp_lp`、`pool_coin_token_account`、`pool_pc_token_account` 和 `lp_mint`。SDK 和 API 已为你预计算这些地址；参见 `raydium-sdk-v2` 的 `Liquidity.getAssociatedPoolKeys`。
+
+实际使用中，集成者通过 `GET https://api-v3.raydium.io/pools/info/ids?ids=<POOL_ID>` 或 SDK 读取池的完整账户集。手动推导极少需要。
+
+## 生命周期快速参考
+
+| 事件 | 创建的账户 | 销毁的账户 |
+|------|-----------|-----------|
+| `Initialize2` | `amm_info`、`amm_open_orders`、`amm_target_orders`、金库、`lp_mint`、`pool_withdraw_queue`、`pool_temp_lp` | — |
+| `Deposit` | —（可能创建用户 LP ATA） | — |
+| `Withdraw` | — | — |
+| `SwapBaseIn` / `SwapBaseOut` | —（可能创建用户 ATA） | — |
+| `TakePnl` | — | — |
+| `MonitorStep`（crank） | — | — |
+
+池及其账户永久存在。即使流动性被全部撤出，`AmmInfo` 仍会保留。
+
+## 延伸阅读
+
+- **数学与费率计算**：[`products/amm-v4/math`](/zh/products/amm-v4/math)。
+- **费用分配及与 CPMM/CLMM 的对比**：[`products/amm-v4/fees`](/zh/products/amm-v4/fees)。
+- **指令账户列表**：[`products/amm-v4/instructions`](/zh/products/amm-v4/instructions)。
+- **OpenBook 账户推导**：OpenBook 程序文档（[`github.com/openbook-dex/program`](https://github.com/openbook-dex/program)）。
+
+参考来源：
+
+- [Raydium AMM 程序 — `raydium-io/raydium-amm`](https://github.com/raydium-io/raydium-amm)
+- [`reference/program-addresses`](/zh/reference/program-addresses)——规范 program ID
+- OpenBook / Serum 协议——对手方账户

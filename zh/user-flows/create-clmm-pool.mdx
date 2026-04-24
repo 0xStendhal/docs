@@ -1,0 +1,256 @@
+---
+title: "创建 CLMM 池"
+description: "集中流动性池的完整创建流程：选择手续费档位、设置初始价格、开设首个仓位、验证。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/user-flows/create-clmm-pool)
+</Info>
+
+<Info>
+  CLMM 池相比 CPMM 池需要额外两项配置：**手续费档位**（预配置的 `AmmConfig`，包含固定的 `tickSpacing`）以及**初始 tick / sqrt-price**。这两项均为永久性选择——创建后无法更改手续费档位，且初始价格设置错误通常意味着需要放弃该池。请谨慎操作。
+</Info>
+
+## 所需条件
+
+- 钱包中需包含：
+  - 两种代币的 mint（任意数量均可，较少即可——仓位大小可单独设置）。
+  - ~0.3 SOL，用于池创建 + 仓位创建租金 + 优先费用。
+- 对交易对的手续费档位和典型价格区间有清晰的判断。
+
+CLMM 同时支持 SPL Token 和 Token-2022 的 mint。
+
+## 手续费档位（tickSpacing）
+
+每个手续费档位对应固定的 `tickSpacing`。间距越小 = 价格粒度越细 = 更适合稳定币对；间距越大 = 粒度越粗 = 更适合波动较大的交易对。
+
+| 手续费档位 | tickSpacing | 适用场景 |
+|----------|-------------|----------|
+| 0.01% | 1 | 稳定币对（USDC/USDT 类型） |
+| 0.05% | 10 | 相关性强的交易对（SOL/mSOL、USDC/USDY） |
+| 0.25% | 60 | 大多数波动性交易对 |
+| 1% | 200 | 长尾 / 冷门交易对 |
+
+请思考：该交易对的价格区间是否会在数周内维持在 ~1% 以内（→ 选择 0.01% 档位），还是每日波动超过 50%（→ 选择 1% 档位）？为波动性强的交易对选择过低的档位会导致 LP 持续处于区间外，颗粒无收。
+
+SDK 提供了获取可用配置的方法：
+
+```ts
+const clmmConfigs = await raydium.api.getClmmConfigs();
+// Each config: { id, index, tickSpacing, tradeFeeRate, ... }
+```
+
+## UI 操作流程
+
+在 [raydium.io/clmm/create-pool](https://raydium.io/clmm/create-pool) 页面：
+
+1. **代币对。** 与 CPMM 相同：粘贴两个 mint 地址。
+
+2. **手续费档位。** 从每个交易对的建议中选择。UI 会根据类似交易对的历史波动性高亮推荐档位。
+
+3. **初始价格。** 输入起始价格。UI 会将其对齐到最近的有效 tick 边界（tick 宽度 = `tickSpacing × 0.0001 × price`）。
+
+   如果该交易对在其他手续费档位已存在池子，UI 会预填充其价格，以避免在创建时产生套利机会。
+
+4. **首个仓位的价格区间。** 选择：
+   - 最低价格（tickLower）
+   - 最高价格（tickUpper）
+
+   UI 建议普通波动性交易对使用 ±25%，相关性强的交易对使用 ±5%。
+
+5. **存入金额。** 输入每种代币的数量。UI 会根据您的区间计算所需比例（若当前价格接近边界，比例会更加倾斜）。
+
+6. **确认并签名。** 单笔交易将创建池子状态、您的区间对应的 tick arrays、初始仓位 NFT，并向您铸造等效 LP 流动性。
+
+## 程序化操作流程
+
+```ts
+import { Raydium, TxVersion, TickUtils } from "@raydium-io/raydium-sdk-v2";
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+import Decimal from "decimal.js";
+
+const raydium = await Raydium.load({
+  connection: new Connection("https://api.mainnet-beta.solana.com"),
+  owner,
+  cluster: "mainnet",
+});
+
+// 1. Pick the fee config.
+const clmmConfigs = await raydium.api.getClmmConfigs();
+const chosen = clmmConfigs.find(c => c.tradeFeeRate === 2500); // 0.25% → tickSpacing 60
+
+// 2. Token info.
+const mintA = await raydium.token.getTokenInfo("So11111111111111111111111111111111111111112");
+const mintB = await raydium.token.getTokenInfo("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+// 3. Create the pool. Note the price is in token_b-per-token_a units.
+const initialPrice = new Decimal("100.0");  // 100 USDC per SOL
+
+const { execute, extInfo } = await raydium.clmm.createPool({
+  programId:     CLMM_PROGRAM_ID,
+  mint1:         mintA,
+  mint2:         mintB,
+  ammConfig:     chosen,
+  initialPrice,
+  startTime:     new BN(0),
+  txVersion:     TxVersion.V0,
+  computeBudgetConfig: { units: 400_000, microLamports: 50_000 },
+});
+
+await execute({ sendAndConfirm: true });
+const poolId = extInfo.address.id;
+console.log("Pool created:", poolId.toBase58());
+
+// 4. Open the first position.
+const lowerTick = TickUtils.getTickWithPriceAndTickspacing(
+  new Decimal("75"),   // min price
+  chosen.tickSpacing,
+  mintA.decimals,
+  mintB.decimals,
+);
+const upperTick = TickUtils.getTickWithPriceAndTickspacing(
+  new Decimal("125"),  // max price
+  chosen.tickSpacing,
+  mintA.decimals,
+  mintB.decimals,
+);
+
+const pool = await raydium.clmm.getPoolInfoFromRpc({ poolId });
+
+const { execute: openExec } = await raydium.clmm.openPositionFromBase({
+  poolInfo:  pool.poolInfo,
+  poolKeys:  pool.poolKeys,
+  tickLower: lowerTick,
+  tickUpper: upperTick,
+  base:      "MintA",
+  baseAmount: new BN(1_000_000_000),       // 1 SOL
+  otherAmountMax: new BN(200_000_000),     // up to 200 USDC cap
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 500_000, microLamports: 50_000 },
+});
+
+await openExec({ sendAndConfirm: true });
+```
+
+### `openPositionFromBase` 与 `openPositionFromLiquidity` 的区别
+
+- `openPositionFromBase` — 您指定一种 mint 的数量，SDK 自动计算另一种。
+- `openPositionFromLiquidity` — 您直接指定流动性值 `L`。适用于需要匹配现有仓位形态的场景。
+
+面向用户的代码使用 `FromBase`。`FromLiquidity` 适用于追踪 `L` 的 vault/bot。
+
+## 正确设置初始价格
+
+CLMM 程序使用 `sqrtPriceX64 = sqrt(initialPrice) * 2^64` 初始化池子，并四舍五入到最近的有效 tick。如果同一交易对已存在其他 CLMM 池子，请使用其当前价格作为初始价格。若不存在，则使用 CPMM 池子价格（如有）。若两者均不存在，则使用链外数据源（CoinGecko、Pyth）的市场价格。
+
+**初始价格设置错误的后果：** 第一笔交易将成为套利交易，耗尽被低估一侧的代币。您将损失价差。没有"重置价格"指令；您只能选择承受损失或关闭池子（需要提取所有流动性——此时只有您的仓位）。
+
+## 首个仓位：区间选择
+
+初始仓位决定了流动性的集中位置。参考建议：
+
+- **窄区间（±2–5%）** 适用于相关性强的交易对。资金效率高，但价格偏离时需要再平衡。
+- **中等区间（±15–30%）** 适用于 SOL/USDC 等普通波动性交易对。
+- **宽区间（±50–100%）** 适用于"一次设置、长期不管"的池子——资金效率较低，但主动管理需求更少。
+- **全范围**（`tickLower = MIN_TICK, tickUpper = MAX_TICK`）在 CLMM 内模拟 CPMM 行为。适合向后兼容的流动性场景，但失去了集中流动性的意义。
+
+两种代币的存入比例由区间决定：
+
+- 若 `current_price == (lower + upper) / 2`：50/50 均分。
+- 若 `current_price` 位于 `lower`：100% 为 mintA，mintB 为 0%。
+- 若 `current_price` 位于 `upper`：mintA 为 0%，100% 为 mintB。
+
+相关公式详见 [`algorithms/clmm-math`](/zh/algorithms/clmm-math)。
+
+## 创建后核查清单
+
+1. **池子已存在。** `raydium.clmm.getPoolInfoFromRpc({ poolId })` 应成功执行。
+
+2. **Tick arrays 已存在。** 覆盖首个仓位区间的 tick arrays 应已初始化：
+   ```ts
+   const tickArrayAddrs = TickUtils.getTickArrayAddressesForPosition({
+     poolId,
+     tickLower: lowerTick,
+     tickUpper: upperTick,
+     tickSpacing: chosen.tickSpacing,
+   });
+   for (const addr of tickArrayAddrs) {
+     const info = await connection.getAccountInfo(addr);
+     console.assert(info !== null, "Tick array missing:", addr.toBase58());
+   }
+   ```
+
+3. **仓位 NFT 在钱包中。**
+   ```ts
+   const positions = await raydium.clmm.getOwnerPositionInfo({ programId: CLMM_PROGRAM_ID });
+   console.log(positions.map(p => p.nftMint.toBase58()));
+   ```
+
+4. **测试 swap。** 一笔小额的区间内 swap 应可成功执行：
+   ```ts
+   const { remainingAccounts } = PoolUtils.computeAmountOutFormat({
+     poolInfo: pool.poolInfo,
+     poolState: pool.poolState,
+     amountIn:  new BN(10_000_000),
+     tokenIn:   mintA.address,
+     slippage:  0.01,
+   });
+   // Sanity check: remainingAccounts should have at least 1 tick array.
+   ```
+
+## 常见陷阱
+
+### 1. Tick array 租金
+
+每个 tick array 需要约 0.06 SOL 的租金。若首个仓位跨越多个 tick array，创建成本可能超过 0.3 SOL。最坏情况（最宽区间、最小 tickSpacing）：约 0.5 SOL。请合理预算。
+
+### 2. 代币顺序
+
+与 CPMM 相同，mint 顺序至关重要。SDK 会自动处理；手动构建的代码在调用程序前必须按 `mintA.pubkey < mintB.pubkey` 进行排序。
+
+### 3. 手续费档位永久锁定
+
+创建后无法更改 `AmmConfig`。若您为稳定币对选择了 1% 档位，请关闭该池子（提取所有流动性）并以正确档位重新创建。
+
+### 4. 零流动性池
+
+创建池子而不开设仓位会导致其 `liquidity` 为零。向零流动性池发起 swap 会失败回滚。SDK 的 `createPool` 仅创建状态；您必须单独调用 `openPosition`（或将两者合并为一笔交易以提升用户体验）。
+
+### 5. 超出区间的初始仓位
+
+若初始仓位的区间不包含初始价格，该仓位为"单边"仓位——只存入一种 mint，另一种为 0。用户可能对此感到困惑。请验证初始价格是否位于您选择的 `tickLower` 和 `tickUpper` 之间。
+
+### 6. 奖励设置
+
+新建的 CLMM 池没有奖励流。如需后续添加奖励，请调用 `initializeReward`：
+
+```ts
+await raydium.clmm.initRewards({
+  poolInfo:    pool.poolInfo,
+  ownerInfo:   { useSOLBalance: true },
+  rewardInfos: [{
+    mint:         rewardMintInfo,
+    rewardPerSecond: new Decimal("0.001"),
+    openTime:     Math.floor(Date.now() / 1000),
+    endTime:      Math.floor(Date.now() / 1000) + 30 * 86400,  // 30 days
+  }],
+  txVersion: TxVersion.V0,
+});
+```
+
+详情请参阅 [`products/clmm/fees`](/zh/products/clmm/fees)。
+
+## 相关链接
+
+- [`products/clmm/overview`](/zh/products/clmm/overview) — 概念模型。
+- [`products/clmm/accounts`](/zh/products/clmm/accounts) — PoolState 和 PersonalPositionState 布局。
+- [`algorithms/clmm-math`](/zh/algorithms/clmm-math) — tick 和 sqrt-price 数学原理。
+- [`user-flows/add-remove-liquidity`](/zh/user-flows/add-remove-liquidity) — 创建后管理仓位。
+
+参考资料：
+
+- Raydium SDK v2 `clmm.createPool` / `clmm.openPositionFromBase`。
+- [Uniswap V3 白皮书](https://uniswap.org/whitepaper-v3.pdf) — CLMM 数学原理来源。

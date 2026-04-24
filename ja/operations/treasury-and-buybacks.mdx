@@ -1,0 +1,166 @@
+---
+title: "Treasury & RAY バイバック"
+description: "Raydium のプロトコル手数料の流れ、それを保持するオンチェーンアドレス、そして手数料の一部を RAY に変換してプロトコル Treasury に蓄積する RAY バイバックの仕組み。すべてのアドレスはオンチェーンで検証可能です。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/operations/treasury-and-buybacks)
+</Info>
+
+<Info>
+  Raydium のプロトコルは3つのソース（CLMM、CPMM、AMM v4）から手数料を獲得し、専用の**コレクションアドレス**を通じてルーティングした後、2つの方法で運用します：USDC として Treasury に保持するか、オープンマーケットで RAY を購入してプロトコル Treasury に蓄積します。このページのすべてのアドレスはプロトコルマルチシグによって管理されています — [`security/admin-and-multisig`](/ja/security/admin-and-multisig) を参照してください。
+</Info>
+
+## 資金の流れの概要
+
+```
+Pool fees → Per-program collection address → Either:
+                                              ├── USDC treasury (for ops + grants)
+                                              └── RAY buyback → Buyback holding address
+```
+
+すべての流れにはオンチェーンアドレスがあり、直接確認できます。バイバックや Treasury の仕組みにオフチェーン要素は一切ありません。
+
+## プログラムごとの手数料コレクションアドレス
+
+スワップがプロトコル側の手数料（取引手数料のうち LP 以外の部分）を支払うと、その手数料はプログラムごとの**コレクションアドレス**に蓄積されます。各プログラムは独自のアドレスに書き込みを行い、3つのプログラムのいずれも他のプログラムのコレクションアカウントには書き込めません。
+
+| ソース | コレクションアドレス |
+|---|---|
+| **CLMM** | `projjosVCPQH49d5em7VYS7fJZzaqKixqKtus7yk416` |
+| **CPMM** | `ProCXqRcXJjoUd1RNoo28bSizAA6EEqt9wURZYPDc5u` |
+| **AMM v4 (Standard)** | `PNLCQcVCD26aC7ZWgRyr5ptfaR7bBrWdTFgRWwu2tvF` |
+
+いつでも残高を確認できます：
+
+```bash
+# List all token balances at a collection address.
+spl-token accounts --owner projjosVCPQH49d5em7VYS7fJZzaqKixqKtus7yk416
+```
+
+または Solscan から：アドレスを検索し、「Tokens」タブですべての SPL 保有トークンを確認できます。
+
+### コレクションアドレスに保持されるもの
+
+コレクションアドレスには多様なトークンが蓄積されます — 手数料を支払ったすべてのプールのクォートトークンが含まれます。SOL/USDC プールのコレクションには wSOL と USDC が、SOL/RAY プールには wSOL と RAY が保持されます（以下同様）。RAY バイバック / USDC Treasury への分割は、RAY または USDC に集約する別のステップとして実行されます。
+
+## RAY バイバック
+
+収集されたプロトコル手数料の一部は、**市場での RAY 購入**に使用されます — つまり、手数料を入力として既存の Raydium プールで RAY を購入します。買い戻された RAY は指定の保有アドレスに送られ、DAO が再展開を投票しない限り取引市場には**戻りません**。
+
+### バイバック保有アドレス
+
+| 目的 | アドレス |
+|---|---|
+| 買い戻し RAY の蓄積 | `DdHDoz94o2WJmD9myRobHCwtx1bESpHTd4SSPe6VEZaz` |
+
+このアドレスは、マルチシグが移動しない限りプロトコルの観点からは読み取り専用です。直接確認できます：
+
+```bash
+spl-token accounts --owner DdHDoz94o2WJmD9myRobHCwtx1bESpHTd4SSPe6VEZaz
+```
+
+過去のバイバック量は、Solscan 上のアドレスの着信転送ログから再構築できます。
+
+### バイバックがオープンマーケットで実施される理由
+
+Raydium のバイバックは OTC ではなく、Raydium プールを通じて実行されます。これにより：
+
+- **価格影響が可視化される** — 市場を監視している人なら誰でも、実際のプールでの買い圧力としてバイバックを確認できます。
+- **LP に還元される** — バイバックスワップの取引手数料は、バイバックがルーティングされるプールの LP に支払われます。
+- **信頼の前提を排除できる** — オフチェーンの会計処理は存在せず、チェーンが台帳です。
+
+デメリットとして、バイバックは買い側での RAY のボラティリティに寄与します。チームはこれまで、市場タイミングに関する疑念を最小限にするため、無作為な少額購入よりも定期的なサイクル（週次または隔週）でバイバックをまとめて実施してきました。
+
+### 買い戻された RAY の用途
+
+買い戻された RAY は `DdHDoz...VEZaz` に蓄積されます。DAO は以下を投票で決定できます：
+
+- **保持** — プロトコル所有の RAY リザーブとして保有する。
+- **バーン** — 回収不能なアドレスに送ることで焼却する（不可逆的な供給削減）。
+- **再展開** — プロトコル所有の流動性（POL）として再展開する — [`operations/dao-and-ray`](/ja/operations/dao-and-ray) の POL に関する議論を参照。
+- **配布** — RAY ステーカーへの追加報酬として配布する。
+
+過去の RIP ではそれぞれのオプションが使用されています。最新の投票についてはガバナンスフォーラムを確認してください。
+
+## USDC Treasury
+
+RAY バイバックに使用されなかった手数料は USDC に集約され、プログラムごとの Treasury アドレスに蓄積されます。Treasury は運営費、グラント、パートナーシップに充てられます。
+
+| ソース | Treasury アドレス |
+|---|---|
+| **CLMM** | `CHynyGLd4fDo35VP4yftAZ9724Gt49uXYXuqmdWtt68F` |
+| **CPMM** | `FS3HipLdf13nhaeN9NhRfGr1cnH84GdNEam3WHhUXVYJ` |
+
+確認方法：
+
+```bash
+spl-token accounts --owner CHynyGLd4fDo35VP4yftAZ9724Gt49uXYXuqmdWtt68F
+```
+
+これらのアドレスからの出金は、DAO の指示のもとマルチシグによって管理されます。すべての支出はオンチェーンで追跡可能です。
+
+## プール作成手数料（SOL）
+
+ユーザーが新しいプールを作成する際、一回限りの SOL 作成手数料が請求されます（レントとは別途）。作成手数料はプログラムごとのアドレスに蓄積されます。
+
+| プール種別 | 作成手数料アドレス |
+|---|---|
+| **CPMM** | `DNXgeM9EiiaAbaWvwjHj9fQQLAX5ZsfHyvmYUNRAdNC8` |
+| **AMM v4 (Standard)** | `7YttLkHDoNj9wyDur5pM1ejNaAvT9X4eqaYcHQqtj2G5` |
+
+作成手数料は SOL 建てで時間とともに蓄積されます。運営資金の一部としてプロトコル Treasury に流れます。CLMM は別途の作成手数料を請求せず、レントのみに依存しています。
+
+## 権限構造
+
+**このページのすべてのアドレスはプロトコルマルチシグによって所有されています。** 単一の鍵保有者は資金を移動できず、転送にはマルチシグ委員会による N-of-M 署名が必要です。
+
+マルチシグの構成、署名者セット、タイムロックポリシーについては [`security/admin-and-multisig`](/ja/security/admin-and-multisig) を参照してください。
+
+## 自分でフローを検証する
+
+誰でもこのドキュメントを信頼することなく Raydium の手数料フローを監査できます：
+
+1. **任意の Raydium プールからスワップトランザクションを取得する。** プロトコル手数料転送インストラクションを特定する。
+2. **その転送の宛先を追跡する。** 上記3つのコレクションアドレスのいずれかになっているはずです。
+3. **Solscan または `spl-token accounts` を使ってコレクションアドレスの残高を確認する。**
+4. **コレクションアドレスから上記のバイバック / Treasury / 作成手数料アドレスへの出金を追跡する。**
+
+期待値（上記テーブルに基づく）と実際のルーティングの間に差異があった場合は、[`security/disclosure`](/ja/security/disclosure) を通じて報告してください。
+
+## RAY トークンリファレンス
+
+参考として、正規の RAY ミントアドレス：
+
+| フィールド | 値 |
+|---|---|
+| Mint | `4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R` |
+| Decimals | 6 |
+| Mint authority | バーン済み（これ以上の供給はミントされない） |
+| Max supply | 555,000,000 |
+
+トークノミクス全体、ベスティング履歴、ユーティリティについては [`operations/dao-and-ray`](/ja/operations/dao-and-ray) を参照してください。
+
+## RAY ホワイトペーパー
+
+オリジナルの RAY トークンホワイトペーパーは、トークノミクス、配布、ユーティリティの設計根拠を解説しています。
+
+- [RAY ホワイトペーパー PDF](https://4156559138-files.gitbook.io/~/files/v0/b/gitbook-x-prod.appspot.com/o/spaces%2FKX8cS73yXvgQvrUBJnkm%2Fuploads%2Fuig8ZmmwbNohhUHpfweT%2FRaydium%20Protocol%20(RAY)%20Token%20White%20Paper%20.pdf?alt=media&token=0014ad20-79d3-4462-8f3c-027ccad05002)
+
+ホワイトペーパーは、その後にオンチェーンの実態を変更したいくつかの DAO 投票（例：RIP-7 手数料リダイレクト、RIP-12 エミッションテーパー）より以前に作成されています。現在のパラメータについては、オンチェーンの状態と最新の RIP を正とする情報源として使用してください。
+
+## 関連リンク
+
+- [`operations/dao-and-ray`](/ja/operations/dao-and-ray) — RAY トークノミクス、ガバナンス、投票。
+- [`operations/fee-parameters`](/ja/operations/fee-parameters) — AmmConfig ごとの手数料分割の設定方法。
+- [`security/admin-and-multisig`](/ja/security/admin-and-multisig) — これらのアドレスに対する権限。
+- [`reference/fee-comparison`](/ja/reference/fee-comparison) — プログラムごとの手数料ティアとプロトコルシェア。
+- [`reference/program-addresses`](/ja/reference/program-addresses) — 正規のプログラム ID。
+
+参照元：
+
+- デプロイ済み AmmConfig に設定されたプログラムごとのプロトコル手数料アカウント。
+- 各アドレスの公開オンチェーントランザクション履歴（Solscan / Solana Explorer で検証可能）。
+- DAO ガバナンスフォーラムの Treasury 運営に関する開示情報。

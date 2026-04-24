@@ -1,0 +1,218 @@
+---
+title: "遷移 AMM v4 → CPMM"
+description: "將流動性從 AMM v4 池遷移到 CPMM 池：遷移前檢查清單、腳本化流程與驗證。適用於池子操作者與個人 LP。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/user-flows/migrate-amm-v4-to-cpmm)
+</Info>
+
+<Info>
+  AMM v4 目前完全正常運作，且尚未宣布停用——遷移是一種選擇，而非強制行為。話雖如此，CPMM 提供更佳的 LP 手續費分配（預設所有手續費收入歸 LP，而 AMM v4 會抽取約 12% 的協議費），建池成本更低，支援 Token-2022，且不依賴 OpenBook。對於交易活躍的幣對，LP 手續費的提升通常足以證明遷移是值得的。
+</Info>
+
+## 為何要遷移
+
+| 維度 | AMM v4 | CPMM |
+|------|--------|------|
+| 手續費去向 | 3 bps 歸協議，22 bps 歸 LP（共 25 bps） | 全部 25 bps 歸 LP（預設） |
+| OpenBook 依賴 | 是——池子數學需要 OpenBook 市場 | 無 |
+| 建池成本 | ~0.6 SOL（OpenBook 市場 + 池子） | ~0.15 SOL |
+| Token-2022 支援 | 否 | 是 |
+| 新上架幣對路由至 | 少見 | 預設 |
+| 每筆 swap 的 CU | ~140k | ~140k（Token-2022 約 ~180k） |
+| 地址查詢表 | 較舊的 LUT（RPC 仍可解析） | 持續維護的 LUT |
+
+若您的幣對交易頻繁，單是 LP 手續費的提升就足以證明遷移的必要——12% 的交易手續費複利數月後是相當可觀的。
+
+## 遷移前檢查清單
+
+對於**池子操作者 / 項目國庫**：
+
+- [ ] 提前向 LP 公告遷移時程（Twitter、Discord、Telegram）。
+- [ ] 確定日期與時間。給予 LP 至少 48 小時的準備時間。
+- [ ] 確認目標 CPMM 池的 AmmConfig 與您想保留的 AMM v4 手續費等級相符（0.25% 是預設對應值）。
+- [ ] 準備遷移後的公告（新池子 ID、新 LP mint、新農場（如適用））。
+
+對於**個人 LP**：
+
+- [ ] 確認您正在跟隨項目的遷移計劃。若項目沒有遷移，請考慮您是否願意成為新池子中的唯一 LP。
+- [ ] 確保錢包有足夠的 SOL 支付兩次池子操作（共約 ~0.02 SOL）。
+- [ ] 記下您目前的 AMM v4 LP 餘額及預期的底層代幣金額。
+
+## 腳本化遷移：個人 LP
+
+遷移概念上很簡單：從 AMM v4 提取流動性，然後存入 CPMM。沒有專用的「遷移」指令；這是兩個獨立的操作。
+
+### 步驟 1——從 AMM v4 提取流動性
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({ connection, owner, cluster: "mainnet" });
+
+const ammV4PoolId = "LegAcyAMMv4PoolId...";
+const pool        = await raydium.liquidity.getPoolInfoFromRpc({ poolId: ammV4PoolId });
+
+// Withdraw all LP.
+const myLpBalance = /* fetch from user's LP ATA */ new BN("...");
+
+const { execute: withdrawExec } = await raydium.liquidity.removeLiquidity({
+  poolInfo: pool.poolInfo,
+  poolKeys: pool.poolKeys,
+  lpAmount: myLpBalance,
+  slippage: 0.01,
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+});
+
+await withdrawExec({ sendAndConfirm: true });
+console.log("Withdrew from AMM v4");
+```
+
+### 步驟 2——存入 CPMM
+
+```ts
+const cpmmPoolId = "NewCpmmPoolId...";
+const newPool    = await raydium.cpmm.getPoolInfoFromRpc({ poolId: cpmmPoolId });
+
+// Fetch current balances of both mints in the wallet.
+const balA = await connection.getTokenAccountBalance(userAtaA);
+const balB = await connection.getTokenAccountBalance(userAtaB);
+
+const { execute: depositExec } = await raydium.cpmm.addLiquidity({
+  poolInfo:    newPool.poolInfo,
+  poolKeys:    newPool.poolKeys,
+  inputAmount: new BN(balA.value.amount),
+  baseIn:      true,
+  slippage:    0.01,   // allow 1% ratio drift
+  txVersion:   TxVersion.V0,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+});
+
+await depositExec({ sendAndConfirm: true });
+console.log("Deposited into CPMM");
+```
+
+### 注意事項
+
+- **比例漂移**：在提取與存入之間，CPMM 池的價格可能與 AMM v4 池的價格不一致。若 CPMM 池的流動性比例差異顯著，您的部分餘額將無法完全存入（成為零頭）。請將此視為遷移成本接受。
+- **一筆交易 vs 兩筆交易**：若交易大小允許，您可以將兩個操作合併為單一的版本化交易。V0 加查詢表通常可以容納。這能保證原子性（不存在資金未在 LP 中的窗口期），但需要更多 CU。
+- **農場質押**：若您的 AMM v4 LP 已質押於農場，請先解除質押（獨立交易），然後再進行遷移。目標 CPMM 池可能有其自己的農場——請將新的 LP 代幣質押至該農場。
+
+## 腳本化遷移：項目國庫
+
+對於在 AMM v4 池中持有大量 LP 的項目，流程與上述相同，但需加入協調工作：
+
+1. **提前公告**遷移計劃。
+2. **預先建立 CPMM 池**（創建並存入初始流動性），讓 LP 有目標池子，再進行公告。
+3. **優先遷移國庫 LP**，並公開進行，以展示信心。
+4. **遷移農場**（如適用）：關閉舊農場，開設指向 CPMM LP mint 的新農場。
+5. **監控**個人 LP 的遷移進度；這將在數天至數週內陸續完成。
+6. **棄用**舊池子——讓其自然結束，或在足夠長時間後提取最後的零頭。
+
+## 驗證
+
+### 提取後
+
+```ts
+const lpBalance = await connection.getTokenAccountBalance(userAmmV4LpAta);
+console.log("AMM v4 LP balance (should be near 0):", lpBalance.value.uiAmountString);
+
+const mintABalance = await connection.getTokenAccountBalance(userAtaA);
+const mintBBalance = await connection.getTokenAccountBalance(userAtaB);
+console.log("Mint A in wallet:", mintABalance.value.uiAmountString);
+console.log("Mint B in wallet:", mintBBalance.value.uiAmountString);
+// Compare against pre-withdraw expectation.
+```
+
+### 存入後
+
+```ts
+const newLpBalance = await connection.getTokenAccountBalance(userCpmmLpAta);
+console.log("CPMM LP balance:", newLpBalance.value.uiAmountString);
+
+// Confirm pool info from chain.
+const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId: cpmmPoolId });
+console.log("Pool TVL:", pool.poolInfo.tvl);
+```
+
+### 遷移證明
+
+為了透明度（項目公告、DAO 投票等），請公開兩筆交易的簽名：
+
+```
+Withdraw from AMM v4: https://solscan.io/tx/<sig1>
+Deposit to CPMM:     https://solscan.io/tx/<sig2>
+```
+
+## 回滾考量
+
+回滾（CPMM → AMM v4）在機制上完全相同——從 CPMM 提取，存入 AMM v4。但：
+
+- **AMM v4 建池成本高昂**（~0.6 SOL），若需要創建一個不存在的池子。
+- **需要 OpenBook 市場**——AMM v4 無法在沒有對應 OpenBook 市場的情況下存在。
+- **通常沒有好處**——除非您特別需要 OpenBook 的可見性，否則 CPMM 在 LP 經濟上與 AMM v4 相當甚至更優。
+
+若遷移在某些特定方面出現問題（例如產品特定的 bug），通常的解決方式是等待 CPMM 的修補，而非回滾。
+
+## 常見疑問
+
+### 「我的 AMM v4 LP 已質押於農場。我可以遷移嗎？」
+
+請先解除質押（農場 `withdraw`），然後從 AMM v4 提取 LP，再存入 CPMM，最後若有新的 CPMM 農場則質押到該農場。共四筆交易；值得寫成腳本執行。
+
+### 「CPMM 池尚未建立。」
+
+若項目尚未建立 CPMM 池，您可以：
+
+1. 等待項目建立（較建議）。
+2. 自行建立（但這樣您需支付約 ~0.15 SOL，且您是第一個 LP——您承擔所有比例漂移的風險）。
+
+大多數 LP 應該等待。
+
+### 「我的部位很大；滑點怎麼辦？」
+
+在小型池子中，即使是 LP 提取也可能移動價格。若您提取的金額超過池子 TVL 的 10%：
+
+1. 分批提取（每次 5%）。
+2. 每批之間透過小額 swap 重新平衡。
+3. 在繼續前等待 LP 比例趨於穩定。
+
+這樣做雖然較慢，但能保值。另一種方式是與項目協調，進行同步的多 LP 遷移，以避免移動價格。
+
+### 「忘記遷移的 LP 代幣會怎樣？」
+
+它們將留在舊池子中，繼續賺取 AMM v4 的手續費分成。沒有任何機制強制您遷移。若舊池子的流動性變差，從中提取會稍微損失更多，但仍然可以操作——池子的數學機制不會隨時間退化。
+
+## 常見陷阱
+
+### 1. 目標地址的 ATA 尚未建立
+
+若您從未持有過新的 LP mint，存入操作需要先建立一個 ATA。SDK 會處理這一點；手動腳本常常忘記，並因 `AccountNotFound` 錯誤而失敗。
+
+### 2. 第二筆交易的優先費用
+
+兩筆交易都需要合理的優先費用。在網絡擁塞時，第二筆可能在第一筆確認後仍在等待——導致代幣尚未重新存入。請監控並重試。
+
+### 3. 選錯 CPMM 池
+
+同一幣對可能存在多個 CPMM 池（不同的 AmmConfigs）。請選擇 TVL 最高的，或項目明確認可的那個，而非 API 返回的第一個結果。
+
+### 4. 稅務影響
+
+在某些司法管轄區，LP 提取是應稅事件（您需要認列相對於存入基礎的損益）。遷移可能產生稅務義務。請諮詢您所在司法管轄區的相關規定。
+
+## 相關連結
+
+- [`products/cpmm/overview`](/zh-Hant/products/cpmm/overview) — 了解 CPMM。
+- [`user-flows/create-cpmm-pool`](/zh-Hant/user-flows/create-cpmm-pool) — 建立目標池子。
+- [`user-flows/add-remove-liquidity`](/zh-Hant/user-flows/add-remove-liquidity) — 存入／提取機制。
+- [`products/amm-v4/overview`](/zh-Hant/products/amm-v4/overview) — AMM v4 產品背景。
+
+資料來源：
+
+- Raydium SDK v2 `liquidity`（AMM v4）與 `cpmm` 模組。

@@ -1,0 +1,365 @@
+---
+title: "CLMM accounts"
+description: "Every account a CLMM pool touches: PoolState, AmmConfig, TickArrayState, TickArrayBitmapExtension, PersonalPositionState, ProtocolPositionState, and Observation."
+---
+
+<Info>
+  This page describes the **layout and role** of each account. Seeds are canonical and listed in [`reference/program-addresses`](/reference/program-addresses). A CLMM pool is more account-heavy than a CPMM pool because liquidity is stored sparsely across the tick range; understanding that sparsity is the bulk of this page.
+</Info>
+
+## Account inventory
+
+A live CLMM pool is described by the following account families. All are owned by the CLMM program except the two mints and their vaults.
+
+| Account | Purpose | Count per pool |
+|---------|---------|----------------|
+| `AmmConfig` | Fee tier: trade-fee rate, protocol share, fund share, default tick-spacing. Shared across all pools in this tier. | 1 (shared) |
+| `PoolState` | Current `sqrt_price_x64`, current tick, total liquidity, fee growth globals, reward info, observation pointer. | 1 |
+| `TickArrayState` | A block of `TICK_ARRAY_SIZE` adjacent ticks. Only initialized on demand. | 0 ≤ N ≤ range |
+| `TickArrayBitmapExtension` | Overflow bitmap tracking which tick arrays exist past the inline bitmap in `PoolState`. | 0 or 1 |
+| `PersonalPositionState` | One per LP position. Stores the range, liquidity, and last-seen fee/reward growth. Authority = NFT owner. | 1 per position |
+| `ProtocolPositionState` | One per `(pool, tick_lower, tick_upper)` combination. Aggregates all personal positions with the same range. | 1 per unique range |
+| Position NFT mint | Mint with supply 1, associated with `PersonalPositionState`. Transferring transfers the position. | 1 per position |
+| `ObservationState` | Ring buffer of price observations for the TWAP. | 1 |
+| `token_0_vault`, `token_1_vault` | Token accounts holding the pool's balances. Owned by pool authority. | 2 |
+
+## `PoolState`
+
+The pool's live state, read on every swap and every position change.
+
+```rust
+// programs/amm/src/states/pool.rs
+pub struct PoolState {
+    pub bump:           [u8; 1],
+    pub amm_config:     Pubkey,            // fee tier binding
+    pub owner:          Pubkey,            // admin (multisig)
+    pub token_mint_0:   Pubkey,
+    pub token_mint_1:   Pubkey,
+    pub token_vault_0:  Pubkey,
+    pub token_vault_1:  Pubkey,
+    pub observation_key: Pubkey,
+
+    pub mint_decimals_0: u8,
+    pub mint_decimals_1: u8,
+    pub tick_spacing:   u16,               // inherited from amm_config at init
+
+    pub liquidity:      u128,              // total active (in-range) liquidity
+    pub sqrt_price_x64: u128,              // Q64.64 of sqrt(price)
+    pub tick_current:   i32,               // current tick index
+
+    pub padding3:       u16,
+    pub padding4:       u16,
+
+    // Global fee growth per unit of liquidity, Q64.64.
+    pub fee_growth_global_0_x64: u128,
+    pub fee_growth_global_1_x64: u128,
+
+    // Accrued-but-not-swept protocol fees (per mint).
+    pub protocol_fees_token_0: u64,
+    pub protocol_fees_token_1: u64,
+
+    // Cumulative directional swap volume — informational, not used in math.
+    pub swap_in_amount_token_0:  u128,
+    pub swap_out_amount_token_1: u128,
+    pub swap_in_amount_token_1:  u128,
+    pub swap_out_amount_token_0: u128,
+
+    // Status bitmask: bit0 disables open-position / increase-liquidity,
+    // bit1 disables decrease-liquidity, bit2 disables collect-fee,
+    // bit3 disables collect-reward, bit4 disables swap.
+    pub status:  u8,
+    pub padding: [u8; 7],
+
+    // Live reward streams (up to REWARD_NUM = 3).
+    pub reward_infos: [RewardInfo; 3],
+
+    // Inline bitmap tracking initialized tick-arrays in the primary range.
+    pub tick_array_bitmap: [u64; 16],
+
+    pub total_fees_token_0: u64,           // lifetime counters (informational)
+    pub total_fees_claimed_token_0: u64,
+    pub total_fees_token_1: u64,
+    pub total_fees_claimed_token_1: u64,
+
+    pub fund_fees_token_0: u64,
+    pub fund_fees_token_1: u64,
+
+    pub open_time:    u64,                 // currently disabled by the program
+    pub recent_epoch: u64,
+
+    // Reserved for future upgrades.
+    pub padding1: [u64; 24],
+    pub padding2: [u64; 32],
+}
+```
+
+Fields you will actually touch:
+
+- **`sqrt_price_x64`** and **`tick_current`** are the pool's price state. They are updated together on every swap. `tick_current` is the floor of `log_{1.0001}(price)`.
+- **`liquidity`** is the **active** liquidity — the sum of `L` values for all positions whose range contains `tick_current`. It changes every time a swap crosses a tick and every time a position is opened/closed/resized.
+- **`fee_growth_global_{0,1}_x64`** are the cumulative fees earned per unit of liquidity across the entire pool history. Positions read this to compute what's owed to them.
+- **`tick_spacing`** is locked to the `AmmConfig` at initialization and never changes. It determines which tick indices are even allowed to be position endpoints.
+- **`tick_array_bitmap`** is an **inline** bitmap covering the commonly used tick range around spot price. For pools whose positions reach far out, overflow tracking lives in the separate `TickArrayBitmapExtension`.
+
+## `AmmConfig`
+
+```rust
+pub struct AmmConfig {
+    pub bump: u8,
+    pub index: u16,                       // uses "amm_config"+u16 seed
+
+    pub owner:             Pubkey,        // admin
+    pub protocol_fee_rate: u32,           // fraction of trade fee to protocol, denom 1e6
+    pub trade_fee_rate:    u32,           // trade fee in 1e6ths of volume
+    pub tick_spacing:      u16,           // default spacing for pools using this config
+    pub fund_fee_rate:     u32,           // fraction of trade fee to fund, denom 1e6
+    pub padding_u32: u32,
+
+    pub fund_owner: Pubkey,
+    pub padding: [u64; 3],
+}
+```
+
+A typical published set of CLMM fee tiers (confirm against `GET https://api-v3.raydium.io/main/clmm-config`):
+
+| Index | `trade_fee_rate` | Tick spacing | Typical use |
+|-------|------------------|--------------|-------------|
+| 0 | `100` (0.01%) | 1 | Stable pairs, USDC/USDT |
+| 1 | `500` (0.05%) | 10 | Correlated blue-chips |
+| 2 | `2_500` (0.25%) | 60 | Standard pairs |
+| 3 | `10_000` (1.00%) | 200 | Volatile or long-tail |
+
+`protocol_fee_rate` and `fund_fee_rate` are fractions of the trade fee; same convention as CPMM. See [`products/clmm/fees`](/products/clmm/fees).
+
+## `TickArrayState`
+
+CLMM does not store a single record per tick. That would be billions of accounts. Instead it groups **`TICK_ARRAY_SIZE` adjacent initialized-or-not ticks** (typically 60 or 88 depending on program version) into a `TickArrayState` that is lazily created on first use.
+
+```rust
+pub const TICK_ARRAY_SIZE: usize = 60;
+pub const TICK_ARRAY_SIZE_USIZE: usize = 60;
+
+pub struct TickArrayState {
+    pub pool_id:                Pubkey,
+    pub start_tick_index:       i32,                            // lowest tick in this array
+    pub ticks:                  [TickState; TICK_ARRAY_SIZE],   // 60 entries
+    pub initialized_tick_count: u8,
+    pub recent_epoch:           u64,
+    pub padding:                [u8; 107],
+}
+
+pub struct TickState {
+    pub tick:                       i32,
+    pub liquidity_net:              i128,                       // ΔL when crossing this tick upward
+    pub liquidity_gross:            u128,                       // total L referencing this tick
+    pub fee_growth_outside_0_x64:   u128,                       // see math.mdx
+    pub fee_growth_outside_1_x64:   u128,
+    pub reward_growths_outside_x64: [u128; 3],
+    pub padding:                    [u32; 13],
+}
+```
+
+Rules:
+
+- A position endpoint tick *t* must satisfy `t % tick_spacing == 0`. The program rejects off-spacing positions.
+- The tick's **array** is located at `floor(t / (TICK_ARRAY_SIZE * tick_spacing)) * (TICK_ARRAY_SIZE * tick_spacing)`.
+- A tick array is initialized lazily: the first position or swap that touches an uninitialized array creates it, paying the rent.
+- A tick array is **closeable** only when `initialized_tick_count == 0` — i.e., no tick in it is referenced. The SDK surfaces this as `ClosePosition` indirectly via cleanup helpers.
+
+### `TickArrayBitmapExtension`
+
+`PoolState.tick_array_bitmap` (inline) covers the "close to spot" range — ±1,024 tick arrays. Outside that range (for extreme tick values), the program maintains an extension account:
+
+```rust
+pub struct TickArrayBitmapExtension {
+    pub pool_id: Pubkey,
+    pub positive_tick_array_bitmap: [[u64; 8]; 14],
+    pub negative_tick_array_bitmap: [[u64; 8]; 14],
+}
+```
+
+If your position's range is "normal", you never think about the extension account. Full-range positions (e.g., `(MIN_TICK, MAX_TICK)`) require it; the SDK resolves it for you.
+
+## Positions
+
+A CLMM position is a **bundle** of three accounts plus a mint:
+
+### Position NFT mint
+
+An SPL Token mint with supply 1. The mint's address is a deterministic PDA; the position NFT in the owner's wallet is just an ATA holding that single token. Transferring the NFT is how a position changes hands — the program keys authorization to the **current holder of the NFT's ATA balance**, not to a Pubkey stored in state.
+
+### `PersonalPositionState`
+
+One per open position. Keyed off the NFT mint.
+
+```rust
+pub struct PersonalPositionState {
+    pub bump: [u8; 1],
+    pub nft_mint: Pubkey,                 // this position's NFT mint
+    pub pool_id:  Pubkey,
+
+    pub tick_lower_index: i32,
+    pub tick_upper_index: i32,
+
+    pub liquidity: u128,                  // this position's L
+
+    // Fee-growth snapshots at last time the position was touched.
+    pub fee_growth_inside_0_last_x64: u128,
+    pub fee_growth_inside_1_last_x64: u128,
+    pub token_fees_owed_0: u64,           // accrued since last collect
+    pub token_fees_owed_1: u64,
+
+    pub reward_infos: [PositionRewardInfo; 3],
+    pub recent_epoch: u64,
+    pub padding: [u64; 7],
+}
+
+pub struct PositionRewardInfo {
+    pub growth_inside_last_x64: u128,
+    pub reward_amount_owed: u64,
+}
+```
+
+### `ProtocolPositionState`
+
+One per `(pool, tick_lower, tick_upper)`. Multiple personal positions with the same range share it; it is what the tick map actually references for aggregate liquidity bookkeeping.
+
+```rust
+pub struct ProtocolPositionState {
+    pub bump: u8,
+    pub pool_id: Pubkey,
+    pub tick_lower_index: i32,
+    pub tick_upper_index: i32,
+    pub liquidity: u128,                  // sum of all personal position Ls in this range
+
+    pub fee_growth_inside_0_last_x64: u128,
+    pub fee_growth_inside_1_last_x64: u128,
+    pub token_fees_owed_0: u64,
+    pub token_fees_owed_1: u64,
+
+    pub reward_growth_inside: [u128; 3],
+    pub padding: [u64; 7],
+}
+```
+
+Why two layers? The pool-level math operates on **ranges**, not on individual positions. The protocol position is what ticks reference. Each personal position is then a fractional claim against its protocol position, settled at collect time.
+
+## Observation
+
+```rust
+pub const OBSERVATION_NUM: usize = 100;
+
+pub struct Observation {
+    pub block_timestamp: u32,
+    pub tick_cumulative: i64,                            // Σ tick_current × Δt
+    pub padding:         [u64; 4],
+}
+
+pub struct ObservationState {
+    pub initialized:       bool,
+    pub recent_epoch:      u64,
+    pub observation_index: u16,
+    pub pool_id:           Pubkey,
+    pub observations:      [Observation; OBSERVATION_NUM], // 100 entries
+    pub padding:           [u64; 4],
+}
+```
+
+CLMM's observation buffer stores a **cumulative tick**, not a cumulative price. External consumers compute the geometric-mean price over an interval from `(tick_cumulative[t1] − tick_cumulative[t0]) / (t1 − t0)` and then `price = 1.0001 ** tick`. See [`algorithms/clmm-math`](/algorithms/clmm-math).
+
+## Deriving the key accounts
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+
+const CLMM_PROGRAM_ID = new PublicKey(
+  "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
+); // see reference/program-addresses
+
+function i32ToBytes(n: number): Buffer {
+  const b = Buffer.alloc(4);
+  b.writeInt32BE(n);
+  return b;
+}
+
+export function deriveClmmAccounts(
+  ammConfig: PublicKey,
+  token0Mint: PublicKey,           // must already be sorted
+  token1Mint: PublicKey,
+) {
+  const [poolState] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool"), ammConfig.toBuffer(),
+     token0Mint.toBuffer(), token1Mint.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  const [observation] = PublicKey.findProgramAddressSync(
+    [Buffer.from("observation"), poolState.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  const [tickArrayBitmapExtension] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_tick_array_bitmap_extension"), poolState.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  return { poolState, observation, tickArrayBitmapExtension };
+}
+
+export function deriveTickArray(
+  pool: PublicKey,
+  startTickIndex: number,
+) {
+  const [tickArray] = PublicKey.findProgramAddressSync(
+    [Buffer.from("tick_array"), pool.toBuffer(), i32ToBytes(startTickIndex)],
+    CLMM_PROGRAM_ID,
+  );
+  return tickArray;
+}
+
+export function derivePositionAccounts(
+  nftMint: PublicKey,
+  pool: PublicKey,
+  tickLower: number,
+  tickUpper: number,
+) {
+  const [personalPosition] = PublicKey.findProgramAddressSync(
+    [Buffer.from("position"), nftMint.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  const [protocolPosition] = PublicKey.findProgramAddressSync(
+    [Buffer.from("position"),
+     pool.toBuffer(),
+     i32ToBytes(tickLower),
+     i32ToBytes(tickUpper)],
+    CLMM_PROGRAM_ID,
+  );
+  return { personalPosition, protocolPosition };
+}
+```
+
+The exact seed strings should always be double-checked against the on-chain IDL and [`reference/program-addresses`](/reference/program-addresses).
+
+## Lifecycle quick reference
+
+| Event | Accounts created | Accounts destroyed |
+|-------|------------------|---------------------|
+| `CreatePool` | `poolState`, `observation`, `token_0_vault`, `token_1_vault` | — |
+| `OpenPosition[WithToken22Nft]` | NFT mint + ATA, `personalPosition`, (often) `protocolPosition`, possibly new `tickArrayState`(s), `tickArrayBitmapExtension` if not yet existing | — |
+| `IncreaseLiquidity` | Possibly new `tickArrayState`(s) | — |
+| `DecreaseLiquidity` | — | Possibly closes tick entries (but not the array) |
+| `ClosePosition` | — | NFT mint, `personalPosition` |
+| `SwapV2` | Possibly new `tickArrayState` | — |
+| `CollectRewards` | — | — |
+| `UpdateRewardInfos` | — | — |
+
+Tick arrays and the bitmap extension persist until no tick in them is referenced. The SDK and UI surface "cleanup" helpers that close unreferenced accounts and refund rent.
+
+## What to read where
+
+- **Tick math and range mechanics**: [`products/clmm/ticks-and-positions`](/products/clmm/ticks-and-positions).
+- **Swap walk and fee-growth math**: [`products/clmm/math`](/products/clmm/math).
+- **Instruction account lists**: [`products/clmm/instructions`](/products/clmm/instructions).
+- **Fees and reward accrual**: [`products/clmm/fees`](/products/clmm/fees).
+- **Canonical program IDs and seeds**: [`reference/program-addresses`](/reference/program-addresses).
+
+Sources:
+
+- [`raydium-io/raydium-clmm` — `programs/amm/src/states`](https://github.com/raydium-io/raydium-clmm)

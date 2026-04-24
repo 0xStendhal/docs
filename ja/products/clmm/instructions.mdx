@@ -1,0 +1,334 @@
+---
+title: "CLMMインストラクション"
+description: "CLMMインストラクション完全リファレンス：プールのライフサイクル、ポジション管理、スワップ、リポートストリーム。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/clmm/instructions)
+</Info>
+
+<Info>
+  このページは [`products/clmm/accounts`](/ja/products/clmm/accounts)（アカウントの説明）および [`products/clmm/math`](/ja/products/clmm/math)（数学的説明）と対になっています。引数とアカウントの順序についての正式なリファレンスです。具体的なバイトレイアウトはIDLを参照してください。
+</Info>
+
+## インストラクション一覧
+
+| グループ | インストラクション | 備考 |
+|-------|-------------|-------|
+| 管理者 | `CreateAmmConfig` | 新しい手数料ティアを定義する。 |
+| 管理者 | `UpdateAmmConfig` | 既存のティアのレートを変更する。 |
+| 管理者 | `UpdatePoolStatus` | プールの操作を一時停止/再開する。 |
+| 管理者 | `CreateSupportMintAssociated` | Token-2022のMint拡張設定をCLMMプールで使用できるようホワイトリストに追加する。 |
+| 管理者 | `CreateOperationAccount` | プログラムレベルのオペレーションアカウントを初期化する（一度だけ）。 |
+| 管理者 | `UpdateOperationAccount` | オペレーションアカウントのホワイトリストを変更する。 |
+| プール | `CreatePool` | `AmmConfig`に紐付けられたCLMMプールを初期化する。 |
+| ポジション | `OpenPosition` / `OpenPositionV2` / `OpenPositionWithToken22Nft` | ポジションNFTをMintする。`OpenPositionV2`はV1を置き換える（ビットマップ拡張スロットを持つ新しいアカウントレイアウト）；`OpenPositionWithToken22Nft`はポジションNFTをSPL TokenではなくToken-2022として発行する。新しいコードではV2またはToken-2022バリアントを使用すること。 |
+| ポジション | `IncreaseLiquidity` / `IncreaseLiquidityV2` | 既存のポジションに流動性を追加する。 |
+| ポジション | `DecreaseLiquidity` / `DecreaseLiquidityV2` | 流動性を削除し、未払い手数料を回収する。 |
+| ポジション | `ClosePosition` | NFTをバーンし、`PersonalPositionState`をクローズする。 |
+| ポジション | `CloseProtocolPosition` | 管理者用：参照していたすべての`PersonalPosition`レコードがクローズされた後、`ProtocolPositionState` PDAを廃止する。 |
+| スワップ | `Swap` / `SwapV2` | 一定流動性スワップ；V2はToken-2022 vaultサポートを追加。 |
+| スワップ | `SwapRouterBaseIn` | マルチホップ。ルーターが使用する。 |
+| 手数料 | `CollectProtocolFee` | プロトコル手数料の管理者スイープ。 |
+| 手数料 | `CollectFundFee` | ファンド手数料の管理者スイープ。 |
+| リワード | `InitializeReward` | プールに新しいリワードストリームを追加する。 |
+| リワード | `SetRewardParams` | 既存のリワードのエミッションレート/終了時刻を変更する。 |
+| リワード | `UpdateRewardInfos` | リワードの成長を現時点まで精算する（スワップ/ポジション変更のたびに呼ばれる）。 |
+| リワード | `TransferRewardOwner` | リワードストリームの設定やトップアップができる権限を移転する。 |
+| リワード | `CollectRemainingRewards` | リワードストリームの`end_time`経過後、未配分トークンをファンダーに払い戻す。 |
+| ユーティリティ | `InitTickArray` | ティック配列アカウントを初期化する（多くの場合`OpenPosition`と一緒にバンドルされる）。 |
+
+管理者専用インストラクション（`CreateAmmConfig`、`UpdateAmmConfig`、`UpdatePoolStatus`、`CreateSupportMintAssociated`、`CreateOperationAccount`、`UpdateOperationAccount`、`CloseProtocolPosition`）はプログラムにハードコードされた`admin`公開鍵でゲートされています。リワードストリーム管理インストラクション（`TransferRewardOwner`、`CollectRemainingRewards`）は、プログラム管理者ではなくリワードファンダーでゲートされます。
+
+V2サフィックスは「vault/NFTでToken-2022をサポート、ビットマップ拡張スロットが必要」を意味します。SDKは新しいプールに対してデフォルトでV2を選択します。
+
+## `CreatePool`
+
+**引数**
+
+```
+sqrt_price_x64: u128           // initial price
+open_time:      u64            // swaps rejected before this time
+```
+
+**アカウント（抜粋）**
+
+| # | 名前 | W | S | 備考 |
+|---|------|---|---|-------|
+| 1 | `pool_creator` | W | S | |
+| 2 | `amm_config` |   |   | 選択した手数料ティア。 |
+| 3 | `pool_state` | W |   | ここで`init`。 |
+| 4 | `token_mint_0` |   |   | ソート済み。 |
+| 5 | `token_mint_1` |   |   | |
+| 6 | `token_vault_0` | W |   | ここで`init`、pool authority PDA所有。 |
+| 7 | `token_vault_1` | W |   | |
+| 8 | `observation_state` | W |   | ここで`init`。 |
+| 9 | `tick_array_bitmap_extension` | W |   | ここで`init`（V2）。 |
+| 10 | `token_program` |   |   | |
+| 11 | `token_program_2022` |   |   | |
+| 12 | `system_program`, `rent` |   |   | |
+
+**前提条件**
+
+- `token_mint_0 < token_mint_1`（バイト順）。
+- `amm_config.disable_create_pool == false`。
+- MintがToken-2022拡張ホワイトリストで拒否されていないこと。
+
+**事後条件**
+
+- `pool_state.sqrt_price_x64 = sqrt_price_x64`、`tick_current = floor(log_{1.0001}(price))`。
+- `pool_state.liquidity = 0`（ポジションなし）。
+
+## `OpenPositionV2` / `OpenPositionWithToken22Nft`
+
+既存のプール内に新しいポジションを作成する。
+
+**引数**
+
+```
+tick_lower_index: i32
+tick_upper_index: i32
+tick_array_lower_start_index: i32
+tick_array_upper_start_index: i32
+liquidity:  u128              // desired L (or 0 to use amounts below)
+amount_0_max: u64
+amount_1_max: u64
+with_metadata: bool           // write NFT metadata (Metaplex)
+base_flag: Option<bool>       // true = fit to amount0; false = fit to amount1
+```
+
+**アカウント（抜粋）**
+
+| # | 名前 | W | S |
+|---|------|---|---|
+| 1 | `payer` | W | S |
+| 2 | `position_nft_owner` |   |   |
+| 3 | `position_nft_mint` | W | S (keypair) |
+| 4 | `position_nft_account` | W |   | NFTに対するオーナーのATA。 |
+| 5 | `metadata_account` | W |   | Metaplex（任意、`with_metadata`の場合）。 |
+| 6 | `pool_state` | W |   |
+| 7 | `protocol_position` | W |   | この範囲で最初のポジションの場合に作成。 |
+| 8 | `tick_array_lower` | W |   | 未初期化の場合に作成。 |
+| 9 | `tick_array_upper` | W |   | 同様。 |
+| 10 | `personal_position` | W |   | ここで作成。 |
+| 11 | `token_account_0`, `token_account_1` | W |   | ユーザーのソースATA。 |
+| 12 | `token_vault_0`, `token_vault_1` | W |   | |
+| 13 | `rent`, `system_program`, `token_program` |   |   | |
+| 14 | `associated_token_program` |   |   | |
+| 15 | `metadata_program` |   |   | 任意。 |
+| 16 | `token_program_2022` |   |   | V2。 |
+| 17 | `vault_0_mint`, `vault_1_mint` |   |   | V2。 |
+| 18 | `tick_array_bitmap_extension` | W |   | V2（タッチされた場合）。 |
+
+**数学** — [`products/clmm/math`](/ja/products/clmm/math)を参照。`base_flag`に基づき、プログラムは`liquidity`または`(amount_0_max, amount_1_max)`から実際の`L`と実際に消費されるトークン量を解決します。
+
+**前提条件**
+
+- `tick_lower < tick_upper`、両方が`pool.tick_spacing`の倍数で`[MIN_TICK, MAX_TICK]`の範囲内。
+- 必要なティック配列が渡され初期化済み（またはトランザクション内の`InitTickArray` CPIでここに作成）。
+- ユーザーがソースATAに少なくとも`amount_0_max`と`amount_1_max`を保有していること。
+
+**事後条件**
+
+- `personal_position`が存在し、`liquidity`が設定され、`fee_growth_inside_last`がスナップショットされている。
+- `protocol_position.liquidity += L`および手数料成長スナップショットが更新される。
+- `tick_lower`と`tick_upper`のティック配列エントリが更新される（`liquidity_gross += L`、`liquidity_net ± L`）。
+- ポジションが範囲内の場合（`tick_lower ≤ tick_current < tick_upper`）、`pool_state.liquidity += L`。
+
+**よくあるエラー** — `InvalidTickIndex`、`NotApproved`、`ZeroAmountSpecified`、`TransactionTooLarge`（ティック配列が多すぎる場合）。
+
+## `IncreaseLiquidityV2`
+
+既存のオープンポジションに流動性を追加する。
+
+**引数**
+
+```
+liquidity: u128
+amount_0_max: u64
+amount_1_max: u64
+base_flag: Option<bool>
+```
+
+**アカウント** — `OpenPosition`と同様、NFT Mint部分を除く（ポジションはすでに存在し、NFTはオーナーの1トークン保有ATAとして渡される）。
+
+**効果**
+
+- `amount_0_actual` / `amount_1_actual`をユーザー → vaultに転送する。
+- `personal_position.liquidity`、`protocol_position.liquidity`、`pool_state.liquidity`（範囲内の場合）をインクリメントする。
+- **前回のタッチ以降に発生した手数料とリワードを回収**し、`tokens_fees_owed_{0,1}` / `reward_amount_owed`にクレジットする。これらは増加時ではなく、`DecreaseLiquidity`または`CollectReward`時にのみ払い出される。
+
+## `DecreaseLiquidityV2`
+
+ポジションから流動性を削除する。
+
+**引数**
+
+```
+liquidity: u128
+amount_0_min: u64
+amount_1_min: u64
+```
+
+**アカウント** — `IncreaseLiquidity`と同じ形状。
+
+**効果**
+
+- 現在の`sqrt_price_x64`に基づき、削除された`L`に対する`(amount_0, amount_1)`を計算する。
+- 前回のタッチ以降に発生した手数料/リワードを精算する（`IncreaseLiquidity`と同様）。
+- vaultからユーザーへ`amount_0 + fees_owed_0`と`amount_1 + fees_owed_1`を転送する。
+- 流動性カウンターをデクリメントする；新しい`personal_position.liquidity == 0`の場合、そのポジションは`ClosePosition`の対象となる。
+
+**スリッページ** — `amount_0_min`と`amount_1_min`は、出力側のToken-2022転送手数料を差し引いたユーザーが受け入れる最低額。
+
+## `ClosePosition`
+
+ポジションNFTをバーンし、`PersonalPositionState`をクローズする。
+
+**前提条件**
+
+- `personal_position.liquidity == 0`。
+- `tokens_fees_owed_{0,1} == 0`。
+- すべてのリワードカウンター`reward_amount_owed == 0`。
+
+（つまり、先にすべてを回収し、ゼロまで減少させること。）
+
+**効果**
+
+- NFTをバーンする。
+- NFT Mintアカウントと`personal_position`アカウントをクローズし、レントを`payer`に返却する。
+
+## `SwapV2`
+
+`is_base_input`に応じて、完全入力または完全出力で流動性カーブを走査する。
+
+**引数**
+
+```
+amount: u64                  // input if is_base_input=true, output otherwise
+other_amount_threshold: u64  // min out or max in
+sqrt_price_limit_x64: u128   // hard bound; 0 ⇒ unbounded
+is_base_input: bool
+```
+
+**アカウント（抜粋）**
+
+| # | 名前 | W | S | 備考 |
+|---|------|---|---|-------|
+| 1 | `payer` |   | S | |
+| 2 | `amm_config` |   |   | |
+| 3 | `pool_state` | W |   | |
+| 4 | `input_token_account` | W |   | |
+| 5 | `output_token_account` | W |   | |
+| 6 | `input_vault` | W |   | |
+| 7 | `output_vault` | W |   | |
+| 8 | `observation_state` | W |   | |
+| 9 | `token_program` |   |   | |
+| 10 | `token_program_2022` |   |   | V2。 |
+| 11 | `memo_program` |   |   | V2（一部のToken-2022パスで必須）。 |
+| 12 | `input_vault_mint`, `output_vault_mint` |   |   | V2。 |
+| 13 | `tick_array_bitmap_extension`（任意） | W |   | スワップが拡張領域に入る場合。 |
+| 14+ | `tick_array`（残り） | W |   | 想定されるスワップ範囲をカバーするのに十分な配列数。 |
+
+呼び出し元は想定されるスワップ走査をカバーするティック配列のランク付きリストを渡し、プログラムは必要な数だけ使用します。SDKは`PoolUtils.computeAmountOutFormat`またはAPIのquoteエンドポイントを通じてこのリストを計算します。
+
+**前提条件**
+
+- `pool_state.status`がスワップを許可していること。
+- `now >= open_time`。
+- `sqrt_price_limit_x64`が方向に対して`sqrt_price_x64`の正しい側にあること。
+
+**よくあるエラー** — `ExceededSlippage`、`SqrtPriceLimitOverflow`、`TickArrayNotFound`、`LiquidityInsufficient`。
+
+## `CollectProtocolFee` / `CollectFundFee`
+
+CPMMの`CollectProtocolFee` / `CollectFundFee`と同一の形状。署名者は`AmmConfig.owner` / `AmmConfig.fund_owner`と一致する必要があります。プールのvaultから受取人へ発生したプロトコル/ファンド手数料をスイープし、対応する`PoolState.protocol_fees_*` / `fund_fees_*`フィールドをゼロにします。
+
+## `InitializeReward`
+
+プールに新しいリワードストリームを追加する。一度に最大3つのストリームを有効にできます。
+
+**引数**
+
+```
+open_time:     u64
+end_time:      u64
+emissions_per_second_x64: u128   // Q64.64
+```
+
+**アカウント**
+
+| # | 名前 | W | S |
+|---|------|---|---|
+| 1 | `reward_funder` | W | S |
+| 2 | `funder_token_account` | W |   |
+| 3 | `amm_config` |   |   |
+| 4 | `pool_state` | W |   |
+| 5 | `operation_state` |   |   | リワード作成をゲートするCLMMオペレーションステートPDA。 |
+| 6 | `reward_token_mint` |   |   |
+| 7 | `reward_token_vault` | W |   | ここで`init`。 |
+| 8 | `reward_token_program` |   |   |
+| 9 | `system_program`, `rent` |   |   |
+
+**前提条件**
+
+- プールで現在アクティブなストリームが3未満であること。
+- このインストラクションの一部として、ファンダーが`total_emission = emissions_per_second × (end_time − open_time)`分のリワードトークンをvaultに入金すること。
+- `operation_state`に従ってリワードMintがホワイトリストに登録されていること。
+
+## `SetRewardParams`
+
+既存のリワードストリームの延長、トップアップ、またはエミッションレートの変更。通常はプール作成者またはRaydiumマルチシグが呼び出します。制約はオンチェーンに存在します：通常、`end_time`の延長やエミッションの増加は可能ですが、遡って削減することはできません。`operation_state`のオーナーリストを確認してください。
+
+## `UpdateRewardInfos`
+
+純粋な帳簿管理 — `emissions_per_second × Δt / liquidity`を乗算して現時点まで`reward_growth_global_x64`を精算します。すべての流動性タッチインストラクションから内部的に呼ばれます。外部のアクター（UI、クランク）がトリガーしたい場合があるため、スタンドアロンのインストラクションとして公開されています。
+
+## `CollectReward`
+
+ポジションオーナーが未払いのリワードトークンを請求する。
+
+**アカウント**
+
+| # | 名前 | W | S |
+|---|------|---|---|
+| 1 | `nft_owner` |   | S |
+| 2 | `nft_account` |   |   | ポジションNFTを保有するオーナーのATA。 |
+| 3 | `personal_position` | W |   |
+| 4 | `pool_state` | W |   |
+| 5 | `protocol_position` | W |   |
+| 6 | `reward_token_vault` | W |   |
+| 7 | `recipient_token_account` | W |   |
+| 8 | `token_program` |   |   |
+| 9 | `token_program_2022` |   |   |
+
+**効果**
+
+- リワードの成長を精算する（手数料と同じパターン）。
+- 未払い額を受取人ATAに転送し、`reward_amount_owed[i]`をゼロにする。
+
+## 状態変化マトリクス
+
+| インストラクション | `pool.liquidity` | `pool.fee_growth_global` | `pool.reward_growth_global` | `personal_position.liquidity` | ティック配列 |
+|-------------|------------------|---------------------------|------------------------------|--------------------------------|------------|
+| `CreatePool` | 0 | 0 | — | — | — |
+| `OpenPosition` | 範囲内なら+ | — | — | 新規 | liquidity_gross/netを追加 |
+| `IncreaseLiquidity` | 範囲内なら+ | 未払い精算 | 未払い精算 | + | 調整 |
+| `DecreaseLiquidity` | 範囲内なら− | 未払い精算 | 未払い精算 | − | 調整 |
+| `ClosePosition` | — | — | — | 破棄 | — |
+| `SwapV2` | クロス時に± | + | — | — | クロス＆外側をフリップ |
+| `UpdateRewardInfos` | — | — | + | — | — |
+| `CollectReward` | — | — | 未払い精算 | — | — |
+
+## 次のステップ
+
+- [`products/clmm/code-demos`](/ja/products/clmm/code-demos) — 実行可能なTypeScriptサンプル。
+- [`products/clmm/fees`](/ja/products/clmm/fees) — 手数料とリワード発生の詳細。
+- [`reference/error-codes`](/ja/reference/error-codes) — 完全なCLMM Anchorエラーテーブル。
+
+ソース：
+
+- [`raydium-io/raydium-clmm` — `programs/amm/src/instructions`](https://github.com/raydium-io/raydium-clmm)
+- Raydium SDK v2 — `@raydium-io/raydium-sdk-v2`

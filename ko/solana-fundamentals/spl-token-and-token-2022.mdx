@@ -1,0 +1,287 @@
+---
+title: "SPL Token과 Token-2022"
+description: "Raydium이 운영하는 두 가지 토큰 표준 — 레거시 SPL Token 프로그램과 확장 기능이 지원되는 Token-2022 프로그램. 각각의 정의, 차이점, 그리고 어떤 Raydium 제품이 무엇을 지원하는지 설명합니다."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/solana-fundamentals/spl-token-and-token-2022)
+</Info>
+
+<Info>
+  Solana의 모든 거래 가능한 자산 — Raydium 풀의 base 및 quote 자산 포함 — 은 두 프로그램 중 하나에 의해 발행된 토큰입니다: 레거시 **SPL Token** 프로그램 또는 그 후속인 **Token-2022**. 이 두 프로그램은 서로 다른 주소에 위치한 별개의 프로그램으로, 계정 레이아웃과 확장 시맨틱스가 다릅니다. Raydium은 둘 다 지원하지만, 모든 곳에서 지원되는 것은 아닙니다: CPMM, CLMM, Farm v6는 Token-2022 mint를 허용하지만 AMM v4는 그렇지 않습니다. 어떤 풀과 통합하기 전에 이 구분을 이해하는 것이 필수적입니다.
+</Info>
+
+## 두 프로그램
+
+| | SPL Token | Token-2022 |
+|--|-----------|------------|
+| Program ID | `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` | `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb` |
+| 출시 | 2020 | 2022 |
+| 계정 크기 (token account) | 165 B | 165 B + 확장 기능 (가변) |
+| 확장 기능 | 없음 | 있음 — 17개 이상의 공식 확장 |
+| 레거시 호환성 | 완전 지원 | mint별 선택적 지원 |
+
+두 프로그램 모두 Solana Labs 팀(현재 Anza)이 유지 관리하며 `solana-program-library` 저장소에 있습니다.
+
+## 왜 두 개의 프로그램인가?
+
+SPL Token은 순방향 호환성을 위해 동결되었습니다 — 바이트코드는 사실상 불변이며, 전체 생태계를 위한 깔끔한 기준선 역할을 합니다. 사용 사례가 늘어남에 따라 (전송 수수료를 원하는 스테이블코인, 세밀한 동결 권한이 필요한 기관 mint, 메타데이터 포인터가 필요한 NFT), Solana 팀은 SPL Token을 업그레이드하는 대신 별도의 확장 가능한 프로그램인 **Token-2022**를 도입했습니다. 이는 기존 통합을 보존하고 각 mint가 필요한 확장 기능만 선택적으로 사용할 수 있게 합니다.
+
+Token-2022는 기능면에서는 SPL Token의 완전한 상위 집합이지만, 주소 공간에서는 그렇지 않습니다: 두 프로그램은 공존하며, 특정 주소의 mint는 둘 중 하나에만 속합니다.
+
+## 계정 구조
+
+### Mint 계정
+
+토큰의 정체성을 정의합니다.
+
+SPL Token mint (82 바이트):
+
+```
+u32   mint_authority_option
+Pubkey mint_authority
+u64   supply
+u8    decimals
+bool  is_initialized
+u32   freeze_authority_option
+Pubkey freeze_authority
+```
+
+Token-2022 mint: 동일한 기본 레이아웃에, 기본 구조 뒤에 0개 이상의 **확장 TLV** (type-length-value) 레코드가 추가됩니다.
+
+### Token 계정
+
+특정 소유자의 특정 mint 잔액을 보유합니다.
+
+SPL Token 계정 (165 바이트):
+
+```
+Pubkey mint
+Pubkey owner
+u64    amount
+u32    delegate_option
+Pubkey delegate
+u8     state         // initialized, frozen
+u32    is_native_option
+u64    is_native
+u64    delegated_amount
+u32    close_authority_option
+Pubkey close_authority
+```
+
+Token-2022 계정: 동일한 기본 구조에, 확장 기능이 활성화된 경우 확장 TLV 레코드가 추가됩니다.
+
+## Token-2022 확장 기능
+
+확장 기능은 mint 또는 계정에 추가할 수 있는 모듈식 기능입니다. 각 확장은 별도의 TLV 레코드입니다. Raydium에서 주요한 확장들:
+
+### Transfer fee (전송 수수료)
+
+mint가 모든 전송에 비율 수수료를 부과할 수 있습니다. 수수료는 설정된 출금 권한자에게 전달됩니다. Raydium CPMM과 CLMM에서 `SwapV2`를 통해 지원됩니다 — 프로그램이 환율 계산 시 수수료를 반영하므로 풀 수학이 일관성을 유지합니다.
+
+```rust
+let extension = TransferFeeConfig {
+    transfer_fee_config_authority,
+    withdraw_withheld_authority,
+    withheld_amount: 0,
+    older_transfer_fee: ...,
+    newer_transfer_fee: ...,
+};
+```
+
+### Transfer hook (전송 훅)
+
+mint가 모든 전송 시 런타임이 호출하는 프로그램을 가리킵니다. 훅 프로그램은 전송을 거부하거나 부작용을 수행할 수 있습니다(컴플라이언스 상태 업데이트, 로그 기록 등). Raydium CPMM/CLMM은 `SwapV2`를 통해 훅을 호출합니다 — 트랜잭션에는 훅 프로그램과 필요한 추가 계정이 포함됩니다.
+
+### Interest-bearing (이자 발생)
+
+온체인 잔액이 설정된 비율로 이자를 발생시킵니다. 실제 발행이 아닌 표시 전용(시간이 지남에 따라 잔액이 더 높게 표시됨)이며, 기본 공급량은 변하지 않습니다.
+
+### Mint close authority
+
+공급량이 0에 도달하면 mint를 닫을 수 있게 합니다.
+
+### Permanent delegate (영구 위임자)
+
+지정된 지갑이 어떤 계정에서든 무조건적으로 토큰을 전송하거나 소각할 수 있습니다. **Raydium은 이 확장이 있는 mint에 대한 풀 생성을 차단합니다** — 풀 예비금을 압수할 수 없다는 불변성과 호환되지 않습니다.
+
+### Non-transferable (전송 불가)
+
+토큰이 발행된 계정에서 이동할 수 없습니다. **Raydium은 풀 생성을 차단합니다** — 거래 불가능한 자산은 LP 풀의 base 또는 quote가 될 수 없습니다.
+
+### Default account state (기본 계정 상태)
+
+이 mint에 대한 새 토큰 계정은 기본적으로 동결되어 있으며 동결 권한자가 해제해야 합니다. 사용 가능하지만 드뭅니다.
+
+### Confidential transfer (기밀 전송)
+
+잔액과 전송 금액이 암호화됩니다. Raydium은 기밀 전송 mint를 지원하지 않습니다(풀 수학은 평문 잔액이 필요합니다).
+
+### Metadata pointer + token metadata
+
+Token-2022 mint를 위해 Metaplex 메타데이터를 대체합니다. Raydium 풀 목록에 지원됩니다.
+
+### Group / Member pointer
+
+mint를 그룹에 속하는 것으로 선언합니다(예: NFT 컬렉션). 정보 제공용으로, Raydium은 이를 표시에 사용합니다.
+
+전체 목록은 [공식 Token-2022 확장 페이지](https://spl.solana.com/token-2022/extensions)를 참조하세요.
+
+## Raydium 제품별 지원 범위
+
+| 제품 | SPL Token | Token-2022 | 비고 |
+|---------|-----------|------------|-------|
+| AMM v4 | 예 | 아니오 | OpenBook 통합은 SPL Token 필요 |
+| CPMM | 예 | 예 | Token-2022 풀에는 `SwapV2` 필요 |
+| CLMM | 예 | 예 | Token-2022 풀에는 `SwapV2` 필요 |
+| Farm v6 | 예 | 예 | stake mint 및 reward mint 모두 지원 |
+| LaunchLab | 예 | 예 | 졸업한 CPMM 풀은 Token-2022 지원 상속 |
+
+Raydium 풀의 mint 적격성 — 목록에 없는 한 모든 확장 허용:
+
+- **차단됨**: non-transferable, permanent delegate, confidential transfer, default account state (거부된 구성).
+- **조건부 허용** (LP가 위험을 감수해야 함): transfer fee, transfer hook, freeze authority 활성화.
+- **완전 허용**: interest-bearing, metadata pointer, group pointer, mint close authority.
+
+`getPoolInfoFromRpc` 응답에는 mint의 확장 플래그가 포함됩니다 — LP하기 전에 클라이언트가 확인해야 합니다.
+
+## Token 계정 표준
+
+### Associated Token Account (ATA)
+
+두 프로그램 모두 **Associated Token Account** 규약을 공유합니다: Associated Token Program(`ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL`)을 통해 `[owner, programId, mint]`에서 파생된 PDA입니다. Solana의 거의 모든 사용자 토큰 계정은 ATA입니다.
+
+```ts
+import { getAssociatedTokenAddressSync } from "@solana/spl-token";
+
+// SPL Token
+const ata = getAssociatedTokenAddressSync(mint, owner);
+
+// Token-2022
+const ata22 = getAssociatedTokenAddressSync(
+  mint,
+  owner,
+  false,               // allowOwnerOffCurve
+  TOKEN_2022_PROGRAM_ID,
+);
+```
+
+ATA 프로그램은 mint를 소유하는 토큰 프로그램에 따라 적절한 토큰 프로그램이 소유하는 계정을 생성합니다.
+
+### Non-ATA 토큰 계정
+
+지갑은 단일 mint에 대해 여러 토큰 계정을 가질 수 있으며, ATA는 단지 규약일 뿐입니다. 예를 들어 풀 vault는 ATA가 아니라 — 풀 프로그램의 PDA로, 풀의 예비금을 보유합니다.
+
+## mint가 어떤 프로그램에 속하는지 감지
+
+모든 mint의 계정에는 SPL Token 또는 Token-2022를 가리키는 `owner` 필드가 있습니다:
+
+```ts
+const mintInfo = await connection.getAccountInfo(mintPubkey);
+if (mintInfo.owner.equals(TOKEN_PROGRAM_ID)) {
+  console.log("SPL Token mint");
+} else if (mintInfo.owner.equals(TOKEN_2022_PROGRAM_ID)) {
+  console.log("Token-2022 mint");
+}
+```
+
+Raydium SDK는 이 감지를 자동으로 처리합니다 — `getPoolInfoFromRpc`는 클라이언트가 올바른 ATA를 구성할 수 있도록 토큰별로 적절한 `programId`를 반환합니다.
+
+## 프로그램별 Swap 명령어
+
+Raydium의 CPMM과 CLMM은 각각 두 가지 swap 명령어를 가집니다:
+
+| 명령어 | 지원 mint |
+|-------------|-----------------|
+| `Swap` / `SwapBaseInput` (레거시) | SPL Token 전용 |
+| `SwapV2` / `SwapBaseInputV2` | SPL Token 및 Token-2022 모두 |
+
+`SwapV2`는 추가 계정이 필요합니다: 양쪽의 mint 계정, 각 측의 토큰 프로그램(서로 다를 수 있으므로), 그리고 transfer-hook mint의 경우 훅 프로그램과 필요한 계정들.
+
+한쪽이라도 Token-2022인 경우 클라이언트는 항상 `SwapV2`를 사용해야 합니다; `SwapV2`는 SPL 전용 풀에서도 작동하지만, 레거시 `Swap`이 컴퓨팅 비용이 더 저렴합니다.
+
+SDK는 올바른 변형을 자동으로 선택합니다.
+
+## SPL Token 프로젝트를 Token-2022로 마이그레이션
+
+Token-2022는 mint 레벨에서 드롭인 교체가 아닙니다 — 주소 X의 mint는 SPL 또는 Token-2022 중 하나이며, 이는 생성 시 고정됩니다. "마이그레이션"하려면:
+
+1. 원하는 확장 기능으로 Token-2022 하에 새 mint를 생성합니다.
+2. 기존 SPL mint 보유자가 새 mint로 교환할 수 있는 swap/wrap 메커니즘을 제공합니다.
+3. 모든 LP 풀, farm, 통합을 새 mint를 참조하도록 업데이트합니다.
+
+이는 부담이 큽니다. SPL로 출시된 대부분의 프로젝트는 특정 확장 기능 필요성이 이전을 강제하지 않는 한 SPL을 유지합니다.
+
+## 실제 예제: transfer fee가 있는 Token-2022 mint 생성
+
+```ts
+import {
+  Connection, Keypair, SystemProgram, Transaction, sendAndConfirmTransaction,
+} from "@solana/web3.js";
+import {
+  TOKEN_2022_PROGRAM_ID, ExtensionType, createInitializeMintInstruction,
+  getMintLen, createInitializeTransferFeeConfigInstruction,
+} from "@solana/spl-token";
+
+const connection = new Connection("https://api.mainnet-beta.solana.com");
+const payer      = Keypair.generate();
+const mint       = Keypair.generate();
+
+const extensions    = [ExtensionType.TransferFeeConfig];
+const mintLen       = getMintLen(extensions);
+const rentLamports  = await connection.getMinimumBalanceForRentExemption(mintLen);
+
+const tx = new Transaction().add(
+  SystemProgram.createAccount({
+    fromPubkey:       payer.publicKey,
+    newAccountPubkey: mint.publicKey,
+    space:            mintLen,
+    lamports:         rentLamports,
+    programId:        TOKEN_2022_PROGRAM_ID,
+  }),
+  createInitializeTransferFeeConfigInstruction(
+    mint.publicKey,
+    payer.publicKey,                  // transfer fee authority
+    payer.publicKey,                  // withdraw-withheld authority
+    50,                               // 50 bps = 0.5%
+    BigInt(1_000_000),                // max fee per transfer (smallest units)
+    TOKEN_2022_PROGRAM_ID,
+  ),
+  createInitializeMintInstruction(
+    mint.publicKey,
+    9,                                // decimals
+    payer.publicKey,                  // mint authority
+    null,                             // freeze authority
+    TOKEN_2022_PROGRAM_ID,
+  ),
+);
+
+await sendAndConfirmTransaction(connection, tx, [payer, mint]);
+```
+
+이 mint는 Raydium CPMM 풀에 LP할 수 있으며, swapper는 풀의 swap 수수료에 더해 0.5% transfer fee를 지불하게 됩니다.
+
+## 보안 고려 사항
+
+Token-2022 mint에 LP하거나 스왑하기 전에:
+
+- **`freeze_authority` 확인**. null이 아니고 중앙화된 주체가 보유한 경우, 해당 주체가 여러분의 ATA(및 풀 vault)를 동결할 수 있습니다.
+- **`transfer_hook` 확인**. 훅 프로그램이 임의로 전송을 차단할 수 있습니다 — 훅의 소스를 직접 조사하세요(DYOR).
+- **`transfer_fee` 확인**. 예상 swap 출력에서 수수료를 반영하세요.
+- **`permanent_delegate` 및 `non_transferable` 확인**. Raydium의 프로그램은 이를 거부하지만, 커스텀 통합을 구축하는 경우 확인하세요.
+
+전체 위험 수용 프레임워크는 [`security/oracle-and-token-risks`](/ko/security/oracle-and-token-risks)를 참조하세요.
+
+## 관련 문서
+
+- [`solana-fundamentals/account-model`](/ko/solana-fundamentals/account-model) — 일반 계정 모델.
+- [`reference/token-2022-support`](/ko/reference/token-2022-support) — CPMM 및 CLMM의 Token-2022 세부 사항.
+- [`security/oracle-and-token-risks`](/ko/security/oracle-and-token-risks) — 악의적인 mint 확장으로 인한 위험.
+
+참고 자료:
+
+- [SPL Token 문서](https://spl.solana.com/token).
+- [Token-2022 문서](https://spl.solana.com/token-2022) — 전체 확장 목록.
+- [Associated Token Account](https://spl.solana.com/associated-token-account).

@@ -1,0 +1,287 @@
+---
+title: "SPL Token と Token-2022"
+description: "Raydium が対応する2つのトークン標準 — レガシー SPL Token プログラムと拡張機能対応の Token-2022 プログラム。それぞれの概要、違い、および Raydium のどの製品がどちらをサポートするか。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/solana-fundamentals/spl-token-and-token-2022)
+</Info>
+
+<Info>
+  Solana 上で取引可能なすべてのアセット（Raydium プールのベースおよびクォートアセットを含む）は、2つのプログラムのいずれか — レガシー **SPL Token** プログラム、またはその後継である **Token-2022** — によってミントされたトークンです。これらは別々のアドレスに存在する別々のプログラムであり、アカウントレイアウトと拡張機能のセマンティクスが異なります。Raydium は両方をサポートしていますが、すべての場所でサポートされているわけではありません: CPMM、CLMM、Farm v6 は Token-2022 のミントを受け入れますが、AMM v4 は受け入れません。いずれかのプールと統合する前に、この区別を理解することが不可欠です。
+</Info>
+
+## 2つのプログラム
+
+| | SPL Token | Token-2022 |
+|--|-----------|------------|
+| プログラム ID | `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` | `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb` |
+| リリース | 2020 | 2022 |
+| アカウントサイズ（トークンアカウント） | 165 B | 165 B + 拡張機能（可変） |
+| 拡張機能 | なし | あり — 17以上の公式拡張機能 |
+| レガシー互換性 | 完全 | ミントごとのオプトイン |
+
+どちらも Solana Labs チーム（現 Anza）によってメンテナンスされており、`solana-program-library` リポジトリに存在します。
+
+## なぜ2つのプログラムがあるのか
+
+SPL Token は前方互換性のためにフリーズされています — そのバイトコードは事実上不変であり、エコシステム全体のクリーンなベースラインを提供します。ユースケースが拡大するにつれて（振替手数料を必要とするステーブルコイン、細かいフリーズ権限を必要とする機関向けミント、メタデータポインタが必要な NFT など）、Solana チームは SPL Token をアップグレードするのではなく、**Token-2022** を別の拡張可能なプログラムとして導入しました。これにより、既存の統合が保護され、各ミントが必要とする拡張機能だけを選択できます。
+
+Token-2022 は機能的には SPL Token の厳密なスーパーセットですが、アドレス空間においてはそうではありません: 2つのプログラムは共存しており、特定のアドレスのミントはそのどちらか一方にのみ属します。
+
+## アカウント構造
+
+### ミントアカウント
+
+トークンのアイデンティティを定義します。
+
+SPL Token ミント（82バイト）:
+
+```
+u32   mint_authority_option
+Pubkey mint_authority
+u64   supply
+u8    decimals
+bool  is_initialized
+u32   freeze_authority_option
+Pubkey freeze_authority
+```
+
+Token-2022 ミント: ベースと同じレイアウトに加え、ベースの後に0個以上の **拡張機能 TLV**（type-length-value）レコードが追加されます。
+
+### トークンアカウント
+
+特定のオーナーのために特定のミントの残高を保持します。
+
+SPL Token アカウント（165バイト）:
+
+```
+Pubkey mint
+Pubkey owner
+u64    amount
+u32    delegate_option
+Pubkey delegate
+u8     state         // initialized, frozen
+u32    is_native_option
+u64    is_native
+u64    delegated_amount
+u32    close_authority_option
+Pubkey close_authority
+```
+
+Token-2022 アカウント: ベースは同じで、拡張機能がアクティブな場合は拡張機能 TLV レコードが追加されます。
+
+## Token-2022 拡張機能
+
+拡張機能は、ミントまたはアカウントに付加できるモジュール式の機能です。各拡張機能は個別の TLV レコードです。Raydium にとって重要なものを紹介します:
+
+### 振替手数料（Transfer fee）
+
+ミントはすべての転送に対してパーセンテージ手数料を請求できます。手数料は設定された引き出し権限を持つアカウントに送られます。Raydium CPMM および CLMM では `SwapV2` を通じてサポートされており — プログラムは交換レートを計算する際に手数料を考慮するため、プールの計算は一貫性を保ちます。
+
+```rust
+let extension = TransferFeeConfig {
+    transfer_fee_config_authority,
+    withdraw_withheld_authority,
+    withheld_amount: 0,
+    older_transfer_fee: ...,
+    newer_transfer_fee: ...,
+};
+```
+
+### 振替フック（Transfer hook）
+
+ミントは、ランタイムがすべての転送時に呼び出すプログラムを指定できます。フックプログラムは転送を拒否したり、副作用を実行したりできます（コンプライアンス状態の更新、ログ記録など）。Raydium CPMM/CLMM は `SwapV2` を通じてフックを呼び出します — トランザクションにはフックプログラムと必要な追加アカウントが含まれます。
+
+### 利息付き（Interest-bearing）
+
+オンチェーンの残高が設定されたレートで利息を積み立てます。実際のミントではなく表示のみ（残高は時間とともに増加して見える）で、実際のサプライは変わりません。
+
+### ミントクローズ権限（Mint close authority）
+
+サプライがゼロになったときにミントをクローズできるようにします。
+
+### 永続デリゲート（Permanent delegate）
+
+指定されたウォレットが任意のアカウントからトークンを無条件に転送または焼却できます。**Raydium はこの拡張機能を持つミントのプール作成をブロックします** — プールリザーブが差し押さえられないという不変条件と互換性がありません。
+
+### 転送不可（Non-transferable）
+
+トークンはミントされたアカウントから移動できません。**Raydium はプール作成をブロックします** — 取引不可能なアセットは LP プールのベースまたはクォートになれません。
+
+### デフォルトアカウント状態（Default account state）
+
+このミントの新しいトークンアカウントはデフォルトでフリーズされており、フリーズ権限によってフリーズを解除する必要があります。使用可能ですがまれです。
+
+### 機密転送（Confidential transfer）
+
+残高と転送金額が暗号化されます。Raydium は機密転送ミントをサポートしていません（プールの計算には平文の残高が必要です）。
+
+### メタデータポインタ + トークンメタデータ（Metadata pointer + token metadata）
+
+Token-2022 ミントの Metaplex メタデータを置き換えます。Raydium プールのリスティングでサポートされています。
+
+### グループ / メンバーポインタ（Group / Member pointer）
+
+ミントをグループ（例: NFT コレクション）に属するものとして宣言します。情報提供目的で、Raydium は表示に使用します。
+
+完全なリストは [Token-2022 公式拡張機能ページ](https://spl.solana.com/token-2022/extensions) を参照してください。
+
+## Raydium の各製品がサポートする内容
+
+| 製品 | SPL Token | Token-2022 | 備考 |
+|---------|-----------|------------|-------|
+| AMM v4 | あり | なし | OpenBook 統合には SPL Token が必要 |
+| CPMM | あり | あり | Token-2022 プールには `SwapV2` が必要 |
+| CLMM | あり | あり | Token-2022 プールには `SwapV2` が必要 |
+| Farm v6 | あり | あり | ステークミントおよびリワードミントの両方でサポート |
+| LaunchLab | あり | あり | 卒業した CPMM プールは Token-2022 サポートを継承 |
+
+Raydium プールのミント適格性 — 以下に記載のない限りすべての拡張機能は許可:
+
+- **ブロック**: 転送不可、永続デリゲート、機密転送、デフォルトアカウント状態（拒否された設定において）。
+- **注意事項付きで許可**（LP はリスクを受け入れる必要あり）: 振替手数料、振替フック、フリーズ権限アクティブ。
+- **完全に許可**: 利息付き、メタデータポインタ、グループポインタ、ミントクローズ権限。
+
+`getPoolInfoFromRpc` のレスポンスにはミントの拡張機能フラグが含まれています — クライアントは LP 前に確認する必要があります。
+
+## トークンアカウント標準
+
+### Associated Token Account（ATA）
+
+両方のプログラムは **Associated Token Account** の規則を共有しています: Associated Token Program（`ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL`）を通じて `[owner, programId, mint]` から導出された PDA です。Solana 上のほぼすべてのユーザートークンアカウントは ATA です。
+
+```ts
+import { getAssociatedTokenAddressSync } from "@solana/spl-token";
+
+// SPL Token
+const ata = getAssociatedTokenAddressSync(mint, owner);
+
+// Token-2022
+const ata22 = getAssociatedTokenAddressSync(
+  mint,
+  owner,
+  false,               // allowOwnerOffCurve
+  TOKEN_2022_PROGRAM_ID,
+);
+```
+
+ATA プログラムは、ミントを所有するプログラムに基づいて適切なトークンプログラムが所有するアカウントを作成します。
+
+### 非 ATA トークンアカウント
+
+ウォレットは1つのミントに対して複数のトークンアカウントを持てます。ATA は単なる規則です。たとえば、プールボルトは ATA ではなく — プールプログラムの PDA であり、プールのリザーブを保持しています。
+
+## ミントがどのプログラムに属するかを検出する
+
+すべてのミントのアカウントには、SPL Token または Token-2022 のいずれかを指す `owner` フィールドがあります:
+
+```ts
+const mintInfo = await connection.getAccountInfo(mintPubkey);
+if (mintInfo.owner.equals(TOKEN_PROGRAM_ID)) {
+  console.log("SPL Token mint");
+} else if (mintInfo.owner.equals(TOKEN_2022_PROGRAM_ID)) {
+  console.log("Token-2022 mint");
+}
+```
+
+Raydium SDK はこの検出を自動的に処理します — `getPoolInfoFromRpc` はトークンごとに適切な `programId` を返すため、クライアントは正しい ATA を構築できます。
+
+## プログラム別のスワップ命令
+
+Raydium の CPMM と CLMM にはそれぞれ2つのスワップ命令があります:
+
+| 命令 | サポートされるミント |
+|-------------|-----------------|
+| `Swap` / `SwapBaseInput`（レガシー） | SPL Token のみ |
+| `SwapV2` / `SwapBaseInputV2` | SPL Token と Token-2022 の両方 |
+
+`SwapV2` は追加のアカウントを必要とします: 両サイドのミントアカウント、各サイドのトークンプログラム（異なる場合があるため）、そして — 振替フックミントの場合 — フックプログラムとその必要なアカウント。
+
+少なくとも一方のサイドが Token-2022 の場合、クライアントは常に `SwapV2` を使用する必要があります。`SwapV2` は SPL のみのプールでも機能しますが、レガシーの `Swap` はコンピュートコストが低いです。
+
+SDK は適切なバリアントを自動的に選択します。
+
+## SPL Token プロジェクトを Token-2022 に移行する
+
+Token-2022 はミントレベルでのドロップイン置き換えではありません — アドレス X のミントは SPL か Token-2022 のどちらかであり、それは作成時に固定されます。「移行」するには以下が必要です:
+
+1. 必要な拡張機能を持つ Token-2022 の新しいミントを作成する。
+2. 旧 SPL ミントの保有者が新しいミントに交換できるスワップ/ラップの仕組みを提供する。
+3. すべての LP プール、ファーム、統合を新しいミントを参照するように更新する。
+
+これは大がかりな作業です。SPL でローンチしたほとんどのプロジェクトは、特定の拡張機能の必要性が移行を強いない限り SPL のままです。
+
+## 実例: 振替手数料付き Token-2022 ミントの作成
+
+```ts
+import {
+  Connection, Keypair, SystemProgram, Transaction, sendAndConfirmTransaction,
+} from "@solana/web3.js";
+import {
+  TOKEN_2022_PROGRAM_ID, ExtensionType, createInitializeMintInstruction,
+  getMintLen, createInitializeTransferFeeConfigInstruction,
+} from "@solana/spl-token";
+
+const connection = new Connection("https://api.mainnet-beta.solana.com");
+const payer      = Keypair.generate();
+const mint       = Keypair.generate();
+
+const extensions    = [ExtensionType.TransferFeeConfig];
+const mintLen       = getMintLen(extensions);
+const rentLamports  = await connection.getMinimumBalanceForRentExemption(mintLen);
+
+const tx = new Transaction().add(
+  SystemProgram.createAccount({
+    fromPubkey:       payer.publicKey,
+    newAccountPubkey: mint.publicKey,
+    space:            mintLen,
+    lamports:         rentLamports,
+    programId:        TOKEN_2022_PROGRAM_ID,
+  }),
+  createInitializeTransferFeeConfigInstruction(
+    mint.publicKey,
+    payer.publicKey,                  // transfer fee authority
+    payer.publicKey,                  // withdraw-withheld authority
+    50,                               // 50 bps = 0.5%
+    BigInt(1_000_000),                // max fee per transfer (smallest units)
+    TOKEN_2022_PROGRAM_ID,
+  ),
+  createInitializeMintInstruction(
+    mint.publicKey,
+    9,                                // decimals
+    payer.publicKey,                  // mint authority
+    null,                             // freeze authority
+    TOKEN_2022_PROGRAM_ID,
+  ),
+);
+
+await sendAndConfirmTransaction(connection, tx, [payer, mint]);
+```
+
+このミントは Raydium CPMM プールに LP できます。スワッパーはプールのスワップ手数料に加えて 0.5% の振替手数料を支払うことになります。
+
+## セキュリティに関する考慮事項
+
+Token-2022 ミントへの LP またはスワップ前に:
+
+- **`freeze_authority` を確認する**。非 null で中央集権的な当事者が保有している場合、あなたの ATA（そしておそらくプールボルト）をフリーズできます。
+- **`transfer_hook` を確認する**。フックプログラムは任意に転送をブロックできます — フックのソースについて DYOR してください。
+- **`transfer_fee` を確認する**。期待されるスワップ出力において手数料を考慮してください。
+- **`permanent_delegate` と `non_transferable` を確認する**。Raydium のプログラムはこれらを拒否しますが、カスタム統合を構築する場合は確認してください。
+
+完全なリスク受け入れフレームワークは [`security/oracle-and-token-risks`](/ja/security/oracle-and-token-risks) を参照してください。
+
+## 参考リンク
+
+- [`solana-fundamentals/account-model`](/ja/solana-fundamentals/account-model) — 一般的なアカウントモデル。
+- [`reference/token-2022-support`](/ja/reference/token-2022-support) — CPMM および CLMM の Token-2022 詳細。
+- [`security/oracle-and-token-risks`](/ja/security/oracle-and-token-risks) — 悪意のあるミント拡張機能によるリスク。
+
+参照元:
+
+- [SPL Token ドキュメント](https://spl.solana.com/token)。
+- [Token-2022 ドキュメント](https://spl.solana.com/token-2022) — 完全な拡張機能リスト。
+- [Associated Token Account](https://spl.solana.com/associated-token-account)。

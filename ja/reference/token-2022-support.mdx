@@ -1,0 +1,257 @@
+---
+title: "Token-2022 サポートマトリックス"
+description: "どの Raydium プログラムが Token-2022 をサポートするか、各プログラムがプール作成時に適用する拡張機能の明示的な許可リスト、および通常は拒否されるミントを許可するバイパス経路（静的ミントホワイトリスト、ミントごとのレジストリ、Superstate 検出）について説明します。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/reference/token-2022-support)
+</Info>
+
+<Info>
+  Raydium は任意の Token-2022 ミントを受け付け**ません**。CPMM と CLMM はどちらも厳格な**許可リストモード**で動作します。デフォルトで通過できる拡張機能は少数のみで、それ以外はプール作成時にすべて拒否されます。信頼された少数のミントはハードコードされたアドレスで許可されます。CLMM はさらに、管理者が管理するミントごとのレジストリと、実行時の Superstate トークン検出をサポートしています。このページは、適用内容と適用場所に関するシングルページリファレンスであり、プログラムソースへのファイルと行の引用を含んでいます。
+</Info>
+
+## プログラムレベルのサポート
+
+| プログラム | Token-2022 ベース/クォートミント | モード |
+|---|---|---|
+| **CPMM** | あり — ゲート制御 | 厳格な拡張機能許可リスト + 4 ミント静的ホワイトリスト |
+| **CLMM** | あり — ゲート制御 | 厳格な拡張機能許可リスト + 6 ミント静的ホワイトリスト + 管理者によるミントごとのレジストリ + Superstate 検出 |
+| **AMM v4** | なし | Token-2022 以前のプログラム。両ミントともクラシック SPL Token である必要があります。 |
+| **Stable AMM** | なし | AMM v4 と同じ制約。 |
+| **Farm v6** | あり、部分的 | リワードミントは Token-2022 が可能（CPMM/CLMM LP をラップするファームでは同じ許可リストの対象）。ユーザーのステーク LP ミントはラップされたプールから継承します。 |
+| **LaunchLab** | あり、プログラム管理 | ベースミントは Token-2022 が使用可能ですが、専用の `initialize_with_token_2022` インストラクション経由に限られます。プログラム自体が `MetadataPointer`（常時）と任意で `TransferFeeConfig`（レート ≤ 5%）を使ってミントを作成します。任意の拡張機能を持つ既存の Token-2022 ミントをベースとして使用することはできません。 |
+| **Burn & Earn** | プールプログラムに準ずる | CPMM / CLMM のゲートを継承します。 |
+
+許可リストチェックは以下に存在します：
+
+- **CPMM**: [`raydium-cp-swap/programs/cp-swap/src/utils/token.rs:178`](https://github.com/raydium-io/raydium-cp-swap) の `is_supported_mint`。`Initialize` から呼び出されます。
+- **CLMM**: [`raydium-clmm/programs/amm/src/util/token.rs:280`](https://github.com/raydium-io/raydium-clmm) の `is_supported_mint`。`CreatePool` から呼び出されます。
+- **LaunchLab**: [`raydium-launchpad/programs/launchpad/src/instructions/initialize_with_token_2022.rs:148`](https://github.com/raydium-io/raydium-launchpad) の `initialize_with_token_2022`。
+
+CPMM や CLMM にはスワップ時のミントチェックは**ありません** — ゲートはプール作成時にのみ発動します。プールが存在すれば、スワップはミントが変更されていないことを信頼するだけです。これは Token-2022 ミント状態の不変部分については正しい動作です。
+
+## CPMM と CLMM の拡張機能許可リスト
+
+静的ホワイトリストのショートサーキット（後述）の後、プログラムはミントの拡張機能を反復処理し、以下の 5 つ**以外**の拡張機能が存在する場合はミントを拒否します：
+
+| 拡張機能 | 許可される理由 |
+|---|---|
+| `TransferFeeConfig` | プールの数式が受信手数料を差し引きます。送信手数料は Token-2022 プログラムが処理します。[`algorithms/token-2022-transfer-fees`](/ja/algorithms/token-2022-transfer-fees) を参照してください。 |
+| `MetadataPointer` | 装飾的 — オンチェーンメタデータへのポインタ。 |
+| `TokenMetadata` | 装飾的 — インラインメタデータ。 |
+| `InterestBearingConfig` | プールは元本額を参照します。UI の乗数はデコレータのみで、残高は保持されます。 |
+| `ScaledUiAmount` | インタレストベアリングと同じ形状 — スケールファクターは UI 表示にのみ適用されます。 |
+
+このリストにないもの — `TransferHook`、`NonTransferable`、`ConfidentialTransferMint`、`PermanentDelegate`、`MintCloseAuthority`、`DefaultAccountState`、`GroupPointer`、`GroupMemberPointer`、`MemberPointer`、`Pausable` など — はすべて `is_supported_mint` が `false` を返す原因となり、プール作成がリバートします。
+
+関連する行（CPMM。CLMM でも同一の形状）：
+
+```rust
+for e in extensions {
+    if e != ExtensionType::TransferFeeConfig
+        && e != ExtensionType::MetadataPointer
+        && e != ExtensionType::TokenMetadata
+        && e != ExtensionType::InterestBearingConfig
+        && e != ExtensionType::ScaledUiAmount
+    {
+        return Ok(false);
+    }
+}
+Ok(true)
+```
+
+— [`cp-swap/src/utils/token.rs:190–200`](https://github.com/raydium-io/raydium-cp-swap)
+
+## バイパス経路
+
+許可リストに適合しない Token-2022 ミントは、3 つの明示的なバイパスのいずれかを通じて許可される場合があります。これらは拡張機能の反復処理が実行される前に、順番に試行されます。
+
+### 1. 静的ミントホワイトリスト
+
+各プログラムには、base58 文字列の定数 `MINT_WHITELIST` 配列がハードコードされています。ミントのアドレスが一致する場合、関数は即座に `true` を返し、拡張機能チェックは行われません。
+
+| プログラム | ホワイトリスト済みミント |
+|---|---|
+| CPMM | `HVbpJAQGNpkgBaYBZQBR1t7yFdvaYVp2vCQQfKKEN4tM`、`Crn4x1Y2HUKko7ox2EZMT6N2t2ZyH7eKtwkBGVnhEq1g`、`FrBfWJ4qE5sCzKm3k3JaAtqZcXUh4LvJygDeketsrsH4`、`2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo` |
+| CLMM | 上記 4 つに加えて `DAUcJBg4jSpVoEzASxYzdqHMUN8vuTpQyG2TvDcCHfZg`、`AUSD1jCcCyPLybk1YnvPWsHQSrZ46dxwoMniN4N2UEB9` |
+
+これらのアドレスはプログラムに埋め込まれており、リストの更新には 3/4 アップグレードマルチシグを通じたプログラムアップグレードが必要です。
+
+### 2. ミントごとのレジストリ — CLMM のみ
+
+CLMM はさらに、シード `[b"support_mint", mint]` の `SupportMintAssociated` PDA を参照します。そのミントに対してその PDA が存在する場合、拡張機能セットに関わらず許可されます。
+
+PDA は `CreateSupportMintAssociated`（[`admin/create_support_mint_associated.rs`](https://github.com/raydium-io/raydium-clmm)）によって作成されます。このインストラクションは 2 つの署名者にゲートされています：
+
+- `crate::admin::ID` — 標準の Raydium 管理者権限。
+- `crate::create_support_mint_associated_owner::ID` — この目的のための専用権限：`RayVyjyJQz9vAi126A4sGexKnSU1XeZaHTRcM1mZMPY`（メインネット）、`rayf3nEbb3bnfN6RDGFpqPbjc5uUa3tRUzu6UVYrRx5`（デブネット）。
+
+効果：CLMM チームはプログラムアップグレードなしに、特定の Token-2022 ミントをプール作成に対してオプトインできます。CPMM にはこれに相当するものがなく、許可リストはソースコードで厳格に管理されています。
+
+### 3. Superstate 検出 — CLMM のみ
+
+CLMM には、Superstate のトークン化資産向けの第 3 の経路があります。これらは `ScaledUiConfig` 拡張機能を使用しますが、CLMM プログラムにリンクされている `spl-token-2022` のバージョンではアンパックできません。依存関係をアップグレードする代わりに、CLMM は Superstate トークンをその権限の形状で検出します：
+
+```rust
+superstate_allowlist::ID == freeze_authority
+    && *mint_account_info.owner == spl_token_2022::ID
+    && default_account_state_freeze
+    && maybe_permanent_delegate
+```
+
+— [`raydium-clmm/programs/amm/src/util/token.rs:485`](https://github.com/raydium-io/raydium-clmm)
+
+ミントがこのブランチを通過するには、**4 つすべて**の条件を満たす必要があります：
+
+- 所有プログラムが Token-2022 プログラムであること。
+- フリーズ権限が `superstate_allowlist::ID` と等しいこと。メインネット：`2Yq4T3mPNfjtEyTxSbRjRKqLf1pwbTasuCQrWe6QpM7x`。デブネット：`3TRuL3MFvzHaUfQAb6EsSAbQhWdhmYrKxEiViVkdQfXu`。
+- `DefaultAccountState` 拡張機能が `Frozen` に設定されていること。
+- 永続デリゲートも `superstate_allowlist::ID` であること。
+
+これはレジストリではなくヒューリスティックです — Superstate が同じ権限形状で将来発行するミントは自動的に許可されます。
+
+## バイパスが免除しないもの
+
+バイパスは拡張機能許可リストをスキップしますが、プログラムは以下を引き続き適用します：
+
+- ミントの所有者が `Token` または `Token-2022` のいずれかであること。カスタムトークンプログラムは上流で拒否されます。
+- プールボルトが Token-2022 プール用の正しい ATA 拡張機能（`ImmutableOwner` など）で作成されていること。
+- すべての転送が `transfer_checked` を通じて行われること — 手数料のかかるミントはボルトに正確な金額が着金します。
+
+ホワイトリスト済みまたは PDA 登録済みのミントが、例えば後から `TransferHook` を追加してもスワップ時のチェックは行われません。フックはすべての転送時に実行されるため、スワップが壊れる可能性があります。したがって、ホワイトリストへの追加は信頼性の高いアクションです。
+
+## 「ブロック」のセマンティクス
+
+`is_supported_mint` が `false` を返すと、プール作成は `ErrorCode::NotSupportMint`（CPMM）/ `ErrorCode::NotSupportMint`（CLMM）でリバートします。数値コードは [`reference/error-codes`](/ja/reference/error-codes) を参照してください。
+
+既存のプールはこのチェックで遡及的に失敗することはありません — ゲートは作成時にのみ実行されます。ミントの拡張機能は Raydium が拒否するカテゴリ（TransferHook、NonTransferable、ConfidentialTransfer は作成後に追加不可）では不変なので、静的チェックで十分です。
+
+## 各除外拡張機能が除外される理由
+
+- **TransferHook** — すべての転送でカスタムプログラムを呼び出します。任意の CU 消費、任意の失敗条件、呼び出しプログラムへの再入力能力を持ちます。安全なサンドボックスは存在しません。フック許可リストを維持する DEX もありますが、Raydium は維持していません。
+- **NonTransferable** — `Transfer` が常に失敗します。プールが管理権を取得できません。
+- **ConfidentialTransfer** — 転送金額が暗号化されており、カーブがスワップを価格付けできません。
+- **PermanentDelegate** — デリゲートの保有者がプールボルトを含む任意のトークンアカウントを掃引できます。信頼された発行者（例：規制対象のステーブルコイン）向けに静的ホワイトリスト経由でのみ許可されます。
+- **MintCloseAuthority** — ミントが閉鎖される可能性があり、既存のプールが使用不能になります。デフォルトでは禁止されています。
+- **DefaultAccountState（Frozen）** — プールの ATA が `Frozen` 状態になり、アカウントごとに解凍が必要になります。Superstate 検出経由でのみ許可されます。発行者が登録時に機関アカウントを解凍することを前提としています。
+- **Group/Member ポインター** — 積極的に有害ではありませんが、レビューされていません。表面を狭く保つためにデフォルトで禁止されています。
+
+## 転送手数料の会計
+
+`TransferFeeConfig` を持つミントでは、すべてのスワップ、デポジット、出金において実際に動く金額が名目金額より少なくなります。SDK は計算の両側を提供します：
+
+```ts
+const { amountIn, amountOut, feeAmount, token2022FeeIn, token2022FeeOut } =
+  await raydium.cpmm.computeSwapAmount({ ... });
+```
+
+正しい UI は以下を表示します：
+
+- `amountIn + token2022FeeIn` を「送信額」として
+- `amountOut - token2022FeeOut` を「受取額」として
+- `feeAmount` をプール手数料（LP + プロトコル）として。これは Token-2022 転送手数料とは別です
+
+`amountIn → amountOut` のみを表示する単純な UI はコストを過小表示します。
+
+### `maximumFee` の上限
+
+Token-2022 の転送手数料は転送ごとに上限が設定されています。上限が 10,000 トークンの 1% ミントでは、100,000,000 トークンの転送でも手数料は 10,000 のみです。SDK の `computeSwapAmount` は上限を適用します。プログラムを直接呼び出す場合は、上限を再現する必要があります。
+
+### エポック遷移
+
+ミント権限者は次のエポックに有効化される手数料率の変更をスケジュールできます。移行期間中は 2 つの設定（`older`、`newer`）がミントに共存し、`TransferChecked` が現在のエポックに基づいて選択します。CPMM の `SwapV2` と CLMM の `SwapV2` はどちらも `accounts` にフルミントアカウントを渡すため、追加のルックアップなしにプログラムが正しい設定を読み取ります。
+
+Trade API または SDK を通じて複数のエポック分先のクォートを取得した場合、実行時の手数料はクォート時の手数料と異なる場合があります — 古い設定の `maximum_fee_basis_points` に束縛されます。
+
+## インタレストベアリングと ScaledUiAmount
+
+プールは元本額を保持します。「UI 金額」は元本に時間依存または管理者設定のスケールファクターを乗じたものです。スワップの計算は元本に対して行われます：
+
+```
+principal_in = ui_amount_in / ui_multiplier(now)
+```
+
+SDK は自動的に変換します。RPC を直接読み取る場合は、`pool.token0Vault.amount` を元本として扱う必要があります。
+
+## 「Token-2022 プール」の定義
+
+**いずれかの**ミントが `programId == TokenzQdB...` であれば、そのプールは Token-2022 プールです。API はこれを提供します：
+
+```
+GET /pools/info/ids?ids=<POOL_ID>
+```
+
+```json
+{
+  "data": [{
+    "mintA": { "programId": "TokenzQdB...", "hasTransferFee": true, ... },
+    "mintB": { "programId": "Tokenkeg...", ... }
+  }]
+}
+```
+
+`programId` でディスパッチし、`hasTransferFee` で UI 警告を表示してください。
+
+## SDK ヘルパー
+
+```ts
+import { Raydium, TOKEN_2022_PROGRAM_ID } from "@raydium-io/raydium-sdk-v2";
+import { ExtensionType, getExtensionTypes, unpackMint } from "@solana/spl-token";
+
+const raydium = await Raydium.load({ owner, connection });
+
+const acct = await connection.getAccountInfo(mintPubkey);
+if (!acct) throw new Error("mint not found");
+const mint = unpackMint(mintPubkey, acct, acct.owner);
+
+if (acct.owner.equals(TOKEN_2022_PROGRAM_ID)) {
+  const extensions = getExtensionTypes(mint.tlvData);
+  const accepted = new Set([
+    ExtensionType.TransferFeeConfig,
+    ExtensionType.MetadataPointer,
+    ExtensionType.TokenMetadata,
+    ExtensionType.InterestBearingConfig,
+    ExtensionType.ScaledUiAmount,
+  ]);
+  const rejecting = extensions.filter(e => !accepted.has(e));
+  if (rejecting.length) {
+    console.warn("Pool creation will revert unless this mint is whitelisted:", rejecting);
+  }
+}
+```
+
+## よくある統合ミス
+
+- **プログラム ID のみのプリフライト確認。** ミントは Token-2022 であっても非対応の場合があります。プール作成を許可する前に、拡張機能リストを許可リスト（および静的ホワイトリスト）と照合してください。
+- **ミントがまったく受け付けられない場合でも SDK のクォートを信頼すること。** クォート API はクォートを拒否しません — リバートするのはプール作成時です。UI でプール作成を公開する前に、`is_supported_mint` のセマンティクスをオフチェーンで確認してください。
+- **転送手数料の差し引きなしのクォート。** 両サイドに 1% の転送手数料ミントを持つ 0.25% の CPMM プールの実効手数料は 0.25% ではなく約 2.25% です。SDK クォートまたは Trade API クォートを使用し、プールの手数料ティアのみから手動で手数料を計算しないでください。
+- **Token-2022 プールで旧来の `Swap` インストラクションを呼び出すこと。** `Swap` は Token-2022 以前のものです。いずれかのミントが Token-2022 の場合は `SwapV2` を使用してください。
+- **新しい Token-2022 ミントの自動リスト化。** ウォレットやアグリゲーターは、ミントをユーザーに提示する前に `TransferHook` と `NonTransferable` を確認する必要があります。どちらも Raydium と相性が悪いです。
+
+## 今後の作業
+
+このマトリックスを変更する Solana エコシステムおよびプロトコルのロードマップ項目：
+
+- Solana レベルでのホワイトリスト済み TransferHook プログラム（エコシステムの慣例が進化中）。
+- 機密転送対応 AMM（リサーチ段階）。
+- より広範な CPMM のミントごとのレジストリ（CLMM との同等化）。
+- CLMM の `ScaledUiConfig` デコードが Superstate ヒューリスティックなしに機能するよう依存関係をアップグレード。
+
+いずれかが実現した際にはこのページを更新します。
+
+## 参考リンク
+
+- [`algorithms/token-2022-transfer-fees`](/ja/algorithms/token-2022-transfer-fees) — スワップにおける手数料計算。
+- [`products/cpmm/instructions`](/ja/products/cpmm/instructions) — `SwapV2`、`Initialize`。
+- [`products/clmm/instructions`](/ja/products/clmm/instructions) — `SwapV2`、`CreatePool`、`CreateSupportMintAssociated`。
+- [`reference/error-codes`](/ja/reference/error-codes) — プログラムごとの `NotSupportMint` 数値コード。
+
+ソース：
+
+- `raydium-cp-swap/programs/cp-swap/src/utils/token.rs` — `MINT_WHITELIST`、`is_supported_mint`。
+- `raydium-clmm/programs/amm/src/util/token.rs` — `MINT_WHITELIST`、`superstate_allowlist`、`is_superstate_token`、`is_supported_mint`。
+- `raydium-clmm/programs/amm/src/instructions/admin/create_support_mint_associated.rs` — ミントごとのレジストリインストラクション。
+- `raydium-launchpad/programs/launchpad/src/instructions/initialize_with_token_2022.rs` — LaunchLab Token-2022 ベースミント作成。

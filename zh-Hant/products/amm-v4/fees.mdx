@@ -1,0 +1,112 @@
+---
+title: "AMM v4 費用"
+description: "0.25% 交易費用、LP / 協議拆分、OpenBook 成交產生的 PnL，以及管理員如何提取累積的協議費用。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/amm-v4/fees)
+</Info>
+
+## 唯一公開的費率級別
+
+與 CPMM 和 CLMM 不同，AMM v4 **沒有 `AmmConfig` 帳戶**。費用直接儲存在每個池的 `AmmInfo.fees` 結構體中，並在建立池時固定。以下是涵蓋幾乎所有現行 AMM v4 池的預設值：
+
+| 鏈上欄位 | 預設值 | 含義 |
+|----------------|---------|---------|
+| `swap_fee_numerator / swap_fee_denominator` | `25 / 10_000` | **AMM 路徑 swap 的總交易費用：輸入量的 0.25%。** |
+| `trade_fee_numerator / trade_fee_denominator` | `25 / 10_000` | 由 OpenBook 整合用於計算含費用的限價單定價。預設與 `swap_fee` 相同，為 `0.25%`。 |
+| `pnl_numerator / pnl_denominator` | `12 / 100` | **協議對 swap 費用的分潤：12%** — 即 `0.25% × 12% = 0.03%` 的交易量。累計至 `need_take_pnl_*` 計數器。 |
+| `min_separate_numerator / min_separate_denominator` | `5 / 10_000` | 費用拆分取整邏輯所使用的內部精度下限。 |
+
+請注意，`pnl_numerator / pnl_denominator` 是 **swap 費用** 的分數，而非交易量的分數——這是常見的誤讀。LP 份額是補數（費用的 `88%` = 交易量的 `0.22%`），為隱含值；沒有單獨的「LP 份額」分子。
+
+少數早期建立的池使用了不同的分子；報價前請務必讀取 `AmmInfo.fees`。
+
+**沒有 fund-fee** 也**沒有 creator-fee** 項目：這些是 CPMM/CLMM 的設計，在 AMM v4 的原始費用模型中並不存在。
+
+## 拆分計算方式
+
+每次 swap 時，池對輸入金額收取總交易費用，然後分配：
+
+```
+gross_fee   = ceil(amount_in * swap_fee_numerator / swap_fee_denominator)        // 0.25% of amount_in
+pnl_portion = gross_fee * pnl_numerator / pnl_denominator                        // 12% of gross_fee
+lp_portion  = gross_fee − pnl_portion                                            // 88% of gross_fee
+```
+
+- `lp_portion` 留在 vault 中，並貢獻至下一個 `k`。LP 之後透過贖回 LP token 來獲取這部分費用。
+- `pnl_portion` 會遞增 `AmmInfo.state_data.need_take_pnl_coin` 或 `need_take_pnl_pc`，取決於哪一側是 swap 輸入。
+
+與 CPMM 相同的不變量保持技巧：PnL 金額實際存放在 vault 中，但從曲線使用的儲備中扣除，因此 `TakePnl` 移出 token 時不會改變價格。
+
+## 來自 OpenBook 的 PnL（歷史資料）
+
+<Note>
+  **已不再累積。** OpenBook 整合已停用，因此本節所述的*第二個* PnL 流已不再產生。現有池上的 `total_pnl_{coin,pc}` 計數器可能保有歷史數值，但不會新增金額。0.03% 協議費路徑（如上所述）不受影響，仍然有效。
+</Note>
+
+歷史上，AMM v4 擁有*第二個*類似費用的收益來源：當其在 OpenBook 上的限價單被成交時，池可能處於成交的 taker 一側，賺取或支付市場的 maker/taker 價差。這些 PnL 事件在 `MonitorStep` 期間結算至池 vault，程式將其記入 `state_data.total_pnl_{coin,pc}` 作為資訊計數器。
+
+- 當池公佈的網格正確校準至曲線價格附近時，OpenBook 成交對池而言傾向**正 PnL**——AMM 實際上是在 OpenBook 上做市並賺取 maker 返佣。
+- 當 OpenBook 暫停或事件佇列填滿時，池可能停留在以不利價格成交的陳舊訂單上，產生負 PnL。這種操作上的耦合是離開混合設計的動機之一。
+
+這個 OpenBook PnL **不同於** 0.03% 協議費。OpenBook PnL 直接膨脹池儲備（按費用拆分比例使 LP 與協議按比例受益），而 0.03% 協議費是專門標記給管理員提取的。隨著 OpenBook 側關閉，今日唯一的費用累積是 AMM swap 上的 0.25% 及其 22/3 拆分。
+
+## 收取
+
+管理員（Raydium 多簽）呼叫 `WithdrawPnl` / `TakePnl`，將 `need_take_pnl_*` 轉移至程式 `AmmConfig` 上配置的池級「PnL owner」帳戶（這是一個不同的、程式範圍的配置——不是每個池的 CPMM 風格 AmmConfig）。提取流程：
+
+1. 首先結算任何待處理的 OpenBook 成交。*（OpenBook 停用後為空操作。）*
+2. 將 `need_take_pnl_coin` / `need_take_pnl_pc` 從池 vault 轉移至 PnL 目標帳戶。
+3. 將計數器歸零。
+
+此操作不會移動曲線。LP 在 `TakePnl` 呼叫前後應看不到任何價格變動。
+
+## LP 費用贖回
+
+沒有專用的「收取 LP 費用」指令。LP 費用在 vault 中累積，隨時間推移使 `k` 增長；LP 透過 `Withdraw` 燃燒 LP token 來實現收益。LP token 的價值隨 `(coin_reserve_effective, pc_reserve_effective)` 增長而單調上升。
+
+## 視覺化：1,000 USDC 的交易量去向
+
+在對預設參數池進行 \$1,000 的 USDC 重度 swap 時：
+
+```
+Gross trade fee (0.25%):   $2.50
+  LP share   (0.22%):       $2.20   → stays in pool, raises k
+  PnL share  (0.03%):       $0.30   → need_take_pnl_pc, swept by TakePnl
+Remainder sent to user:   $997.50   (minus curve-driven price impact)
+```
+
+與 CPMM `AmmConfig[0]`（0.25% 級別，無 creator fee）相比：LP 獲得 \$2.10，協議 \$0.30，基金 \$0.10。CPMM 引入了基金項目，從 AMM v4 對等級別中原本屬於 LP 份額的部分劃出。
+
+## 比較表
+
+| | AMM v4 | CPMM `index=0` | CLMM `index=2` |
+|---|---|---|---|
+| 交易費用 | 0.25% | 0.25% | 0.25% |
+| LP | 0.22% | 0.21% | 依發放量而異 |
+| 協議 | 0.03% | 0.03% | 依級別而定 |
+| 基金 | 不適用 | 0.01% | 依級別而定 |
+| Creator（選填） | 不適用 | 預設為 0 | 不適用 |
+| 費用存放位置 | Pool vault + need_take_pnl_* | Pool vault + protocol_fees_* + fund_fees_* | Global + per-tick + per-position |
+
+完整對照表見 [`reference/fee-comparison`](/zh-Hant/reference/fee-comparison)。
+
+## 整合者注意事項
+
+- **報價。** 透過 SDK 或 `api-v3.raydium.io/pools/info/ids` 取得 `AmmInfo`。**不要**對原始 vault 餘額自行計算報價——OpenBook 託管金額和 PnL 排除都會使有效儲備偏離 `getTokenAccountBalance` 所顯示的值。
+- **陳舊費用參數。** 理論上 `SetParams` 可以變更 `swap_fee_numerator`，但實際上 Raydium 多簽對任何現行池均未變更預設值。即便如此，請務必從鏈上狀態讀取，而非硬編碼。
+- **無獎勵。** AMM v4 不支援池內獎勵發放。舊版生態系農場（Farm v3 / v5 / v6）是質押層的對應方案——請見 [`products/farm-staking`](/zh-Hant/products/farm-staking)。
+
+## 下一步
+
+- [`products/amm-v4/math`](/zh-Hant/products/amm-v4/math) — 曲線內的交易費用推導。
+- [`products/amm-v4/instructions`](/zh-Hant/products/amm-v4/instructions) — `WithdrawPnl` / `SetParams` 帳戶列表。
+- [`reference/fee-comparison`](/zh-Hant/reference/fee-comparison) — 並排對照表。
+
+來源：
+
+- [Raydium AMM 程式 — `raydium-io/raydium-amm`](https://github.com/raydium-io/raydium-amm)
+- 鏈上 AMM v4 fee-numerator/denominator 欄位（已對照主網 `AmmInfo` 帳戶驗證）。

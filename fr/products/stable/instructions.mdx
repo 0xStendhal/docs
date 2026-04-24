@@ -1,0 +1,349 @@
+---
+title: "Instructions du Stable AMM"
+description: "Le jeu complet d'instructions : Initialize, InitModelData, UpdateModelData, Deposit, Withdraw, SwapBaseIn, SwapBaseOut, MonitorStep, SetParams, WithdrawPnl, WithdrawSrm, PreInitialize, SimulateInfo."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/products/stable/instructions)
+</Info>
+
+<Info>
+  Le Stable AMM partage la majeure partie de sa surface d'instruction avec l'AMM v4. Les instructions uniques sont `InitModelData` et `UpdateModelData`, qui peuplent et mettent à jour la table de correspondance. Toutes les autres opérations (swap, deposit, withdraw, crank) suivent le même schéma que l'AMM v4.
+</Info>
+
+## Inventaire des instructions
+
+| Instruction | Catégorie | Notes |
+|-------------|----------|-------|
+| `Initialize` | Cycle de vie | Créer un pool (nécessite un compte model-data pré-alloué). |
+| `PreInitialize` | Cycle de vie | Utilitaire de pré-allocation legacy. |
+| `InitModelData` | Configuration du modèle | Créer et initialiser la table de correspondance. |
+| `UpdateModelData` | Configuration du modèle | Peupler jusqu'à 5 éléments de table par appel. |
+| `Deposit` | Liquidité | Ajouter de la liquidité, recevoir des LP. |
+| `Withdraw` | Liquidité | Brûler des LP, recevoir les deux côtés. |
+| `SwapBaseIn` | Swap | Swap avec entrée exacte. |
+| `SwapBaseOut` | Swap | Swap avec sortie exacte. |
+| `MonitorStep` | Crank | Régler OpenBook, mettre à jour les ordres. |
+| `SetParams` | Admin | Modifier les paramètres du pool. |
+| `WithdrawPnl` | Admin | Collecter les frais de protocole accumulés. |
+| `WithdrawSrm` | Legacy | Collecter les remises SRM (**legacy**). |
+| `SimulateInfo` | Diagnostic | Utilitaire de devis en lecture seule. |
+
+## `Initialize`
+
+Initialiser un nouveau pool Stable AMM lié à un marché OpenBook existant et à un compte `ModelDataInfo` pré-créé.
+
+**Arguments**
+
+```
+nonce: u8
+open_time: u64
+```
+
+**Comptes** (accessible en écriture `W`, signataire `S`)
+
+| # | Nom | W | S | Notes |
+|---|------|---|---|-------|
+| 1 | `token_program` |   |   | SPL Token. |
+| 2 | `system_program` |   |   | |
+| 3 | `rent` |   |   | |
+| 4 | `amm` | W |   | Compte `AmmInfo` du pool. |
+| 5 | `amm_authority` |   |   | PDA à l'échelle du programme. |
+| 6 | `amm_open_orders` | W |   | `OpenOrders` OpenBook. |
+| 7 | `lp_mint` | W |   | Mint du token LP fongible. |
+| 8 | `coin_mint` |   |   | |
+| 9 | `pc_mint` |   |   | |
+| 10 | `pool_coin_token_account` | W |   | Coffre coin du pool. |
+| 11 | `pool_pc_token_account` | W |   | Coffre pc du pool. |
+| 12 | `amm_target_orders` | W |   | Grille pour les ordres OpenBook. |
+| 13 | `model_data_account` |   |   | **Le compte de table de correspondance.** |
+| 14 | `serum_program` |   |   | Programme OpenBook. |
+| 15 | `serum_market` |   |   | Marché OpenBook. |
+| 16 | `user_dest_lp_token` | W |   | ATA LP du créateur (reçoit les LP initiaux). |
+| 17 | `user_wallet` | W | S | Créateur ; paie le loyer, finance le dépôt initial. |
+| (opt) | `srm_token` | W |   | Compte de token SRM pour les remises de frais (legacy). |
+
+**Préconditions**
+
+- `model_data_account` doit déjà être créé et initialisé par un `InitModelData` préalable.
+- `lp_mint` doit être vide (approvisionnement zéro).
+- Les coffres doivent exister et être détenus par `amm_authority`.
+
+**Postconditions**
+
+- `AmmInfo` est initialisé avec toutes les références.
+- `TargetOrders` est mis à zéro et prêt pour le premier `MonitorStep`.
+- Les tokens LP initiaux sont mintés et envoyés à `user_dest_lp_token`.
+- Les ordres OpenBook n'ont **pas** encore été publiés ; le premier `MonitorStep` les publie.
+
+## `InitModelData`
+
+Créer et initialiser le compte `ModelDataInfo`. Doit être appelé une fois avant `Initialize`.
+
+**Arguments**
+
+```
+multiplier: u64       // facteur d'échelle (ex : 10^6)
+```
+
+**Comptes** (accessible en écriture `W`, signataire `S`)
+
+| # | Nom | W | S | Notes |
+|---|------|---|---|-------|
+| 1 | `model_data_account` | W |   | Le compte de table de 50 000 éléments. |
+| 2 | `amm_admin` |   | S | Admin du pool (doit signer pour prouver l'autorité). |
+
+**Préconditions**
+
+- `model_data_account` doit être suffisamment grand (~1,2 Mo pour 50 000 × 24 octets).
+- `model_data_account` doit être détenu par le programme Stable.
+
+**Postconditions**
+
+- `status = Initialized`.
+- `multiplier` est défini.
+- `valid_data_count = 0` (aucun élément peuplé pour l'instant ; appeler `UpdateModelData` pour en ajouter).
+- Le tableau `elements` est mis à zéro.
+
+## `UpdateModelData`
+
+Peupler jusqu'à 5 éléments de table en un seul appel. Doit être appelé après `InitModelData` mais avant que les swaps n'utilisent la table.
+
+**Arguments**
+
+```
+array_data: [UpdateModelData; 5]
+
+pub struct UpdateModelData {
+  pub index: u64,
+  pub data: DataElement,
+}
+```
+
+**Comptes** (accessible en écriture `W`, signataire `S`)
+
+| # | Nom | W | S | Notes |
+|---|------|---|---|-------|
+| 1 | `amm_admin` |   | S | Signataire (doit être l'admin du pool). |
+| 2 | `model_data_account` | W |   | Le compte de table. |
+
+**Préconditions**
+
+- `amm_admin` doit correspondre à `AmmInfo.amm_admin`.
+- Chaque index dans `array_data` doit être valide (inférieur à 50 000).
+- **Les entrées doivent être triées** (non validé on-chain pour des raisons de performance) : x croissant, y décroissant, prix croissant.
+
+**Postconditions**
+
+- Les éléments sont écrits dans `model_data_account.elements[index]` pour chaque entrée.
+- `valid_data_count` est mis à jour à l'index maximal écrit + 1.
+
+**Note de gouvernance :** Il n'existe aucune application on-chain de l'ordre de tri ou de la cohérence des prix. Un admin malveillant ou imprudent peut corrompre la table et provoquer des devis incorrects. En pratique, le multisig Raydium contrôle cette adresse.
+
+## `Deposit`
+
+Ajouter de la liquidité, recevoir des tokens LP.
+
+**Arguments**
+
+```
+max_coin_amount: u64
+max_pc_amount: u64
+base_side: u64          // 0 = base sur coin, 1 = base sur pc
+```
+
+**Comptes** — comme l'AMM v4, ~13 comptes. Doit inclure `model_data_account` en lecture seule.
+
+**Calcul** — pro-rata standard utilisant la table de correspondance pour calculer le ratio. Le SDK calcule la paire coin/pc pour le montant LP souhaité et vérifie par rapport aux plafonds maximaux.
+
+## `Withdraw`
+
+Brûler des LP, recevoir les deux côtés au pro-rata.
+
+**Arguments**
+
+```
+amount: u64            // tokens LP à brûler
+```
+
+**Comptes** — comme l'AMM v4, avec `model_data_account` en lecture seule.
+
+**Préconditions**
+
+- `user_lp_token_account` détient au moins `amount`.
+
+**Postconditions**
+
+- `amount` tokens LP sont brûlés.
+- L'utilisateur reçoit les montants coin et pc selon le pro-rata actuel, ajusté pour les frais accumulés.
+
+## `SwapBaseIn`
+
+Swap avec entrée exacte utilisant la table de correspondance pour la tarification.
+
+**Arguments**
+
+```
+amount_in: u64
+minimum_amount_out: u64
+```
+
+**Comptes** (~17 au total)
+
+| # | Nom | W | S | Notes |
+|---|------|---|---|-------|
+| 1 | `token_program` |   |   | |
+| 2 | `amm` | W |   | |
+| 3 | `amm_authority` |   |   | |
+| 4 | `amm_open_orders` | W |   | |
+| 5 | `amm_target_orders` | W |   | |
+| 6 | `pool_coin_token_account` | W |   | |
+| 7 | `pool_pc_token_account` | W |   | |
+| 8 | `model_data_account` |   |   | **Table de correspondance en lecture seule.** |
+| 9 | `serum_program` |   |   | |
+| 10 | `serum_market` | W |   | |
+| 11 | `serum_bids` | W |   | |
+| 12 | `serum_asks` | W |   | |
+| 13 | `serum_event_queue` | W |   | |
+| 14 | `serum_coin_vault` | W |   | |
+| 15 | `serum_pc_vault` | W |   | |
+| 16 | `serum_vault_signer` |   |   | |
+| 17 | `user_source_token` | W |   | Compte de token d'entrée de l'utilisateur. |
+| 18 | `user_dest_token` | W |   | Compte de token de sortie de l'utilisateur. |
+| 19 | `user_owner` |   | S | Utilisateur (signataire de la transaction). |
+
+**Préconditions**
+
+- `amm.status` autorise le swap.
+- `user_source_token` détient ≥ `amount_in`.
+
+**Postconditions**
+
+- L'utilisateur perd `amount_in`, gagne `amount_out ≥ minimum_amount_out`.
+- Les frais du pool incrémentent les compteurs `need_take_pnl_*`.
+- Les ordres OpenBook peuvent être réglés s'ils sont exécutés.
+
+**Calcul** — Interpolation de la table de correspondance décrite dans [`products/stable/math`](/fr/products/stable/math).
+
+## `SwapBaseOut`
+
+Swap avec sortie exacte (inverse de `SwapBaseIn`). Mêmes comptes, direction de calcul différente.
+
+**Arguments**
+
+```
+max_amount_in: u64
+amount_out: u64
+```
+
+## `MonitorStep`
+
+Crank sans permission : régler les exécutions OpenBook, mettre à jour la grille d'ordres à cours limité.
+
+**Arguments**
+
+```
+plan_order_limit: u16
+place_order_limit: u16
+cancel_order_limit: u16
+```
+
+**Comptes** (~18 au total) — identiques à `MonitorStep` de l'AMM v4, plus `model_data_account` en lecture seule.
+
+**Préconditions**
+
+- Les références de compte OpenBook doivent correspondre au marché lié au pool.
+
+**Postconditions**
+
+- Les exécutions OpenBook en attente sont réglées dans les coffres du pool.
+- De nouveaux ordres à cours limité sont publiés sur OpenBook en fonction de la courbe de la table de correspondance.
+- `TargetOrders` est mis à jour.
+
+## `SetParams`
+
+Réservé à l'admin. Modifier les paramètres du pool (statut, état, frais, propriétaire, clé model-data, etc.).
+
+**Arguments**
+
+```
+param: u8              // quel paramètre modifier (Status, State, Fees, etc.)
+value: Option<u64>    // nouvelle valeur (si param est numérique)
+new_pubkey: Option<Pubkey>  // nouvelle adresse (si param est une clé de compte)
+fees: Option<Fees>    // nouveaux frais (si param est Fees)
+```
+
+**Comptes** — varie selon le param. Requiert toujours `amm_admin` comme signataire.
+
+**Params courants :**
+
+- `param = 0` (Status) — modifier le masque de bits d'opération.
+- `param = 9` (Fees) — modifier trade_fee, la répartition pnl, etc.
+- `param = 11` (ModelDataKey) — relier à nouveau la table de correspondance (rare, nécessite une action admin).
+
+## `WithdrawPnl`
+
+Réservé à l'admin. Collecter les frais de protocole accumulés depuis `need_take_pnl_*` vers les comptes PnL désignés.
+
+**Arguments** — aucun (piloté par l'état).
+
+**Comptes** (~14 au total)
+
+| # | Nom | W | S | Notes |
+|---|------|---|---|-------|
+| 1 | `token_program` |   |   | |
+| 2 | `amm` | W |   | |
+| 3 | `amm_authority` |   |   | |
+| 4 | `amm_open_orders` | W |   | |
+| 5 | `pool_coin_token_account` | W |   | |
+| 6 | `pool_pc_token_account` | W |   | |
+| 7 | `coin_pnl_dest` | W |   | Compte coin de l'admin (reçoit les frais). |
+| 8 | `pc_pnl_dest` | W |   | Compte pc de l'admin (reçoit les frais). |
+| 9 | `pnl_admin` |   | S | Signataire (doit correspondre à la propriété du pool). |
+| 10+ | Comptes OpenBook (~4) |   |   | Régler les exécutions en attente en premier. |
+
+**Préconditions**
+
+- `pnl_admin` doit être autorisé.
+
+**Postconditions**
+
+- `need_take_pnl_coin` et `need_take_pnl_pc` sont transférés vers les comptes de l'admin.
+- Les compteurs sont remis à zéro.
+
+## `WithdrawSrm`
+
+**Legacy** (**ne pas utiliser sur les nouveaux pools**). Collecte les remises de tokens SRM pour réduction de frais des pools de l'ère Serum ancienne.
+
+**Arguments**
+
+```
+amount: u64
+```
+
+## `SimulateInfo`
+
+Utilitaire de devis en lecture seule pour les clients et le SDK.
+
+**Arguments**
+
+```
+param: u8              // PoolInfo, SwapBaseInInfo, SwapBaseOutInfo, RunCrankInfo
+swap_base_in_value: Option<SwapInstructionBaseIn>
+swap_base_out_value: Option<SwapInstructionBaseOut>
+```
+
+**Utilisation** — invoqué via `simulateTransaction` pour obtenir un devis sans exécuter de swap.
+
+## Pour aller plus loin
+
+- [Comptes](/fr/products/stable/accounts) — pour les structures et tailles des champs de compte.
+- [Calcul](/fr/products/stable/math) — pour la logique d'interpolation de la table de correspondance.
+- [Exemples de code](/fr/products/stable/code-demos) — pour voir comment appeler ces instructions depuis le SDK.
+
+Sources :
+
+- `raydium-stable/program/src/instruction.rs` (enum et pack/unpack)
+- `raydium-stable/program/src/processor.rs` (logique d'exécution)

@@ -1,0 +1,187 @@
+---
+title: "共有インフラストラクチャ"
+description: "すべての Raydium プログラムが共有するプリミティブ — authority PDA、AmmConfig アカウント、プロトコル/ファンド/クリエイター手数料の分配、observation アカウント、公開 REST API インターフェース — を一か所で定義し、各プロダクトの章から参照できるようにします。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/protocol-overview/shared-infrastructure)
+</Info>
+
+<Info>
+  Raydium の 4 つのプロダクトプログラム（AMM v4、CPMM、CLMM、Farm + LaunchLab）は独立したコードベースですが、共通の規約に基づいて設計されています。このページはその規約の公式リファレンスです。各プロダクトの章では規約がどのように*実装*されているかを説明し、このページでは規約そのものを説明します。
+</Info>
+
+## 「共有」の意味
+
+コードベース全体には 3 種類の共有が存在します：
+
+- **規約の共有。** すべてのプログラムが同じ PDA 導出パターン、同じ手数料分配の形式、同じ observation アカウントの考え方を使用しています。ただし、それぞれのプログラムが独自のシードで実装しています。
+- **アカウントの共有。** 一部のアカウントは多くのプールで*文字通り*同じレコードを使用します（CPMM のグローバル authority PDA、AmmConfig アカウントなど）。
+- **オフチェーンの共有。** 1 つの REST API と 1 つの TypeScript SDK が 4 つのプログラムすべてのフロントエンドを担います。インテグレーターはどのプログラムを呼び出す場合でも、同一の HTTP ホストと NPM パッケージを使用します。
+
+以下の 5 つのプリミティブが、プログラムの境界を越えるすべての要素を網羅しています。
+
+## 1. Authority PDA
+
+すべての Raydium プログラムには、トークン Vault を所有する PDA がちょうど 1 つあります。ユーザーが Vault の authority を直接保持することはありません — authority PDA だけが資金を移動できる署名者であり、有効なプログラム命令が指示した場合にのみ署名します。
+
+パターンはプロダクト間で同一ですが、シードが異なります：
+
+| プログラム | Authority PDA のシード | 備考 |
+|---------|---------------------|-------|
+| **AMM v4** | `[poolId]` | プールごとの authority。v4 のプールごとの設計と同じ形式。 |
+| **CPMM** | `[b"vault_and_lp_mint_auth_seed"]` | **すべての CPMM プールで共有される単一の PDA。** プール固有のシードなし。 |
+| **CLMM** | `[b"pool_vault_and_lp_mint_auth_seed"]` | すべての CLMM プールで共有される単一の PDA。 |
+| **Farm v3 / v5 / v6** | `[farmId]` | Farm ごと。PDA はそのファームのステーキング Vault とリワード Vault を所有。 |
+| **LaunchLab** | `[b"vault_auth", launchId]` | ローンチごと。卒業前のベース + クオート Vault を所有。 |
+
+これによりいくつかのことが導かれます：
+
+- CPMM と CLMM の場合、authority PDA は**グローバルアカウント**です — そのタイプのすべてのプールが使用します。CPMM に CPI する場合、プールごとではなく 1 回だけ必要です。
+- プールごと / Farm ごとの authority の場合、プール/Farm ID から PDA を導出します。SDK は `getPoolKeys` / `getFarmKeys` でこれを行います。直接インテグレーションする場合は `findProgramAddressSync` で導出します。
+- **Vault の所有権は変更できません。** トークンアカウントが authority PDA をオーナーとして作成された後は、プログラムによって呼び出されたその PDA だけが転送を実行できます。管理者による上書きはありません。
+
+プログラムごとの正確なシードと ATA レイアウトについては、[`products/cpmm/accounts`](/ja/products/cpmm/accounts)、[`products/clmm/accounts`](/ja/products/clmm/accounts)、[`products/amm-v4/accounts`](/ja/products/amm-v4/accounts)、[`products/farm-staking/accounts`](/ja/products/farm-staking/accounts)、[`products/launchlab/accounts`](/ja/products/launchlab/accounts) を参照してください。
+
+## 2. Admin アカウントと Config アカウント
+
+CPMM と CLMM は **`AmmConfig`** と呼ばれる config アカウントのパターンを共有しています。これは `u16` でインデックス付けされた小さなグローバルアカウントで、特定の*手数料ティア*全体に適用される手数料率と管理先を保持します。プールは作成時に config にバインドされ、再バインドされることはありません。
+
+```rust
+// CPMM AmmConfig (簡略版 — CLMM 版は構造的に類似)
+pub struct AmmConfig {
+    pub bump: u8,
+    pub disable_create_pool: bool,        // このティアでの新規プール作成をゲート
+    pub index: u16,                       // ティアインデックス
+    pub trade_fee_rate: u64,              // 手数料に充てられるトレードの割合
+    pub protocol_fee_rate: u64,           // プロトコルへのトレード手数料の割合
+    pub fund_fee_rate: u64,               // ファンドへのトレード手数料の割合
+    pub create_pool_fee: u64,             // プールごとの一時的な作成手数料
+    pub protocol_owner: Pubkey,           // CollectProtocolFee の署名者
+    pub fund_owner: Pubkey,               // CollectFundFee の署名者
+    pub padding: [u64; 16],
+}
+```
+
+**基本ルール：**
+
+- **手数料ティアはグローバルです。** プールが「これは 0.25% のプール」と言う場合、作成時に `trade_fee_rate` が 0.25% だった AmmConfig にバインドされていることを意味します。プールごとのレートオーバーライドはありません。
+- **Config は変更できますが、プールはそれに追随しません。** ガバナンスが AmmConfig を編集した場合（例：`protocol_fee_rate` を 15% から 12% に下げる）、その config にバインドされているすべての既存プールに即座に新しいレートが適用されます。これはバグではなく、プールごとのマイグレーションなしにプロトコルレベルの経済的変更を伝播させる仕組みです。
+- **`disable_create_pool` は廃止フラグです。** 手数料ティアが廃止される際、プロトコルのマルチシグがこのフラグをセットします — 既存のプールは引き続き動作しますが、新しいプールはそのティアを選択できません。
+- **`protocol_owner` / `fund_owner`** は手数料収集呼び出しの*署名者*です。これらをマルチシグに設定することで手数料の引き出しがゲートされます。手数料そのものの送金先アドレスではありません。送金先は同じアカウント上の `protocol_fee_destination` / `fund_fee_destination` です。
+
+AMM v4 には `AmmConfig` がありません — 手数料パラメータはプールごとで、作成時にハードコードされます。Farm と LaunchLab には独自の同等物（`FarmConfig`、`LaunchConfig`）があり、各章で説明されています。
+
+変更権限の完全な表は [`security/admin-and-multisig`](/ja/security/admin-and-multisig) にあります。手数料ティアの履歴（レートの推移）は [`operations/fee-parameters`](/ja/operations/fee-parameters) にあります。
+
+## 3. プロトコル / ファンド / クリエイター手数料の分配
+
+CPMM と CLMM のすべての swap 手数料は、出口において最大 4 つの送金先に分配されます：
+
+```
+                         swap 手数料合計
+                              │
+              ┌───────────────┼───────────────┬──────────────┐
+              ▼               ▼               ▼              ▼
+        LP プールサイド    プロトコル      ファンド      クリエイター
+        (k を上げる)       トレジャリー    マルチシグ    (LaunchLab プール)
+```
+
+仕組み：
+
+1. **トレード手数料はプールに発生します。** 手数料は swap の入力側から差し引かれ、手数料差引後の金額が定積公式の計算に使われます。「LP が手数料を得る」とはこの意味です — `k` が上昇し、LP トークンあたりの含意価値も上昇します。
+2. **プロトコル/ファンド/クリエイターの分は、その LP 側の発生額からプールごとのカウンターアカウントに控除されます。** これらはプールステート（`protocol_fees_token{0,1}`、`fund_fees_token{0,1}` など）上に、誰かが `CollectProtocolFee` / `CollectFundFee` / `CollectCreatorFee` を呼び出すまで残ります。それまでプールの Vault から出ることはなく、swap の観点からは「プール内にある」ままです。
+3. **収集で移動します。** 各署名者（AmmConfig の `protocol_owner` / `fund_owner` キー、または LaunchLab プールのローンチクリエイター）が収集命令を呼び出すと、プログラムがプール Vault から送金先 ATA に転送します。
+
+重要な観察事項：
+
+- **分配パーセンテージはトレードではなくトレード手数料に対してです。** 0.25% のトレード手数料で 12% のプロトコルシェアの場合、プロトコルは `0.25% × 12% = 0.03%` のトレードを受け取ります — トレードの 12% ではありません。
+- **クリエイター手数料は LaunchLab が卒業したプールにのみ存在します。** 標準的な CPMM/CLMM プールは 3 方向分配（LP / プロトコル / ファンド）です。LaunchLab はトークンをローンチした人に向けた 4 番目のスロットを追加します。`Initialize` 時に設定され、変更不可です。
+- **AMM v4 は 2 方向分配のみ**で、プールごとにハードコードされています：LP とプロトコル。ファンドスロットもクリエイタースロットもありません。
+- **ファンドとプロトコル** — どちらもプロトコルトレジャリーの送金先ですが、署名者と使用目的が異なります。`protocol` は歴史的に運営資金として使われ、`fund` は長期トレジャリーです。両者の分配比率自体も調整可能です。
+
+具体的なレートは [`reference/fee-comparison`](/ja/reference/fee-comparison) に、動的な履歴は [`operations/fee-parameters`](/ja/operations/fee-parameters) にあります。
+
+## 4. Observation アカウント（TWAP リングバッファ）
+
+CPMM と CLMM はプールごとに **observation アカウント**を維持しています — `(timestamp, cumulative_price)` サンプルの固定サイズのリングバッファで、他のコントラクトが操作耐性のある TWAP を導出するために使用できます。
+
+```rust
+// CPMM ObservationState (簡略版)
+pub struct ObservationState {
+    pub initialized: bool,
+    pub observation_index: u16,            // 次に上書きするスロット
+    pub pool_id: Pubkey,
+    pub observations: [Observation; OBSERVATION_NUM],
+    pub padding: [u64; 4],
+}
+
+pub struct Observation {
+    pub block_timestamp: u64,
+    pub cumulative_token_0_price_x32: u128,  // 初期化以来の (price × dt) の合計
+    pub cumulative_token_1_price_x32: u128,
+}
+```
+
+仕組み：
+
+- **すべての swap が `update_observation` を呼び出します。** プログラムは現在の価格を読み取り、前回の observation からの経過秒数を掛け、累積カウンターに加算します。新しいエントリは最も古いスロットを上書きします（リングバッファ方式）。
+- **ウィンドウ上の TWAP** = `(cumul[end] − cumul[start]) / (timestamp[end] − timestamp[start])`。消費者は希望するウィンドウを挟む 2 つの observation を選んで除算します。
+- **Raydium 自体は価格設定に TWAP を使用しません。** AMM の数式はスポットリザーブを直接読み取ります。Observation は外部性です — Raydium は書き込みのコストを負担し、他のコントラクトが読み取れるようにしています。
+- **AMM v4 には observation アカウントがありません。** ObservationState の設計より古く、v4 の TWAP が必要なインテグレーターはログ履歴からオフチェーンで計算する必要があります。
+
+レイアウトの詳細とインデックスの計算は [`products/cpmm/accounts`](/ja/products/cpmm/accounts) と [`products/clmm/accounts`](/ja/products/clmm/accounts) にあります。
+
+## 5. REST API + SDK + IDL
+
+オフチェーンのインターフェースは、すべてのプロダクトで使用される単一のトリオです：
+
+- **REST API** — `https://api-v3.raydium.io`。すべてのオンチェーンステートのインデックスビューと見積もりエンジン。単一ホスト、単一スキーマ。
+- **TypeScript SDK** — NPM の `@raydium-io/raydium-sdk-v2`。すべてのプログラムのトランザクションをビルドして署名します。見積もり/メタデータは API と通信し、署名前のステート更新は Solana RPC と通信します。
+- **IDL レジストリ** — すべての公開プログラムの Anchor IDL。`raydium-sdk-V2` の `src/raydium/*/idl/` にバンドルされており、検索インデックスとして別途 `raydium-idl` リポジトリがあります。
+
+それぞれの境界は明確です：
+
+| コンポーネント | 読み取り元 | 書き込み先 | 陳腐化許容度 |
+|-------|-----------|-----------|-----------------|
+| REST API | インデクサー（チェーンログを解析） | —（インテグレーターには読み取り専用） | 数秒 |
+| SDK | API + RPC | トランザクションをビルド。ブロードキャストはしない | なし — 署名前にステートを再取得必須 |
+| IDL | プログラムソース | — | プログラムアップグレードごとにバージョン管理 |
+
+よくある誤りは、REST API の出力をトランザクションに直接渡すことです。行わないでください — 署名するスロットで Solana RPC から関連するプール/ポジションのステートを再取得してください。SDK はファーストパーティのフローでこれを自動的に行います。SDK をバイパスする場合は自分で行う必要があります。
+
+完全なリファレンスは [`sdk-api/`](/ja/sdk-api) にあり、IDL インターフェースは特に [`sdk-api/anchor-idl`](/ja/sdk-api/anchor-idl) にあります。
+
+## 6. インデクサーと価格フィード
+
+REST API は Raydium 独自のインデクサーから供給されています。インデクサーは Solana RPC のフリートからプログラムログを購読し、非正規化されたレコードを SQL ストアに書き込みます。インテグレーターへの影響が 2 つあります：
+
+- **インデクサーは「クロスプログラムステートを把握している」唯一の存在です。** CPMM プールをその CLMM の対応プールにマッピングすること、プログラムバージョンをまたいだ 24 時間ボリュームの計算、LP ミントに関連付けられたファームの検索 — これらはすべてインデクサーの仕事です。プログラム自体は行いません。
+- **インデクサーのダウンタイムは API のダウンタイムです。** API が古いデータまたは空のデータを返す場合、インデクサーが原因である可能性があります。オンチェーンのステートは影響を受けません。独自の RPC と SDK を持つインテグレーターはトランザクションを継続できます。これが [`operations/emergency-procedures`](/ja/operations/emergency-procedures) のプレイブックが「API ダウン」と「プログラムダウン」を明示的に区別している理由です。
+
+価格フィードは別の問題です。API はほとんどのプール応答に `priceUsd` フィールドを公開していますが、これはインデクサーのプールリザーブのスナップショューとクォートされた参照価格（共通のピボットとして USDC プール）から、オフチェーンで計算されます。UI 用途には十分ですが、オンチェーンオラクルとして使用するのは安全ではありません。それには observation TWAP を使用してください。
+
+## 共有されていないもの
+
+新規の読者はしばしば実際より多くの共有があると思い込むため、明示的にリストアップする価値があります：
+
+- **プログラムは互いを呼び出しません。** CPMM の swap が CLMM や AMM v4 に CPI することはありません。複数の AMM を組み合わせる唯一のプログラムは AMM ルーティングプログラムですが、それ自体は薄いもので、各 AMM へ順番に CPI を発行するだけです。
+- **プログラム間でアップグレード権限は共有されません。** 各オンチェーンプログラムは独自のプログラムアップグレードキー（3/4 マルチシグと 24 時間タイムロック）を持ちます。リンクしていません。
+- **Farm と AMM の間で共有ステートはありません。** Farm はステークされている LP が CPMM プールのものか、CLMM ポジション NFT ミントか、無関係な SPL トークンかを知りません。Farm プログラムはステーキングミントを不透明なものとして扱います。
+- **オラクル依存はありません。** 価格はオンチェーンリザーブに基づきます。Pyth/Switchboard のフォールバックはなく、AMM はクリアリング前にオラクルを確認しません。
+
+## 参照先
+
+- [`protocol-overview/architecture`](/ja/protocol-overview/architecture) — これらのコンポーネントがどのように構成されるかを示す公式ダイアグラム。
+- [`protocol-overview/versions-and-migration`](/ja/protocol-overview/versions-and-migration) — プログラムバージョンをまたいで規約がどのように進化したか。
+- [`security/admin-and-multisig`](/ja/security/admin-and-multisig) — AmmConfig の背後にあるキーを管理するのは誰か。
+- [`reference/fee-comparison`](/ja/reference/fee-comparison) — プロダクトごとの手数料レートマトリックス。
+- [`reference/program-addresses`](/ja/reference/program-addresses) — 公式プログラム ID。
+
+ソース：
+
+- [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2) — PDA シード、アカウントレイアウト、IDL 定義の正しいソース。
+- [Raydium IDL レジストリ](https://github.com/raydium-io/raydium-idl) — Anchor IDL。
+- 上記でインラインで引用された各プロダクトのアカウントページ。

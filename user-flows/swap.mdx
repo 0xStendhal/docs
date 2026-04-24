@@ -1,0 +1,223 @@
+---
+title: "Swap"
+description: "Executing a token swap through Raydium: UI flow, SDK flow, how the router picks AMM v4 vs CPMM vs CLMM, slippage and fee tuning, and the common failure modes."
+---
+
+<Info>
+  Swap is the most common user operation. This page walks through it from both the UI and the TS SDK, explains how Raydium picks which pool to route through, and catalogs the failure modes you're likely to hit.
+</Info>
+
+## Inputs
+
+Every swap needs:
+
+- **Token in** (mint address + amount)
+- **Token out** (mint address)
+- **Slippage tolerance** (default 0.5% in the UI; 1% on volatile pairs)
+- **Priority fee** (defaults auto-sized)
+
+The amount is specified either as "exact-in" (you set what you pay; output computed) or "exact-out" (you set what you get; input computed). UI defaults to exact-in; programmatic flows pick.
+
+## UI walkthrough
+
+On [raydium.io/swap](https://raydium.io/swap):
+
+1. **Enter amounts.** Pick input and output tokens; type an amount in either box. The other auto-populates using the current quote.
+
+2. **Review the route.** The route panel shows which pool(s) Raydium picked:
+   - Single-pool (most common): "SOL → USDC via CLMM 0.05%"
+   - Multi-hop: "SOL → USDC via CPMM, then USDC → RAY via CLMM"
+   - Split: "SOL → USDC via 60% CLMM 0.05%, 40% CPMM 0.25%"
+
+   For each hop: the TVL, fee, and expected impact. Bigger trades show a prominent warning when impact exceeds 1%.
+
+3. **Check slippage.** Default is 0.5%. For stable pairs it's 0.1%; for meme tokens 2–5%. If the quote moves while you're looking at it (prices fluctuate), the UI re-quotes every 10 seconds and flashes.
+
+4. **Set priority fee.** Auto by default; three tiers:
+   - **Normal** (50th percentile) — default
+   - **Fast** (75th percentile)
+   - **Turbo** (95th percentile)
+   Advanced users can enter a specific micro-lamports/CU number.
+
+5. **Confirm and sign.** Transaction goes out; UI tracks confirmation. Expected time 5–15 seconds on normal congestion.
+
+6. **Post-swap.** UI shows the actual received amount (may differ from quote by up to slippage); click through to the tx explorer for full detail.
+
+## Programmatic walkthrough
+
+Simplest path — let the SDK pick the pool:
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({
+  connection: new Connection("https://api.mainnet-beta.solana.com"),
+  owner,
+  cluster: "mainnet",
+});
+
+// 1. Fetch pool info for the specific pool you want to route through.
+//    For multi-pool routing, use raydium.trade.getAllRoute and raydium.trade.getBestSwapInfo.
+const pool = await raydium.api.fetchPoolById({
+  ids: "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2",  // SOL-USDC CLMM
+});
+
+// 2. Build and execute.
+const { execute, transaction } = await raydium.trade.swap({
+  poolKeys:   pool[0] as any,
+  amountIn:   new BN(100_000_000),         // 0.1 SOL
+  amountOut:  new BN(0),                    // computed
+  fixedSide:  "in",
+  inputMint:  "So11111111111111111111111111111111111111112",
+  txVersion:  TxVersion.V0,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Swap tx:", txId);
+```
+
+For routing across multiple pools:
+
+```ts
+// Discover all pools, compute best route, assemble tx:
+const allPools = await raydium.trade.loadRoutePools();
+const route = raydium.trade.getBestSwapInfo({
+  inputMint:  mintIn,
+  outputMint: mintOut,
+  amountIn:   new BN(10_000_000_000),       // 10 SOL
+  slippage:   0.005,
+  pools:      allPools,
+});
+console.log("Chosen route:", route.routeType, "amountOut:", route.amountOut.toString());
+
+const { execute } = await raydium.trade.swap({
+  ...route,
+  txVersion: TxVersion.V0,
+});
+await execute({ sendAndConfirm: true });
+```
+
+## How routing picks a pool
+
+When multiple pools exist for the same pair, Raydium's router (and the SDK's `getBestSwapInfo`) picks by:
+
+1. **Highest `amountOut` after fees.** Compute the quote for each eligible pool; pick the one that gives most output.
+2. **Tie-break by TVL.** Higher TVL means smaller impact on the next trade — resilient to price fluctuation between quote and submission.
+3. **Prefer single-pool over multi-hop.** Multi-hop compounds fees and slippage; the router only picks multi-hop if it beats single-pool by >5 bps.
+4. **Split if large.** For trades >1% of any single pool's TVL, consider splitting across pools (SDK does this automatically in recent versions).
+
+Products compared on typical pairs:
+
+- **CPMM pools** dominate at low TVL (`<$1M`) because they're cheap to create and the swap-fee share funds LPs directly.
+- **CLMM pools** dominate at medium/high TVL for volatile pairs — concentrated liquidity means better quotes inside the common price range.
+- **AMM v4** pools dominate on long-established pairs with deep OpenBook integration (SOL-USDC, RAY-USDC). Most new pairs never touch AMM v4.
+
+## Token-2022 transfer fees
+
+If the input or output mint is Token-2022 with a transfer fee:
+
+- The SDK quote accounts for it automatically.
+- The quote's `amountOut` is the user's net received amount after fee.
+- Displayed "fee" in the UI splits into "Pool fee" (LP fee) and "Transfer fee" (paid to mint issuer).
+
+See [`algorithms/token-2022-transfer-fees`](/algorithms/token-2022-transfer-fees).
+
+## Slippage
+
+Slippage protects against adverse price movement between quote and execution. The SDK converts your slippage percentage into a `minimumAmountOut` that the on-chain program enforces:
+
+```
+minimumAmountOut = expectedAmountOut × (1 - slippage)
+```
+
+If actual output would be less, the tx reverts with `ExceededSlippage`. Common defaults:
+
+| Pair type | Slippage |
+|-----------|----------|
+| Stable-stable | 0.01–0.1% |
+| Major-major (SOL/USDC) | 0.1–0.5% |
+| Mid-cap volatiles | 0.5–1% |
+| Meme tokens | 2–5% |
+| Token-2022 with transfer fee | add transfer fee to slippage |
+
+Too-tight slippage causes frequent reverts under normal price movement. Too-loose slippage invites sandwich attacks (see [`integration-guides/routing-and-mev`](/integration-guides/routing-and-mev)).
+
+## Priority fees
+
+Default: auto-sized from the 50th percentile of recent fees on the target pool. Override when urgency demands:
+
+```ts
+computeBudgetConfig: {
+  units: 300_000,
+  microLamports: 200_000,    // ~5× default, "Turbo"
+}
+```
+
+See [`integration-guides/priority-fee-tuning`](/integration-guides/priority-fee-tuning) for sizing logic.
+
+## Common failure modes
+
+### Tx reverts with `ExceededSlippage`
+
+Price moved more than your tolerance between quote and execution. Fixes:
+
+1. Increase slippage (but check for sandwich risk first).
+2. Reduce trade size (less impact).
+3. Use Jito bundles (no mempool, no front-run).
+4. Re-quote and retry; price may have been transient.
+
+### Tx times out
+
+Priority fee too low for current congestion. Fix: raise priority fee; see `integration-guides/priority-fee-tuning`.
+
+### `InvalidAccountData` on CLMM swap
+
+Missing `observation_state` account, or tick arrays not loaded. SDK always populates these; hand-built instructions often miss them.
+
+### "Pool not found" / stale pool data
+
+Pool was created recently and hasn't indexed yet. Re-fetch by ID directly:
+
+```ts
+await raydium.clmm.getPoolInfoFromRpc({ poolId });
+```
+
+### Output is zero / very small
+
+Swap size exceeds pool liquidity. The pool is too shallow; split the trade across multiple pools, or wait for more liquidity.
+
+### Tx lands but balance didn't change
+
+Rare: likely you swapped and received the output to a different ATA (e.g. you passed a non-default ATA). Check the tx's post-balance changes for all your ATAs, not just the primary.
+
+## Verification
+
+```ts
+// Confirm transaction details after landing:
+const tx = await connection.getParsedTransaction(txId, { maxSupportedTransactionVersion: 0 });
+console.log("Pre/post token balances:");
+for (const balance of tx.meta.postTokenBalances) {
+  const pre = tx.meta.preTokenBalances.find(p => p.accountIndex === balance.accountIndex);
+  const delta = Number(balance.uiTokenAmount.uiAmount) - Number(pre?.uiTokenAmount.uiAmount ?? 0);
+  if (Math.abs(delta) > 0.0001) {
+    console.log(balance.mint, delta);
+  }
+}
+```
+
+Expected output: negative delta on input mint, positive delta on output mint, ~net zero elsewhere (accounting for fees).
+
+## Pointers
+
+- [`products/cpmm/instructions`](/products/cpmm/instructions) / [`products/clmm/instructions`](/products/clmm/instructions) — per-product swap instruction details.
+- [`algorithms/slippage-and-price-impact`](/algorithms/slippage-and-price-impact) — formal definitions.
+- [`integration-guides/aggregator`](/integration-guides/aggregator) — routing logic in depth.
+- [`integration-guides/priority-fee-tuning`](/integration-guides/priority-fee-tuning) — fee sizing.
+
+Sources:
+
+- Raydium SDK v2 `raydium.trade.swap` helper.
+- [raydium.io/swap](https://raydium.io/swap) — production swap UI.

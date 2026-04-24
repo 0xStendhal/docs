@@ -1,0 +1,349 @@
+---
+title: "LaunchLab インストラクション"
+description: "Initialize、Buy、Sell、Graduate、CollectFees、SetParams — すべての LaunchLab インストラクションの引数の形状、アカウントリスト、事前条件・事後条件。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/launchlab/instructions)
+</Info>
+
+<Info>
+  LaunchLab は厳密なインストラクションセットを公開しています。ユーザー向けの 6 つの呼び出しと少数の管理用プリミティブです。SDK はこれらをすべてラップしています。このページでは、アグリゲーター、モニタリングツール、および CPI を必要とするプログラム向けに生のインターフェースを説明します。
+</Info>
+
+## インストラクション一覧
+
+| グループ | インストラクション | 呼び出し可能な主体 |
+|-------|-------------|-------------|
+| グローバル設定 | `CreateConfig` / `UpdateConfig` | Admin |
+| ローンチライフサイクル | `Initialize` / `InitializeV2` | 誰でも (クリエイター) — SPL Token ローンチ; V2 は最終的な CPMM グラデュエーション用に `amm_creator_fee_on` を記録する |
+| ローンチライフサイクル | `InitializeWithToken2022` | 誰でも (クリエイター) — Token-2022 ローンチ、オプションの `TransferFeeConfig` |
+| トレード | `BuyExactIn` / `BuyExactOut` | 誰でも — ボンディングカーブ上の exact-input / exact-output 買い |
+| トレード | `SellExactIn` / `SellExactOut` | 誰でも — ボンディングカーブ上の exact-input / exact-output 売り |
+| グラデュエーション | `MigrateToAmm` | マイグレーションウォレット (`GlobalConfig` に設定) — AMM v4 へグラデュエーション。`amm_creator_fee_on = BothToken` の場合に使用し、クリエイター手数料をどちらの側からも回収可能。 |
+| グラデュエーション | `MigrateToCpswap` | マイグレーションウォレット — CPMM へグラデュエーション。`amm_creator_fee_on = QuoteToken` の場合に使用し、Token-2022 ローンチには必須。CPMM 上で `InitializeWithPermission` をラップ。 |
+| 手数料 | `CollectFee` | Admin — ローンチからプロトコル手数料を回収 |
+| 手数料 | `CollectMigrateFee` | Admin — 累積したマイグレーション手数料を回収 |
+| 手数料 | `ClaimCreatorFee` | クリエイター — カーブフェーズ中に累積したクリエイター手数料を請求 |
+| ベスティング | `CreateVestingAccount` | クリエイター — 受益者にロックされたトークンを割り当て、グラデュエーション後にアンロック |
+| ベスティング | `CreatePlatformVestingAccount` | プラットフォーム管理者 — プラットフォーム側の受益者にロックされたトークンを割り当て |
+| ベスティング | `ClaimVestedToken` | 受益者 — クリフ後にアンロックされたトークンを請求 |
+| プラットフォーム設定 | `CreatePlatformConfig` / `UpdatePlatformConfig` | プラットフォーム管理者 |
+| プラットフォーム設定 | `UpdatePlatformCurveParam` / `RemovePlatformCurveParam` | プラットフォーム管理者 — 許可されたカーブ形状のプラットフォームごとのリストを管理 |
+| プラットフォーム手数料 | `ClaimPlatformFee` / `ClaimPlatformFeeFromVault` | プラットフォーム管理者 |
+| プラットフォームアクセス | `CreatePlatformGlobalAccess` / `ClosePlatformGlobalAccess` | Admin — 特定の `GlobalConfig` を使用できるプラットフォームをゲート管理 |
+
+「ExactIn/ExactOut」の分割は CPMM の `SwapBaseInput` / `SwapBaseOutput` を反映しており、オンチェーンでは別々のインストラクションディスクリミネーターを持ち、丸め方が若干異なります。
+
+**グラデュエーションパスの選択。** `migrate_type` は `Initialize{V2,WithToken2022}` 時に `PoolState` に記録され、どちらのグラデュエーションインストラクションを実行できるかを決定します。Token-2022 ローンチは常に CPMM へマイグレーションします。SPL Token ローンチは `amm_creator_fee_on` の設定に応じて AMM v4 または CPMM へマイグレーションします。
+
+- `BothToken` → `MigrateToAmm` → AMM v4 プール (クリエイター手数料はどちらの側からも回収可能; AMM v4 にはネイティブのクリエイター手数料フィールドがないため、クリエイター手数料は LP-lock NFT メカニズムを通じて徴収される)。
+- `QuoteToken` → `MigrateToCpswap` → `creator_fee_on = OnlyQuoteToken` の CPMM プール (クリエイターは LaunchLab Fee Key NFT を通じて CPMM プールから手数料を引き続き受け取る — [`products/launchlab/creator-fees`](/ja/products/launchlab/creator-fees) 参照)。
+
+<Tip>
+  **`AmmCreatorFeeOn` 列挙体名についての注意。** Rust ソースはこの列挙体を `AmmCreatorFeeOn` と呼び、バリアントは `QuoteToken` と `BothToken` です。この名前は誤解を招きます: 現在の運用実態では、このバリアントはグラデュエーション後の CPMM プールでクリエイター手数料をどちらの側から回収するかだけを制御するのではなく、グラデュエーションの**ターゲットプログラム** (AMM v4 vs CPMM) を選択し、ローンチの `PoolState` の `migrate_type` と対応しています。このフィールドは「マイグレーションターゲット + グラデュエーション後のクリエイター手数料サイド」を一つにまとめたものとして扱ってください。オンチェーンの列挙体名はリファクタリングされていませんが、`MigrationTarget` として考えるとより実態に近くなります。
+</Tip>
+
+## `Initialize`
+
+新しいローンチを作成します。
+
+**引数**
+
+```
+launch_params: {
+    curve_type:                 u8,
+    base_supply_max:            u64,
+    base_supply_graduation:     u64,
+    k:                          u128,              // or initial_virtual_quote_reserve for curve_type=1
+    open_time:                  u64,
+    quote_mint:                 Pubkey,
+    base_token_metadata: {                         // inline name/symbol/uri; program CPIs to Metaplex
+        name:   String,
+        symbol: String,
+        uri:    String,
+    },
+    fees: {
+        buy_numerator:   u64,
+        buy_denominator: u64,
+        sell_numerator:  u64,
+        sell_denominator: u64,
+        lp_share:        u64,
+        creator_share:   u64,
+        protocol_share:  u64,
+        total_share:     u64,
+    },
+    post_graduation_lp_policy:  u8,                // 0 = Burn, 1 = Lock, 2 = ToCreator
+}
+```
+
+**アカウント** (省略版)
+
+| # | 名前 | W | S | 備考 |
+|---|------|---|---|-------|
+| 1 | `creator` | W | S | レント + base mint 作成費用を支払う。 |
+| 2 | `launch_config` |   |   | プロトコル設定バインディング。 |
+| 3 | `launch_state` | W |   | 新規アカウント。 |
+| 4 | `launch_authority` |   |   | PDA。 |
+| 5 | `base_mint` | W | S | フレッシュな Keypair (または PDA) — このインストラクションが初期化する。 |
+| 6 | `base_vault` | W |   | `launch_authority` の `base_mint` における ATA。 |
+| 7 | `quote_mint` |   |   | |
+| 8 | `quote_vault` | W |   | `launch_authority` の `quote_mint` における ATA。 |
+| 9 | `metadata` | W |   | Metaplex メタデータ PDA。 |
+| 10 | `metaplex_program` |   |   | |
+| 11 | `token_program` |   |   | SPL Token のみ。 |
+| 12 | `system_program` |   |   | |
+| 13 | `rent` |   |   | |
+
+**事前条件**
+
+- `quote_mint ∈ launch_config.allowed_quote_mints`。
+- `base_supply_graduation ≤ base_supply_max`。
+- 手数料パラメーターが `launch_config.max_*_fee_rate` チェックを通過する。
+- `open_time ≥ now − slop` (SDK は `≥ now` を強制する; プログラムはわずかな過去日時を許容する)。
+- `curve_type` が認識されていること。
+
+**事後条件**
+
+- `base_mint` は `supply = base_supply_max` を持ち、すべてが `base_vault` に入っている。
+- `base_mint.mint_authority = launch_authority`、`freeze_authority = None`。
+- `LaunchState` は `status = Active`、`base_sold = 0`、`quote_reserve_real = 0` で初期化される。
+- `quote_reserve_target` はカーブパラメーター + `base_supply_graduation` + `buy_numerator` から (おおよそ) 計算される。
+
+**一般的なエラー** — `InvalidQuoteMint`、`FeeRateTooHigh`、`InvalidCurveParams`、`MathOverflow`。
+
+## `Buy` (正規バリアント: `BuyExactIn`)
+
+ユーザーは固定の `quote_in` を提供し、カーブが `base_out` を計算します。
+
+**引数**
+
+```
+quote_in:          u64
+minimum_base_out:  u64
+```
+
+**アカウント**
+
+| # | 名前 | W | S |
+|---|------|---|---|
+| 1 | `user` | W | S |
+| 2 | `launch_state` | W |   |
+| 3 | `launch_authority` |   |   |
+| 4 | `base_vault` | W |   |
+| 5 | `quote_vault` | W |   |
+| 6 | `user_base_ata` | W |   |
+| 7 | `user_quote_ata` | W |   |
+| 8 | `base_mint` |   |   |
+| 9 | `quote_mint` |   |   |
+| 10 | `token_program` |   |   |
+| 11 | `associated_token_program` |   |   |
+| 12 | `system_program` |   |   |
+
+**事前条件**
+
+- `launch_state.status == Active`。
+- `now ≥ open_time`。
+- `user_quote_ata.balance ≥ quote_in`。
+- `quote_in > 0`。
+
+**処理内容**
+
+1. `quote_in` を `quote_in_after_fee` と手数料部分に分割する。
+2. 手数料後の quote を基にカーブを Newton 法で解いて `base_out` を求める。
+3. `require(base_out ≥ minimum_base_out)` — 満たさない場合は `ExceededSlippage` でリバート。
+4. `quote_in` をユーザーからボルトへ移動。`base_out` をボルトからユーザーへ移動。
+5. `base_sold += base_out`、`quote_reserve_real += quote_in_after_fee × (lp_share / total_share)` を更新。
+6. 手数料カウンター (`protocol_fees_quote`、`creator_fees_quote`) を更新。
+7. `state_data.num_buys += 1`。
+8. 更新後に `quote_reserve_real ≥ quote_reserve_target` の場合、SDK は通常同じトランザクション内で `Graduate` ix をチェーンします。プログラムは `Buy` 内でオートグラデュエーションしません — その後の `Graduate` が必要です。
+
+## `BuyExactOut`
+
+ユーザーが正確な `base_out` を指定し、プログラムが `quote_in` を計算します。
+
+**引数**
+
+```
+base_out:      u64
+maximum_quote_in: u64
+```
+
+アカウントは `BuyExactIn` と同じです。Newton 反復ではなく閉形式の二次積分 (または curve_type 1 の場合は CPMM 逆数) を使用します。
+
+## `Sell` / `SellExactIn` / `SellExactOut`
+
+`Buy` のミラーです。ユーザーはカーブに `base_in` を返し、`quote_out` を受け取ります。手数料は `quote_out` から差し引かれるため、ユーザーは生の積分収益より少なく受け取ります。
+
+**事前条件** —
+
+- `user_base_ata.balance ≥ base_in`。
+- 売りによって `base_sold` が 0 を下回らない (会計が一貫していれば上記と冗長)。
+- ローンチが `Active` であること。
+
+**処理内容** — `Buy` と対称的。`base_sold` が減少し、`quote_reserve_real` が減少します。手数料は引き続き累積されます。
+
+## `MigrateToAmm` / `MigrateToCpswap`
+
+カーブが `total_quote_fund_raising` に達したら、ローンチを取引可能な AMM プールへグラデュエーションさせます。2 つのインストラクションは 2 つのグラデュエーションターゲット (AMM v4 と CPMM) に対応しており、**どちらのローンチに対しても一方のみが有効**で、`pool_state.migrate_type` によって決まります (`Initialize` 時に設定)。
+
+**署名者**
+
+- `MigrateToAmm` — バインドされた `GlobalConfig` に記録された `migrate_to_amm_wallet`。
+- `MigrateToCpswap` — バインドされた `GlobalConfig` に記録された `migrate_to_cpswap_wallet`。
+
+これらのウォレットは通常 Raydium が運営するグラデュエーションクランクが保持しており、実際にはしきい値を超えた直後、最後の購入をトリガーした人に関わらず数秒でグラデュエーションが完了します。
+
+**引数**
+
+`MigrateToAmm` は 3 つを受け取ります (主に AMM v4 に転送するための OpenBook マーケットパラメーター):
+
+```
+base_lot_size:               u64
+quote_lot_size:              u64
+market_vault_signer_nonce:   u8
+```
+
+`MigrateToCpswap` は引数なし。
+
+**処理内容 (両方に共通)**
+
+1. `pool_state.status == Migrate` を確認する (すなわち `quote_reserve_target` に達している)。そうでなければ `PoolMigrated` (すでに `Migrated` 状態) または `PoolFunding` (まだファンディング中) でリバート。
+2. `pool_state.migrate_type` がインストラクションと一致するか確認する (`0` は AMM、`1` は CPMM)。一致しない場合は `MigrateTypeNotMatch` でリバート。
+3. グラデュエーション後のリザーブを計算する:
+   - `base_amount_out = base_vault.amount − vesting_schedule.total_locked_amount`
+   - `quote_amount_out = quote_vault.amount − quote_protocol_fee − migrate_fee − platform_fee`
+4. それらのリザーブを使ってグラデュエーション後のプールを作成するために、ターゲットプログラム (`AMM v4 Initialize2` または `CPMM InitializeWithPermission`) に CPI する。
+5. バインドされた `PlatformConfig.{platform_scale, creator_scale, burn_scale}` (CPMM のみ) に従って結果の LP を分割する — 1 つは `platform_nft_wallet` にミント、1 つは LP-Lock プログラムでラップされたクリエイター NFT に、1 つは Burn & Earn を通じてバーン。AMM v4 グラデュエーションの場合、LP の処分は AMM v4 自身の初期化パラメーターに従う。
+6. `base_mint.mint_authority` を失効させる (`None` に設定)。
+7. `pool_state.status = Migrated` に切り替え、`vesting_schedule.start_time = block_time + cliff_period` を設定。
+
+**事後条件** — この時点以降、`BuyExactIn`、`BuyExactOut`、`SellExactIn`、`SellExactOut` は `PoolMigrated` で拒否されます。結果の AMM プールは正規であり、他の AMM v4 / CPMM プールと同様に取引されます。
+
+**一般的なエラー** — `PoolFunding`、`PoolMigrated`、`MigrateTypeNotMatch`、`InvalidCpSwapConfig`、`MathOverflow`。
+
+## `CollectFee`
+
+単一ローンチにおけるプロトコルの累積取引手数料の管理者スイープ。
+
+**引数** — なし。
+
+**アカウント**
+
+| # | 名前 | W | S | 備考 |
+|---|------|---|---|-------|
+| 1 | `protocol_fee_owner` |   | S | `global_config.protocol_fee_owner` と等しくなければならない。 |
+| 2 | `authority` |   |   | PDA `[b"vault_auth_seed"]`; ボルト転送に署名する。 |
+| 3 | `pool_state` | W |   | `quote_protocol_fee` をゼロにするために変更される。 |
+| 4 | `global_config` |   |   | 署名者の信頼の源。 |
+| 5 | `quote_vault` | W |   | `quote_protocol_fee` で枯渇する。 |
+| 6 | `recipient_token_account` | W |   | `quote_mint` 上の `protocol_fee_owner` の ATA。 |
+| 7 | `quote_mint` |   |   | |
+| 8 | `token_program` |   |   | SPL Token (quote mint は常に SPL Token)。 |
+
+**処理内容** — `quote_vault` から `recipient_token_account` へ `pool_state.quote_protocol_fee` を転送し、カウンターをゼロにする。最初の購入後いつでも呼び出し可能。
+
+## `CollectMigrateFee`
+
+グラデュエーション時に累積したマイグレーション手数料の管理者スイープ。アカウント形状は `CollectFee` と同じで、署名者として `protocol_fee_owner` の代わりに `migrate_fee_owner` を使用し、枯渇するカウンターは `pool_state.migrate_fee`。
+
+## `ClaimCreatorFee`
+
+同じ quote mint を使用するクリエイターが所有する**すべてのローンチ**にわたる累積クリエイター手数料のクリエイターごとのスイープ。プールごとのものではなく、クリエイターごとの手数料ボルトを枯渇させます。
+
+**引数** — なし。
+
+**アカウント**
+
+| # | 名前 | W | S | 備考 |
+|---|------|---|---|-------|
+| 1 | `creator` | W | S | プールのクリエイター。 |
+| 2 | `fee_vault_authority` |   |   | PDA `[b"creator_fee_vault_auth_seed"]`。 |
+| 3 | `creator_fee_vault` | W |   | シード `[creator, quote_mint]` の PDA; 集約されたクリエイターボルト。 |
+| 4 | `recipient_token_account` | W |   | `init_if_needed`; `quote_mint` 上の `creator` の ATA。 |
+| 5 | `quote_mint` |   |   | |
+| 6 | `token_program` |   |   | |
+| 7 | `system_program` |   |   | ATA 作成が必要な場合のため。 |
+| 8 | `associated_token_program` |   |   | |
+
+**処理内容** — `creator_fee_vault` の全残高を `recipient_token_account` へ転送する。ボルトが空の場合はゼロより大きいことを要求するチェックでリバートする。
+
+## `ClaimPlatformFee`
+
+ローンチの quote vault を直接枯渇させるプラットフォームごとのスイープ。プラットフォームが集約されたプラットフォームボルトを通らずに特定のローンチのスライスを請求したい場合に使用します。
+
+**引数** — なし。
+
+**アカウント**
+
+| # | 名前 | W | S | 備考 |
+|---|------|---|---|-------|
+| 1 | `platform_fee_wallet` | W | S | `platform_config.platform_fee_wallet` と等しくなければならない。 |
+| 2 | `authority` |   |   | PDA `[b"vault_auth_seed"]`。 |
+| 3 | `pool_state` | W |   | `pool_state.platform_fee` で枯渇する。 |
+| 4 | `platform_config` |   |   | 署名者の信頼の源。 |
+| 5 | `quote_vault` | W |   | 枯渇する。 |
+| 6 | `recipient_token_account` | W |   | `init_if_needed`; `platform_fee_wallet` の ATA。 |
+| 7 | `quote_mint` |   |   | |
+| 8 | `token_program` |   |   | |
+| 9 | `system_program` |   |   | |
+| 10 | `associated_token_program` |   |   | |
+
+**処理内容** — `quote_vault` から `recipient_token_account` へ `pool_state.platform_fee` を転送し、カウンターをゼロにする。
+
+## `ClaimPlatformFeeFromVault`
+
+プラットフォームを通じてルーティングされたすべてのローンチから手数料を累積するプラットフォームの quote mint ごとの手数料ボルトを枯渇させる、プラットフォームごとの集約スイープ。
+
+**引数** — なし。
+
+**アカウント**
+
+| # | 名前 | W | S | 備考 |
+|---|------|---|---|-------|
+| 1 | `platform_fee_wallet` | W | S | `platform_config.platform_fee_wallet` と等しくなければならない。 |
+| 2 | `fee_vault_authority` |   |   | PDA `[b"platform_fee_vault_auth_seed"]`。 |
+| 3 | `platform_config` |   |   | |
+| 4 | `platform_fee_vault` | W |   | シード `[platform_config, quote_mint]` の PDA。 |
+| 5 | `recipient_token_account` | W |   | `init_if_needed`; `platform_fee_wallet` の ATA。 |
+| 6 | `quote_mint` |   |   | |
+| 7 | `token_program` |   |   | |
+| 8 | `system_program` |   |   | |
+| 9 | `associated_token_program` |   |   | |
+
+**処理内容** — `platform_fee_vault` の全残高を `recipient_token_account` へ転送する。ボルトが空の場合はリバートする。
+
+## ベスティングとプラットフォーム設定インストラクション
+
+これらはそれぞれ独自の状態モデルを持つため、専用ページで説明されています:
+
+- [`CreateVestingAccount`、`CreatePlatformVestingAccount`、`ClaimVestedToken`](/ja/products/launchlab/vesting)
+- [`CreatePlatformConfig`、`UpdatePlatformConfig`、`UpdatePlatformCurveParam`、`RemovePlatformCurveParam`、`CreatePlatformGlobalAccess`、`ClosePlatformGlobalAccess`](/ja/products/launchlab/platform-config)
+- [`CreateConfig`、`UpdateConfig`](/ja/products/launchlab/global-config)
+
+## 状態変化マトリクス
+
+| インストラクション | `status` | `real_base` | `real_quote` | 手数料カウンター | グラデュエーション後のプール |
+|-------------|----------|-------------|--------------|--------------|------------------|
+| `Initialize{V2,WithToken2022}` | Funding | 0 | 0 | 0 | — |
+| `BuyExactIn(q_in)` | Funding | +∆ | +∆q_after_fee | `quote_protocol_fee += ∆`、`platform_fee += ∆` | — |
+| `SellExactIn(b_in)` | Funding | −∆ | −∆q_before_fee | (同上) | — |
+| しきい値到達 | → Migrate | — | — | — | — |
+| `MigrateToAmm` / `MigrateToCpswap` | → Migrated | (フリーズ) | (フリーズ) | `migrate_fee` 設定 | 作成済み、`PlatformConfig` に従い LP 分割 |
+| `CollectFee` / `CollectMigrateFee` | 任意 | — | — | カウンターゼロ化 | — |
+| `ClaimCreatorFee` / `ClaimPlatformFee*` | 任意 | — | — | ボルト枯渇 | — |
+| `CreateVestingAccount` | Funding | — | — | — | `allocated_share_amount` を加算 |
+| `ClaimVestedToken` | Migrated | — | — | — | `base_vault` を枯渇させる |
+
+## 次のステップ
+
+- [`products/launchlab/code-demos`](/ja/products/launchlab/code-demos) — 各インストラクションの TypeScript 例。
+- [`products/launchlab/accounts`](/ja/products/launchlab/accounts) — 完全な状態の形状。
+- [`reference/error-codes`](/ja/reference/error-codes) — LaunchLab エラー列挙体。
+
+ソース:
+
+- [Raydium SDK v2 `LaunchLab` モジュール](https://github.com/raydium-io/raydium-sdk-V2)
+- Raydium LaunchLab プログラムソース

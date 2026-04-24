@@ -1,0 +1,268 @@
+---
+title: "Demos de código de LaunchLab"
+description: "TypeScript de extremo a extremo: crea un lanzamiento de LaunchLab, compra y vende en la curva de bonding, gradúa a un pool CPMM y recauda comisiones de creador."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/launchlab/code-demos)
+</Info>
+
+<Info>
+  **Banner de versión.**
+
+  - SDK: `@raydium-io/raydium-sdk-v2@0.2.41-alpha`
+  - Cluster: Solana `mainnet-beta`
+  - Program ID: ver [`reference/program-addresses`](/es/reference/program-addresses)
+  - Última verificación: 2026-04
+
+  Fija la versión del SDK en tu `package.json`. La interfaz de la curva de bonding ha evolucionado entre versiones menores.
+</Info>
+
+## Configuración
+
+```ts
+import { Connection, Keypair, clusterApiUrl, PublicKey } from "@solana/web3.js";
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+import fs from "node:fs";
+
+const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-beta"));
+const owner = Keypair.fromSecretKey(
+  new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
+);
+const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+```
+
+## Crear un lanzamiento
+
+```ts
+import { NATIVE_MINT } from "@solana/spl-token";
+
+const { execute, extInfo } = await raydium.launchpad.createLaunchpad({
+  programId: /* LaunchLab program ID from reference/program-addresses */,
+  // Token metadata for the new base mint:
+  name:   "Example Token",
+  symbol: "EXMPL",
+  uri:    "https://example.com/metadata.json",
+  decimals: 6,
+
+  // Curve params:
+  curveType: 0,                                      // 0 = quadratic
+  supply:    new BN(1_000_000_000).mul(new BN(10).pow(new BN(6))), // 1B base (6 dec)
+  graduationFractionBps: 8000,                       // 80% → graduation
+  initialK:  new BN("40"),                           // curve shape parameter
+
+  // Quote side:
+  quoteMint: NATIVE_MINT,                            // WSOL
+  openTime:  new BN(Math.floor(Date.now() / 1000) + 60),  // opens in 1min
+
+  // Fee policy:
+  fees: {
+    buyNumerator:   new BN(100),                     // 1.00%
+    buyDenominator: new BN(10_000),
+    sellNumerator:  new BN(100),
+    sellDenominator: new BN(10_000),
+    lpShare:         new BN(60),
+    creatorShare:    new BN(20),
+    protocolShare:   new BN(20),
+    totalShare:      new BN(100),
+  },
+
+  postGraduationLpPolicy: "burn",                    // "burn" | "lock" | "toCreator"
+
+  txVersion: TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Launch:", extInfo.launchState.toBase58());
+console.log("Base mint:", extInfo.baseMint.toBase58());
+console.log("Create tx:", txId);
+```
+
+Notas:
+
+- `initialK` es el factor de escala para la curva cuadrática. Ajústalo para apuntar a un precio de apertura específico en el CPMM al graduarse. Consulta [`products/launchlab/bonding-curve`](/es/products/launchlab/bonding-curve) para ver la derivación.
+- El SDK se encarga de crear el base mint, el PDA de metadatos y ambos vaults en una sola transacción. Puede superar los 1232 bytes si el URI de metadatos es largo; en ese caso el SDK divide en dos transacciones.
+- Después de `Initialize`, el lanzamiento no es negociable hasta `openTime`. Establece `openTime` uno o dos minutos adelante para dar menos oportunidad a los front-runners de atrapar la primera compra.
+
+## Consultar el estado del lanzamiento
+
+```ts
+const launchId = new PublicKey("<LAUNCH_STATE>");
+
+const launch = await raydium.launchpad.getLaunchById({ launchId });
+console.log("Status:", ["Active","Graduated","Cancelled"][launch.status]);
+console.log("Base sold:", launch.baseSold.toString(),
+            "/", launch.baseSupplyMax.toString());
+console.log("Quote collected:", launch.quoteReserveReal.toString(),
+            "target:", launch.quoteReserveTarget.toString());
+if (launch.status === 1) {
+  console.log("Post-graduation CPMM pool:", launch.cpmmPoolState.toBase58());
+}
+```
+
+`getLaunchById` devuelve el `LaunchState` decodificado más la fracción computada de "progreso hacia la graduación" como un `Decimal`.
+
+## Comprar — quote exacto de entrada
+
+```ts
+const quoteIn        = new BN(1).mul(new BN(10).pow(new BN(9)));  // 1 SOL
+const minimumBaseOut = new BN(0);  // accept any; tighten for production
+
+// Preview the quote off-chain so your UI can show expected base_out:
+const preview = raydium.launchpad.computeBuyBase({
+  launchState: launch,
+  quoteIn,
+});
+console.log("Expected base_out:", preview.baseOut.toString(),
+            "price impact:", preview.priceImpact.toString());
+
+const { execute } = await raydium.launchpad.buyExactIn({
+  launchInfo: launch,
+  quoteIn,
+  minimumBaseOut,
+  txVersion: TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Buy tx:", txId);
+```
+
+`computeBuyBase` replica el solver Newton on-chain (curva cuadrática) o el CPMM-inverse de forma cerrada (curve_type 1). Úsalo para rellenar el campo "Recibirás" en la interfaz.
+
+## Comprar — base exacta de salida
+
+```ts
+const baseOut         = new BN(1_000_000).mul(new BN(10).pow(new BN(6)));  // 1M base
+const maximumQuoteIn  = new BN(2).mul(new BN(10).pow(new BN(9)));          // cap at 2 SOL
+
+const { execute } = await raydium.launchpad.buyExactOut({
+  launchInfo: launch,
+  baseOut,
+  maximumQuoteIn,
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+Útil para interfaces de "compra exactamente X tokens". Revierte con `ExceededSlippage` si la curva se ha movido lo suficiente como para que el quote requerido supere ahora `maximumQuoteIn`.
+
+## Vender
+
+```ts
+const baseIn           = new BN(500_000).mul(new BN(10).pow(new BN(6)));  // 0.5M base
+const minimumQuoteOut  = new BN(0);
+
+const { execute } = await raydium.launchpad.sellExactIn({
+  launchInfo: launch,
+  baseIn,
+  minimumQuoteOut,
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+El camino de venta de la curva es simétrico al de compra: reducir `base_sold` en `baseIn` devuelve `quote_out` igual al área integrada bajo la curva entre `base_sold − baseIn` y `base_sold`, menos la comisión de venta.
+
+## Graduación automática en la compra que cruza el umbral
+
+El SDK encadena una instrucción `Graduate` dentro de la transacción `buy*` cuando detecta que el estado post-compra cruzará el umbral:
+
+```ts
+const { execute, willGraduate } = await raydium.launchpad.buyExactIn({
+  launchInfo: launch,
+  quoteIn: new BN(100).mul(new BN(10).pow(new BN(9))),    // large buy
+  minimumBaseOut: new BN(0),
+  txVersion: TxVersion.V0,
+  autoGraduate: true,                                      // default
+});
+
+if (willGraduate) {
+  console.log("This buy will trigger graduation.");
+}
+
+const { txId } = await execute({ sendAndConfirm: true });
+```
+
+Como `Graduate` no requiere permisos, cualquiera (incluido un bot de MEV) puede competir para ejecutar el primer `Graduate` después de que se cruce el umbral — típicamente segundos después, no minutos. El primero en ejecutarlo solo paga el rent por las cuentas del pool CPMM; no obtiene ningún otro beneficio.
+
+## `Graduate` manual
+
+Si `autoGraduate` estaba desactivado o la transacción que cruzó el umbral falló, puedes disparar la graduación por separado:
+
+```ts
+const { execute } = await raydium.launchpad.graduate({
+  launchInfo: launch,
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+Revierte con `NotAtThreshold` si `quote_reserve_real < quote_reserve_target` en el momento del envío. Es seguro reintentarlo — un segundo intento de `Graduate` tras el éxito revierte con `NotActive`.
+
+## Recaudar comisiones de creador
+
+```ts
+const { execute } = await raydium.launchpad.collectCreatorFees({
+  launchInfo: launch,
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+Transfiere el monto acumulado en el contador de comisiones de creador a la ATA del creador en el quote mint. Se puede llamar antes o después de la graduación; úsalo periódicamente en lugar de esperar a que se acumule un saldo enorme.
+
+## Seguir el ciclo de vida de un lanzamiento
+
+Juntando todo, un script de monitoreo podría verse así:
+
+```ts
+async function watch(launchId: PublicKey) {
+  while (true) {
+    const launch = await raydium.launchpad.getLaunchById({ launchId });
+    const progress =
+      Number(launch.quoteReserveReal) /
+      Number(launch.quoteReserveTarget);
+
+    console.log(
+      `status=${["Active","Graduated","Cancelled"][launch.status]}`,
+      `progress=${(progress * 100).toFixed(2)}%`,
+      `num_buys=${launch.stateData.numBuys}`,
+    );
+
+    if (launch.status === 1) {
+      console.log("Graduated to CPMM pool:", launch.cpmmPoolState.toBase58());
+      break;
+    }
+    await new Promise(r => setTimeout(r, 10_000));
+  }
+}
+```
+
+## CPI en Rust
+
+Llamar a LaunchLab desde tu propio programa Anchor es poco común (la mayoría de las integraciones de lanzamiento son solo del lado de TS). Si lo haces, el programa incluye un crate de Anchor `raydium_launchlab` con `cpi::accounts::Buy`, `cpi::accounts::Sell`, etc. — el patrón refleja los ejemplos de CPI de CPMM / CLMM. Consulta [`sdk-api/rust-cpi`](/es/sdk-api/rust-cpi) para una plantilla generalizada una vez que este sitio esté poblado.
+
+## Errores comunes
+
+- **Aritmética de reparto de comisiones desfasada en uno.** Si `total_share` no es exactamente `lp_share + creator_share + protocol_share`, `Initialize` revierte con `InvalidFeeShares`. Establece `totalShare` igual a la suma.
+- **Usar un quote mint no permitido.** `launch_config.allowed_quote_mints` es una lista fija; pasar cualquier otro mint revierte. Comprueba primero con `raydium.launchpad.getConfig()`.
+- **Tamaño de metadatos.** Cadenas `uri` largas llevan el CPI de Metaplex sobre el presupuesto. Mantén `uri` por debajo de ~200 caracteres — la mayoría de los metadatos JSON alojados en CDN caben fácilmente.
+- **Carrera de graduación.** Los bots automatizados monitorizan `quote_reserve_real` y hacen front-run a `Graduate` en uno o dos slots tras cruzar el umbral. Esto es benigno — solo les cuesta rent — pero significa que tu interfaz debe tratar las transiciones de `status` como eventos rápidos.
+
+## Qué hacer a continuación
+
+- [`products/launchlab/bonding-curve`](/es/products/launchlab/bonding-curve) — matemáticas de la curva.
+- [`products/cpmm/code-demos`](/es/products/cpmm/code-demos) — qué hacer con el pool resultante.
+- [`user-flows/launch-token-launchlab`](/es/user-flows/launch-token-launchlab) — la guía completa de lanzar un token, incluyendo los pasos off-chain.
+
+Fuentes:
+
+- [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2)
+- Código fuente del programa Raydium LaunchLab

@@ -1,0 +1,78 @@
+---
+title: "Vue d'ensemble du routage"
+description: "Ce que fait le programme AMM Routing, pourquoi il existe en tant que programme séparé, et quand l'utiliser plutôt que de composer les instructions côté client."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/products/routing/overview)
+</Info>
+
+## Résumé en un paragraphe
+
+Le programme AMM Routing regroupe les swaps multi-sauts en une seule transaction on-chain qui enchaîne la liquidité entre les pools. Vous fournissez un itinéraire (une liste de pools et de mints intermédiaires) ainsi qu'une instruction avec des paramètres de slippage ; le routeur exécute tous les N sauts dans l'ordre, en acheminant la sortie d'un pool vers l'entrée du suivant. Aucune logique de routeur on-chain séparée n'est nécessaire pour le calcul des prix — les frais et la courbe de chaque saut sont gérés par son propre programme de pool via CPI — mais le routeur orchestre le passage des comptes et le mouvement des tokens.
+
+## Pourquoi un programme de routeur séparé ?
+
+Les clients Raydium et les agrégateurs peuvent toujours assembler des swaps multi-sauts côté client sans utiliser le routeur : construire N instructions de swap (une par pool) et les soumettre en une seule transaction. Pourquoi, alors, avoir un programme de routeur dédié ?
+
+### Raisons d'utiliser le routeur
+
+1. **CPI depuis d'autres programmes.** Si votre propre programme doit invoquer un itinéraire dans le cadre d'une transaction plus large (par exemple, un gestionnaire de liquidité qui échange des frais contre un token cible), faire un CPI vers le routeur est plus propre que de regrouper N CPI enfants et de gérer tous leurs comptes dans votre contrat.
+
+2. **État atomique des comptes.** La liste des comptes de chaque saut est validée dans un unique contexte d'instruction. Si l'état d'un pool intermédiaire est corrompu ou si une assertion de prix limite échoue, l'intégralité de l'itinéraire échoue de manière atomique sans règlement partiel.
+
+3. **Composition en instruction unique.** Les SDK et les interfaces peuvent représenter un itinéraire multi-sauts comme une seule opération logique, et non comme N instructions séparées se succédant consécutivement.
+
+### L'assemblage côté client reste la méthode par défaut
+
+Pour la plupart des applications, construire des instructions `Swap` séparées pour chaque pool et les soumettre dans l'ordre est plus simple, plus composable, et tout aussi valide. `Trade.makeSwapTransaction` du SDK Raydium et les flux similaires font exactement cela pour la plupart des itinéraires.
+
+Le routeur est une alternative, pas un remplacement. Utilisez-le quand :
+- Vous implémentez un programme qui doit effectuer un routage dans le cadre d'une opération atomique plus large.
+- Vous construisez un agrégateur qui souhaite une opération unique « soumettre cet itinéraire ».
+
+## Comment ça fonctionne
+
+Une instruction de routeur contient :
+
+- **Arguments de swap** : entrée exacte (`amount_in`, `minimum_amount_out`) ou sortie exacte (`maximum_amount_in`, `amount_out`).
+- **Spécification de l'itinéraire** : une liste de `program_id` + comptes du programme enfant pour chaque saut, dans l'ordre. Le routeur lit le premier compte de chaque groupe de saut pour déterminer quel programme invoquer.
+- **Prix limites** (pour CLMM) : un `VecDeque<u128>` de bornes `sqrt_price_x64`. Utilisé uniquement pour les sauts vers des pools CLMM ; une file vide constitue une erreur pour les variantes d'instruction plus anciennes.
+
+Le routeur effectue ensuite :
+
+1. **Exécution du premier saut :** transfère `amount_in` (ou calcule l'entrée requise pour une sortie exacte) vers le vault d'entrée du premier pool, invoque le swap de ce pool, et collecte la sortie.
+2. **Enchaînement des sauts suivants :** pour chaque saut N, utilise la sortie du saut N−1 comme entrée du saut N.
+3. **Contrôle du slippage :** à chaque saut CLMM, compare `sqrt_price` avec le `limit_price` correspondant ; au saut final, compare la sortie totale avec le `minimum_amount_out` global.
+
+Les tokens intermédiaires peuvent circuler soit via des **ATA contrôlés par l'utilisateur** (un par saut, plus lent mais transparent), soit via un **compte dérivé d'un PDA partagé** (une adresse pour tous les sauts, plus rapide, opaque).
+
+## Délégation des prix et des frais
+
+Le routeur **ne calcule pas les prix lui-même**. Chaque saut délègue à la courbe du programme enfant :
+
+- **AMM v4** : utilise la formule produit constant avec la tarification hybride OpenBook.
+- **CPMM** : utilise la formule produit constant avec le palier de frais configuré.
+- **CLMM** : utilise le calcul de liquidité concentrée avec une tarification basée sur les ticks.
+- **Stable** : utilise la courbe stable-swap pour les tokens de même nature.
+
+Les frais sont facturés par chaque pool selon sa propre configuration. Le routeur ne prélève aucun frais pour son propre compte.
+
+## Quand éviter le routeur
+
+- **Faible nombre de sauts (1–2 sauts).** La surcharge liée au passage des comptes est minimale ; utilisez simplement deux instructions de swap séparées.
+- **Pools non-Raydium.** Le routeur ne connaît que les quatre types de pools Raydium. Pour les itinéraires qui traversent des programmes externes, assemblez les instructions côté client.
+- **Routage conditionnel.** Si vous devez bifurquer en fonction des prix ou des états des pools en cours de route, le routage on-chain est moins flexible que la composition côté client.
+
+## Modèle mental
+
+Pensez au routeur comme à un **utilitaire d'assemblage de transactions**. Il prend votre spécification d'itinéraire et l'emballe en une seule instruction, une seule transaction, un seul budget de calcul. Chaque saut effectue en interne un CPI vers son programme de pool et y gère le calcul de la courbe. Le rôle du routeur est de passer les comptes correctement, de déplacer les tokens entre les sauts, et de vérifier le slippage.
+
+## Où aller ensuite
+
+- [`products/routing/accounts`](/fr/products/routing/accounts) — le PDA d'autorité de route et le modèle de compte partagé.
+- [`products/routing/instructions`](/fr/products/routing/instructions) — l'API complète des instructions (10 variantes au total).
+- [`products/routing/code-demos`](/fr/products/routing/code-demos) — exemples de construction d'itinéraires en TypeScript et en Rust brut.
+- [`integration-guides/routing-and-mev`](/fr/integration-guides/routing-and-mev) — stratégie plus large pour le routage multi-sauts.

@@ -1,0 +1,82 @@
+---
+title: "Stable AMM 概览"
+description: "Stable AMM 用插值查找表替代恒积曲线，降低了相关资产的滑点。与 AMM v4 使用相同的 OpenBook 集成方式。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/stable/overview)
+</Info>
+
+## 一段话总结
+
+Stable AMM 是 Raydium AMM 的一个变体，用**预填充查找表**替代了曲线公式。它不使用 x·y=k，而是在池中存储一个稀疏的 (x, y, price) 点数组，并通过**二分查找 + 线性插值**来报价。这种设计非常适合稳定币对以及其他具有已知价格关系的资产：1:1 锚定代币之间的 swap 几乎零滑点。与 AMM v4 一样，它与 OpenBook 市场绑定并在那里挂出限价单。目前流动性较薄；大多数集成方通过 [AMM 路由程序](/zh/products/routing) 访问 Stable 池。
+
+## 为什么用查找表而非 xy=k
+
+恒积 AMM 在价格区间紧密的交易对上滑点很高。USDC-USDT 的 swap 应该几乎没有成本；但在恒积池中，k=x·y 即使对极小的交易量也会强制产生价格变动。查找表让池管理员能够表达*实际*的价格关系：
+
+- 对于稳定币：在 1:1 附近密集填充表格，使微小 swap 的滑点约为 0。
+- 对于抵押资产对：编码目标比率，让网格形状决定手续费/激励曲面。
+
+表格在 `UpdateModelData` 调用之间保持静态（管理员在关系发生变化时发布），因此链上成本仅为插值搜索——比重新计算公式便宜得多。
+
+## 工作原理：模型数据账户
+
+池持有一个 `ModelDataInfo` 账户——一个包含 **50,000 个元素的数组**，每个元素为 `DataElement` 结构体。每个元素包含：
+
+```
+DataElement {
+  x: u64,           // table X coordinate
+  y: u64,           // table Y coordinate
+  price: u64,       // price at (x, y)
+}
+```
+
+只有前 `valid_data_count` 个元素被填充；其余为零。在 swap 时，程序：
+
+1. **根据当前池储备计算比率**，使用二分查找找到包围该比率的两个表元素。
+2. **在两个边界点之间线性插值**，得到报价价格。
+3. **应用手续费**（与 AMM v4 相同的 0.25%）并将结果返回给用户。
+
+表账户上的 `multiplier` 字段用于处理 x 和 y 以缩减精度存储的情况（例如，使用 6 位小数而非 18 位）。价格发现会相应地重新缩放。
+
+## 对比：Stable AMM vs. AMM v4 vs. CPMM
+
+| 维度 | Stable AMM | AMM v4 | CPMM |
+|------|-----------|--------|------|
+| 曲线 | 查找表 + 插值 | 恒积 (xy=k) | 恒积 |
+| 主要用途 | 稳定币、锚定对 | 通用交易对、历史深度流动性 | 通用交易对、新部署 |
+| OpenBook 依赖 | **是** | **是** | 否 |
+| Token-2022 | 否 | 否 | 是 |
+| 滑点特性 | 1:1 时接近零 | 紧密比率时较高 | 全范围中等 |
+| 管理员可调曲线 | 是 (`UpdateModelData`) | 否（仅 `SetParams`） | 否 |
+| 表大小 | ~50k 元素 × 24 字节 | N/A | N/A |
+| 每次 swap 计算量 | ~5k–15k CU（二分查找 + 插值） | ~150k–200k CU | ~60k–100k CU |
+| 每次 swap 账户数 | ~17（AMM + OpenBook） | ~18（AMM + OpenBook） | ~11 |
+
+## 思维模型
+
+Stable AMM 池是一个**插值查找表 AMM**，其金库同样托管 OpenBook 限价单，与 AMM v4 完全一致。关键区别在于价格发现曲线并非硬编码——它是一个管理员可以填充和更新的稀疏数组。操作与 AMM v4 类似：**直接 swap**（用户 ↔ 池）、**存入/取出**（LP 操作）、**曲柄**（`MonitorStep`）以及**管理员维护**（`UpdateModelData`、`SetParams`）。
+
+## 何时选择 Stable AMM
+
+- 你运营稳定币或其他相关资产对，希望获得紧密、可预测的定价。
+- 你对交易对的价格关系有深入了解，希望将其直接编码为曲线。
+- 你已有 AMM v4 的集成，只需要不同的曲线形式。
+
+如果是全新的、无紧密相关性要求的通用池，[CPMM](/zh/products/cpmm) 是更简单且流动性更好的默认选择。
+
+## 后续内容
+
+- [账户](/zh/products/stable/accounts) — `AmmInfo`、`ModelDataInfo`、`DataElement` 字段参考。
+- [数学](/zh/products/stable/math) — 二分查找、插值及手续费应用。
+- [指令](/zh/products/stable/instructions) — `InitModelData`、`UpdateModelData`、swap 和 LP 指令。
+- [手续费](/zh/products/stable/fees) — 0.25% 分配（与 AMM v4 相同）。
+- [代码示例](/zh/products/stable/code-demos) — 路由和直接集成。
+
+来源：
+
+- [`reference/program-addresses`](/zh/reference/program-addresses) — 规范程序 ID
+- [`products/amm-v4/overview`](/zh/products/amm-v4/overview) — OpenBook 集成详情

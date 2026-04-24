@@ -1,0 +1,202 @@
+---
+title: "Получение наград"
+description: "Сбор наград с ферм Raydium и получение комиссий и наград с позиций CLMM."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/user-flows/claim-rewards)
+</Info>
+
+<Info>
+  Награды начисляются автоматически; они отображаются как «ожидающие», пока вы их не получите. На этой странице описаны два способа получения: **сбор с фермы** (для застейканных позиций на фермах) и **CLMM collect** (для позиций с концентрированной ликвидностью, которые имеют как комиссии за swap, так и опциональные потоки наград).
+</Info>
+
+## Сбор наград с фермы
+
+### Что начисляется
+
+Для каждого активного потока наград `i`:
+
+```
+pending_i = user_stake × (reward_per_share_i_now - user.reward_debt_i) / 2^64
+```
+
+`reward_per_share` непрерывно увеличивается на основе `emission_per_second / total_staked × elapsed`. Ваш ожидающий баланс растёт, пока вы держите стейк; сбор переводит его в ваш кошелёк и сбрасывает долг.
+
+### Через интерфейс
+
+1. Перейдите к своей позиции на ферме на [raydium.io/portfolio](https://raydium.io/portfolio).
+2. Нажмите **Harvest**. Интерфейс отображает ожидающие суммы по каждому потоку наград.
+3. Подтвердите. Одна транзакция собирает все потоки сразу.
+
+Сбор наград не снимает стейк — ваши LP остаются застейканными, и начисление продолжается после сбора.
+
+### Программно
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({ connection, owner, cluster: "mainnet" });
+
+// 1. Find user's staked positions from the API.
+const positions = await fetch(
+  `https://api-v3.raydium.io/positions/staking?wallet=${owner.publicKey.toBase58()}`
+).then(r => r.json());
+
+// 2. Harvest per farm.
+for (const p of positions.data.stakings) {
+  const { execute } = await raydium.farm.harvest({
+    farmId:     p.farmId,
+    txVersion:  TxVersion.V0,
+    computeBudgetConfig: { units: 300_000, microLamports: 50_000 },
+  });
+  const { txId } = await execute({ sendAndConfirm: true });
+  console.log("Harvested from", p.farmId, "- tx:", txId);
+}
+```
+
+### Совмещённые депозит и сбор наград
+
+Инструкции `deposit` / `withdraw` фермы v6 автоматически рассчитывают ожидающие награды в рамках побочного эффекта (программа обновляет `reward_debt` каждого потока наград относительно последнего счётчика per-share); SDK-хелперы автоматически переводят рассчитанные суммы в ваши reward ATA. Если вы собирались собрать награды, а затем внести ещё — один депозит с `amount: X` делает обе операции в одной транзакции:
+
+```ts
+await raydium.farm.deposit({
+  farmId,
+  amount: new BN(10_000_000),   // depositing 10 LP
+  txVersion: TxVersion.V0,
+});
+// This auto-harvests any pending rewards before adjusting stake.
+```
+
+То же самое для `withdraw`. Если вы хотите только собрать награды (без изменения стейка), передайте `amount: 0` в `deposit` или явно используйте `harvest`.
+
+## CLMM collect-fee
+
+Позиции CLMM зарабатывают **комиссии за swap** в обоих минтах пула. Комиссии накапливаются как `tokenFeesOwedA` и `tokenFeesOwedB` на PDA позиции. Сбор переводит их в ваш кошелёк.
+
+### Через интерфейс
+
+1. [Страница портфолио](https://raydium.io/portfolio) → раздел CLMM → ваша позиция.
+2. Нажмите **Collect Fees** на карточке позиции.
+3. Подтвердите.
+
+### Программно
+
+```ts
+const pool = await raydium.clmm.getPoolInfoFromRpc({ poolId });
+const position = await raydium.clmm.getPositionInfo({ nftMint });
+
+const { execute } = await raydium.clmm.collectFee({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: nftMint,
+  txVersion:       TxVersion.V0,
+  computeBudgetConfig: { units: 200_000, microLamports: 50_000 },
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+### Когда собирать
+
+Комиссии продолжают начисляться, пока позиция находится в диапазоне. Сбор не создаёт сложные проценты — собранные комиссии поступают в ваш кошелёк, а не обратно в позицию. Для реинвестирования:
+
+1. Соберите комиссии.
+2. Выполните swap одной стороны для балансировки пары.
+3. Вызовите `increasePositionFromBase` с пересбалансированными суммами.
+
+Существуют сторонние авто-компаундеры, делающие это через CPI. Ознакомьтесь с [`integration-guides/cpi-integration`](/ru/integration-guides/cpi-integration) для паттерна vault.
+
+## CLMM collect-reward
+
+Если пул имеет потоки наград (опционально, настраивается создателем пула), они начисляются для каждой позиции отдельно от комиссий.
+
+```ts
+const { execute } = await raydium.clmm.collectRewards({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: nftMint,
+  txVersion:       TxVersion.V0,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+### Совмещённый сбор комиссий и наград
+
+В большинстве пользовательских сценариев нужно и то и другое в одной транзакции. Используйте `harvestAllRewards`:
+
+```ts
+await raydium.clmm.harvestAllRewards({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: nftMint,
+  txVersion:       TxVersion.V0,
+});
+```
+
+Это отправляет и `collectFee`, и `collectRewards` в одной транзакции.
+
+## Время и экономика газа
+
+Сбор наград стоит ~\$0.003 в виде приоритетной комиссии (~0.00002 SOL по умеренным ставкам). Для сравнения при APR:
+
+- **Ежедневный сбор**: \$1/месяц в комиссиях. Разумно для стейков >\$5k.
+- **Еженедельный сбор**: \$0.14/месяц. Хороший вариант по умолчанию.
+- **Ежемесячный сбор**: \$0.04/месяц. Для небольших позиций.
+
+Если ожидающие награды стоят менее чем в 10 раз больше приоритетной комиссии, пропустите сбор — дайте им накопиться. Дедлайна нет; награды не истекают.
+
+## Подводные камни
+
+### 1. Сбор наград прямо перед окончанием потока наград
+
+Если поток наград заканчивается, пока у вас есть несобранный баланс, ничего плохого не происходит — ваш ожидающий баланс просто перестаёт расти для этого потока. Вы всё равно можете получить его в любое время до того, как администратор фермы вызовет `withdrawReward` для возврата остатка vault (администраторы обычно оставляют остатки для пользователей; это актуально только при экстренном завершении).
+
+### 2. Transfer-fee на минтах наград
+
+Сбор награды Token-2022 с комиссиями за перевод: полученная сумма меньше, чем отображаемый ожидающий баланс. Интерфейс должен показывать сумму после комиссий. Если вы вызываете программу напрямую, учитывайте это.
+
+### 3. Отсутствующий `user_ledger` / position PDA
+
+Первый сбор после долгого простоя может завершиться ошибкой `AccountNotFound`, если ваш user_ledger никогда не был создан (происходит, если вы получили стейк в виде аirdrop, никогда явно не делали депозит). Исправление: выполните `deposit` с 0 для инициализации ledger, затем соберите награды.
+
+### 4. Для CLMM rewards требуются remaining accounts
+
+`collectRewards` нужны remaining accounts для каждого активного потока наград: пары `(reward_vault, user_reward_ata)`. SDK обрабатывает это автоматически; инструкции, построенные вручную, часто их пропускают и завершаются ошибкой.
+
+### 5. Слишком низкая приоритетная комиссия
+
+При перегрузке сети транзакции сбора наград стоят в очереди. Если эмиссия наград зависит от времени (например, пул с возможностями авто-реинвестирования), временно повысьте приоритетную комиссию.
+
+### 6. Сбор с множества ферм
+
+Сбор с 10+ ферм в одном батче может превысить лимит размера транзакции, если у каждой фермы несколько потоков наград. Разбейте на несколько транзакций по 3–5 ферм.
+
+## Верификация
+
+После сбора наград:
+
+```ts
+// Your reward mint balance should have increased.
+const pre  = /* previously recorded */;
+const post = await connection.getTokenAccountBalance(userRewardAta);
+console.log("Received:", Number(post.value.uiAmount) - Number(pre.uiAmount));
+
+// Farm pending should reset.
+const farm = await raydium.farm.fetchFarmInfo({ farmId });
+const userLedger = await raydium.farm.fetchUserLedger({ farmId, owner });
+// userLedger.reward_debts should now equal farm.reward_per_share × userLedger.deposited
+```
+
+## Дополнительные ссылки
+
+- [`products/farm-staking/instructions`](/ru/products/farm-staking/instructions) — детали инструкции harvest.
+- [`products/clmm/fees`](/ru/products/clmm/fees) — встроенные награды CLMM.
+- [`integration-guides/cpi-integration`](/ru/integration-guides/cpi-integration) — авто-компаундинговые vaults.
+- [`integration-guides/wallet-integration`](/ru/integration-guides/wallet-integration) — отображение ожидающих наград в интерфейсе кошелька.
+
+Источники:
+
+- Raydium SDK v2 `farm.harvest` / `clmm.collectFee` / `clmm.collectRewards`.

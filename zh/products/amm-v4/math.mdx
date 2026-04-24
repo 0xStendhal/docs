@@ -1,0 +1,183 @@
+---
+title: "AMM v4 数学原理"
+description: "恒积不变量与 AMM v4 的手续费约定、储备金到订单簿的价格转换、目标订单网格构建以及 PnL 结算步骤。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/amm-v4/math)
+</Info>
+
+## 不变量
+
+池维护 `coin_reserve × pc_reserve = k`，其中：
+
+```
+coin_reserve = coin_vault_balance
+             + orders_posted_on_openbook.base
+             + pending_coin_fill_not_yet_settled
+pc_reserve   = pc_vault_balance
+             + orders_posted_on_openbook.quote
+             + pending_pc_fill_not_yet_settled
+             - accrued_pnl_pc
+```
+
+需要注意两点：
+
+1. 储备金包含**已提交至 OpenBook** 的金额。AMM 的限价订单仍然是其流动性的一部分——它们并没有"丢失"给订单簿，只是托管在那里。仅从链上 vault 余额计算 `k` 会低估储备金。
+2. PnL 累计值（`need_take_pnl_*`）被减去，以便管理员提取手续费时曲线保持不变。与 CPMM 的 `protocol_fees_*` 排除原则相同。
+
+每次 `Swap*` 操作在将 LP 的手续费份额重新加入储备金后，都会强制执行 `k' ≥ k`。
+
+## 手续费约定
+
+AMM v4 使用**比率手续费**（分子/分母对），而非 CPMM / CLMM 的 `1/1_000_000` 约定。链上 `Fees` 结构体（参见程序源码中的 [`Fees::initialize`](https://github.com/raydium-io/raydium-amm/blob/master/program/src/state.rs)）默认值为：
+
+```
+Fees {
+  min_separate_numerator:    5,
+  min_separate_denominator:  10_000,   //  5/10_000 = 0.05%
+
+  trade_fee_numerator:      25,
+  trade_fee_denominator:    10_000,    // 25/10_000 = 0.25% — 用于 OpenBook 限价订单定价
+
+  pnl_numerator:            12,
+  pnl_denominator:          100,       // 12/100   = 12%   — 协议在 swap 手续费中的份额
+
+  swap_fee_numerator:       25,
+  swap_fee_denominator:     10_000,    // 25/10_000 = 0.25% — AMM 路径 swap 的总手续费
+}
+```
+
+解释（已发布的主网默认值）：
+
+- **总 swap 手续费：** `swap_fee = amount_in × 25 / 10_000 = 0.25%`，即总输入的 0.25%。
+- **协议份额：** `pnl_numerator / pnl_denominator = 12 / 100 = 12%`，即 **swap 手续费的** 12%，换算为交易量的 `0.25% × 12% = 0.03%`。这部分累计至 PnL 计数器，由 `WithdrawPnl` 提取。
+- **LP 份额：** swap 手续费剩余的 `88%`，换算为交易量的 `0.25% × 88% = 0.22%`。留在池中并使 `k` 增大。
+- **无基金份额。** AMM v4 没有 CPMM/CLMM 的基金手续费分成。
+
+请注意，`pnl_numerator / pnl_denominator` 是**手续费**的分数，而非交易量的分数——这是对这些字段名的常见误读。
+
+`trade_fee_numerator / trade_fee_denominator`（同样是 `25 / 10_000`）是 OpenBook 集成在为 AMM 网格限价订单计算含手续费价格时使用的独立字段；它默认等于 `swap_fee`，但从不同的代码路径读取。
+
+这些默认值的偏差在少数历史池中确实存在；请务必在报价前从 `AmmInfo.fees` 读取手续费。
+
+## 直接 swap 数学（AMM 路径）
+
+最简单的情况：用户直接与池的 vault 进行 swap，不与 OpenBook 交互。池的内部储备金（包括链上书单分配）作为分母。
+
+**SwapBaseIn（精确输入）：**
+
+```
+amount_after_fee = amount_in − ceil(amount_in × swap_fee_numerator / swap_fee_denominator)
+amount_out = amount_after_fee × out_reserve
+           / (in_reserve + amount_after_fee)
+require(amount_out >= minimum_amount_out)
+```
+
+此处使用的储备金是**有效**储备金。历史上这是 `coin_vault_balance + coin_posted_on_openbook + ...`（AMM 的 vault 加上锁定在 OpenBook 订单中的代币）。**自 OpenBook 停用以来，链上余额为零**，因此有效储备金等于原始 vault 余额。过去用于刷新 OpenBook 端的 `MonitorStep` / 隐式结算路径在实践中不再需要。
+
+**SwapBaseOut（精确输出）：**
+
+```
+amount_in_after_fee = ceil(in_reserve × amount_out / (out_reserve − amount_out))
+amount_in_gross     = ceil(amount_in_after_fee × swap_fee_denominator
+                            / (swap_fee_denominator − swap_fee_numerator))
+require(amount_in_gross <= maximum_amount_in)
+```
+
+## 订单簿交互（历史）
+
+<Note>
+  **已不再活跃。** 本节描述的网格构建反映了 AMM v4 *最初*如何将曲线映射到 OpenBook 市场。OpenBook 集成已停用；池不再在 OpenBook 上发布或维护订单。以下数学内容保留仅供参考——它解释了链上 `target_orders` / `amm_open_orders` 账户为何如此调整大小，以及为什么即使 keeper 不再驱动它们，程序仍然验证与 `MonitorStep` 相关的参数。
+</Note>
+
+与用户 swap 分开，AMM v4 历史上在 OpenBook 市场上放置了一个限价订单**网格**。该网格由 `AmmInfo` 参数计算：
+
+- **`depth`** — 每侧的价格级别数。
+- **`amount_wave`** — 每个级别的基础规模单位。
+- **`min_size`**、**`coin_lot_size`**、**`pc_lot_size`** — OpenBook 市场约束。
+- **`state_data.swap_acc_coin_fee`**、**`swap_acc_pc_fee`** — 自上次 `TakePnl` 以来的累计手续费计数器。
+
+程序通过以恒定比率步骤从当前曲线价格向外扩展来推导每个级别的价格：
+
+```
+price_level(k) = curve_price × (1.0001 ^ k)       # 概念上
+size_level(k)  = amount_wave × f(depth, k)        # 按深度递减
+```
+
+确切的价格和规模由 `build_orders` 中计算的 `target_orders` 确定，并在每次 `MonitorStep` 时与 `amm_open_orders` 进行比较。任何差异都会导致取消并重新发布。OpenBook 上新成交的订单在下一次刷新 OpenBook 端的操作中结算到池 vault。
+
+集成者很少需要计算网格——Raydium keeper 会维护它——但了解以下内容很有用：
+
+- 拥有大量**链上**流动性的池，该流动性会计入 `k`，而非闲置。
+- 过时的 OpenBook 市场（事件队列已满、crank 被阻塞）会阻止网格更新；AMM 随后可能报出与可见订单簿偏离的价格，直到下一次 crank。
+
+## 结算步骤（PnL）
+
+0.03% 的协议份额累计至 `state_data.need_take_pnl_coin` 和 `state_data.need_take_pnl_pc`。`TakePnl` 将这些金额从 vault 转移到管理员指定的目的地，然后将计数器清零。
+
+关键属性：不变量中的储备金始终计算为**减去**累计 PnL，因此 `TakePnl` 不会移动曲线。这与 CPMM 约定一致。
+
+## 计算示例
+
+池状态：
+
+- `coin_reserve = 1_000_000_000_000`（1,000,000 coin 侧；6 位小数）
+- `pc_reserve   = 2_000_000_000_000`（2,000,000 pc 侧；6 位小数）
+- 手续费：默认 `swap = 25/10_000`，`pnl = 3/10_000`。
+
+用户：`SwapBaseIn` 精确输入 `1_000_000_000` coin（1,000 coin）。
+
+```
+swap_fee        = ceil(1_000_000_000 * 25 / 10_000)    = 2_500_000
+amount_after_fee =                                      997_500_000
+
+amount_out = amount_after_fee * pc_reserve
+           / (coin_reserve + amount_after_fee)
+           = 997_500_000 * 2_000_000_000_000
+           / (1_000_000_000_000 + 997_500_000)
+           ≈ 1_995_015_009  (1,995.015 pc)
+
+// Of the 2_500_000 swap fee:
+pnl_share = 2_500_000 * 3 / 25  = 300_000    (goes to protocol via need_take_pnl_coin)
+lp_share  = 2_500_000 * 22 / 25 = 2_200_000  (stays in coin_reserve)
+
+new coin_reserve = 1_000_000_000_000 + 1_000_000_000                 = 1_001_000_000_000
+                   (of which 300_000 is accrued PnL)
+  curve coin_reserve = 1_001_000_000_000 − 300_000 = 1_000_999_700_000
+new pc_reserve   = 2_000_000_000_000 − 1_995_015_009                 ≈ 1_998_004_984_991
+
+k' = curve_coin_reserve * new_pc_reserve
+   ≈ 2.000_002_701E24
+k  = 1_000_000_000_000 * 2_000_000_000_000
+   = 2.0E24
+k' > k   ✓
+```
+
+LP 份额（`2_200_000`）没有在任何地方单独列出——它只是使 `k'` 增大的残余值。
+
+## 精度规则
+
+- 储备金乘法使用 `u128`；最终除法向零舍入。
+- `swap_fee` 向上取整（以确保池不会少收手续费）。
+- `SwapBaseOut` 的 `amount_in` 向上取整（以确保用户不会少付）。
+- 储备金比率极端的池在非常小的输入时可能触发 `ZeroTradingTokens`；与 CPMM 约定相同。
+
+## 与 CPMM 相比的局限性
+
+- AMM v4 的储备金包含 OpenBook 托管部分，因此集成者无法仅从 `getTokenAccountBalance` 正确报价。请务必获取完整状态（vault + `open_orders.free` + `open_orders.locked`），或使用 SDK / API 报价。
+- AMM v4 不暴露结构化的链上 TWAP。需要 AMM v4 支持价格的外部消费者必须自行从交易日志计算。
+- 不支持 Token-2022。
+
+## 后续内容
+
+- [`products/amm-v4/instructions`](/zh/products/amm-v4/instructions) — `SwapBaseIn`、`Deposit` 等指令的接入方式。
+- [`products/amm-v4/fees`](/zh/products/amm-v4/fees) — 完整手续费机制、`TakePnl` 详情。
+- [`algorithms/constant-product`](/zh/algorithms/constant-product) — 共享推导过程。
+
+资料来源：
+
+- [Raydium AMM 程序源码 — `raydium-io/raydium-amm`](https://github.com/raydium-io/raydium-amm)
+- Raydium SDK v2 `Liquidity` 模块

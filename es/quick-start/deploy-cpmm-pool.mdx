@@ -1,0 +1,151 @@
+---
+title: "Desplegar un pool CPMM"
+description: "Script Node listo para usar que crea un nuevo pool CPMM. Configura los mints y los montos iniciales mediante variables de entorno."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/quick-start/deploy-cpmm-pool)
+</Info>
+
+<Info>
+  **Qué hace este script.** Crea un pool CPMM completamente nuevo para dos mints que tú especificas, selecciona el nivel de comisión del 0.25%, siembra liquidez inicial al precio implicado por los montos iniciales e imprime el nuevo ID de pool y la firma de la transacción.
+</Info>
+
+## Configuración
+
+Asegúrate de haber leído los [prerequisitos de inicio rápido](/es/quick-start) y de tener `RPC_URL`, `KEYPAIR` y las dependencias instaladas.
+
+También necesitarás **fondear la wallet con los montos iniciales** de ambos mints, más suficiente SOL para cubrir la comisión única de creación del pool (~0.15 SOL en mainnet; consulta [`reference/program-addresses`](/es/reference/program-addresses) para el valor actual).
+
+## El script
+
+Guárdalo como `create-cpmm.mjs`:
+
+```ts
+// create-cpmm.mjs
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import {
+  Raydium,
+  TxVersion,
+  CREATE_CPMM_POOL_PROGRAM,
+  CREATE_CPMM_POOL_FEE_ACC,
+} from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+import fs from "node:fs";
+
+// ── Config from env ──────────────────────────────────────────────
+const RPC_URL  = process.env.RPC_URL  ?? "https://api.mainnet-beta.solana.com";
+const KEYPAIR  = process.env.KEYPAIR  ?? `${process.env.HOME}/.config/solana/id.json`;
+const MINT_A   = process.env.MINT_A;   // required, base58
+const MINT_B   = process.env.MINT_B;   // required, base58
+const AMOUNT_A = process.env.AMOUNT_A; // required, integer raw units
+const AMOUNT_B = process.env.AMOUNT_B; // required, integer raw units
+
+if (!MINT_A || !MINT_B || !AMOUNT_A || !AMOUNT_B) {
+  console.error("Set MINT_A, MINT_B, AMOUNT_A, AMOUNT_B env vars.");
+  process.exit(1);
+}
+
+// ── Setup ────────────────────────────────────────────────────────
+const connection = new Connection(RPC_URL, "confirmed");
+const owner = Keypair.fromSecretKey(
+  new Uint8Array(JSON.parse(fs.readFileSync(KEYPAIR, "utf8"))),
+);
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: false,
+  blockhashCommitment: "finalized",
+});
+
+// ── Pick the 0.25% fee tier ─────────────────────────────────────
+const feeConfigs = await raydium.api.getCpmmConfigs();
+const feeConfig  = feeConfigs.find((c) => c.index === 0);
+if (!feeConfig) throw new Error("0.25% fee tier not found in CPMM configs.");
+
+// ── Resolve mint metadata (Token-2022-aware) ────────────────────
+const mintA = await raydium.token.getTokenInfo(new PublicKey(MINT_A));
+const mintB = await raydium.token.getTokenInfo(new PublicKey(MINT_B));
+
+// ── Build and execute ───────────────────────────────────────────
+const { execute, extInfo } = await raydium.cpmm.createPool({
+  programId:       CREATE_CPMM_POOL_PROGRAM,
+  poolFeeAccount:  CREATE_CPMM_POOL_FEE_ACC,
+  mintA,
+  mintB,
+  mintAAmount:     new BN(AMOUNT_A),
+  mintBAmount:     new BN(AMOUNT_B),
+  startTime:       new BN(0), // open immediately
+  feeConfig,
+  associatedOnly:  false,
+  ownerInfo:       { useSOLBalance: true },
+  txVersion:       TxVersion.V0,
+  computeBudgetConfig: {
+    units: 600_000,
+    microLamports: 100_000,
+  },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+
+console.log(`Pool ID:  ${extInfo.address.poolId.toBase58()}`);
+console.log(`LP mint:  ${extInfo.address.lpMint.toBase58()}`);
+console.log(`Vault A:  ${extInfo.address.vaultA.toBase58()}`);
+console.log(`Vault B:  ${extInfo.address.vaultB.toBase58()}`);
+console.log(`Tx:       https://solscan.io/tx/${txId}`);
+```
+
+## Ejecutarlo
+
+Ejemplo: crear un pool SOL/USDC con 1 SOL y 160 USDC de semilla:
+
+```bash
+export MINT_A="So11111111111111111111111111111111111111112"   # wSOL
+export MINT_B="EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"   # USDC
+export AMOUNT_A="1000000000"   # 1 SOL (9 decimals)
+export AMOUNT_B="160000000"    # 160 USDC (6 decimals)
+
+node create-cpmm.mjs
+```
+
+Salida esperada:
+
+```
+Pool ID:  HgC5...3kXb
+LP mint:  4ZAS...9rkV
+Vault A:  J9Mu...mP2k
+Vault B:  AaJq...8wxx
+Tx:       https://solscan.io/tx/5dQ...
+```
+
+## Qué acaba de ocurrir
+
+1. **`getCpmmConfigs`** obtuvo la lista actualizada de niveles de comisión desde `api-v3.raydium.io` y seleccionó el índice 0 (el nivel del 0.25% — consulta [`reference/fee-comparison`](/es/reference/fee-comparison) para ver el conjunto completo).
+2. **`getTokenInfo`** resolvió los metadatos de cada mint, incluyendo qué programa de tokens lo gestiona. CPMM acepta tanto mints de SPL Token como de Token-2022; el SDK los enruta automáticamente.
+3. **`createPool`** construyó una única transacción que:
+   - ordena los mints en orden canónico,
+   - deriva el PDA del pool, los vaults, el LP mint y la autoridad,
+   - paga la comisión única `create_pool_fee` a `CREATE_CPMM_POOL_FEE_ACC`,
+   - crea las ATAs del llamante si no existen,
+   - siembra los vaults con `AMOUNT_A` y `AMOUNT_B`.
+4. El **precio inicial** lo determina la proporción de semilla: `price = AMOUNT_B / AMOUNT_A` tras el ajuste de decimales. Elige esta proporción con cuidado — los bots arbitrarán cualquier precio incorrecto en cuestión de segundos desde la apertura del pool.
+5. **`startTime: new BN(0)`** abre el trading inmediatamente. Para preparar la liquidez antes de abrirlo al público, establece un timestamp Unix futuro.
+
+## Errores comunes
+
+- **`pool already exists`** — Ya existe un pool para este par de mints con este nivel de comisión. Búscalo antes de crear uno nuevo.
+- **`insufficient funds`** — Tu wallet no tiene suficiente `MINT_A`, `MINT_B` o SOL (para la comisión de creación del pool + renta).
+- **`Token-2022 extension not supported`** — Uno de tus mints usa una extensión que CPMM no acepta. Consulta [`reference/token-2022-support`](/es/reference/token-2022-support).
+
+## Después del despliegue
+
+Puedes hacer swaps contra el nuevo pool de inmediato — el script de [Swap desde CLI](/es/quick-start/swap-from-cli) acepta tu nuevo `POOL_ID` directamente. Los agregadores (Jupiter, etc.) indexarán el nuevo pool en cuestión de minutos.
+
+## Siguiente paso
+
+- [`products/cpmm/overview`](/es/products/cpmm/overview) — qué es CPMM y cuándo usarlo.
+- [`user-flows/create-cpmm-pool`](/es/user-flows/create-cpmm-pool) — el mismo flujo con capturas de pantalla, a través de la UI de Raydium.
+- [`user-flows/choosing-a-pool-type`](/es/user-flows/choosing-a-pool-type) — ¿deberías haber usado CLMM en su lugar?

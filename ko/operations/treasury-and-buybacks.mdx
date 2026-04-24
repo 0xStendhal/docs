@@ -1,0 +1,166 @@
+---
+title: "Treasury & RAY 바이백"
+description: "Raydium의 프로토콜 수수료가 어떻게 흐르는지, 이를 보관하는 온체인 주소, 그리고 수수료의 일부를 프로토콜 트레저리에 보관되는 RAY로 전환하는 RAY 바이백 메커니즘을 설명합니다. 모든 주소는 온체인에서 검증 가능합니다."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/operations/treasury-and-buybacks)
+</Info>
+
+<Info>
+  Raydium의 프로토콜은 세 가지 소스(CLMM, CPMM, AMM v4)에서 수수료를 획득하고, 전용 **수집 주소(collection addresses)**를 통해 두 가지 방식으로 운용합니다: USDC는 트레저리로 보관하거나, 오픈 마켓에서 RAY를 매수해 프로토콜 트레저리에 적립합니다. 이 페이지의 모든 주소는 프로토콜 멀티시그가 관리합니다 — [`security/admin-and-multisig`](/ko/security/admin-and-multisig) 참조.
+</Info>
+
+## 전체 흐름 요약
+
+```
+Pool fees → Per-program collection address → Either:
+                                              ├── USDC treasury (for ops + grants)
+                                              └── RAY buyback → Buyback holding address
+```
+
+모든 흐름에는 직접 확인할 수 있는 온체인 주소가 있습니다. 바이백 또는 트레저리 메커니즘 중 어느 것도 오프체인으로 처리되지 않습니다.
+
+## 프로그램별 수수료 수집 주소
+
+스왑이 프로토콜 측 수수료(거래 수수료 중 LP 외 부분)를 납부하면, 해당 수수료는 프로그램별 **수집 주소**에 누적됩니다. 각 프로그램은 자체 주소에만 기록하며, 세 프로그램 중 어느 것도 다른 프로그램의 수집 계정에 기록할 수 없습니다.
+
+| 소스 | 수집 주소 |
+|---|---|
+| **CLMM** | `projjosVCPQH49d5em7VYS7fJZzaqKixqKtus7yk416` |
+| **CPMM** | `ProCXqRcXJjoUd1RNoo28bSizAA6EEqt9wURZYPDc5u` |
+| **AMM v4 (Standard)** | `PNLCQcVCD26aC7ZWgRyr5ptfaR7bBrWdTFgRWwu2tvF` |
+
+언제든지 보유량을 확인할 수 있습니다:
+
+```bash
+# List all token balances at a collection address.
+spl-token accounts --owner projjosVCPQH49d5em7VYS7fJZzaqKixqKtus7yk416
+```
+
+또는 Solscan에서 해당 주소를 검색하면, "Tokens" 탭에서 모든 SPL 보유 내역을 확인할 수 있습니다.
+
+### 수집 주소에 보관되는 토큰
+
+수집 주소에는 수수료를 납부한 모든 풀의 다양한 토큰들이 혼합되어 보관됩니다. SOL/USDC 풀의 경우 wSOL과 USDC가, SOL/RAY 풀의 경우 wSOL과 RAY가 보관되는 방식입니다. RAY 바이백 / USDC 트레저리 분배는 별도 단계로 진행되며, 이 과정에서 RAY 또는 USDC로 통합됩니다.
+
+## RAY 바이백
+
+수집된 프로토콜 수수료의 일부는 **RAY 시장 매수**에 사용됩니다 — 즉, 수수료를 입력값으로 사용해 기존 Raydium 풀에서 RAY를 매수합니다. 매수된 RAY는 지정된 보관 주소로 전송되며, DAO가 재배포를 의결하지 않는 한 거래 시장으로 **되돌아가지 않습니다**.
+
+### 바이백 보관 주소
+
+| 목적 | 주소 |
+|---|---|
+| 바이백 RAY 적립 | `DdHDoz94o2WJmD9myRobHCwtx1bESpHTd4SSPe6VEZaz` |
+
+이 주소는 멀티시그가 이동하지 않는 한 프로토콜 관점에서 읽기 전용입니다. 직접 확인:
+
+```bash
+spl-token accounts --owner DdHDoz94o2WJmD9myRobHCwtx1bESpHTd4SSPe6VEZaz
+```
+
+과거 바이백 거래량은 Solscan에서 해당 주소의 수신 전송 로그를 통해 재구성할 수 있습니다.
+
+### 바이백이 공개 시장을 통해 이루어지는 이유
+
+Raydium의 바이백은 장외거래(OTC)가 아닌 Raydium 풀을 통해 실행됩니다. 이 방식의 장점:
+
+- **관찰 가능한 가격 영향** — 시장을 모니터링하는 누구나 실제 풀에서 매수 압력으로 바이백을 확인할 수 있습니다.
+- **LP에게 환원** — 바이백 스왑 시 발생하는 거래 수수료는 해당 경로의 풀 LP에게 지급됩니다.
+- **신뢰 가정 제거** — 오프체인 회계 처리가 없으며, 블록체인이 원장 역할을 합니다.
+
+단점으로는 바이백이 RAY의 매수 측 변동성에 기여한다는 점입니다. 팀은 역사적으로 시장 타이밍 논란을 최소화하기 위해 무작위 소규모 매수보다는 정기적인 주기(주간 또는 격주)로 바이백을 묶어서 실행해 왔습니다.
+
+### 바이백된 RAY의 처리 방식
+
+바이백된 RAY는 `DdHDoz...VEZaz`에 누적됩니다. DAO는 다음을 의결할 수 있습니다:
+
+- **보유** — 프로토콜 소유 RAY 준비금으로 유지.
+- **소각** — 복구 불가능한 주소로 전송 (비가역적 공급 감소).
+- **재배포** — 프로토콜 소유 유동성(POL)으로 활용 — [`operations/dao-and-ray`](/ko/operations/dao-and-ray)의 POL 논의 참조.
+- **분배** — RAY 스테이커에게 추가 보상으로 지급.
+
+과거 RIP에서는 각 옵션이 모두 사용된 바 있습니다. 가장 최근 투표는 거버넌스 포럼을 확인하세요.
+
+## USDC 트레저리
+
+RAY 바이백에 사용되지 않은 수수료는 USDC로 통합되어 프로그램별 트레저리 주소에 누적됩니다. 트레저리는 운영, 그랜트, 파트너십 자금으로 활용됩니다.
+
+| 소스 | 트레저리 주소 |
+|---|---|
+| **CLMM** | `CHynyGLd4fDo35VP4yftAZ9724Gt49uXYXuqmdWtt68F` |
+| **CPMM** | `FS3HipLdf13nhaeN9NhRfGr1cnH84GdNEam3WHhUXVYJ` |
+
+확인:
+
+```bash
+spl-token accounts --owner CHynyGLd4fDo35VP4yftAZ9724Gt49uXYXuqmdWtt68F
+```
+
+이 주소에서의 지출은 DAO 지시 하에 멀티시그가 관리합니다. 모든 지출은 온체인에서 추적 가능합니다.
+
+## 풀 생성 수수료 (SOL)
+
+사용자가 새 풀을 생성할 때, 임대료(rent)와 별도로 일회성 SOL 생성 수수료가 부과됩니다. 생성 수수료는 프로그램별 주소에 수집됩니다.
+
+| 풀 유형 | 생성 수수료 주소 |
+|---|---|
+| **CPMM** | `DNXgeM9EiiaAbaWvwjHj9fQQLAX5ZsfHyvmYUNRAdNC8` |
+| **AMM v4 (Standard)** | `7YttLkHDoNj9wyDur5pM1ejNaAvT9X4eqaYcHQqtj2G5` |
+
+생성 수수료는 SOL로 표시되며 시간이 지남에 따라 누적됩니다. 운영 자금의 일환으로 프로토콜 트레저리로 유입됩니다. CLMM은 별도의 생성 수수료를 부과하지 않으며 임대료만 적용됩니다.
+
+## 권한 구조
+
+**이 페이지의 모든 주소는 프로토콜 멀티시그가 소유합니다.** 단일 키 보유자가 단독으로 자금을 이동할 수 없으며, 전송에는 멀티시그 위원회의 N-of-M 서명이 필요합니다.
+
+멀티시그 구성, 서명자 목록, 타임락 정책에 대해서는 [`security/admin-and-multisig`](/ko/security/admin-and-multisig)를 참조하세요.
+
+## 직접 흐름 검증하기
+
+누구든지 이 문서를 신뢰하지 않고 Raydium의 수수료 흐름을 직접 감사할 수 있습니다:
+
+1. **스왑 트랜잭션 조회** — 임의의 Raydium 풀에서 스왑 트랜잭션을 가져옵니다. 프로토콜 수수료 전송 명령어를 확인합니다.
+2. **전송 목적지 추적** — 해당 전송의 목적지를 추적합니다. 위의 세 수집 주소 중 하나가 될 것입니다.
+3. **수집 주소 보유량 확인** — Solscan 또는 `spl-token accounts`를 통해 보유 내역을 확인합니다.
+4. **유출 추적** — 수집 주소에서 위에 나열된 바이백 / 트레저리 / 생성 수수료 주소로의 유출을 추적합니다.
+
+예상(위 표 기준)과 실제 라우팅 간 불일치가 발견되면 [`security/disclosure`](/ko/security/disclosure)를 통해 보고해 주세요.
+
+## RAY 토큰 참조
+
+참고로, 공식 RAY 민트:
+
+| 필드 | 값 |
+|---|---|
+| Mint | `4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R` |
+| Decimals | 6 |
+| Mint authority | 소각됨 (추가 발행 불가) |
+| Max supply | 555,000,000 |
+
+전체 토크노믹스, 베스팅 이력, 유틸리티는 [`operations/dao-and-ray`](/ko/operations/dao-and-ray)를 참조하세요.
+
+## RAY 백서
+
+원본 RAY 토큰 백서는 토크노믹스, 배분, 유틸리티 설계 근거를 다룹니다.
+
+- [RAY 백서 PDF](https://4156559138-files.gitbook.io/~/files/v0/b/gitbook-x-prod.appspot.com/o/spaces%2FKX8cS73yXvgQvrUBJnkm%2Fuploads%2Fuig8ZmmwbNohhUHpfweT%2FRaydium%20Protocol%20(RAY)%20Token%20White%20Paper%20.pdf?alt=media&token=0014ad20-79d3-4462-8f3c-027ccad05002)
+
+백서는 이후 온체인 실정을 수정한 여러 DAO 투표(예: RIP-7 수수료 리다이렉트, RIP-12 이미션 감소) 이전에 작성된 것입니다. 현재 파라미터는 온체인 상태와 최근 RIP를 기준으로 삼으세요.
+
+## 관련 링크
+
+- [`operations/dao-and-ray`](/ko/operations/dao-and-ray) — RAY 토크노믹스, 거버넌스, 투표.
+- [`operations/fee-parameters`](/ko/operations/fee-parameters) — AmmConfig별 수수료 분배 설정 방식.
+- [`security/admin-and-multisig`](/ko/security/admin-and-multisig) — 해당 주소에 대한 권한.
+- [`reference/fee-comparison`](/ko/reference/fee-comparison) — 프로그램별 수수료 티어 및 프로토콜 지분.
+- [`reference/program-addresses`](/ko/reference/program-addresses) — 공식 프로그램 ID.
+
+출처:
+
+- 배포된 AmmConfig에 설정된 프로그램별 프로토콜 수수료 계정.
+- 각 주소의 공개 온체인 트랜잭션 내역 (Solscan / Solana Explorer를 통해 검증 가능).
+- 트레저리 운영에 관한 DAO 거버넌스 포럼 공개 자료.

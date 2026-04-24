@@ -1,0 +1,109 @@
+---
+title: "Aperçu Farm / Staking"
+description: "Comment le programme farm de Raydium distribue des tokens de récompense aux stakers — la comptabilité par part, les générations de versions de farm (v3, v5, v6), et comment les farms sont liés aux pools AMM / CLMM tout en en restant distincts."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/products/farm-staking/overview)
+</Info>
+
+## Ce qu'est un farm
+
+Un **farm** est un programme on-chain autonome qui distribue un ou plusieurs **reward mints** aux comptes qui stakent un **staking mint**. Le staking mint est presque toujours un token LP émis par CPMM, AMM v4, ou un pool de paire legacy, mais les farms à actif unique (staking de SOL, RAY ou d'un governance mint directement) sont pris en charge et utilisés pour un petit nombre de programmes long terme.
+
+Propriétés clés :
+
+- **Basé sur des émissions, pas sur des frais.** Contrairement aux flux de récompenses intégrés du CLMM, les récompenses de farm ne sont pas liées au volume de swap ou à l'activité du pool. Le budget d'un farm est déposé à l'avance par le créateur et émet à un taux constant par seconde jusqu'à épuisement.
+- **Indépendant du pool.** Le pool ne sait pas que le farm existe. Déplacer des LP entre portefeuilles ne notifie pas le farm ; un utilisateur doit d'abord effectuer un `Withdraw` explicitement depuis le farm. De même, un `Withdraw` du pool ne retire pas du farm.
+- **Registre par utilisateur et par récompense.** Chaque staker possède un compte `UserStake` (ou « Ledger ») par farm qui suit son montant staké et son instantané du compteur reward-per-share pour chacun des flux de récompenses du farm.
+- **Multi-récompenses.** Farm v5 prend en charge jusqu'à 2 récompenses ; v6 en prend en charge jusqu'à 5. Chaque récompense possède son propre vault, taux par seconde, heure de début et heure de fin.
+
+## Les trois versions actives
+
+Raydium a déployé trois versions du programme farm. Toutes sont actives, et chacune possède son propre schéma PDA et son ensemble d'instructions. Les intégrateurs doivent les traiter comme trois programmes distincts partageant un modèle conceptuel.
+
+| Version | Emplacement du Program ID | Récompenses max | Différences notables |
+|---------|--------------------------|-----------------|----------------------|
+| **v3** | voir [`reference/program-addresses`](/fr/reference/program-addresses) | 1 | Schéma le plus ancien. Les plus vieux farms (RAY-USDC, SOL-USDC) passent encore par ici. |
+| **v5** | voir [`reference/program-addresses`](/fr/reference/program-addresses) | 2 | Ajout d'un second slot de récompense et des recharges de type `AddReward`. |
+| **v6** | voir [`reference/program-addresses`](/fr/reference/program-addresses) | 5 | Version actuelle. Slots élargis, administration plus claire, prise en charge du farming de positions CLMM via un adaptateur spécifique v6 (rare en pratique). |
+
+Le SDK expose `raydium.farm` comme une façade unique — la version est déduite de l'owner du compte farm. Lors de la création d'intégrations on-chain, vous devez dispatcher manuellement.
+
+## La comptabilité reward-per-share
+
+Le programme farm utilise le modèle standard « master-chef » présent dans les contrats de yield DeFi :
+
+```
+reward_per_share := total_rewards_distributed_by_stream / total_staked
+pending(user)    := user.staked × (reward_per_share − user.reward_debt)
+```
+
+- **`reward_per_share`** est stocké sur le compte farm comme un compteur en virgule fixe (Q64.64 en v5+, Q56.8 en v3). Il ne fait que croître.
+- **`user.reward_debt`** est l'instantané de `reward_per_share` lors de la dernière interaction de l'utilisateur. Il ne s'agit pas d'une dette que l'utilisateur doit ; c'est un décalage utilisé pour calculer les accruals futurs.
+- Lors d'un `Deposit` ou d'un `Withdraw`, le farm commence par régler les récompenses en attente (en créditant `user.pending_reward` ou en envoyant directement vers l'ATA de l'utilisateur, selon la version), puis met à jour `user.reward_debt` avec le compteur actuel.
+- Lors d'un `Harvest`, le farm verse `pending_reward` et prend à nouveau un instantané de `reward_debt`.
+
+Le taux d'émission par seconde entre dans la comptabilité via une mise à jour paresseuse :
+
+```
+elapsed        := min(now, reward.end_time) − reward.last_update_time
+new_emissions  := reward.per_second × elapsed
+if total_staked > 0:
+    reward_per_share += new_emissions / total_staked
+reward.last_update_time := now
+```
+
+Paresseuse : aucune instruction n'est émise « chaque seconde ». Le compteur est rafraîchi à chaque fois que quelqu'un interagit avec le farm (`Deposit`, `Withdraw`, `Harvest`, mise à jour admin). Les farms sans activité accumulent un écart croissant qui est comblé lors de la prochaine interaction.
+
+## Staking mint vs reward mint
+
+**Le staking mint est conservé en dépôt fiduciaire, il n'est pas brûlé.** Lorsqu'un utilisateur stake 100 LP, le farm déplace 100 LP depuis l'ATA de l'utilisateur vers le vault de staking du farm. Lors d'un `Withdraw`, le farm restitue 100 LP. Le farm n'appelle jamais le pool.
+
+**Les reward mints sont versés depuis des vaults pré-financés par le créateur.** Lorsqu'un créateur lance un farm, il dépose le budget complet de récompenses (par exemple, 1 000 000 RAY + 500 000 USDC) dans les deux reward vaults. Le programme farm ne crée pas de nouveaux tokens ; il distribue simplement ce qui se trouve dans le vault sur la durée du flux. Si le vault est épuisé avant `end_time`, les émissions s'arrêtent.
+
+## Calendriers d'émission
+
+Chaque flux de récompenses possède trois paramètres temporels :
+
+- **`start_time`** — le timestamp UNIX auquel les émissions commencent. Avant cela, aucun accrual.
+- **`end_time`** — le timestamp auquel les émissions s'arrêtent. Après cela, `reward_per_share` ne croît plus depuis ce flux.
+- **`per_second`** — le taux d'émission tant que `start_time ≤ now < end_time`.
+
+Une récompense peut être prolongée (décaler `end_time` vers l'avant, recharger le vault) via `AddReward` / `SetRewards` sur v5 / v6. Elle peut être redémarrée après `end_time` via `RestartRewards`. Elle ne peut pas être raccourcie sans la coopération de l'admin.
+
+## Ce que les farms ne sont pas
+
+- **Pas un distributeur de frais.** CPMM et CLMM collectent les frais de trading directement dans l'état du pool. Les farms ne touchent pas aux frais du pool. Le seul chemin des frais du pool vers un détenteur de token passe par la rédemption de LP ou le `CollectFee` du CLMM.
+- **Pas automatique.** Les LP doivent être explicitement stakés pour percevoir les récompenses du farm. Les détenteurs de LP qui laissent leurs tokens dans leur portefeuille ne gagnent rien du farm.
+- **Pas fongible.** Chaque compte `UserStake` est lié à une paire `(farm, user)`. Vous ne pouvez pas transférer votre stake vers un autre portefeuille sans d'abord unstaker.
+- **Pas compatible directement avec les positions CLMM.** Farm v6 a introduit un adaptateur CLMM, mais en pratique les pools CLMM utilisent leurs propres flux de récompenses intégrés (voir [`products/clmm/fees`](/fr/products/clmm/fees)) plutôt que les émissions de farm.
+
+## Quand les farms sont le bon outil
+
+Utilisez un farm lorsque vous souhaitez :
+
+- Inciter à fournir des LP pour l'un des pools CPMM ou AMM v4 de votre projet avec un token externe (votre governance token, le token d'un partenaire, etc.).
+- Exécuter un programme de staking sur un mint à actif unique (le classique « stake RAY, gagne RAY ») sans déployer votre propre contrat.
+- Ajouter des récompenses supplémentaires par-dessus un pool existant sans avoir besoin des droits admin sur ce pool.
+
+Utilisez plutôt les flux de récompenses intégrés du CLMM lorsque votre pool est CLMM. Ils ont une économie identique mais participent à la comptabilité fee-growth-inside de la position (les positions in-range gagnent au prorata, les positions out-of-range ne gagnent pas) et ne nécessitent pas que les utilisateurs déplacent leur position NFT.
+
+## Contenu du chapitre
+
+- [`accounts`](/fr/products/farm-staking/accounts) — disposition complète de l'état on-chain par version.
+- [`instructions`](/fr/products/farm-staking/instructions) — chaque instruction farm avec sa liste de comptes et ses pré/postconditions.
+- [`code-demos`](/fr/products/farm-staking/code-demos) — exemples TypeScript pour staker, harvester et créer un nouveau farm.
+
+## Où aller ensuite
+
+- [`products/clmm/fees`](/fr/products/clmm/fees) — comparer les émissions de farm au modèle de récompenses intégré du CLMM.
+- [`reference/program-addresses`](/fr/reference/program-addresses) — les trois Program IDs des farms.
+- [`protocol-overview/versions-and-migration`](/fr/protocol-overview/versions-and-migration) — quand utiliser chaque version de farm.
+
+Sources :
+
+- IDL Farm v6 inclus dans le SDK : [`raydium-io/raydium-sdk-V2`](https://github.com/raydium-io/raydium-sdk-V2) sous `src/raydium/farm/`.
+- [Module `Farm` du SDK Raydium v2](https://github.com/raydium-io/raydium-sdk-V2)

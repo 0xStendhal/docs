@@ -1,0 +1,211 @@
+---
+title: "LaunchLab GlobalConfig"
+description: "協議層級的配置帳戶，約束每個 LaunchLab 發行的費率、供應量下限、鎖定率上限、控制畢業的遷移錢包，以及各曲線的索引機制。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/launchlab/global-config)
+</Info>
+
+<Info>
+  `GlobalConfig` 是**協議層級**的配置帳戶。可以存在多個，以 `(curve_type, index)` 作為鍵值，每個發行在 `Initialize` 時恰好選擇一個。所選 `GlobalConfig` 上的值會成為該發行參數的硬性限制。如需平台層級的自訂設定（每平台費率、允許的曲線形狀、畢業時的 NFT 分配），請參閱 [`products/launchlab/platform-config`](/zh-Hant/products/launchlab/platform-config)。
+</Info>
+
+## 它是什麼
+
+`GlobalConfig` 是每個 `(curve_type, index)` 的單例 PDA，固定了每個發行必須遵守的協議端規則：
+
+- 允許的聯合曲線類型（`curve_type`）。
+- 曲線在每次買賣時收取的交易費率。
+- 畢業時收取的遷移費。
+- 供應量、鎖定率、賣出率及遷移率的下限。
+- 報價 mint（通常是 wrapped SOL 或 USDC）——使用者用來購買的資產。
+- 三個協議端錢包：協議費用擁有者、遷移費用擁有者，以及授權畢業至 AMM v4 / CPMM 的兩個遷移控制錢包。
+- 一個可選旗標（`requires_platform_auth`），控制哪些平台可使用此配置。
+
+`GlobalConfig` 帳戶由 LaunchLab 程式管理員建立和更新（即跨 Anchor 系 Raydium 程式共用的硬編碼管理員公鑰——請參閱 [`reference/program-addresses`](/zh-Hant/reference/program-addresses)）。
+
+## 佈局
+
+```rust
+// states/config.rs
+pub const GLOBAL_CONFIG_SEED: &str = "global_config";
+
+#[account]
+pub struct GlobalConfig {
+    pub epoch:                   u64,         // recent_epoch tracker
+    pub curve_type:              u8,          // 0 = ConstantProduct, 1 = FixedPrice, 2 = LinearPrice
+    pub index:                   u16,         // discriminator within a curve_type
+    pub migrate_fee:             u64,         // SOL paid on graduation
+    pub trade_fee_rate:          u64,         // 1/1_000_000 of volume
+    pub max_share_fee_rate:      u64,         // 100 bps cap on platform share fee
+    pub min_base_supply:         u64,         // floor on Initialize supply (no decimals)
+    pub max_lock_rate:           u64,         // ceiling on vesting locked / supply
+    pub min_base_sell_rate:      u64,         // floor on base_supply_graduation / supply
+    pub min_base_migrate_rate:   u64,         // floor on tokens that seed the post-graduation pool
+    pub min_quote_fund_raising:  u64,         // floor on quote_reserve_target (with decimals)
+    pub quote_mint:              Pubkey,
+    pub protocol_fee_owner:      Pubkey,      // claims protocol fees via CollectFee
+    pub migrate_fee_owner:       Pubkey,      // claims migration fees via CollectMigrateFee
+    pub migrate_to_amm_wallet:   Pubkey,      // can sign MigrateToAmm
+    pub migrate_to_cpswap_wallet:Pubkey,      // can sign MigrateToCpswap
+    pub requires_platform_auth:  u8,          // 0/1 flag
+    pub padding_alignment:       [u8; 7],
+    pub padding:                 [u64; 15],
+}
+```
+
+PDA 推導：
+
+```ts
+const [globalConfig] = PublicKey.findProgramAddressSync(
+  [
+    Buffer.from("global_config"),
+    Buffer.from(quoteMint.toBytes()),
+    Buffer.from([curveType]),
+    u16ToBytes(index),
+  ],
+  LAUNCHLAB_PROGRAM_ID,
+);
+```
+
+（在簽名前請先從鏈上帳戶驗證確切的種子順序——程式的 `create_config` 指令才是最終依據。）
+
+## 欄位語義
+
+### `curve_type` 與 `index`
+
+這兩個值合在一起唯一地定位一個 `GlobalConfig`。每個 `(curve_type, index)` 對應一個 `GlobalConfig`：
+
+- `curve_type = 0` — 常數積虛擬儲備曲線。預設且最常用。
+- `curve_type = 1` — 固定價格曲線。
+- `curve_type = 2` — 線性價格曲線。
+
+`index` 是一個 `u16`，讓管理員可以針對同一曲線類型發佈多種配置（例如，一個費率較低的、一個最低報價募集額較高的）。在 `Initialize` 時，發行提供 `(curve_type, index)` 對，程式載入對應的 `GlobalConfig`。
+
+### 費用
+
+- `trade_fee_rate` — 以交易量的 `1/1_000_000` 計算。適用於曲線上的每次買賣。`protocol_fee_owner` 透過 `CollectFee` 領取其份額。
+- `migrate_fee` — 畢業時一次性收取的固定費用，以 lamports（或報價單位，視配置而定）計算。由 `migrate_fee_owner` 透過 `CollectMigrateFee` 領取。
+- `max_share_fee_rate` — 初始化為 `10_000`（100 bps）。限制來自綁定 `PlatformConfig` 的**平台**分享費率（請參閱 [`platform-config`](/zh-Hant/products/launchlab/platform-config)）。程式強制要求 `trade_fee_rate + max_share_fee_rate < RATE_DENOMINATOR_VALUE`。
+
+### 供應量與比率下限
+
+這些下限約束了發行在 `Initialize` 時可選擇的曲線形狀參數。若創建者的 `CurveParams` 違反任何一項，`Initialize` 將以 `InvalidInput` 回滾。
+
+- `min_base_supply` — 曲線可聲明的最低 `supply`（無小數）。預設為 `10_000_000`。
+- `max_lock_rate` — 以 `1/1_000_000` 計算；預設 `300_000`（30%）。透過 `total_locked_amount <= supply * max_lock_rate / 1_000_000` 約束歸屬鎖定量。
+- `min_base_sell_rate` — 以 `1/1_000_000` 計算；預設 `200_000`（20%）。從下方約束 `base_supply_graduation / supply`。
+- `min_base_migrate_rate` — 以 `1/1_000_000` 計算；預設 `200_000`（20%）。約束用於注入畢業後流動池的剩餘代幣數量。
+- `min_quote_fund_raising` — 發行可聲明的最低 `quote_reserve_target`（含小數）。預設為報價 mint 的 `30_000_000_000` 單位。
+
+### 報價 mint 與協議錢包
+
+- `quote_mint` — 使用者用來購買的資產。大多數發行使用 wrapped SOL（`So111…112`）或 USDC（`EPjF…Dt1v`）。一個 `GlobalConfig` 綁定一個報價 mint；需要不同報價的發行需指向不同的 `(curve_type, index)`。
+- `protocol_fee_owner` — 簽署 `CollectFee` 並領取綁定此配置的每個發行所累積協議費用的公鑰。儲存於鏈上；管理員可透過 `UpdateConfig` 輪換。
+- `migrate_fee_owner` — 簽署 `CollectMigrateFee` 的公鑰。
+
+### 遷移錢包
+
+兩條畢業路徑需要不同的簽署者：
+
+- `migrate_to_amm_wallet` — 必須簽署 `MigrateToAmm`。用於 `migrate_type = 0` 的發行（畢業至 AMM v4 + OpenBook）。
+- `migrate_to_cpswap_wallet` — 必須簽署 `MigrateToCpswap`。用於 `migrate_type = 1` 的發行（畢業至 CPMM）。Token-2022 發行始終走這條路徑。
+
+這些通常由 Raydium 運營的畢業曲柄持有，因此曲線達到閾值後不久即可完成畢業，無需等待創建者手動呼叫。
+
+### `requires_platform_auth`
+
+一個 `u8` 旗標（`0` = 任何人均可使用此配置；非零 = 只有擁有有效 `PlatformGlobalAccess` PDA 的平台才可發行）。設定後，針對此 `GlobalConfig` 的每個 `Initialize` 都必須包含一個匹配的 `PlatformGlobalAccess` 帳戶，以證明該平台已透過 `CreatePlatformGlobalAccess`（僅限管理員的指令）預先授權。平台端機制請參閱 [`platform-config`](/zh-Hant/products/launchlab/platform-config)。
+
+## 初始化時的預設值
+
+呼叫 `CreateConfig` 時，程式會以硬編碼的預設值填充許多欄位：
+
+```rust
+self.max_share_fee_rate     = 10_000;                  // 100 bps
+self.min_base_supply        = 10_000_000;              // no decimals
+self.max_lock_rate          = 300_000;                 // 30%
+self.min_base_migrate_rate  = 200_000;                 // 20%
+self.min_base_sell_rate     = 200_000;                 // 20%
+self.min_quote_fund_raising = 30_000_000_000;
+self.requires_platform_auth = 0;
+```
+
+管理員在建立時明確設定 `curve_type`、`index`、`migrate_fee`、`trade_fee_rate`、`quote_mint` 及四個錢包公鑰；後續值可透過 `UpdateConfig` 調整。
+
+## 發行如何選擇 `GlobalConfig`
+
+在 `Initialize` 時，創建者傳入：
+
+- `(curve_type, index)` 以選擇要載入的 `GlobalConfig` PDA。
+- `CurveParams` 描述曲線形狀（`supply`、`total_base_sell`、`total_quote_fund_raising`、`migrate_type`）。
+- `VestingParams` 描述鎖定供應量。
+- `MintParams` 用於基礎 mint。
+
+程式強制執行：
+
+- `curve_type` 與 `global_config.curve_type` 相符。
+- `supply >= global_config.min_base_supply`。
+- `total_locked_amount <= supply * max_lock_rate / 1_000_000`。
+- `total_base_sell >= supply * min_base_sell_rate / 1_000_000`。
+- `(supply − total_base_sell − total_locked_amount) >= supply * min_base_migrate_rate / 1_000_000` — 即留有足夠的代幣注入畢業後的流動池。
+- `total_quote_fund_raising >= min_quote_fund_raising`。
+- 若 `requires_platform_auth != 0`，則需包含有效的 `PlatformGlobalAccess` PDA。
+
+`Initialize` 完成後，發行的 `PoolState` 直接儲存 `global_config` 公鑰，因此該綁定是永久性的。
+
+## 更新路徑
+
+`UpdateConfig` 僅限管理員使用，接受一個 `(param: u8, value: u64)` 對。每個 `param` 值對應要修改的欄位：
+
+| `param` | 修改的欄位 |
+|---------|---------------|
+| 0 | `migrate_fee` |
+| 1 | `trade_fee_rate` |
+| 2 | `max_share_fee_rate` |
+| 3 | `min_base_supply` |
+| 4 | `max_lock_rate` |
+| 5 | `min_base_sell_rate` |
+| 6 | `min_base_migrate_rate` |
+| 7 | `min_quote_fund_raising` |
+
+錢包輪換（`protocol_fee_owner`、`migrate_fee_owner`、`migrate_to_amm_wallet`、`migrate_to_cpswap_wallet`）採用獨立的 `Pubkey` 參數形式；在組合管理員交易前，請查閱 `update_config` 原始碼以確認確切的分派表。
+
+`requires_platform_auth` 透過 `set_requires_platform_auth(bool)` 切換。
+
+## 從客戶端讀取 `GlobalConfig`
+
+```ts
+import { Raydium } from "@raydium-io/raydium-sdk-v2";
+
+// Fetch by PDA derivation:
+const [configPda] = PublicKey.findProgramAddressSync(
+  [
+    Buffer.from("global_config"),
+    quoteMint.toBytes(),
+    Buffer.from([curveType]),
+    u16ToBytes(index),
+  ],
+  LAUNCHLAB_PROGRAM_ID,
+);
+
+const config = await raydium.launchpad.getGlobalConfig(configPda);
+console.log(config.tradeFeeRate, config.minQuoteFundRaising);
+```
+
+如需在 UI 中列出所有可用配置，可使用 SDK 的 `getAllGlobalConfigs` 輔助函式，或查詢映射這些配置的 LaunchLab API 端點；鏈上帳戶數量很少（實際上只有個位數）。
+
+## 相關連結
+
+- [`products/launchlab/platform-config`](/zh-Hant/products/launchlab/platform-config) — 進一步約束曲線形狀的每平台覆蓋層。
+- [`products/launchlab/accounts`](/zh-Hant/products/launchlab/accounts) — 發行的完整帳戶圖。
+- [`products/launchlab/instructions`](/zh-Hant/products/launchlab/instructions) — `Initialize` 及更新指令。
+- [`reference/program-addresses`](/zh-Hant/reference/program-addresses) — 管理員公鑰、程式 ID、共享授權。
+
+來源：
+
+- `raydium-launch/programs/launchpad/src/states/config.rs` — `GlobalConfig` 結構體及 `initialize`。
+- `raydium-launch/programs/launchpad/src/lib.rs` — `create_config`、`update_config`。

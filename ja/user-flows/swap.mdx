@@ -1,0 +1,229 @@
+---
+title: "スワップ"
+description: "Raydiumを通じたトークンスワップの実行：UIフロー、SDKフロー、ルーターによるAMM v4/CPMM/CLMMの選択ロジック、スリッページと手数料の調整、よくある失敗パターン。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/user-flows/swap)
+</Info>
+
+<Info>
+  スワップは最も一般的なユーザー操作です。このページではUI・TS SDKの両面からの手順を解説し、Raydiumがどのプールを経由するかの選択ロジックを説明し、よくある失敗パターンを網羅します。
+</Info>
+
+## 入力パラメータ
+
+スワップに必要な情報：
+
+- **Token in**（mintアドレス＋数量）
+- **Token out**（mintアドレス）
+- **スリッページ許容値**（UIのデフォルトは0.5%；ボラタイルなペアでは1%）
+- **Priority fee**（デフォルトは自動設定）
+
+数量は「exact-in」（支払い額を指定し出力を計算）または「exact-out」（受け取り額を指定し入力を計算）で指定します。UIのデフォルトはexact-in；プログラムによるフローは任意に選択できます。
+
+## UIの操作手順
+
+[raydium.io/swap](https://raydium.io/swap)での操作：
+
+1. **数量を入力する。** 入力・出力トークンを選び、いずれかのボックスに数量を入力します。現在のクォートをもとにもう一方が自動入力されます。
+
+2. **ルートを確認する。** ルートパネルにRaydiumが選択したプールが表示されます：
+   - シングルプール（最も一般的）：「SOL → USDC via CLMM 0.05%」
+   - マルチホップ：「SOL → USDC via CPMM、次に USDC → RAY via CLMM」
+   - スプリット：「SOL → USDC via 60% CLMM 0.05%、40% CPMM 0.25%」
+
+   各ホップごとにTVL、手数料、予想インパクトが表示されます。インパクトが1%を超える大口取引には警告が強調表示されます。
+
+3. **スリッページを確認する。** デフォルトは0.5%。ステーブルペアでは0.1%；ミームトークンでは2〜5%。クォート表示中に価格が動いた場合（価格は変動します）、UIは10秒ごとに再クォートしてフラッシュ表示します。
+
+4. **Priority feeを設定する。** デフォルトはオート。3段階あります：
+   - **Normal**（50パーセンタイル）— デフォルト
+   - **Fast**（75パーセンタイル）
+   - **Turbo**（95パーセンタイル）
+   上級者は特定のmicro-lamports/CU値を直接入力できます。
+
+5. **確認して署名する。** トランザクションが送信され、UIが承認状況を追跡します。通常の混雑時の所要時間は5〜15秒です。
+
+6. **スワップ後。** UIには実際に受け取った数量が表示されます（クォートからスリッページ分だけ異なる場合があります）。txエクスプローラーへのリンクから詳細を確認できます。
+
+## プログラムによる実行手順
+
+最もシンプルな方法 — SDKにプールを選ばせる：
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({
+  connection: new Connection("https://api.mainnet-beta.solana.com"),
+  owner,
+  cluster: "mainnet",
+});
+
+// 1. Fetch pool info for the specific pool you want to route through.
+//    For multi-pool routing, use raydium.trade.getAllRoute and raydium.trade.getBestSwapInfo.
+const pool = await raydium.api.fetchPoolById({
+  ids: "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2",  // SOL-USDC CLMM
+});
+
+// 2. Build and execute.
+const { execute, transaction } = await raydium.trade.swap({
+  poolKeys:   pool[0] as any,
+  amountIn:   new BN(100_000_000),         // 0.1 SOL
+  amountOut:  new BN(0),                    // computed
+  fixedSide:  "in",
+  inputMint:  "So11111111111111111111111111111111111111112",
+  txVersion:  TxVersion.V0,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Swap tx:", txId);
+```
+
+複数プールをまたぐルーティングの場合：
+
+```ts
+// Discover all pools, compute best route, assemble tx:
+const allPools = await raydium.trade.loadRoutePools();
+const route = raydium.trade.getBestSwapInfo({
+  inputMint:  mintIn,
+  outputMint: mintOut,
+  amountIn:   new BN(10_000_000_000),       // 10 SOL
+  slippage:   0.005,
+  pools:      allPools,
+});
+console.log("Chosen route:", route.routeType, "amountOut:", route.amountOut.toString());
+
+const { execute } = await raydium.trade.swap({
+  ...route,
+  txVersion: TxVersion.V0,
+});
+await execute({ sendAndConfirm: true });
+```
+
+## ルーティングによるプール選択の仕組み
+
+同じペアに複数のプールが存在する場合、Raydiumのルーター（およびSDKの`getBestSwapInfo`）は以下の基準で選択します：
+
+1. **手数料控除後の`amountOut`が最大のもの。** 対象となる各プールでクォートを計算し、最も多くの出力が得られるものを選択します。
+2. **TVLでタイブレーク。** TVLが高いほど次のトレードへのインパクトが小さく、クォートから送信の間の価格変動に強くなります。
+3. **マルチホップよりシングルプールを優先。** マルチホップは手数料とスリッページが重なるため、シングルプールより5 bps超のメリットがある場合のみマルチホップを選択します。
+4. **大口取引はスプリット。** 単一プールのTVLの1%を超えるトレードは、複数プールへの分割を検討します（SDKの最新バージョンでは自動的に行われます）。
+
+典型的なペアにおける各プロダクトの特性：
+
+- **CPMMプール**はTVLが低い場合（`<$1M`）に多く使われます。作成コストが低く、スワップ手数料がLPに直接分配されるためです。
+- **CLMMプール**はボラタイルなペアの中〜高TVLで多く使われます。集中流動性により、一般的な価格レンジ内でより良いクォートが得られます。
+- **AMM v4**プールはOpenBookとの深い統合を持つ長年のペア（SOL-USDC、RAY-USDC）で多く使われます。新しいペアのほとんどはAMM v4を使いません。
+
+## Token-2022 Transfer Fee
+
+入力または出力のmintがTransfer feeを持つToken-2022の場合：
+
+- SDKのクォートは自動的にこれを考慮します。
+- クォートの`amountOut`は手数料控除後のユーザーの純受取額です。
+- UIに表示される「手数料」は「Pool fee（LP手数料）」と「Transfer fee（mintの発行者に支払われる手数料）」に分かれます。
+
+[`algorithms/token-2022-transfer-fees`](/ja/algorithms/token-2022-transfer-fees)を参照してください。
+
+## スリッページ
+
+スリッページは、クォートと実行の間の価格変動に対する保護機能です。SDKはスリッページのパーセンテージをオンチェーンプログラムが強制する`minimumAmountOut`に変換します：
+
+```
+minimumAmountOut = expectedAmountOut × (1 - slippage)
+```
+
+実際の出力がこれを下回る場合、トランザクションは`ExceededSlippage`でリバートされます。一般的なデフォルト値：
+
+| ペアの種類 | スリッページ |
+|-----------|----------|
+| ステーブル-ステーブル | 0.01〜0.1% |
+| メジャー-メジャー（SOL/USDC） | 0.1〜0.5% |
+| 中型ボラタイル | 0.5〜1% |
+| ミームトークン | 2〜5% |
+| Transfer fee付きToken-2022 | スリッページにtransfer feeを加算 |
+
+スリッページが低すぎると通常の価格変動でも頻繁にリバートが発生します。スリッページが高すぎるとサンドイッチ攻撃のリスクが増します（[`integration-guides/routing-and-mev`](/ja/integration-guides/routing-and-mev)を参照）。
+
+## Priority fee
+
+デフォルト：対象プールの最近の手数料の50パーセンタイルから自動設定。緊急性が高い場合はオーバーライドします：
+
+```ts
+computeBudgetConfig: {
+  units: 300_000,
+  microLamports: 200_000,    // ~5× default, "Turbo"
+}
+```
+
+サイジングロジックについては[`integration-guides/priority-fee-tuning`](/ja/integration-guides/priority-fee-tuning)を参照してください。
+
+## よくある失敗パターン
+
+### `ExceededSlippage`でトランザクションがリバートする
+
+クォートと実行の間に価格が許容値を超えて変動しました。対処法：
+
+1. スリッページを引き上げる（ただし先にサンドイッチリスクを確認する）。
+2. 取引サイズを減らす（インパクトを下げる）。
+3. Jitoバンドルを使用する（メンプールなし、フロントランなし）。
+4. 再クォートしてリトライする；価格変動が一時的だった可能性がある。
+
+### トランザクションがタイムアウトする
+
+現在の混雑に対してpriority feeが低すぎます。対処法：priority feeを引き上げる；`integration-guides/priority-fee-tuning`を参照。
+
+### CLMMスワップで`InvalidAccountData`
+
+`observation_state`アカウントが欠けているか、tick arrayが読み込まれていません。SDKはこれらを常に自動で設定しますが、手動で構築したインストラクションでは見落とされることがよくあります。
+
+### 「Pool not found」またはプールデータが古い
+
+プールが最近作成されたばかりでまだインデックスされていません。IDで直接再取得してください：
+
+```ts
+await raydium.clmm.getPoolInfoFromRpc({ poolId });
+```
+
+### 出力がゼロまたは非常に少ない
+
+スワップサイズがプールの流動性を超えています。プールが浅すぎます；複数のプールに分割するか、流動性が増えるまで待ってください。
+
+### トランザクションは成功したが残高が変わらない
+
+まれなケース：別のATAに出力が送られた可能性があります（デフォルト以外のATAを渡した場合など）。プライマリATAだけでなく、保有するすべてのATAのトランザクション後の残高変化を確認してください。
+
+## 検証
+
+```ts
+// Confirm transaction details after landing:
+const tx = await connection.getParsedTransaction(txId, { maxSupportedTransactionVersion: 0 });
+console.log("Pre/post token balances:");
+for (const balance of tx.meta.postTokenBalances) {
+  const pre = tx.meta.preTokenBalances.find(p => p.accountIndex === balance.accountIndex);
+  const delta = Number(balance.uiTokenAmount.uiAmount) - Number(pre?.uiTokenAmount.uiAmount ?? 0);
+  if (Math.abs(delta) > 0.0001) {
+    console.log(balance.mint, delta);
+  }
+}
+```
+
+期待される出力：入力mintのデルタが負、出力mintのデルタが正、その他はほぼゼロ（手数料を考慮）。
+
+## 関連リンク
+
+- [`products/cpmm/instructions`](/ja/products/cpmm/instructions) / [`products/clmm/instructions`](/ja/products/clmm/instructions) — プロダクト別のスワップインストラクション詳細。
+- [`algorithms/slippage-and-price-impact`](/ja/algorithms/slippage-and-price-impact) — 正式な定義。
+- [`integration-guides/aggregator`](/ja/integration-guides/aggregator) — ルーティングロジックの詳細。
+- [`integration-guides/priority-fee-tuning`](/ja/integration-guides/priority-fee-tuning) — 手数料のサイジング。
+
+出典：
+
+- Raydium SDK v2 `raydium.trade.swap` ヘルパー。
+- [raydium.io/swap](https://raydium.io/swap) — 本番スワップUI。

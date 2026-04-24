@@ -1,0 +1,208 @@
+---
+title: "LaunchLab ボンディングカーブ"
+description: "LaunchLab がサポートするカーブの公式、買いと売りのコストの閉形式、卒業しきい値の導出、および最初の買いから卒業までのローンチの数値ウォークスルー。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/launchlab/bonding-curve)
+</Info>
+
+<Info>
+  LaunchLab は `Initialize` 時に選択できる 3 種類のカーブ形状をサポートしています: **constant-product**（最も一般的な、標準 `x · y = k` カーブの仮想リザーブ形式）、**linear-price**、および **fixed-price**。卒業しきい値の公式はすべてに共通です。このページでは constant-product の数学を詳しく説明し、線形と固定価格の形式は最後にまとめています。
+</Info>
+
+## `LaunchState` に保存されるパラメータ
+
+| フィールド | 意味 |
+|-------|---------|
+| `curve_type` | `0` = constant-product（仮想リザーブ）、`1` = fixed-price、`2` = linear-price。 |
+| `base_supply_max` | カーブが発行できるベーストークンの総数。 |
+| `base_supply_graduation` | 卒業に達するために売却しなければならないベーストークン数。通常は `0.8 × base_supply_max`；残りの 20% が卒業後プールの初期 LP となる。 |
+| `quote_reserve_target` | 卒業をトリガーするクォート量。カーブパラメータ + `base_supply_graduation` から `Initialize` 時に導出される。 |
+| `virtual_base` / `virtual_quote` | constant-product カーブの仮想リザーブシード。 |
+| `migrate_type` | 卒業ターゲットを選択: AMM v4 vs CPMM。[`instructions`](/ja/products/launchlab/instructions) を参照。 |
+| `fees.buy_numerator / buy_denominator` | 買い側の手数料、例: `100 / 10_000 = 1.00%`。 |
+| `fees.sell_numerator / sell_denominator` | 売り側の手数料。多くの場合、買いと同じ。 |
+| `fees.protocol_share`、`fees.creator_share`、`fees.lp_share` | 上記の分配。分母に合計される。 |
+
+Rust 構造体のフィールド名は [`accounts`](/ja/products/launchlab/accounts) に記載されている `PoolState` フィールドと一致します；上記の単位は概念的なものです。
+
+## 仮想リザーブを持つ constant-product カーブ（`curve_type = 0`）
+
+デフォルトかつ最も使用されるカーブ。Pump スタイルのローンチはすべてこの形式を使用します。カーブは最初から**仮想クォートリザーブ** `V_q` と**仮想ベースリザーブ** `V_b`（`PoolState` の `virtual_quote` と `virtual_base` として保存）が存在するふりをするため、実効プールはそれらのリザーブを持つ CPMM のように見えます。買いは `x · y = k` の数学に従います:
+
+```
+(V_q + real_quote_in_after_fee) × (V_b + real_base_remaining − base_out) = V_q × V_b
+```
+
+`base_out` について解くと:
+
+```
+base_out = (V_b + real_base_remaining) × quote_in_after_fee / (V_q + real_quote_in_after_fee)
+```
+
+ベース売却量 `s` における実効価格:
+
+```
+price(s) = (V_q + real_quote_in(s)) / (V_b + real_base_remaining(s))
+```
+
+LaunchLab が卒業前に適用するのと同じ `x · y = k` 不変条件が、卒業後も文字通り CPMM（または AMM v4）カーブとなるため、卒業の引き継ぎは機械的にシームレスです: `base_sold = base_supply_graduation` での限界価格は、`(quote_vault, base_vault_remaining)` をリザーブとして卒業後プールが開く価格と等しくなります。
+
+## fixed-price カーブ（`curve_type = 1`）
+
+フラットな価格カーブ。すべての買い/売りが一定価格で行われ、`Initialize` 時に設定可能です:
+
+```
+price(s) = virtual_quote / virtual_base    (すべての s に対して一定)
+```
+
+チームが、いつ購入するかに関係なくすべての参加者に均一な価格を提供したいフェアローンチに有用です。`base_supply_graduation` が売却されると卒業がトリガーされます（線形コストの関係により `quote_reserve_target` の導出は簡単です）。
+
+## linear-price カーブ（`curve_type = 2`）
+
+価格は `base_sold` に対して線形に増加します:
+
+```
+price(s) = a · s     (a = スロープ、virtual_base / virtual_quote から導出)
+```
+
+積分コスト:
+
+```
+cost(s_0, s_1) = a · (s_1² − s_0²) / 2
+```
+
+`base_sold` に対して二次的 — 早期の買い手はほぼゼロを支払い、後期の買い手は大幅に多く支払い、限界価格は常に一定のスロープで上昇します。オンチェーンの実装は `curve/linear_price.rs` にあります。
+
+## カーブ形状の比較
+
+```
+price
+  │   linear (steep tail)               linear (curve_type = 2)
+  │       ╱
+  │      ╱
+  │     ╱            const-product (curve_type = 0)
+  │    ╱            ╱
+  │   ╱           ╱
+  │  ╱         ╱
+  │ ╱       ╱
+  │╱_____╱_______________________  fixed-price (curve_type = 1)
+  └──────────────────────────────── base_sold
+  0                  S_grad         S_max
+```
+
+## 卒業しきい値
+
+`quote_reserve_target` は `Initialize` 時に、`base_sold` を 0 から `base_supply_graduation` まで押し上げるのに必要なクォートとして計算されます:
+
+```
+quote_reserve_target = cost(0, base_supply_graduation) × (1 + buy_fee_rate)
+                                                         ^^^^^^^^^^^^^^^^^
+                                                         概算；正確な形式は
+                                                         Buy で使用される
+                                                         手数料の丸めに一致。
+```
+
+ローンチは `quote_vault.balance ≥ quote_reserve_target` になるとすぐに卒業します。買いは離散的なサイズで来るため、卒業時の実際の残高がターゲットをわずかに超えることがあります — 超過分は結果として生成される CPMM プールの追加クォート側流動性となります。
+
+## ウォークスルー例 — 二次カーブのローンチ
+
+パラメータ:
+
+- `base_supply_max        = 1_000_000_000`（10 億ベーストークン、6 デシマル）
+- `base_supply_graduation = 800_000_000`  （80% 売却で卒業がトリガー）
+- `k                      = 40`（価格スケール）
+- 手数料: 買い 1%、売り 1%、分配 `lp:creator:protocol = 60:20:20`。
+
+**初期価格**（`s = 0`）: `0`（純粋な二次はゼロから始まる）。
+
+**50% 売却時の価格**（`s = 500_000_000`）:
+
+```
+price = 40 × (500e6 / 1e9)² = 40 × 0.25 = 10  (quote per base, 6 decimals)
+```
+
+**卒業時の価格**（`s = 800_000_000`）:
+
+```
+price = 40 × (800e6 / 1e9)² = 40 × 0.64 = 25.6
+```
+
+**卒業に必要なクォート**（積分コスト）:
+
+```
+cost(0, 800_000_000) = (40 / (3 × 1e18)) × ((800e6)³ − 0)
+                     = (40 / 3e18) × 5.12e26
+                     ≈ 6.827e9
+```
+
+つまり ≈ 6.827 クォートネイティブ単位（設定された 6 デシマルのクォートミントに応じて、例えばクォートが USDC の場合は ~6,827 USDC）。
+
+**上乗せされる手数料**:
+
+```
+quote_reserve_target ≈ 6.827e9 × 1.01 ≈ 6.895e9  (6,895 USDC)
+```
+
+**`10 USDC` の最初の買い**:
+
+- 仮想状態: `s = 0`、`quote_vault = 0`。
+- 手数料を差し引く: `quote_after_fee = 10 × 0.99 = 9.9`。
+- `(40 / (3e18)) × s³ = 9.9` を解く ⇒ `s ≈ 6.22e6` ベーストークン購入。
+- 1% 手数料（`0.1 USDC`）の分配: lp `0.06`、creator `0.02`、protocol `0.02`。lp シェアは `quote_vault` に残り；他の 2 つはそれぞれの発生カウンターにルーティングされる。
+
+**75% 売却時の買い**（卒業に近づいている場合）:
+
+カーブが急峻になっているため、同じ 10 USDC で購入できるベーストークンははるかに少なくなります。`s₀ = 750e6` で `quote_in_after_fee = 9.9` のニュートン法解法では、おおよそ `∆s ≈ 0.4e6` — 最初の買いと比べて USDC あたりのベーストークン量が約 15 倍減少。
+
+## カーブフェーズ中の手数料メカニクス
+
+すべての `Buy` において:
+
+```
+gross_fee      = ceil(quote_in_gross × buy_numerator / buy_denominator)
+lp_share       = gross_fee × fees.lp_share / fees.total_share
+protocol_share = gross_fee × fees.protocol_share / fees.total_share
+creator_share  = gross_fee × fees.creator_share / fees.total_share
+```
+
+- `lp_share` は `quote_vault` に残ります。これにより実効カーブが引き締まります（同じベース供給量に対してより多くのクォートリザーブ）。
+- `protocol_share` は `LaunchState.state_data.protocol_fees_quote` をインクリメントします。
+- `creator_share` は `LaunchState.state_data.creator_fees_quote` をインクリメントします。
+
+`Sell` でも同じ分配が適用されますが、手数料は送出される `quote_out` から取られます。
+
+両カウンターは `CollectFees`（管理者またはクリエイター、それぞれ自分のカウンターへ）によって回収されます。
+
+## 精度
+
+- ベース側の金額: `u64`。
+- クォート側の金額: `u64`。
+- 中間の三乗 / 積: `u128`。
+- 「正確なクォートで買い」および「正確なクォートで売り」のニュートン法は、設定可能な最大反復回数（デフォルト 10）で `u128` 固定小数点で反復します。失敗モードは `NotConverged` — 卒業間際のエッジケース以外ではまれです。
+
+## CPMM への引き継ぎ
+
+`Graduate` が発火すると:
+
+```
+cpmm_quote_reserve = quote_vault − swept_protocol_fees − swept_creator_fees
+cpmm_base_reserve  = base_vault                       // i.e. base_supply_max − base_sold
+cpmm_initial_price = cpmm_quote_reserve / cpmm_base_reserve
+```
+
+二次カーブの場合、`cpmm_initial_price` は機械的に `price(base_sold)` です（引き継ぎの瞬間のカーブの限界価格です）。CPMM プールはまさにその価格で開くため、カーブ UI から CPMM UI に切り替えたオブザーバーは価格の飛びを見ません。
+
+## 次のステップ
+
+- [`products/launchlab/accounts`](/ja/products/launchlab/accounts) — これらのパラメータを保存する `LaunchState` フィールド。
+- [`products/launchlab/instructions`](/ja/products/launchlab/instructions) — `Buy`、`Sell`、`Graduate` のアカウントリスト。
+- [`algorithms/constant-product`](/ja/algorithms/constant-product) — 卒業後プールが使用する CPMM の数学。
+
+出典:
+
+- [Raydium SDK v2 `LaunchLab` モジュール](https://github.com/raydium-io/raydium-sdk-V2)
+- Raydium LaunchLab プログラムソース

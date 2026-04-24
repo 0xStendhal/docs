@@ -1,0 +1,242 @@
+---
+title: "Courbes de liaison (Bonding curves)"
+description: "Les mathématiques derrière les courbes d'émission de tokens — variantes quadratique, linéaire et CPMM à réserves virtuelles — dérivations pour le coût / produits / prix spot, et les mathématiques du seuil de graduation utilisées par LaunchLab."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/algorithms/bonding-curves)
+</Info>
+
+<Info>
+  Cette page dérive les mathématiques générales des bonding curves. Pour l'implémentation spécifique de LaunchLab, voir [`products/launchlab/bonding-curve`](/fr/products/launchlab/bonding-curve). Les dérivations sont données sous forme continue ; le code on-chain implémente l'analogue discret en arithmétique à virgule fixe.
+</Info>
+
+## Qu'est-ce qu'une bonding curve
+
+Une **bonding curve** est une fonction de prix déterministe `p(s)` qui relie le prix d'un token à la quantité actuellement en circulation (`s` pour « supply vendue »). Les acheteurs achètent en envoyant du collatéral au contrat ; le contrat émet de nouvelles unités de token au prix marginal dicté par la courbe. Les vendeurs retournent des unités de token et reçoivent le remboursement intégré.
+
+Deux propriétés clés par rapport à un pool CPMM :
+
+- **Aucune contrepartie nécessaire.** Le contrat émetteur est le teneur de marché ; la liquidité existe par construction.
+- **Prix monotone.** Le prix augmente à chaque achat net et diminue à chaque vente nette.
+
+Les bonding curves sont le mécanisme de lancement standard lorsque l'entité émettrice ne souhaite pas pré-alimenter un pool AMM avec du collatéral.
+
+## Formules de tarification génériques
+
+Pour toute fonction de prix continue `p(s)` :
+
+**Prix spot** à la supply `s` :
+
+```
+p(s) = the curve formula
+```
+
+**Coût d'achat** de la supply de `s_0` à `s_1` (avec `s_1 > s_0`) :
+
+```
+cost(s_0, s_1) = ∫_{s_0}^{s_1} p(s) ds = P(s_1) − P(s_0)
+```
+
+où `P(s) = ∫ p(s) ds` est la primitive de la courbe. Géométriquement, `cost` est l'aire sous `p` entre `s_0` et `s_1`.
+
+**Produits de la vente** de supply de `s_1` à `s_0` :
+
+```
+proceeds(s_1, s_0) = cost(s_0, s_1)
+```
+
+(Symétrie : acheter et vendre sur le même intervalle échange le même collatéral — modulo les frais.)
+
+**Prix moyen** pour l'achat :
+
+```
+avg = cost(s_0, s_1) / (s_1 − s_0)
+```
+
+## Familles de courbes courantes
+
+### Linéaire
+
+```
+p(s) = a + b · s
+```
+
+```
+P(s)            = a·s + (b/2)·s²
+cost(s_0, s_1)  = a·(s_1 − s_0) + (b/2)·(s_1² − s_0²)
+```
+
+Le prix augmente proportionnellement à la supply. Utilisé pour les lancements « stables » où l'émetteur souhaite une majoration modérée et prévisible sur toute la durée de vie.
+
+### Quadratique
+
+```
+p(s) = k · s²                      // or  k · (s / S_max)² for a normalized form
+```
+
+```
+P(s)            = (k / 3) · s³
+cost(s_0, s_1)  = (k / 3) · (s_1³ − s_0³)
+```
+
+Le prix augmente de façon quadratique. Les premiers acheteurs obtiennent un prix quasi nul (région de départ plate) ; les acheteurs tardifs paient une prime plus élevée. C'est le type de courbe par défaut de LaunchLab (`curve_type = 0`).
+
+### CPMM à réserves virtuelles (style Pump)
+
+La courbe est un CPMM standard avec une réserve de quote initiale fictive `V_q` :
+
+```
+effective_y = V_q + collateral_received
+effective_x = S_max − s
+(effective_x) · (effective_y) = V_q · S_max      // invariant
+```
+
+Prix spot :
+
+```
+p(s) = effective_y / effective_x
+     = V_q · S_max / (S_max − s)² · ... (derivable via implicit differentiation)
+```
+
+Coût pour passer de `s_0` à `s_1` :
+
+```
+cost(s_0, s_1) = V_q · S_max / (S_max − s_1) − V_q · S_max / (S_max − s_0)
+              = V_q · (s_1 − s_0) · S_max / ((S_max − s_0) · (S_max − s_1))
+```
+
+Cette variante a l'élégante propriété qu'à la graduation (où `s = S_graduate`), le prix marginal est égal au prix d'ouverture du pool CPMM aval alimenté avec les réserves `(S_max − S_graduate, V_q + cost(0, S_graduate))`. La transition est transparente. LaunchLab expose cela sous `curve_type = 1`.
+
+## Implémentation discrète
+
+On-chain, `s` et `cost` sont tous deux des entiers (unités de plus petite dénomination). L'intégrale continue `cost(s_0, s_1)` est calculée directement à partir de la forme fermée lorsqu'elle existe (linéaire, quadratique). Pour les courbes sans inverse en forme fermée (quadratique, étant donné `cost`, trouver `s_1`), l'itération de Newton est utilisée :
+
+```
+# Solve quadratic: (k/3)·s_1³ = (k/3)·s_0³ + cost
+# Initialize with s_guess ≈ cbrt(3·cost/k + s_0³)
+for i in 0..MAX_ITER:
+    f    = (k/3)·s_guess³ − (k/3)·s_0³ − cost
+    f'   = k·s_guess²
+    step = f / f'
+    s_guess -= step
+    if |step| < precision_floor: break
+```
+
+LaunchLab plafonne les itérations à ~10 et annule avec `NotConverged` si le résidu est toujours au-dessus de la tolérance. En pratique, cela ne se déclenche qu'aux extrémités du domaine ; les swaps en production convergent en 2–3 itérations.
+
+## Intégration des frais
+
+Les frais sont appliqués en plus du coût de la courbe, pas à l'intérieur. À l'achat :
+
+```
+cost_curve  = cost(base_sold, base_sold + base_out)
+fee         = ceil(cost_curve · buy_numerator / buy_denominator)
+quote_in    = cost_curve + fee
+```
+
+À la vente :
+
+```
+proceeds_curve = cost(base_sold − base_in, base_sold)
+fee            = ceil(proceeds_curve · sell_numerator / sell_denominator)
+quote_out      = proceeds_curve − fee
+```
+
+La portion LP des frais est conservée dans `quote_vault` et rend effectivement la courbe plus rigide pour les acheteurs ultérieurs — la réserve croît sans émettre davantage de supply. Les portions protocole et créateur sont suivies dans des compteurs séparés pour un balayage ultérieur.
+
+## Seuil de graduation
+
+Une courbe « graduate » lorsqu'elle a reçu suffisamment de collatéral pour alimenter un pool AMM externe à un prix correspondant au prix actuel de la courbe. Pour une courbe quadratique avec les paramètres `(k, S_max, S_graduate)` :
+
+```
+quote_to_graduate = cost(0, S_graduate) · (1 + buy_fee_rate)
+                  = (k / 3) · S_graduate³ · (1 + f_buy)
+```
+
+Une fois que `quote_vault ≥ quote_to_graduate`, l'instruction `Graduate` crée un pool CPMM avec :
+
+```
+cpmm_base_reserve  = S_max − S_graduate        // unsold curve supply
+cpmm_quote_reserve = quote_vault − accrued_fee_counters
+cpmm_initial_price = cpmm_quote_reserve / cpmm_base_reserve
+```
+
+Pour la courbe à réserves virtuelles, par construction :
+
+```
+cpmm_initial_price == p(S_graduate)           // exact equality
+```
+
+Pour la courbe quadratique, l'égalité est approximative ; l'« écart » est absorbé dans l'arrondi de `S_graduate` (typiquement `0.8 · S_max`) et le collatéral excédentaire du dernier achat franchissant le seuil.
+
+## Impermanence vs un pool CPMM
+
+Un lancement en bonding curve pure n'a **aucune impermanence** au sens Uniswap : il n'y a pas d'« autre côté » du marché contre lequel se rééquilibrer. La courbe émet de la supply à la demande, et le seul « LP » est le contrat lui-même.
+
+Après la graduation, le pool CPMM résultant se comporte comme n'importe quel autre pool CPMM — si le LP n'a pas été brûlé, il est soumis aux dynamiques habituelles de perte impermanente. C'est pourquoi la politique de **burn** post-graduation est dominante dans les lancements publics : elle rend le pool permanent et élimine tout choc de prix lié aux retraits de LP.
+
+## Exemple concret
+
+Courbe : quadratique, `k = 40`, `S_max = 1e9`, `S_graduate = 0.8 · S_max = 8e8`. Frais d'achat 1%.
+
+### Prix à `s = 5e8`
+
+```
+p(5e8) = 40 · (5e8 / 1e9)² = 40 · 0.25 = 10
+```
+
+10 unités de quote par unité de base.
+
+### Coût du premier achat de 1e6 base
+
+```
+cost(0, 1e6) = (40/3) · (1e6)³
+             = (40/3) · 1e18
+             ≈ 1.333e19     (smallest quote units)
+```
+
+Avec 1% de frais :
+
+```
+quote_in = 1.333e19 · 1.01 ≈ 1.347e19
+```
+
+### Seuil de graduation
+
+```
+cost(0, 8e8) = (40/3) · (8e8)³
+             = (40/3) · 5.12e26
+             ≈ 6.827e27
+quote_to_graduate ≈ 6.827e27 · 1.01 ≈ 6.895e27
+```
+
+### Prix à la graduation
+
+```
+p(8e8) = 40 · 0.64 = 25.6
+```
+
+### Réserves CPMM post-graduation
+
+```
+cpmm_base  = 1e9 − 8e8 = 2e8
+cpmm_quote ≈ 6.827e27  (less fee-counter deductions)
+cpmm_price ≈ 3.41e19 per base — which matches p(8e8) after units are accounted for
+```
+
+(Unités : les décimales doivent être suivies attentivement ; l'exemple est illustratif.)
+
+## Références
+
+- [`products/launchlab/bonding-curve`](/fr/products/launchlab/bonding-curve) — l'implémentation on-chain LaunchLab de ces formules.
+- [`products/launchlab/instructions`](/fr/products/launchlab/instructions) — spécifications au niveau compte de `Buy`, `Sell`, `Graduate`.
+- [`algorithms/constant-product`](/fr/algorithms/constant-product) — ce que le CPMM post-graduation fait avec les réserves.
+
+Sources :
+
+- Code source du programme Raydium LaunchLab (implémentations des courbes quadratique + réserves virtuelles).
+- Livre blanc Bancor (bonding curves linéaires, historique).
+- Post-mortems publics de Pump.fun (variante réserves virtuelles).

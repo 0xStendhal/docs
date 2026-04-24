@@ -1,0 +1,258 @@
+---
+title: "ファームの作成"
+description: "RaydiumファームをデプロイしてLPホルダーにインセンティブを提供する：バージョン選択、報酬スケジュール、Vaultへの資金投入、モニタリング。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/user-flows/create-farm)
+</Info>
+
+<Info>
+  ファームは、特定のステーキングMint（通常はLPトークン）をステークしたユーザーに対して報酬Mintを分配します。このページでは、ファームのデプロイをエンドツーエンドで説明します：適切なファームバージョンの選択、報酬スケジュールの設計、Vaultへの資金投入、ローンチ後のモニタリング。Farm v6は現行世代であり、新規ファーム作成を受け付ける唯一のバージョンです。
+</Info>
+
+## ファームを作成するタイミング
+
+ファームはインセンティブツールです。以下の場合にデプロイします：
+
+- 特定のプールに流動性を引き付ける必要がある場合（例：CPMMプールでトークンをローンチし、TVLをブートストラップしたい場合）。
+- プール固有のスワップ手数料を超えてLPに報酬を与えたい場合。
+- プロトコルに沿ったユーザーにトレジャリートークンを分配するDAOの場合。
+
+プールのスワップ手数料だけで十分な魅力的なAPRを提供できる場合、ファームはオーバースペックです。その場合はプール単独で運営しましょう — 追加のインセンティブはトレジャリーから傭兵的な流動性へ価値を移転するだけです。
+
+## 必要なもの
+
+- **ステーキングMint**：既存のCPMM/AMM v4プールのLPトークン、CLMMポジションNFTプログラム、またはユーザーにステークさせたい任意の他のSPL Mint。
+- **報酬Mint（複数可）**：分配する1〜5個のMint。多くの場合はプロジェクトトークン；パートナープロジェクトトークンやステーブルコインも含む場合があります。
+- **報酬予算**：数量 × 期間。100,000トークンを1日〜3,333ずつ分配する30日間のファームには、ウォレットにそのトークンを事前に用意する必要があります。
+- **ウォレット**：ファーム作成のレント + ATA作成 + 優先手数料として約0.1 SOL。
+
+Farm v6はToken-2022 Mint（ステーキングと報酬の両方）をサポートします。Farm v3/v5はサポートしません。
+
+## ファームバージョンの選択
+
+| バージョン | ステータス | 用途 |
+|---------|--------|-----|
+| v3 | レガシー | 新規ファームなし；既存ファームはハーベスト/引き出しのみ実行 |
+| v5 | レガシー | 新規ファームなし；既存ファームは引き続き実行 |
+| v6 | 現行 | すべての新規ファーム |
+
+**常にv6を使用してください。** UIはv6のみを作成します；SDK作成ヘルパーはデフォルトでv6を使用します。
+
+## 報酬スケジュールの設計
+
+各報酬Mintに対して：
+
+- **エミッションレート**（1秒あたりの報酬）。期待されるステーク総量と目標APRに合わせてサイジングします。
+- **開始時刻**：Unix秒；「今すぐ」またはスケジュール設定可能。
+- **終了時刻**：開始 + 期間。標準：30〜90日。短い期間（1週間）は物足りなく感じられます；長い期間（1年）は資本を拘束します。
+- **報酬量**：`エミッションレート × 期間`。
+
+### APRのサイジング
+
+目標APR = `年換算報酬価値 / 期待TVL`。逆算：
+
+```
+期待TVL:          $1,000,000
+目標APR:          20%
+年間報酬価値:     $200,000
+ファーム期間:     60日
+60日間報酬価値:   $200,000 × 60/365 = $32,877
+報酬Mint価格$0.50の場合、60日間で65,753トークン。
+エミッションレート: 65,753 / (60 × 86400) ≈ 0.0127 トークン/秒
+```
+
+期待TVLが誤っている場合（高すぎるまたは低すぎる場合）、実際のAPRは異なります。多くのファームローンチではTVLを過大評価し、計画より高いAPRになります — 常に悪いことではありませんが、予算コストがかかります。
+
+### 複数の報酬ストリーム
+
+Farm v6は1つのファームにつき最大5つの同時報酬ストリームをサポートします。以下に役立ちます：
+
+- **デュアルインセンティブ**（自プロジェクトのトークン + パートナーのトークン）：各ストリームには独自のエミッションレート、開始/終了時刻、Mintがあります。
+- **段階的インセンティブ**：現在のAPRを上げずにファームを延長するために後から開始するストリーム。
+
+各ストリームは独立しています — 開始/終了時刻は揃える必要はありません。
+
+## UIウォークスルー
+
+[raydium.io/farms/create](https://raydium.io/farms/create/)にて：
+
+1. **ステーキングMintを選択。** LP Mintアドレスをペーストすると、UIが対応するプールを自動検索します。
+2. **報酬Mint（複数可）。** 1〜5個追加します。各Mintにはアドレス、総報酬量、開始時刻、終了時刻が必要です。
+3. **レビュー。** UIは現在のTVLを前提とした推定APR、総予算、報酬ごとの内訳を表示します。
+4. **確認。** 2つのトランザクションに署名します：1つ目はファームと報酬Vaultを作成し、2つ目はウォレットからVaultに資金を投入します。
+5. **インデックス作成。** ファームは5分以内にRaydiumのファームページに表示されます。
+
+## プログラムによるウォークスルー
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({ connection, owner, cluster: "mainnet" });
+
+// 1. The staking mint — an LP token, for example.
+const stakingMint = new PublicKey("FbJpd8yhrGGayv73jg2JcfnfE6fVwhZ2g4PQEjVUXdxF");
+
+// 2. Reward configurations.
+const rewardMint1 = await raydium.token.getTokenInfo("4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R"); // RAY
+const rewardMint2 = await raydium.token.getTokenInfo("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"); // USDC
+
+const now     = Math.floor(Date.now() / 1000);
+const oneDay  = 86400;
+
+const rewardInfos = [
+  {
+    mint:          rewardMint1,
+    openTime:      new BN(now + 60),                  // start in 1 min
+    endTime:       new BN(now + 30 * oneDay),         // 30 days
+    perSecond:     new BN("10000"),                   // 0.00001 RAY/sec (assuming 9 decimals)
+  },
+  {
+    mint:          rewardMint2,
+    openTime:      new BN(now + 60),
+    endTime:       new BN(now + 60 * oneDay),         // 60 days
+    perSecond:     new BN("100"),                     // 0.0001 USDC/sec (6 decimals)
+  },
+];
+
+// 3. Create farm.
+const { execute, extInfo } = await raydium.farm.create({
+  poolInfo:       { lpMint: { address: stakingMint.toBase58(), decimals: 6 } } as any,
+  rewardInfos,
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 600_000, microLamports: 50_000 },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Farm ID:", extInfo.farmId.toBase58());
+```
+
+SDKが処理するもの：
+
+- FarmState PDAの作成
+- 報酬Vault PDAの導出
+- Vaultの作成と報酬トークンのMint（ウォレットから資金投入）
+- `reward_per_share`状態のゼロ初期化
+
+## ファームのモニタリング
+
+### ステーク進捗
+
+```ts
+const farm = await raydium.farm.fetchFarmInfo({ farmId });
+console.log("Total staked:",     farm.totalStaked.toString());
+console.log("Live rewards:");
+for (const r of farm.rewardInfos) {
+  if (r.rewardState !== 1) continue;
+  const remainingSec = Number(r.endTime) - Math.floor(Date.now() / 1000);
+  console.log("  ", r.rewardMint.toBase58(), "ends in", remainingSec, "s");
+}
+```
+
+### 実績APR
+
+```ts
+const stakeTvl = Number(farm.totalStaked) * lpPriceUsd / 1e<decimals>;
+let apr = 0;
+for (const r of farm.rewardInfos) {
+  if (r.rewardState !== 1) continue;
+  const annualRewardTokens = Number(r.perSecond) * 365 * 86400 / 1e<decimals>;
+  const annualRewardUsd    = annualRewardTokens * rewardPriceUsd(r.rewardMint);
+  apr += annualRewardUsd / stakeTvl;
+}
+console.log("Current APR:", (apr * 100).toFixed(2), "%");
+```
+
+### 残余報酬残高
+
+```ts
+const rewardVault = farm.rewardInfos[0].rewardVault;
+const balance     = await connection.getTokenAccountBalance(rewardVault);
+console.log("Rewards remaining:", balance.value.uiAmountString);
+```
+
+## 追加補充と延長
+
+実行中のファームを延長したい場合：
+
+```ts
+await raydium.farm.addReward({
+  farmId,
+  rewardMint: mint1,
+  extraAmount: new BN(1_000_000_000),   // 1 reward token
+  newEndTime: new BN(currentEndTime + 30 * oneDay),  // extend 30 days
+  txVersion: TxVersion.V0,
+});
+```
+
+これによりVault残高が増加し、終了時刻が延長されます。`setRewards`で明示的に変更しない限り、1秒あたりのエミッションは変わりません。
+
+ファームが**終了**している場合（すべての報酬ストリームが終了時刻を過ぎている場合）、`restartRewards`を使用します：
+
+```ts
+await raydium.farm.restartRewards({
+  farmId,
+  newRewardInfos: [
+    { mint: mint1, openTime: ..., endTime: ..., perSecond: ... },
+    // ...
+  ],
+  txVersion: TxVersion.V0,
+});
+```
+
+## 未使用報酬の回収
+
+実際にエミットされた量より多くVaultに資金投入した場合（例：すべてのステークが引き出されてファームが早期終了した場合）、残余分を回収できます：
+
+```ts
+await raydium.farm.withdrawReward({
+  farmId,
+  rewardMint: mint1,
+  txVersion:  TxVersion.V0,
+});
+```
+
+ファームの管理者（作成したウォレット）のみが呼び出せます。報酬ストリームの`endTime`後にのみ実行されます。
+
+## 注意点
+
+### 1. Vaultへの資金不足
+
+`perSecond × duration > Vault残高`の場合、ファームは終了時刻前に枯渇します。オンチェーンの会計は継続（理論上の保留報酬を表示）しますが、Vaultが空のためユーザーのハーベストが失敗します。常に全予算分を事前にVaultに資金投入してください。
+
+### 2. 誤ったステーキングMint
+
+ファームを閉じずに誤ったLP MintへのファームStateを作成することは不可逆です。確認が必要です：ステーキングMintは、インセンティブを与えたいプールのLPトークンである必要があります。
+
+### 3. ファームはプールではない
+
+新規ファーム作成者はファームが流動性も提供すると思いがちです。そうではありません — ファームは*既に*ステークしたユーザーにのみ報酬を分配します。ステーキングMintは外部プールを参照する必要があります。
+
+### 4. ブロックではなく秒単位での価格設定
+
+Farm v6はタイムスタンプベースの会計を使用します。エミッションは`トークン/秒`です；スロットベースの推論は無関係です。24時間は正確に86400秒のエミッションです。
+
+### 5. 転送手数料付きトークン
+
+報酬Mintに転送手数料がある場合、すべてのハーベストで手数料が発生します。ユーザーの実効APRは`APR × (1 - 転送手数料)`です。ファームの説明にこれを開示してください；ユーザーはしばしば驚きます。
+
+### 6. CLMMポジションはファームを使用しない
+
+CLMMには独自の組み込み報酬メカニズムがあります（[`products/clmm/fees`](/ja/products/clmm/fees)を参照）。CLMMポジションNFT MintへのV6ファームを作成しないでください — 期待通りに機能しません。CLMMのインセンティブには`raydium.clmm.initRewards`を使用してください。
+
+## 関連リンク
+
+- [`products/farm-staking/overview`](/ja/products/farm-staking/overview) — ファームのコンセプト。
+- [`products/farm-staking/instructions`](/ja/products/farm-staking/instructions) — インストラクションレベルのリファレンス。
+- [`user-flows/claim-rewards`](/ja/user-flows/claim-rewards) — ユーザー側のハーベストフロー。
+- [`algorithms/constant-product`](/ja/algorithms/constant-product) — LP共有の経済学（APRサイジング用）。
+
+参照元：
+
+- Raydium SDK v2 `farm.create`。
+- `api-v3.raydium.io`エンドポイント経由のファームリスト。

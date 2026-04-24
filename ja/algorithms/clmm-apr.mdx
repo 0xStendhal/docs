@@ -1,0 +1,160 @@
+---
+title: "CLMM APRの推定"
+description: "RaydiumがCLMMプールに表示するAPR数値の計算方法、ポジションを開く前に仮想レンジの独自APRを推定する方法、そしてトレーリングAPRが誤解を招きやすいエッジケースについて。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/algorithms/clmm-apr)
+</Info>
+
+<Info>
+  CLMMプールに対して**Raydium UIに表示されるAPR**は、過去24時間の**レンジ内流動性**の実現済みフィーAPRを年率換算したものです。これは*あなたのポジション*が得られるAPRではありません — それはあなたのレンジ、レンジ内にいた時間、および取引ウィンドウ中にアクティブだった流動性におけるあなたのシェアによって異なります。
+</Info>
+
+## 主要な計算式
+
+CLMMプールにおいて、Raydiumに表示される日次フィーAPRは以下のように計算されます：
+
+```
+apr_24h = (fees_24h / tvl_in_range_24h) · 365
+```
+
+ここで：
+
+- `fees_24h` は過去24時間に発生したLPサイドのスワップフィーの合計（USD）。
+- `tvl_in_range_24h` はウィンドウ期間中に**レンジ内**にあった流動性の時間加重平均USD額。
+
+分母こそがCLMM APRとCPMM APRを区別する要素です。CPMMはすべてのドルが常に貢献しているため、プールTVL合計を使用します。CLMMはレンジ外のドルは何も稼がないため、レンジ内のサブセットのみを使用します。
+
+## あなたの実際のAPR
+
+ヘッドラインAPRはプールの統計であり、あなたのポジションの統計ではありません。あなたのAPRは4つの乗数に依存します：
+
+```
+your_APR = headline_APR
+         · (your_in_range_fraction / pool_in_range_fraction)     # 集中ボーナス
+         · time_in_range                                          # レンジ規律
+         · (1 − transfer_fee_haircut)                             # token-2022の税
+         · compounding_factor                                     # 自動再ステークの場合
+```
+
+- **集中ボーナス。** あなたのレンジがプール全体の平均より狭い場合、アクティブな各ティックには平均的なLPよりも1ドルあたり多くの流動性があります。狭いほど＝ボーナスが大きく（そして比例してILの増幅も大きくなります）。
+- **レンジ内時間。** レンジ内にいる時間が40%のみであれば、0.40を掛けます。
+- **転送フィーのヘアカット。** 転送フィーを持つToken-2022ミントの場合、すべてのフィー回収は転送を経由し、それ自体がベーシスポイントを消費します。
+- **複利運用。** `collectFee`を実行して同じレンジに毎週再デプロイする場合、実効APRは約`(1 + daily_APR)^365 − 1`です。複利なしでは線形になります。
+
+### 計算例
+
+SOL/USDCのCLMMプールが以下の条件を持つとします：
+
+- 24h取引量：\$120M
+- フィー階層：0.05%（プロトコルカット後のLPシェア88%）
+- 総TVL：\$40M
+- レンジ内TVL：\$18M（プールの45%が現在レンジ内）
+
+```
+fees_24h = 120M · 0.0005 · 0.88 = $52,800
+apr_24h  = (52,800 / 18,000,000) · 365 = 107%
+```
+
+Raydium UIはプールに対して**107% APR**を表示します。（この例では数値を具体的に示すため、深く高ボリュームのプールを使用しています。典型的なCLMMプールのAPRは10%から50%の範囲で、低ボリュームのプールは10%を大きく下回ります。）
+
+ポジションを開くことを検討しているとします：
+
+- あなたのレンジ：平均の2倍の集中度になるほど狭い。
+- 期待されるレンジ内時間：70%（毎週確認する予定）。
+- Token-2022フィーなし。自動複利なし。
+
+```
+your_APR ≈ 107% · 2 · 0.70 = 150%
+```
+
+これは推定であり、保証ではありません。実現取引量は1週間で半分にも倍にもなる可能性があります。
+
+## トレーリングAPRが遅行シグナルである理由
+
+CLMMのAPRはCPMM APRに比べて**速く**動きます。なぜならレンジ内TVLの分母が速く動くからです：
+
+- 大きな価格変動がポジションのかたまりをレンジ外に押し出し、分母を縮小させます。突然、残りのレンジ内TVLは「より高いAPR」に見えます — ただし、それは競合他社が去ったからであり、通常は取引量も減少します。
+- 新しいATHに達したプールは、ほとんどのポジションがより低い価格向けに設定されており、少数の積極的なLPのみがレンジ内に残るため、1時間で一時的に500〜1000% APRを示すことがあります。
+- 市場が落ち着くと、LPはリバランスし、APRは平均回帰します。
+
+経験則：
+
+- **24時間未満のAPRは無視する。** ノイズが多すぎます。
+- **7日間および30日間のウィンドウを優先する。** Raydiumは[`GET /pools/info/ids`](/ja/sdk-api/rest-api)を通じて両方を公開しています — フィールドは`week.apr`と`month.apr`。
+- **意味のある資本を投入する前に、過去の取引量と価格データで特定のレンジをバックテストする。**
+
+## 数学の仕組み（単一ティックステップ）
+
+単一のティック内では、CLMMはそのティックでアクティブな流動性量`L`に対してCPMMのように動作します。フィーは流動性単位あたり`fee_growth_global_X`と`fee_growth_global_Y`に蓄積されます。ティックレンジ`[i_lo, i_hi]`にまたがる流動性`Lₚ`のポジションに対して：
+
+```
+fees_earned_X = Lₚ · (fee_growth_inside_X(i_lo, i_hi, now) − fee_growth_inside_X(i_lo, i_hi, t_open))
+fees_earned_Y = Lₚ · (fee_growth_inside_Y(i_lo, i_hi, now) − fee_growth_inside_Y(i_lo, i_hi, t_open))
+```
+
+ここで`fee_growth_inside`は、グローバルアキュムレーターから`i_lo`以下と`i_hi`以上のフィー成長を差し引きます。詳細は[`algorithms/clmm-math`](/ja/algorithms/clmm-math)を参照してください。
+
+将来の期間における見込みレンジの*期待*フィーを計算するには、以下を推定します：
+
+```
+expected_fees_per_day = Σ_ticks_in_range (volume_at_tick · fee_rate · your_share_at_tick)
+```
+
+RaydiumのSDKは`getEstimateAprFromPositionAndPool`を公開しており、最近のティックごとの取引量ヒストグラムを使用してこの推定を行います。
+
+## SDKヘルパー
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+
+const raydium = await Raydium.load({ owner, connection });
+const pool = await raydium.clmm.getPoolInfoFromRpc({ poolId });
+
+const apr = await raydium.clmm.estimatedApr({
+  poolInfo: pool.poolInfo,
+  poolKeys: pool.poolKeys,
+  tickLower: -100,   // your intended range
+  tickUpper:  100,
+  volumeUsd24h: pool.poolInfo.day.volume, // or a custom estimate
+});
+
+console.log(`Expected APR: ${apr.feeApr * 100}% (fee-only, excludes farm incentives)`);
+```
+
+このメソッドは、プールにファームが添付されている場合、ファームAPRも別途返します。完全な「LP APR」は`feeApr + farmApr`です。
+
+## ファームAPRの位置づけ
+
+Raydium CLMMプールは、その上にFarm v6エミッションを重ねることができます。ファーム報酬はスワップフィーとは独立した**報酬ミント**（多くの場合RAYまたはパートナートークン）で支払われます。Raydium UIは通常以下を表示します：
+
+```
+Total APR = Fee APR + Farm APR [in $X, Y, Z reward mints]
+```
+
+ファームAPRも同様に計算されますが、報酬エミッションスケジュールと報酬ミントの現在のUSD価格を使用します。フィーAPRとは異なり、ボラティリティに依存しません — 固定スケジュールです。
+
+ファームエミッションの数学については[`products/farm-staking/overview`](/ja/products/farm-staking/overview)を参照してください。
+
+## よくある誤解
+
+- **「APRは自動的に複利運用される。」** いいえ。フィーは`collectFee`で請求し、手動で再デプロイする必要があります。RaydiumはCLMMフィーを自動複利しません。
+- **「私のAPR＝ヘッドラインAPR。」** あなたの集中度が平均的で、レンジ内時間が100%で、同じペースで複利運用する場合のみです。3つとも通常は該当しません。
+- **「フィー階層が高い＝APRが高い。」** 高いフィーで取引量が維持される場合のみです。1%では50% APRを示すかもしれませんが、取引量が1/10になる場合があります。120% × 0.1 = 12%で0.25%未満の純利益。
+- **「レンジ外のポジションはリスクゼロ。」** フィー収入はゼロですが、既存のトークン構成に対して完全なILがあります — ポジションは「どちらかの側の100%」になっています。
+
+## 参考リンク
+
+- [`algorithms/clmm-math`](/ja/algorithms/clmm-math) — フィー成長アキュムレーターの完全な導出。
+- [`algorithms/impermanent-loss`](/ja/algorithms/impermanent-loss) — LPの方程式における損失側。
+- [`user-flows/choosing-a-pool-type`](/ja/user-flows/choosing-a-pool-type) — このAPR推定を使用した意思決定フレームワーク。
+- [`sdk-api/rest-api`](/ja/sdk-api/rest-api) — ライブな取引量/APRエンドポイント。
+
+出典：
+
+- Raydium SDK v2 `estimatedApr` 実装。
+- Raydium UIプールページ（ライブAPRフィールド）。
+- Uniswap V3 フィー成長の導出。

@@ -1,0 +1,229 @@
+---
+title: "Swap"
+description: "Einen Token-Swap über Raydium ausführen: UI-Ablauf, SDK-Ablauf, wie der Router zwischen AMM v4, CPMM und CLMM wählt, Slippage- und Gebührenoptimierung sowie häufige Fehlerquellen."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/user-flows/swap)
+</Info>
+
+<Info>
+  Swap ist die häufigste Nutzeroperation. Diese Seite führt durch den Vorgang aus Sicht der UI und des TS SDK, erklärt, wie Raydium den Pool für das Routing auswählt, und listet die typischen Fehlerquellen auf.
+</Info>
+
+## Eingaben
+
+Jeder Swap benötigt:
+
+- **Token in** (Mint-Adresse + Betrag)
+- **Token out** (Mint-Adresse)
+- **Slippage-Toleranz** (Standard 0,5 % in der UI; 1 % bei volatilen Paaren)
+- **Priority Fee** (standardmäßig automatisch berechnet)
+
+Der Betrag wird entweder als „exact-in" (du gibst vor, was du zahlst; Ausgabe wird berechnet) oder als „exact-out" (du gibst vor, was du erhältst; Eingabe wird berechnet) angegeben. Die UI verwendet standardmäßig exact-in; programmatische Flows wählen selbst.
+
+## UI-Walkthrough
+
+Auf [raydium.io/swap](https://raydium.io/swap):
+
+1. **Beträge eingeben.** Wähle Eingabe- und Ausgabe-Token; gib einen Betrag in einem der Felder ein. Das andere Feld wird automatisch anhand des aktuellen Quotes befüllt.
+
+2. **Route überprüfen.** Das Routing-Panel zeigt, welche(n) Pool(s) Raydium gewählt hat:
+   - Single-Pool (am häufigsten): „SOL → USDC via CLMM 0,05 %"
+   - Multi-Hop: „SOL → USDC via CPMM, dann USDC → RAY via CLMM"
+   - Split: „SOL → USDC via 60 % CLMM 0,05 %, 40 % CPMM 0,25 %"
+
+   Für jeden Hop: der TVL, die Gebühr und der erwartete Preiseinfluss. Bei größeren Trades erscheint eine deutliche Warnung, wenn der Preiseinfluss 1 % übersteigt.
+
+3. **Slippage prüfen.** Standard ist 0,5 %. Bei stabilen Paaren 0,1 %; bei Meme-Token 2–5 %. Wenn sich das Quote während der Betrachtung ändert (Preisschwankungen), aktualisiert die UI es alle 10 Sekunden und hebt es hervor.
+
+4. **Priority Fee festlegen.** Standardmäßig automatisch; drei Stufen:
+   - **Normal** (50. Perzentil) — Standard
+   - **Fast** (75. Perzentil)
+   - **Turbo** (95. Perzentil)
+   Erfahrene Nutzer können einen spezifischen Micro-Lamports/CU-Wert eingeben.
+
+5. **Bestätigen und signieren.** Die Transaktion wird gesendet; die UI verfolgt die Bestätigung. Erwartete Zeit: 5–15 Sekunden bei normaler Auslastung.
+
+6. **Nach dem Swap.** Die UI zeigt den tatsächlich erhaltenen Betrag (kann bis zur Slippage vom Quote abweichen); klicke durch zum Tx-Explorer für alle Details.
+
+## Programmatischer Walkthrough
+
+Einfachster Weg — der SDK wählt den Pool:
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({
+  connection: new Connection("https://api.mainnet-beta.solana.com"),
+  owner,
+  cluster: "mainnet",
+});
+
+// 1. Fetch pool info for the specific pool you want to route through.
+//    For multi-pool routing, use raydium.trade.getAllRoute and raydium.trade.getBestSwapInfo.
+const pool = await raydium.api.fetchPoolById({
+  ids: "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2",  // SOL-USDC CLMM
+});
+
+// 2. Build and execute.
+const { execute, transaction } = await raydium.trade.swap({
+  poolKeys:   pool[0] as any,
+  amountIn:   new BN(100_000_000),         // 0.1 SOL
+  amountOut:  new BN(0),                    // computed
+  fixedSide:  "in",
+  inputMint:  "So11111111111111111111111111111111111111112",
+  txVersion:  TxVersion.V0,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Swap tx:", txId);
+```
+
+Für das Routing über mehrere Pools:
+
+```ts
+// Discover all pools, compute best route, assemble tx:
+const allPools = await raydium.trade.loadRoutePools();
+const route = raydium.trade.getBestSwapInfo({
+  inputMint:  mintIn,
+  outputMint: mintOut,
+  amountIn:   new BN(10_000_000_000),       // 10 SOL
+  slippage:   0.005,
+  pools:      allPools,
+});
+console.log("Chosen route:", route.routeType, "amountOut:", route.amountOut.toString());
+
+const { execute } = await raydium.trade.swap({
+  ...route,
+  txVersion: TxVersion.V0,
+});
+await execute({ sendAndConfirm: true });
+```
+
+## Wie das Routing einen Pool auswählt
+
+Wenn mehrere Pools für dasselbe Paar existieren, wählt Raydiums Router (und die SDK-Funktion `getBestSwapInfo`) nach folgenden Kriterien:
+
+1. **Höchstes `amountOut` nach Gebühren.** Das Quote für jeden in Frage kommenden Pool wird berechnet; gewählt wird der mit der höchsten Ausgabe.
+2. **Tie-Break nach TVL.** Höherer TVL bedeutet geringeren Einfluss auf den nächsten Trade — robuster gegenüber Preisschwankungen zwischen Quote und Einreichung.
+3. **Single-Pool vor Multi-Hop bevorzugen.** Multi-Hop summiert Gebühren und Slippage; der Router wählt Multi-Hop nur, wenn es Single-Pool um mehr als 5 bps übertrifft.
+4. **Split bei großen Trades.** Bei Trades >1 % des TVL eines einzelnen Pools wird ein Split über mehrere Pools erwogen (der SDK macht dies in neueren Versionen automatisch).
+
+Vergleich der Produkte bei typischen Paaren:
+
+- **CPMM-Pools** dominieren bei niedrigem TVL (`<$1M`), weil sie günstig zu erstellen sind und der Swap-Gebührenanteil direkt an LPs geht.
+- **CLMM-Pools** dominieren bei mittlerem/hohem TVL für volatile Paare — konzentrierte Liquidität bedeutet bessere Quotes innerhalb des üblichen Preisbereichs.
+- **AMM v4**-Pools dominieren bei langjährig etablierten Paaren mit tiefer OpenBook-Integration (SOL-USDC, RAY-USDC). Die meisten neuen Paare nutzen AMM v4 nie.
+
+## Token-2022-Transfergebühren
+
+Wenn der Eingabe- oder Ausgabe-Mint Token-2022 mit einer Transfergebühr ist:
+
+- Das SDK-Quote berücksichtigt sie automatisch.
+- Das `amountOut` des Quotes ist der vom Nutzer netto erhaltene Betrag nach der Gebühr.
+- Die angezeigte „Gebühr" in der UI wird aufgeteilt in „Pool-Gebühr" (LP-Gebühr) und „Transfergebühr" (geht an den Mint-Herausgeber).
+
+Siehe [`algorithms/token-2022-transfer-fees`](/de/algorithms/token-2022-transfer-fees).
+
+## Slippage
+
+Slippage schützt vor einer nachteiligen Preisbewegung zwischen Quote und Ausführung. Der SDK wandelt deinen Slippage-Prozentsatz in ein `minimumAmountOut` um, das das On-Chain-Programm durchsetzt:
+
+```
+minimumAmountOut = expectedAmountOut × (1 - slippage)
+```
+
+Wenn die tatsächliche Ausgabe geringer wäre, wird die Transaktion mit `ExceededSlippage` zurückgewiesen. Übliche Standardwerte:
+
+| Paartyp | Slippage |
+|---------|----------|
+| Stable-Stable | 0,01–0,1 % |
+| Major-Major (SOL/USDC) | 0,1–0,5 % |
+| Mid-Cap-Volatile | 0,5–1 % |
+| Meme-Token | 2–5 % |
+| Token-2022 mit Transfergebühr | Transfergebühr zur Slippage addieren |
+
+Zu enge Slippage führt bei normalen Preisbewegungen zu häufigen Zurückweisungen. Zu lockere Slippage lädt zu Sandwich-Angriffen ein (siehe [`integration-guides/routing-and-mev`](/de/integration-guides/routing-and-mev)).
+
+## Priority Fees
+
+Standard: automatisch aus dem 50. Perzentil der jüngsten Gebühren am Ziel-Pool berechnet. Überschreibe es, wenn Dringlichkeit es erfordert:
+
+```ts
+computeBudgetConfig: {
+  units: 300_000,
+  microLamports: 200_000,    // ~5× default, "Turbo"
+}
+```
+
+Siehe [`integration-guides/priority-fee-tuning`](/de/integration-guides/priority-fee-tuning) für die Berechnungslogik.
+
+## Häufige Fehlerquellen
+
+### Tx wird mit `ExceededSlippage` abgelehnt
+
+Der Preis hat sich zwischen Quote und Ausführung mehr als die Toleranz erlaubt verschoben. Lösungen:
+
+1. Slippage erhöhen (aber zuerst auf Sandwich-Risiko prüfen).
+2. Trade-Größe reduzieren (geringerer Preiseinfluss).
+3. Jito-Bundles verwenden (kein Mempool, kein Front-Running).
+4. Neu quotieren und erneut versuchen; der Preis könnte transient gewesen sein.
+
+### Tx läuft ab
+
+Priority Fee zu niedrig für die aktuelle Auslastung. Lösung: Priority Fee erhöhen; siehe `integration-guides/priority-fee-tuning`.
+
+### `InvalidAccountData` bei CLMM-Swap
+
+Fehlender `observation_state`-Account oder nicht geladene Tick-Arrays. Der SDK befüllt diese immer; manuell erstellte Instructions übersehen sie häufig.
+
+### „Pool not found" / veraltete Pool-Daten
+
+Der Pool wurde kürzlich erstellt und ist noch nicht indiziert. Direkt per ID neu abrufen:
+
+```ts
+await raydium.clmm.getPoolInfoFromRpc({ poolId });
+```
+
+### Ausgabe ist null / sehr gering
+
+Die Swap-Größe übersteigt die Pool-Liquidität. Der Pool ist zu flach; verteile den Trade auf mehrere Pools oder warte auf mehr Liquidität.
+
+### Tx landet, aber Guthaben hat sich nicht geändert
+
+Selten: Wahrscheinlich hast du getauscht und die Ausgabe an ein anderes ATA erhalten (z. B. ein nicht-standardmäßiges ATA übergeben). Prüfe die Post-Balance-Änderungen der Transaktion für alle deine ATAs, nicht nur das primäre.
+
+## Verifizierung
+
+```ts
+// Confirm transaction details after landing:
+const tx = await connection.getParsedTransaction(txId, { maxSupportedTransactionVersion: 0 });
+console.log("Pre/post token balances:");
+for (const balance of tx.meta.postTokenBalances) {
+  const pre = tx.meta.preTokenBalances.find(p => p.accountIndex === balance.accountIndex);
+  const delta = Number(balance.uiTokenAmount.uiAmount) - Number(pre?.uiTokenAmount.uiAmount ?? 0);
+  if (Math.abs(delta) > 0.0001) {
+    console.log(balance.mint, delta);
+  }
+}
+```
+
+Erwartete Ausgabe: negatives Delta beim Eingabe-Mint, positives Delta beim Ausgabe-Mint, ~netto null anderswo (unter Berücksichtigung der Gebühren).
+
+## Weiterführende Links
+
+- [`products/cpmm/instructions`](/de/products/cpmm/instructions) / [`products/clmm/instructions`](/de/products/clmm/instructions) — Swap-Instruction-Details je Produkt.
+- [`algorithms/slippage-and-price-impact`](/de/algorithms/slippage-and-price-impact) — formale Definitionen.
+- [`integration-guides/aggregator`](/de/integration-guides/aggregator) — Routing-Logik im Detail.
+- [`integration-guides/priority-fee-tuning`](/de/integration-guides/priority-fee-tuning) — Gebührenberechnung.
+
+Quellen:
+
+- Raydium SDK v2 `raydium.trade.swap`-Helper.
+- [raydium.io/swap](https://raydium.io/swap) — Produktions-Swap-UI.

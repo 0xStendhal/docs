@@ -1,0 +1,265 @@
+---
+title: "Farm / Staking Code-Demos"
+description: "TypeScript-Beispiele zum Erstellen einer Farm, zum Staken von LP-Token, zum Ernten von Rewards und zum Auffüllen von Reward-Budgets gegen Raydiums Farm-v6-Programm."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/products/farm-staking/code-demos)
+</Info>
+
+<Info>
+  **Versions-Hinweis.** Alle Demos richten sich gegen `@raydium-io/raydium-sdk-v2@0.2.41-alpha` auf Solana mainnet-beta, verifiziert 2026-04. Das SDK dispatcht v3 / v5 / v6 intern basierend auf dem Farm-Programm-Owner; die folgenden Beispiele setzen eine v6-Farm voraus. Siehe [`reference/program-addresses`](/de/reference/program-addresses) für die drei Programm-IDs.
+</Info>
+
+## Setup
+
+```ts
+import { Connection, Keypair, clusterApiUrl, PublicKey } from "@solana/web3.js";
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+import fs from "node:fs";
+
+const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-beta"));
+const owner = Keypair.fromSecretKey(
+  new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
+);
+const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+```
+
+## Farm anhand der ID abrufen
+
+```ts
+const farmId = new PublicKey("<FARM_ID>");
+
+const farm = await raydium.farm.getFarmById({ farmId });
+console.log("Staking mint:", farm.symbolMint.toBase58());
+console.log("Total staked:", farm.totalStaked.toString());
+console.log("Rewards:");
+for (const r of farm.rewardInfos) {
+  console.log(
+    "  -", r.mint.toBase58(),
+    "rate(1e-" + r.decimals + "/s):", r.perSecond.toString(),
+    "open:", new Date(r.openTime * 1000).toISOString(),
+    "end: ", new Date(r.endTime * 1000).toISOString(),
+  );
+}
+```
+
+`getFarmById` lädt `FarmState` off-chain, dekodiert es je nach Programmversion und normalisiert die Festkomma-Emissionsrate zu einem einfachen `Decimal` pro Sekunde.
+
+## LP-Token staken
+
+```ts
+const amount = new BN(1_000_000_000);   // 1 LP (assuming 9 decimals)
+
+const { execute } = await raydium.farm.deposit({
+  farmInfo: farm,
+  amount,
+  txVersion: TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Deposit tx:", txId);
+```
+
+Das SDK kümmert sich um das Pre-Settle ausstehender Rewards — falls dieses Wallet bereits Stake in dieser Farm hat, zahlt die Instruction die angesammelten Rewards in derselben Transaktion auf die ATAs des Nutzers aus.
+
+## Nur einfordern (Harvest)
+
+```ts
+const { execute } = await raydium.farm.harvestAllRewards({
+  farmInfoList: [farm],
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+`harvestAllRewards` akzeptiert eine Liste — für UIs mit Portfolio-Ansicht den Aufruf bündeln. Jede Farm wird in einer separaten Instruction innerhalb einer Transaktion geclaimed (begrenzt durch das 1232-Byte-Größenlimit; für >~6 Farmen in mehrere Transaktionen aufteilen).
+
+Für eine einzelne Farm auf v6 kann auch der explizite `Harvest`-Pfad verwendet werden:
+
+```ts
+const { execute } = await raydium.farm.withdraw({
+  farmInfo: farm,
+  amount: new BN(0),        // 0 = harvest-only path, even on v6
+  txVersion: TxVersion.V0,
+});
+await execute({ sendAndConfirm: true });
+```
+
+Bei v3 und v5 ist das `amount: 0`-Idiom erforderlich; das SDK dispatcht es korrekt.
+
+## Unstaken
+
+```ts
+const amount = new BN(500_000_000);   // 0.5 LP
+
+const { execute } = await raydium.farm.withdraw({
+  farmInfo: farm,
+  amount,
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+## Eine v6-Farm erstellen
+
+```ts
+import { CurveCalculator } from "@raydium-io/raydium-sdk-v2"; // optional, for APR planning
+
+const stakingMint = new PublicKey("<LP_MINT>");       // e.g. a CPMM LP mint
+const rewardMint  = new PublicKey("<REWARD_MINT>");   // e.g. your project's token
+
+const now      = Math.floor(Date.now() / 1000);
+const openTime = now + 60 * 60;                       // start in 1h
+const duration = 60 * 60 * 24 * 30;                   // 30 days
+const endTime  = openTime + duration;
+
+const totalBudget = new BN(1_000_000).mul(new BN(10).pow(new BN(9))); // 1M reward tokens (9 dec)
+const perSecond   = totalBudget.div(new BN(duration));                // integer, SDK lifts to Q64.64
+
+const { execute, extInfo } = await raydium.farm.create({
+  programId: /* v6 program ID, from reference/program-addresses */,
+  poolInfo: { lpMint: { address: stakingMint, decimals: 9, programId: /* SPL Token */ } as any },
+  rewardInfos: [
+    {
+      mint:           rewardMint,
+      openTime:       new BN(openTime),
+      endTime:        new BN(endTime),
+      perSecond,
+      rewardSender:   owner.publicKey,    // who pays the initial budget
+      mintProgramId:  /* SPL Token or Token-2022 */,
+    },
+  ],
+  txVersion: TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Farm:", extInfo.farmId.toBase58(), "createTx:", txId);
+```
+
+Wichtige Punkte:
+
+- `perSecond` ist die ganzzahlige Emissionsrate pro Sekunde. Das SDK packt sie vor dem Senden in Q64.64. Bei einer Bruchzahl-Rate entsprechend skalieren und die Dauer anpassen.
+- Das gesamte Budget (`perSecond × duration`) muss in der Reward-ATA vorhanden sein — `create` verschiebt es atomisch in den Reward-Vault.
+- In einem einzigen `create`-Aufruf können bis zu 5 Rewards gesetzt werden. Die Account-Liste wächst um `(reward_mint, reward_vault, sender_ata, token_program)` pro zusätzlichem Stream; das 1232-Byte-Transaktionsgrößenlimit ist zu beachten. Bei 4+ Rewards zunächst mit 1–2 erstellen und `AddReward` in Folgetransaktionen verwenden.
+
+## Einen bestehenden Reward-Stream auffüllen
+
+```ts
+const additionalDays = 30;
+const extraSeconds   = 60 * 60 * 24 * additionalDays;
+const extraBudget    = perSecond.mul(new BN(extraSeconds));
+
+const { execute } = await raydium.farm.setRewards({
+  farmInfo: farm,
+  rewardInfos: [
+    {
+      rewardMint:  rewardMint,
+      newEndTime:  new BN(farm.rewardInfos[0].endTime + extraSeconds),
+      newPerSecond: perSecond,                   // keep same rate
+      payer:        owner.publicKey,
+    },
+  ],
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+`setRewards` verlängert `end_time` und überträgt das Delta-Budget. Die Instruction kann einen Stream nicht verkürzen, `per_second` auf einem laufenden Stream nicht verringern und den Reward-Mint nicht ändern. Um Mints zu tauschen, bis `end_time` warten und `AddReward` auf einem freien Slot (falls vorhanden) nutzen oder eine neue Farm erstellen.
+
+## Einen beendeten Stream neu starten
+
+```ts
+const { execute } = await raydium.farm.restartRewards({
+  farmInfo: farm,
+  newRewardInfo: {
+    rewardMint:   rewardMint,
+    openTime:     new BN(Math.floor(Date.now() / 1000) + 60 * 60),
+    endTime:      new BN(Math.floor(Date.now() / 1000) + 60 * 60 + 60 * 60 * 24 * 14),
+    perSecond:    new BN("1000000000"),
+    payer:        owner.publicKey,
+  },
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+Nur gültig, wenn der Ziel-Slot `reward_state == 2` (beendet) hat. Der Aufrufer muss der `reward_sender` des Slots (v6) oder der Farm-Owner (v5) sein.
+
+## Rust CPI
+
+Anders als AMM v4 wird das v6-Farm-Programm mit einer Anchor-Crate (`raydium_farm_v6`) ausgeliefert, die zusammen mit den Frontend- und SDK-Quellen veröffentlicht wird. Ein minimales `Deposit`-Beispiel:
+
+```rust
+use anchor_lang::prelude::*;
+use raydium_farm_v6::{self, cpi::accounts::Deposit as RaydiumDeposit};
+
+#[derive(Accounts)]
+pub struct ProxyFarmDeposit<'info> {
+    /// CHECK:
+    pub farm_program: UncheckedAccount<'info>,
+    #[account(mut)] pub user: Signer<'info>,
+    #[account(mut)] /// CHECK:
+    pub user_ledger: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub farm_state: UncheckedAccount<'info>,
+    /// CHECK:
+    pub farm_authority: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub staking_vault: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub user_staking_ata: UncheckedAccount<'info>,
+    // Followed in remaining_accounts by (reward_vault_i, user_reward_ata_i) pairs
+    // for each live reward stream on the farm.
+    pub token_program: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+pub fn proxy_deposit<'info>(
+    ctx: Context<'_, '_, '_, 'info, ProxyFarmDeposit<'info>>,
+    amount: u64,
+) -> Result<()> {
+    let cpi_ctx = CpiContext::new(
+        ctx.accounts.farm_program.to_account_info(),
+        RaydiumDeposit {
+            user:             ctx.accounts.user.to_account_info(),
+            user_ledger:      ctx.accounts.user_ledger.to_account_info(),
+            farm_state:       ctx.accounts.farm_state.to_account_info(),
+            farm_authority:   ctx.accounts.farm_authority.to_account_info(),
+            staking_vault:    ctx.accounts.staking_vault.to_account_info(),
+            user_staking_ata: ctx.accounts.user_staking_ata.to_account_info(),
+            token_program:    ctx.accounts.token_program.to_account_info(),
+            system_program:   ctx.accounts.system_program.to_account_info(),
+        },
+    ).with_remaining_accounts(ctx.remaining_accounts.to_vec());
+
+    raydium_farm_v6::cpi::deposit(cpi_ctx, amount)
+}
+```
+
+Der `remaining_accounts`-Slice muss 1:1 mit den aktiven Reward-Slots der Farm übereinstimmen (Paare aus `reward_vault_i`, `user_reward_ata_i` in Index-Reihenfolge). Das Weglassen oder falsche Anordnen dieser Accounts führt zu einer stillen Fehlbuchung — das Programm überträgt den falschen Betrag.
+
+## Häufige Fallstricke
+
+- **Vergessen, vor dem Unstaken zu claimen.** Harmlos — `Withdraw` settled ausstehende Rewards zuerst. Wenn die UI „Claim" jedoch separat von „Withdraw" anzeigt, könnte der Nutzer denken, nach einem `Withdraw` gebe es noch etwas zu claimen. Das ist nicht der Fall; alles bis zu diesem Punkt Angesammelte wurde ausgezahlt.
+- **`total_staked = 0` während der Emissionen.** Emissionen, die anfallen, während nichts gestakt ist, gehen verloren (die `reward_per_share`-Update-Formel dividiert durch 0 und das Programm überspringt das Update). Bei Programmen mit geplantem `open_time` einen „Seed-Stake" zu `open_time` einrichten, um dies zu vermeiden.
+- **Token-2022-Transfergebühren.** Bei v6-Farmen mit Token-2022-Reward-Mints fällt die Transfergebühr beim Emittieren (Vault → Nutzer) an. Dies bei APR-Angaben berücksichtigen.
+- **Kleines `per_second` bei v5.** v5's `u64`-Rate bedeutet, dass jede `per_second < 1` Token-Einheit pro Sekunde (bei Mints mit ≥9 Dezimalstellen oft die gewünschte Rate) nicht ausdrückbar ist — die Stream-Rate wird auf 0 gerundet und die Farm emittiert nichts. v6 verwenden.
+
+## Weiterführende Informationen
+
+- [`products/farm-staking/instructions`](/de/products/farm-staking/instructions) — Referenz der zugrundeliegenden Instructions.
+- [`products/clmm/fees`](/de/products/clmm/fees) — Vergleich mit den nativen Reward-Streams des CLMM.
+- [`user-flows/migrate-amm-v4-to-cpmm`](/de/user-flows/migrate-amm-v4-to-cpmm) — wird oft in Kombination mit dem Aufsetzen einer neuen CPMM-Farm verwendet.
+
+Quellen:
+
+- [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2)
+- Farm-v6-IDL im [`raydium-io/raydium-sdk-V2`](https://github.com/raydium-io/raydium-sdk-V2)-Repository unter `src/raydium/farm/`.

@@ -1,0 +1,216 @@
+---
+title: "계정 모델"
+description: "Solana의 계정 중심 아키텍처 — 계정은 상태를 보유하고, 프로그램은 계정을 조작하는 무상태 코드입니다. Rent, 소유권, 프로그램 계정 vs 데이터 계정, 그리고 Raydium의 풀 상태를 읽을 때 이 모든 것이 의미하는 바."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/solana-fundamentals/account-model)
+</Info>
+
+<Info>
+  Solana의 계정 모델은 Raydium의 코드를 읽기 전에 반드시 이해해야 할 가장 중요한 개념입니다. 상태가 컨트랙트 코드와 함께 존재하는 Ethereum과 달리, Solana 프로그램은 완전히 무상태(stateless)입니다: 모든 상태는 프로그램이 조작하는 별도의 "계정"에 존재합니다. 모든 Raydium 풀, 포지션, 볼트는 계정입니다 — 이 계정들이 어떻게 동작하는지 이해하면 나머지 문서가 이해됩니다.
+</Info>
+
+## 핵심 구분: 프로그램 vs 계정
+
+### 프로그램
+
+Solana의 **프로그램**은 실행 가능한 코드입니다 — 파일에서 로드된 컴파일 바이너리로, `Pubkey`에 배포되며 트랜잭션을 통해 호출할 수 있습니다. 프로그램에는 연관된 상태가 없으며, 로직만 포함합니다.
+
+Raydium의 프로그램:
+
+- CPMM: `CPMMoo8L3F4NbTegBCKVNunggL7H1Zpdmwpwh8KMoZ0F`
+- CLMM: `CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK`
+- AMM v4: `675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8`
+
+각각은 고정된 바이너리입니다. 프로그램은 호출 사이에 아무것도 "기억"하지 않습니다.
+
+### 계정
+
+**계정**은 온체인 데이터의 한 행입니다. 모든 계정은 다음을 가집니다:
+
+- `pubkey` — 계정의 주소.
+- `owner` — 계정을 소유하는 프로그램 (쓰기를 제어).
+- `data` — 원시 바이트.
+- `lamports` — SOL 잔액 (1 SOL = 1,000,000,000 lamports).
+- `rent_epoch` — 레거시 렌트 수집 필드 (렌트 면제가 의무화된 이후 무시됨).
+
+Raydium 풀을 조회할 때는 하나 이상의 계정을 읽는 것입니다. 스왑이 실행될 때, CPMM 프로그램은 여러 계정을 읽고 씁니다 — 풀 상태, 볼트, 관찰 상태, 그리고 사용자의 토큰 계정.
+
+## 소유권
+
+모든 계정은 정확히 하나의 프로그램이 소유합니다. 해당 프로그램의 코드만 계정의 `data` 필드를 수정할 수 있습니다. 사용자는 서명할 수 있는 계정의 `lamports`를 수정할 수 있지만(SOL 전송/수신), `data`를 수정하려면 소유자 프로그램이 대신 처리해야 합니다.
+
+예시:
+
+- 사용자 지갑: System Program이 소유. Lamports가 여기에 존재하며, 전송 시 서명합니다.
+- USDC 토큰 계정: SPL Token Program이 소유. 토큰 프로그램의 `transfer` 명령이 잔액을 업데이트합니다.
+- Raydium 풀 상태 계정: CPMM 프로그램이 소유. CPMM의 명령만 reserves, fees 등을 수정할 수 있습니다.
+- Raydium 포지션 NFT의 `PersonalPositionState`: CLMM 프로그램이 소유.
+
+"소유"는 엄격합니다: 프로그램 A가 프로그램 B가 소유한 계정에 쓰려 하면, Solana 런타임이 트랜잭션을 거부합니다.
+
+## Rent와 렌트 면제
+
+계정을 생성하면 저장 공간을 소비합니다. Solana는 그 공간에 대해 렌트를 부과하지만, 2020년부터 모든 새 계정은 **렌트 면제** 상태여야 합니다 — 즉, 2년치 렌트를 미리 납부하기에 충분한 lamports를 보유해야 합니다. 실제로:
+
+- 렌트 면제 계정은 영구적으로 존재합니다.
+- 계정을 닫으면 lamports가 닫기 서명자에게 반환됩니다.
+
+165바이트 계정(예: SPL Token 계정)의 경우, 렌트 면제는 ~0.00204 SOL입니다. 1,440바이트 Raydium CPMM 풀 상태의 경우 ~0.011 SOL입니다.
+
+### Raydium 렌트 비용
+
+| 계정 | 크기 | 렌트 |
+|------|------|------|
+| CPMM PoolState | ~1,440 B | ~0.011 SOL |
+| CLMM PoolState | ~1,500 B | ~0.012 SOL |
+| CLMM TickArray | ~9,000 B | ~0.063 SOL |
+| CLMM PersonalPositionState | ~280 B | ~0.003 SOL |
+| ATA | 165 B | ~0.002 SOL |
+| Vault (Token Account) | 165 B | ~0.002 SOL |
+
+풀 생성 시 여러 계정에 대한 렌트가 동시에 필요합니다 — CPMM 풀 생성 비용이 총 ~0.15 SOL인 이유가 여기에 있습니다.
+
+## 데이터 계정 vs 실행 가능 계정
+
+계정에는 두 가지 종류가 있습니다:
+
+### 데이터 계정
+
+상태(풀 reserves, 토큰 잔액, 사용자 포지션)를 보유합니다. `executable = false`. 대부분이 이에 해당합니다.
+
+### 실행 가능 계정
+
+프로그램 바이트코드를 보유합니다. `executable = true`. 이것이 프로그램(CPMM, CLMM 등)입니다. 프로그램은 바이트코드 이외의 데이터를 가지지 않습니다.
+
+### 프로그램 파생 계정 (PDAs)
+
+PDA는 프로그램과 일부 시드로부터 *결정론적으로 파생된* 주소를 가진 데이터 계정입니다 — 이 주소에는 개인키가 존재하지 않습니다. 파생 프로그램만 `invoke_signed`를 통해 PDA를 대신해 서명할 수 있습니다.
+
+Raydium은 PDA를 광범위하게 사용합니다:
+
+- 풀 상태 PDA: `[poolTypeDiscriminator, mintA, mintB, ammConfig]`에서 파생.
+- 볼트 PDA: `[pool, mint]`에서 파생.
+- 관찰 상태 PDA: `[observationSeed, pool]`에서 파생.
+
+PDA를 통해 Raydium은 키를 관리하지 않고도 예측 가능한 주소에 계정을 생성할 수 있습니다. 시드를 알고 있다면 누구나 알려진 풀의 PDA 주소를 계산할 수 있습니다.
+
+[`solana-fundamentals/pdas-and-cpis`](/ko/solana-fundamentals/pdas-and-cpis)를 참조하세요.
+
+## 트랜잭션과 계정 참조
+
+모든 Solana 트랜잭션에는 읽거나 쓸 계정의 명시적인 목록이 포함됩니다. 런타임은 다음을 강제합니다:
+
+- 나열된 계정은 읽거나 쓸 수 있습니다 (`is_writable` 플래그에 따라).
+- 나열되지 않은 계정은 접근할 수 없습니다.
+
+Raydium 스왑의 경우, 트랜잭션의 계정 목록에는 다음이 포함됩니다:
+
+```
+[readonly] CPMM program
+[writable] pool state
+[readonly] amm config
+[readonly] pool authority (PDA)
+[writable] input vault
+[writable] output vault
+[writable] user input ATA
+[writable] user output ATA
+[readonly] input mint
+[readonly] output mint
+[readonly] input token program
+[readonly] output token program
+[writable] observation state
+[signer,writable] user
+```
+
+이 명시적 열거가 Solana 트랜잭션이 빠르고 병렬화 가능한 이유입니다 — 런타임이 사전에 충돌하지 않는 트랜잭션을 판별할 수 있습니다.
+
+## 계정 크기와 데이터 레이아웃
+
+모든 Raydium 계정은 고정 또는 제한된 크기를 가집니다. 레이아웃은 코드(Rust 구조체, `#[repr(C)]`)에 정의되어 있으며 [`sdk-api/anchor-idl`](/ko/sdk-api/anchor-idl)에 문서화되어 있습니다.
+
+Anchor 프로그램은 생성하는 모든 계정에 8바이트 **discriminator**를 앞에 추가합니다. 이는 `hash("account:<StructName>")[0..8]`에서 파생됩니다. 이를 통해 클라이언트는 처음 8바이트만 읽어도 계정의 유형을 식별할 수 있습니다 — 특정 유형의 모든 계정을 열거하는 `getProgramAccounts` 스캔에 매우 중요합니다.
+
+### Raydium 풀 상태 읽기
+
+SDK를 통해:
+
+```ts
+const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId });
+console.log(pool.poolInfo);
+```
+
+원시 RPC + 레이아웃을 통해:
+
+```ts
+const accountInfo = await connection.getAccountInfo(poolId);
+const data = accountInfo.data;
+// Skip first 8 bytes (discriminator), then parse according to struct layout.
+const poolState = CpmmPoolStateLayout.decode(data.slice(8));
+```
+
+레이아웃은 SDK 소스의 `src/raydium/cpmm/layout.ts`에 있습니다.
+
+## 실제 예제: 토큰 계정 읽기
+
+사용자의 USDC 잔액을 읽어봅시다.
+
+```ts
+import { Connection, PublicKey } from "@solana/web3.js";
+import { getAssociatedTokenAddressSync, AccountLayout } from "@solana/spl-token";
+
+const connection = new Connection("https://api.mainnet-beta.solana.com");
+const user       = new PublicKey("YourUserWallet...");
+const usdcMint   = new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+// 1. Compute the ATA address (PDA-style derivation).
+const ata = getAssociatedTokenAddressSync(usdcMint, user);
+
+// 2. Read the account.
+const accountInfo = await connection.getAccountInfo(ata);
+if (!accountInfo) {
+  console.log("ATA doesn't exist yet (user has never held USDC).");
+  return;
+}
+
+// 3. Verify owner is SPL Token program.
+console.assert(accountInfo.owner.toBase58() === "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+
+// 4. Decode the data.
+const parsed = AccountLayout.decode(accountInfo.data);
+console.log("Balance (smallest units):", parsed.amount.toString());
+console.log("Mint:",                     new PublicKey(parsed.mint).toBase58());
+console.log("Owner:",                    new PublicKey(parsed.owner).toBase58());
+```
+
+이 패턴 — 주소 파생, 계정 가져오기, 소유자 확인, 디코딩 — 은 Raydium 풀을 포함한 모든 온체인 읽기에 적용됩니다.
+
+## Raydium에서 이것이 중요한 이유
+
+계정 모델은 Raydium의 설계를 형성합니다:
+
+- **풀 상태는 단일 계정** — 풀에 관한 모든 것(mints, reserves, fees, admin)은 풀 프로그램이 소유하는 하나의 계정에 존재합니다.
+- **LP 토큰은 표준 SPL 토큰 계정** — Raydium은 토큰화를 SPL Token 프로그램에 위임합니다.
+- **Tick 배열은 청크 단위** — CLMM은 단일 가변 tick 배열을 가질 수 없습니다. 계정의 할당 크기가 고정되어 있기 때문에, 대신 청크된 `TickArray` PDA를 사용합니다.
+- **포지션 NFT는 Metaplex NFT** — CLMM 포지션은 Metaplex 기준 표준 NFT이며, 포지션 상태는 별도의 PDA입니다.
+
+이를 이해하면 "X는 어디에 존재하나요?" 질문에 정확히 답할 수 있습니다:
+
+- "풀 reserves는 어디에 있나요?" → SPL Token 프로그램이 소유하는 두 개의 볼트 계정(토큰 계정), 권한은 풀 프로그램의 PDA에 위임됨.
+- "CLMM의 tick 데이터는 어디에 있나요?" → 각각 60개의 연속 tick을 커버하는 일련의 TickArray PDA.
+- "내 팜 스테이크는 어디에 있나요?" → `[user, farmId]`에서 파생된 `UserLedger` PDA, 팜 프로그램이 소유.
+
+## 참고 링크
+
+- [`solana-fundamentals/programs-and-anchor`](/ko/solana-fundamentals/programs-and-anchor) — 프로그램이 계정을 처리하는 방법.
+- [`solana-fundamentals/pdas-and-cpis`](/ko/solana-fundamentals/pdas-and-cpis) — PDA 파생과 CPI.
+- [`solana-fundamentals/transactions-and-fees`](/ko/solana-fundamentals/transactions-and-fees) — 트랜잭션에서 계정이 참조되는 방법.
+- [`sdk-api/anchor-idl`](/ko/sdk-api/anchor-idl) — Raydium 프로그램의 계정 레이아웃.
+
+출처:
+
+- [Solana Account 문서](https://docs.solana.com/developing/programming-model/accounts).
+- [SPL Token 프로그램](https://spl.solana.com/token) — 토큰 계정이 존재하는 곳.

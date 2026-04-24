@@ -1,0 +1,269 @@
+---
+title: "トークンのローンチ（LaunchLab）"
+description: "LaunchLabを通じたエンドツーエンドのトークンローンチ：カーブの選択、初期設定、卒業前のボンディングカーブアクティビティの監視、および卒業後のCPMMプールの検証。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/user-flows/launch-token-launchlab)
+</Info>
+
+<Info>
+  LaunchLabはRaydiumのプライマリーマーケットローンチ会場です。プロジェクトはトークン供給量をボンディングカーブに預け入れ、購入者はSOL（または別のquote mint）を使ってカーブに対してトレードします。卒業閾値に達すると、カーブの資産は自動的にCPMMプールに移行し、トークンは自由にトレード可能になります。このページでは、プロジェクト側からフロー全体を説明します。
+</Info>
+
+## 必要なもの
+
+- **Token mint** — 販売したいトークン。以下の条件を満たす必要があります：
+  - 全供給量がウォレットにミントされていること（カーブに預け入れるため）。
+  - ローンチ前にMint authorityが失効していること（失効していないと、新規ミントによってカーブ価格が操作される可能性があります）。
+- **メタデータ** — 名前、シンボル、画像、ソーシャルリンク。MetaplexメタデータまたはそれぞれのもC。
+- **ウォレット** — 作成レント + ボルトファンディング + 優先手数料として約1 SOL（卒業自体はグラジュエーターが支払い、あなたではありません）。
+- **以下についての決定事項**：
+  - カーブタイプ（二次曲線 vs バーチャルリザーブ CPMM）。
+  - 卒業閾値。
+  - LP処分ポリシー（Burn / Lock / ToCreator）。
+  - 初期価格と上限。
+
+## カーブの選択
+
+LaunchLabは2つのカーブファミリーをサポートしています：
+
+### 二次曲線（`curve_type = 0`）
+
+価格は販売された供給量に応じて二次的に増加します。クラシックな「フェアローンチ」感覚 — 早期購入者は価格優位性を得て、遅い購入者はより多く支払い、価格は滑らかに加速します。
+
+```
+price(s) = a * s^2 + b * s + c
+```
+
+ここで`s`は販売済み供給量です。通常`a > 0`（凸型）。初期価格と卒業価格の間のスプレッドは、`a, b, c`と上限が決まれば決定論的です。
+
+最適な用途：新規ローンチ、ミーム、コミュニティ主導のプロジェクト。
+
+### バーチャルリザーブ CPMM（`curve_type = 1`）
+
+*バーチャル*リザーブを使用して定積AMM（constant-product AMM）をエミュレートします — カーブは`x * y = k`のCPMMのように振る舞いますが、プールは引き出されることのない合成トークンでシードされた状態から開始します。
+
+```
+price = virtual_quote_reserve / virtual_base_reserve
+```
+
+購入者が購入するにつれて、`virtual_base_reserve`が減少し`virtual_quote_reserve`が増加します — カーブは卒業後のCPMMと同じ見た目になります。よりスムーズな引き継ぎが可能です。
+
+最適な用途：卒業後の価格継続性を予測可能にしたいローンチ。
+
+## UIウォークスルー
+
+[raydium.io/launchpad/create](https://raydium.io/launchpad/create)にて：
+
+1. **トークン。** Mintアドレスを貼り付けます。UIがメタデータを取得して表示します。
+2. **カーブタイプ。** 二次曲線またはバーチャルCPMMを選択します。UIが各タイプの価格チャートプレビューを表示します。
+3. **卒業閾値。** デフォルト：`total_base_supply`の全量が売却された時点でカーブが終了します。代替：特定の`graduation_quote_amount`で終了（例：85 SOL）。
+4. **Quote mint。** SOL（デフォルト）、USDC、またはその他のmint。SOLが標準です。
+5. **LP処分ポリシー：**
+   - **Burn** — 卒業時にLPトークンが使用不能なアドレスに送られます。クリエイターは流動性を引き出せず、ユーザーはプールを永遠に信頼できます。
+   - **Lock** — LPトークンが`lock_duration`期間の時間ロックエスクローに送られます。
+   - **ToCreator** — LPトークンがクリエイターに送られます。最も柔軟ですが、最もトラストミニマイゼーションが低いです。
+
+   評価の高いローンチのほとんどはBurnを使用します。
+
+6. **レビュー。** UIが以下を要約します：期待される価格範囲、カーブが売り切れた場合の初期調達額、卒業CPMM設定。
+7. **署名。** 1つのトランザクションでlaunch state + base vault + quote vaultが作成され、`total_base_supply`がウォレットからbase vaultに転送されます。
+
+## プログラムによるウォークスルー
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({ connection, owner, cluster: "mainnet" });
+
+const baseMint  = new PublicKey("MyNewToken...");
+const quoteMint = new PublicKey("So11111111111111111111111111111111111111112"); // SOL
+
+const { execute, extInfo } = await raydium.launchpad.createLaunchpad({
+  programId:      LAUNCHPAD_PROGRAM_ID,
+  baseMint,
+  quoteMint,
+  curveType:      0,                           // quadratic
+  totalBaseSupply:    new BN("1000000000000000000"),   // 1B tokens with 9 decimals
+  graduationQuoteAmount: new BN("85000000000"),         // 85 SOL
+  lpDisposalPolicy:   "Burn",
+  priceCurveParams: {
+    a: new BN("1"),
+    b: new BN("0"),
+    c: new BN("0"),
+  },
+  startTime: new BN(Math.floor(Date.now() / 1000) + 300),  // start in 5 min
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 400_000, microLamports: 50_000 },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Launch ID:", extInfo.launchId.toBase58());
+console.log("Base vault:", extInfo.baseVault.toBase58());
+console.log("Quote vault:", extInfo.quoteVault.toBase58());
+```
+
+## 卒業前の監視
+
+APIを通じてアクティビティを追跡します：
+
+```ts
+const status = await fetch(
+  `https://api-v3.raydium.io/launchpad/status?launchId=${launchId}`
+).then(r => r.json());
+
+console.log("Sold so far:",       status.baseSold.toString());
+console.log("Quote raised:",      status.quoteRaised.toString());
+console.log("Current price:",     status.currentPriceUsd);
+console.log("Graduation progress:", status.graduationProgress, "%");
+```
+
+またはオンチェーンのstateを直接デコードします：
+
+```ts
+const launchState = await raydium.launchpad.fetchLaunchState(launchId);
+console.log({
+  baseSold:   launchState.baseSold.toString(),
+  quoteHeld:  launchState.quoteHeld.toString(),
+  graduated:  launchState.graduated,
+});
+```
+
+### 監視すべきメトリクス
+
+- **売り切れ率**: 販売されたbaseの割合。卒業閾値は通常80〜100%の売却時点です。
+- **現在の価格**: 現在の`baseSold`時点でのカーブから導出。
+- **ユニーク購入者**: インデクサー経由の異なる支払者数。
+- **買い/売り比率**: 早期ローンチでは買い圧力が強く、その後減速します。
+
+24時間後の売り切れ率が`<10%`の場合、マーケティングが適切かどうか検討してください。LaunchLabはハイプが足りないローンチを救済しません。
+
+## 卒業
+
+卒業は別のトランザクションで、誰でも呼び出せます（通常、閾値到達を最初に気づいた人が小額の`graduation_bounty`を獲得します）。クリエイターとして初期設定以外のアクションは不要です。
+
+### 卒業で行われること
+
+1. Vaultの残高を読み取る。
+2. カーブを閉じる（これ以上カーブに対する買い/売りはできません）。
+3. Vaultの残高を初期流動性として新しいCPMMプールを作成する。
+4. Vaultの残高に基づいて初期LPトークンをミントする。
+5. 設定されたポリシー（Burn / Lock / ToCreator）に従ってLPトークンを処分する。
+
+卒業後、CPMMプールはライブになり、通常のRaydiumルーティングを通じてトレードが行われます。
+
+### 卒業の監視
+
+```ts
+const launchState = await raydium.launchpad.fetchLaunchState(launchId);
+if (launchState.graduated) {
+  const cpmmPoolId = launchState.graduatedCpmmPool;
+  console.log("Graduated to CPMM pool:", cpmmPoolId.toBase58());
+}
+```
+
+### 手動での卒業
+
+誰もバウンティを請求せず、卒業を強制したい場合は自分で呼び出すことができます：
+
+```ts
+await raydium.launchpad.graduate({
+  launchId,
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 600_000, microLamports: 100_000 },
+});
+```
+
+卒業は大量のCUを使用します。600kを予算に入れてください。
+
+## 卒業後
+
+### CPMMプールの検証
+
+```ts
+const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId: cpmmPoolId });
+console.log("CPMM price:", pool.poolInfo.price);
+console.log("CPMM TVL:  ", pool.poolInfo.tvl);
+```
+
+CPMMプールは（おおよそ）以下を持つはずです：
+
+- Baseトークン残高: `total_base_supply - baseSold` + カーブの残余。
+- Quoteトークン残高: `quoteRaised - graduationFee`。
+- 価格: 最後のカーブ価格と一致。
+
+### LP処分の検証
+
+- **Burn**: LPのmintの供給量が1nc1nerator11111111111111111111111111111111またはそれに類するアドレスに送られたことを示す。
+- **Lock**: エスクローPDAにアンロックタイムスタンプ付きでLPトークンが存在する。
+- **ToCreator**: クリエイターのウォレットにLPトークンが存在する。
+
+### クリエイター手数料の収集
+
+クリエイター手数料シェアを設定した場合、定期的に呼び出してください：
+
+```ts
+await raydium.launchpad.collectCreatorFees({
+  launchId,
+  txVersion: TxVersion.V0,
+});
+```
+
+手数料は卒業前のカーブトレードから、および卒業後のCPMMプールから（`ToCreator` LPの場合）発生します。
+
+## アナウンスチェックリスト
+
+卒業後のアナウンスには以下を含めてください：
+
+- [ ] 卒業トランザクションハッシュ。
+- [ ] 新しいCPMMプールID。
+- [ ] LP処分の証明（バーンtx / ロックtx / クリエイターウォレット）。
+- [ ] アグリゲーターカバレッジの予定時刻（ウォレットは通常5分以内にインデックスします）。
+- [ ] トークンコントラクト検証（アナウンスチャンネル全体でmintアドレスを一致させる）。
+
+## 落とし穴
+
+### 1. Mint authorityが失効していない
+
+`baseMint.mintAuthority`がまだあなたが管理するキーである場合、新しい供給量をミントして自分のカーブに売ることができます。失効していないローンチはアグリゲーターやリスティングサイトから詐欺として扱われます。ローンチ前に失効させてください。
+
+### 2. カーブパラメータが間違っている
+
+`a`が高すぎる二次曲線は初期トークンをほぼ無料（価格≈0）にし、後のトークンを馬鹿げた価格にします。`a`が低すぎるカーブはほぼ線形になります（「ボンディング」感が失われます）。まずdevnetでパラメータをテストしてください。
+
+### 3. 卒業閾値が高すぎる
+
+卒業に現実的な需要を超える資本が必要な場合、カーブは卒業せず、購入者はカーブに売り戻す（より悪い価格で）しかできないトークンを持ち続けます。実際に達成できる閾値を選んでください。
+
+### 4. Quote mintの詐欺
+
+Quote mintがカスタムトークン（SOL/USDCではない）の場合、ユーザーは信頼しません。quoteにはSOLまたはUSDCを使用してください。
+
+### 5. Base vaultへのファンディングを忘れた
+
+SDKは作成時にウォレットから`totalBaseSupply`を転送します。ウォレットにそれがない場合、txは元に戻ります。署名前に残高を確認してください。
+
+### 6. LP処分 = Burnは不可逆
+
+LPが1nc1neratorに送られると、*あなたを含め*誰も流動性を引き出せません。これがポイントです — トラストミニマイゼーション。確信がない場合はBurnを選ばないでください。
+
+### 7. 卒業後のCPMMの手数料ティア
+
+卒業したプールはLaunchLabのデフォルトCPMM設定（0.25%）を使用します。1%や0.01%が必要な場合、卒業後に自分で2つ目のCPMMプールを作成して流動性を移行する必要があります — 不格好で断片化を招きます。デフォルトを受け入れるか、LaunchLabの代わりに直接CPMM作成でローンチしてください。
+
+## 参考リンク
+
+- [`products/launchlab/overview`](/ja/products/launchlab/overview) — LaunchLabの概念。
+- [`products/launchlab/bonding-curve`](/ja/products/launchlab/bonding-curve) — カーブの数学。
+- [`products/launchlab/instructions`](/ja/products/launchlab/instructions) — インストラクションリファレンス。
+- [`algorithms/bonding-curves`](/ja/algorithms/bonding-curves) — 一般的なボンディングカーブの数学。
+
+ソース：
+
+- Raydium SDK v2 `launchpad`モジュール。
+- `api-v3.raydium.io`エンドポイント経由のローンチステータス。

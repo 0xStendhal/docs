@@ -1,0 +1,235 @@
+---
+title: "Cuentas de AMM v4"
+description: "El inventario completo de cuentas de un pool AMM v4 — AmmInfo, TargetOrders, OpenOrders, vaults, LP mint, authority — además de las cuentas de OpenBook a las que el pool está vinculado."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/amm-v4/accounts)
+</Info>
+
+<Info>
+  AMM v4 requiere significativamente más cuentas que CPMM o CLMM porque cada operación toca el estado de OpenBook. Esta página agrupa las cuentas en secciones "propiedad del pool" y "propiedad de OpenBook" para que un integrador pueda identificar rápidamente de qué lado es cada una.
+</Info>
+
+## Inventario
+
+Un pool AMM v4 se vincula exactamente a un mercado OpenBook en el momento de su creación. El panorama completo es:
+
+| Categoría | Cuenta | Propietario | Rol |
+|-----------|--------|-------------|-----|
+| Pool | `AmmInfo` | Programa AMM v4 | Estado del pool: comisiones acumuladas, estado, referencias a vaults y mercado OpenBook. |
+| Pool | `amm_authority` | Programa AMM v4 | PDA propiedad del programa que firma movimientos de vault. Compartido entre todos los pools AMM v4. |
+| Pool | `amm_open_orders` | OpenBook | La cuenta `OpenOrders` del pool en OpenBook para este mercado. |
+| Pool | `amm_target_orders` | Programa AMM v4 | Cuadrícula de órdenes límite objetivo del lado del pool para publicar de vuelta en OpenBook. |
+| Pool | `pool_coin_token_account` | SPL Token | Vault del lado coin del pool (ATA de `amm_authority`). |
+| Pool | `pool_pc_token_account` | SPL Token | Vault del lado pc del pool. |
+| Pool | `lp_mint` | SPL Token | LP mint fungible. |
+| Pool | `pool_withdraw_queue` | Programa AMM v4 | Cola heredada para retiros diferidos; se mantiene con longitud cero. |
+| Pool | `pool_temp_lp` | Programa AMM v4 | Cuenta LP auxiliar utilizada durante `Initialize`. |
+| Mercado (OpenBook) | `serum_market` | OpenBook | El mercado en sí (mints base/quote, firmante del vault, etc.). |
+| Mercado | `serum_bids`, `serum_asks` | OpenBook | Las colas de compra y venta. |
+| Mercado | `serum_event_queue` | OpenBook | Eventos pendientes (ejecuciones, cancelaciones). |
+| Mercado | `serum_coin_vault`, `serum_pc_vault` | SPL Token | Vaults a nivel de mercado de OpenBook. |
+| Mercado | `serum_vault_signer` | OpenBook | PDA a nivel de mercado que firma movimientos de `serum_*_vault`. |
+
+Nota: "serum" se mantiene como prefijo en el IDL y los nombres de campos de AMM v4 por compatibilidad con versiones anteriores. Hoy hace referencia al mercado OpenBook.
+
+## `AmmInfo`
+
+La cuenta de estado raíz del pool. Grande (≈ 752 bytes) porque incluye tanto las referencias del pool como las de OpenBook en línea.
+
+```rust
+// programs/amm/src/state.rs (abridged; field order / names follow the IDL)
+pub struct AmmInfo {
+    pub status: u64,           // bitmask: swap/deposit/withdraw/crank enabled
+    pub nonce:  u64,           // bump used to derive amm_authority
+    pub order_num: u64,
+    pub depth: u64,
+    pub coin_decimals: u64,
+    pub pc_decimals:   u64,
+    pub state:         u64,    // internal state machine
+    pub reset_flag:    u64,
+    pub min_size:      u64,
+    pub vol_max_cut_ratio: u64,
+    pub amount_wave: u64,
+    pub coin_lot_size: u64,    // mirrors OpenBook market
+    pub pc_lot_size:   u64,
+    pub min_price_multiplier: u64,
+    pub max_price_multiplier: u64,
+    pub sys_decimal_value: u64,
+
+    pub fees: Fees,            // trade/protocol/fund fee rates
+    pub state_data: StateData,
+
+    // Pool-owned accounts:
+    pub coin_vault: Pubkey,
+    pub pc_vault:   Pubkey,
+    pub coin_vault_mint: Pubkey,
+    pub pc_vault_mint:   Pubkey,
+    pub lp_mint:  Pubkey,
+    pub open_orders: Pubkey,   // pool's OpenOrders on OpenBook
+    pub market: Pubkey,        // OpenBook market
+    pub market_program: Pubkey, // OpenBook program ID
+    pub target_orders: Pubkey,
+    pub withdraw_queue: Pubkey,
+    pub lp_vault:       Pubkey, // = pool_temp_lp
+    pub owner: Pubkey,          // admin (multisig)
+    pub lp_reserve: u64,
+    pub padding: [u64; 3],
+}
+
+pub struct Fees {
+    pub min_separate_numerator:   u64,     // 5
+    pub min_separate_denominator: u64,     // 10_000
+    pub trade_fee_numerator:      u64,     // 25  → used by OpenBook integration
+    pub trade_fee_denominator:    u64,     // 10_000
+    pub pnl_numerator:            u64,     // 12  → protocol's share OF the swap fee
+    pub pnl_denominator:          u64,     // 100 → so 12/100 = 12% of fee, = 0.03% of volume
+    pub swap_fee_numerator:       u64,     // 25  → 0.25% gross swap fee
+    pub swap_fee_denominator:     u64,     // 10_000
+}
+
+pub struct StateData {
+    pub need_take_pnl_coin: u64,
+    pub need_take_pnl_pc:   u64,
+    pub total_pnl_pc:   u64,
+    pub total_pnl_coin: u64,
+    pub pool_open_time: u64,
+    pub punish_pc_amount: u64,
+    pub punish_coin_amount: u64,
+    pub orderbook_to_init_time: u64,
+    pub swap_coin_in_amount: u128,
+    pub swap_pc_out_amount:  u128,
+    pub swap_acc_pc_fee:    u64,
+    pub swap_pc_in_amount:  u128,
+    pub swap_coin_out_amount: u128,
+    pub swap_acc_coin_fee:  u64,
+}
+```
+
+Campos relevantes para el integrador:
+
+- **`coin_vault`**, **`pc_vault`** — los vaults SPL Token del pool. `coin` es `token_0` según la convención de Serum/OpenBook (base), `pc` es `token_1` (quote).
+- **`coin_decimals`**, **`pc_decimals`** — coinciden con los mints.
+- **`open_orders`**, **`target_orders`**, **`market`** — deben pasarse en cada instrucción de swap/deposit/withdraw.
+- **`fees.swap_fee_numerator / swap_fee_denominator`** — la comisión de trading combinada. Por defecto `25 / 10_000 = 0.25%`.
+- **`status`** — bitmask que controla las operaciones. Configurable por el admin mediante `AdminSetStatus`.
+- **`state_data.need_take_pnl_*`** — diferencia entre las comisiones brutas acumuladas y las que ya han sido extraídas. `TakePnl` los pone a cero.
+
+## El cableado de OpenBook
+
+<Note>
+  **Ya no está activo.** Los pools AMM v4 ya no comparten liquidez con OpenBook — la cuadrícula de órdenes límite ha sido desactivada. Las cuentas de OpenBook descritas en esta sección permanecen en el `AmmInfo` de cada pool y siguen siendo validadas por los entrypoints de swap V1 (y por `Initialize`, `Deposit`, `Withdraw`) por compatibilidad con versiones anteriores, pero el estado en el libro de órdenes al que hacen referencia está vacío en la práctica. Usa los **entrypoints de swap V2** ([`SwapBaseInV2` / `SwapBaseOutV2`](/es/products/amm-v4/instructions)) que omiten estas cuentas por completo y representan la ruta de ejecución canónica hoy en día.
+</Note>
+
+Cuando llamas a cualquier instrucción de lectura o escritura **V1** en un pool AMM v4, debes pasar las cuentas de OpenBook. El programa las re-deriva y valida, por lo que pasar un conjunto que no coincida revierte la transacción. (Las variantes de swap V2 no requieren estas cuentas en absoluto.)
+
+```ts
+const market = ...;  // OpenBook market PublicKey
+
+// Fields OpenBook exposes on its market account:
+const marketDecoded = OpenBookMarket.decode(marketAccountData);
+const {
+  bids:           serumBids,
+  asks:           serumAsks,
+  eventQueue:     serumEventQueue,
+  requestQueue:   serumRequestQueue,
+  baseVault:      serumCoinVault,
+  quoteVault:     serumPcVault,
+  vaultSignerNonce,
+} = marketDecoded;
+
+const serumVaultSigner = PublicKey.createProgramAddressSync(
+  [market.toBuffer(), u64ToBytes(vaultSignerNonce)],
+  OPENBOOK_PROGRAM_ID,
+);
+```
+
+La cuenta `amm_open_orders` del AMM es una cuenta propiedad de OpenBook que contiene el estado de órdenes límite del pool en este mercado: órdenes activas, saldos liquidados, referidores, etc. `amm_target_orders` es del lado del AMM: contiene la cuadrícula *intencional* del AMM (precio/tamaño para cada slot de orden) para que el programa pueda comparar fácilmente con lo que está publicado actualmente y colocar/cancelar la diferencia.
+
+## PDAs de autoridad
+
+Existe exactamente un PDA `amm_authority` para todo el programa AMM v4. Su seed es trivial (`["amm authority"]`) y su bump se almacena en cada `AmmInfo`. Esta autoridad firma todos los movimientos de tokens para todos los pools AMM v4.
+
+```ts
+const AMM_V4_PROGRAM_ID = new PublicKey(
+  "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
+);
+const [ammAuthority] = PublicKey.findProgramAddressSync(
+  [Buffer.from("amm authority")],
+  AMM_V4_PROGRAM_ID,
+);
+```
+
+Existe una autoridad **con alcance por pool** separada derivada por pool para firmar operaciones de OpenBook (`amm_authority` mencionado anteriormente en realidad cubre ambos en el diseño de este programa; versiones diferentes usaron derivaciones distintas, así que verifica el `AmmInfo.nonce` del pool específico en el código).
+
+## Vaults
+
+Los vaults SPL Token del pool son cuentas de token estándar cuyo `owner` es `amm_authority`. No son ATAs — sus direcciones son PDAs específicas derivadas en `Initialize` con seeds `["amm_associated_seed", coin_mint_or_pc_mint, market, amm_id]`. Las direcciones se almacenan en `AmmInfo`; la derivación es una curiosidad puntual.
+
+Token-2022 **no** está soportado. El programa codifica de forma fija el ID del programa SPL Token para todos los movimientos de vault. Intentar vincular un pool AMM v4 a un mint Token-2022 falla en `Initialize`.
+
+## LP mint
+
+Un mint SPL Token clásico cuya autoridad es `amm_authority`. El suministro total rastrea la propiedad LP del pool; quemar LP devuelve tokens de ambos vaults de forma proporcional. Dado que AMM v4 es anterior a CPMM, no existe un espejo `lp_supply` en el estado del pool — lee el suministro on-chain del mint directamente.
+
+## Bitmask de estado
+
+`AmmInfo.status` controla las operaciones. Bits (la posición puede diferir entre versiones del programa — confirma con el código fuente):
+
+| Bit | Flag | Efecto |
+|-----|------|--------|
+| 0 | `SWAP_DISABLED` | `Swap*` es rechazado. |
+| 1 | `DEPOSIT_DISABLED` | `Deposit` es rechazado. |
+| 2 | `WITHDRAW_DISABLED` | `Withdraw` es rechazado. |
+| 3 | `CLMM_LIKE_MIGRATE` | Flag de control de migración usado por operaciones. |
+
+El multisig de Raydium los configura mediante `AdminCancelOrders`, `AdminSetParams`, etc.
+
+## Observación / oráculo
+
+**AMM v4 no tiene una cuenta de observación dedicada.** Otros protocolos que necesitan un TWAP on-chain típicamente consumen los cruzamientos del libro de OpenBook de forma indirecta o leen off-chain. Si necesitas un TWAP de Raydium con soporte en el programa, usa CPMM o CLMM.
+
+## Derivar las cuentas de un pool desde cero
+
+Debido a que AMM v4 no fue diseñado para PDAs deterministas por par (es anterior a esa convención de Solana), el `amm_id` canónico es un **keypair con seed** derivado con:
+
+```
+ammId = createWithSeed(
+  owner: ammAuthority,
+  seed:  marketPubkey.toBase58().slice(0, 32),
+  programId: AMM_V4_PROGRAM_ID,
+)
+```
+
+El mismo patrón de clave con seed aplica para `amm_open_orders`, `amm_target_orders`, `amm_withdraw_queue`, `pool_temp_lp`, `pool_coin_token_account`, `pool_pc_token_account` y `lp_mint`. El SDK y la API los pre-calculan por ti; consulta `Liquidity.getAssociatedPoolKeys` en `raydium-sdk-v2`.
+
+En la práctica, los integradores leen el conjunto completo de cuentas del pool desde `GET https://api-v3.raydium.io/pools/info/ids?ids=<POOL_ID>` o desde el SDK. La derivación manual raramente es necesaria.
+
+## Referencia rápida del ciclo de vida
+
+| Evento | Cuentas creadas | Cuentas destruidas |
+|--------|-----------------|-------------------|
+| `Initialize2` | `amm_info`, `amm_open_orders`, `amm_target_orders`, vaults, `lp_mint`, `pool_withdraw_queue`, `pool_temp_lp` | — |
+| `Deposit` | — (puede crear la ATA LP del usuario) | — |
+| `Withdraw` | — | — |
+| `SwapBaseIn` / `SwapBaseOut` | — (puede crear la ATA del usuario) | — |
+| `TakePnl` | — | — |
+| `MonitorStep` (crank) | — | — |
+
+Los pools y sus cuentas persisten indefinidamente. Incluso si la liquidez es retirada por completo, `AmmInfo` permanece.
+
+## Dónde encontrar cada tema
+
+- **Matemáticas y aritmética de comisiones**: [`products/amm-v4/math`](/es/products/amm-v4/math).
+- **División de comisiones y comparación con CPMM/CLMM**: [`products/amm-v4/fees`](/es/products/amm-v4/fees).
+- **Listas de cuentas por instrucción**: [`products/amm-v4/instructions`](/es/products/amm-v4/instructions).
+- **Derivación de cuentas de OpenBook**: Documentación del programa OpenBook ([`github.com/openbook-dex/program`](https://github.com/openbook-dex/program)).
+
+Fuentes:
+
+- [Programa AMM de Raydium — `raydium-io/raydium-amm`](https://github.com/raydium-io/raydium-amm)
+- [`reference/program-addresses`](/es/reference/program-addresses) para los IDs de programa canónicos
+- OpenBook / Serum protocol para las cuentas de la contraparte

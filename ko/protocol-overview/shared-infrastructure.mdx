@@ -1,0 +1,187 @@
+---
+title: "공유 인프라"
+description: "모든 Raydium 프로그램이 공유하는 기본 요소 — authority PDA, AmmConfig 계정, 프로토콜/펀드/크리에이터 수수료 분배, 관측 계정, 공개 REST API 표면 — 각 제품별 챕터가 참조할 수 있도록 한 곳에 정의합니다."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/protocol-overview/shared-infrastructure)
+</Info>
+
+<Info>
+  Raydium의 네 가지 제품 프로그램(AMM v4, CPMM, CLMM, Farm + LaunchLab)은 독립적인 코드베이스이지만, 공통된 규약을 기반으로 설계되었습니다. 이 페이지는 해당 규약들의 공식 레퍼런스입니다. 제품별 챕터는 각자의 계정에서 규약이 *어떻게 인스턴스화되는지* 설명하고, 이 페이지는 규약 자체를 설명합니다.
+</Info>
+
+## 여기서 "공유"의 의미
+
+코드베이스 전반에 걸쳐 세 가지 방식의 공유가 이루어집니다:
+
+- **규약 공유.** 모든 프로그램은 동일한 PDA 파생 패턴, 동일한 수수료 분배 구조, 동일한 관측 계정 개념을 사용하지만, 각각은 자체 프로그램에서 자체 시드로 구현합니다.
+- **계정 공유.** 일부 계정은 여러 풀에 걸쳐 *문자 그대로* 동일한 레코드입니다 (CPMM의 글로벌 authority PDA, AmmConfig 계정).
+- **오프체인 공유.** 하나의 REST API와 하나의 TypeScript SDK가 네 가지 프로그램 모두를 지원합니다. 통합자는 어떤 프로그램을 호출하든 관계없이 하나의 HTTP 호스트와 하나의 NPM 패키지로 상호작용합니다.
+
+아래의 다섯 가지 기본 요소는 프로그램 경계를 가로지르는 모든 것을 다룹니다.
+
+## 1. Authority PDA
+
+모든 Raydium 프로그램에는 토큰 볼트를 소유하는 PDA가 정확히 하나씩 있습니다. 사용자는 볼트 권한을 직접 보유하지 않습니다 — authority PDA만이 자금을 이동시킬 수 있는 유일한 서명자이며, 유효한 프로그램 명령어가 지시할 때만 서명합니다.
+
+패턴은 제품 전반에 걸쳐 동일하며, 시드만 다릅니다:
+
+| 프로그램 | Authority PDA 시드 | 비고 |
+|---------|---------------------|-------|
+| **AMM v4** | `[poolId]` | 풀별 authority. v4의 풀별 설계와 동일한 구조. |
+| **CPMM** | `[b"vault_and_lp_mint_auth_seed"]` | **모든 CPMM 풀이 공유하는 단일 PDA.** 풀별 시드 없음. |
+| **CLMM** | `[b"pool_vault_and_lp_mint_auth_seed"]` | 모든 CLMM 풀에 걸쳐 공유되는 단일 PDA. |
+| **Farm v3 / v5 / v6** | `[farmId]` | 팜별. PDA는 해당 팜의 스테이킹 + 보상 볼트를 소유. |
+| **LaunchLab** | `[b"vault_auth", launchId]` | 출시별. 졸업 전 베이스 + 쿼트 볼트 소유. |
+
+여기서 몇 가지 사항이 도출됩니다:
+
+- CPMM과 CLMM의 경우, authority PDA는 **글로벌 계정**입니다 — 해당 타입의 모든 풀이 이를 사용합니다. CPMM에 CPI를 호출하는 경우 풀당이 아닌 한 번만 필요합니다.
+- 풀별 / 팜별 authority의 경우, 풀/팜 ID에서 PDA를 파생합니다. SDK는 `getPoolKeys` / `getFarmKeys`에서 이를 수행합니다; 직접 통합하는 경우 `findProgramAddressSync`로 파생합니다.
+- **볼트 소유권은 변경할 수 없습니다.** 토큰 계정이 authority PDA를 소유자로 생성되면, 해당 PDA — 프로그램에 의해 호출된 — 만이 이체할 수 있습니다. 관리자 override는 없습니다.
+
+프로그램별 정확한 시드와 ATA 레이아웃은 [`products/cpmm/accounts`](/ko/products/cpmm/accounts), [`products/clmm/accounts`](/ko/products/clmm/accounts), [`products/amm-v4/accounts`](/ko/products/amm-v4/accounts), [`products/farm-staking/accounts`](/ko/products/farm-staking/accounts), [`products/launchlab/accounts`](/ko/products/launchlab/accounts)를 참조하세요.
+
+## 2. 관리자 및 설정 계정
+
+CPMM과 CLMM은 **`AmmConfig`**라는 설정 계정 패턴을 공유합니다: `u16`으로 인덱싱된 소형 글로벌 계정으로, 전체 *수수료 등급*에 적용되는 수수료율과 관리자 목적지를 보유합니다. 풀은 생성 시 설정에 바인딩되며 절대 재바인딩하지 않습니다.
+
+```rust
+// CPMM AmmConfig (abridged — the CLMM version is structurally similar)
+pub struct AmmConfig {
+    pub bump: u8,
+    pub disable_create_pool: bool,        // gate new pool creation in this tier
+    pub index: u16,                       // tier index
+    pub trade_fee_rate: u64,              // fraction of trade going to fees
+    pub protocol_fee_rate: u64,           // fraction of trade fee to protocol
+    pub fund_fee_rate: u64,               // fraction of trade fee to fund
+    pub create_pool_fee: u64,             // one-time per-pool creation fee
+    pub protocol_owner: Pubkey,           // signer for CollectProtocolFee
+    pub fund_owner: Pubkey,               // signer for CollectFundFee
+    pub padding: [u64; 16],
+}
+```
+
+**핵심 규칙:**
+
+- **수수료 등급은 글로벌입니다.** 풀이 "0.25% 풀"이라고 할 때, 이는 생성 당시 `trade_fee_rate`가 0.25%였던 AmmConfig에 바인딩된다는 의미입니다. 풀별 수수료율 override는 없습니다.
+- **설정은 변경될 수 있지만 풀은 따라가지 않습니다.** 거버넌스가 AmmConfig를 수정하면 — 예: `protocol_fee_rate`를 15%에서 12%로 낮추기 — 해당 설정에 바인딩된 모든 기존 풀은 즉시 새 비율을 적용합니다. 이는 버그가 아닌 기능입니다; 풀별 마이그레이션 없이 프로토콜 수준의 경제적 변경을 전파하는 방식입니다.
+- **`disable_create_pool`은 지원 종료 레버입니다.** 수수료 등급이 만료될 때, 프로토콜 멀티시그가 이 플래그를 설정합니다 — 기존 풀은 계속 작동하지만 새 풀은 해당 등급을 선택할 수 없습니다.
+- **`protocol_owner` / `fund_owner`**는 수수료 수집 호출을 위한 *서명자*입니다. 멀티시그로 설정하면 수수료 인출이 제한됩니다. 이들은 수수료 자체의 목적지 주소가 아닙니다; 그것은 동일 계정의 `protocol_fee_destination` / `fund_fee_destination`입니다.
+
+AMM v4에는 `AmmConfig`가 없습니다 — 수수료 파라미터는 풀별로 생성 시 하드코딩됩니다. Farm과 LaunchLab은 각자의 챕터에서 다루는 자체 등가물(`FarmConfig`, `LaunchConfig`)을 가지고 있습니다.
+
+무엇을 누가 변경할 수 있는지에 대한 전체 표는 [`security/admin-and-multisig`](/ko/security/admin-and-multisig)에 있습니다. 수수료 등급 히스토리(비율이 어떻게 변화했는지)는 [`operations/fee-parameters`](/ko/operations/fee-parameters)에 있습니다.
+
+## 3. 프로토콜 / 펀드 / 크리에이터 수수료 분배
+
+모든 CPMM 및 CLMM 스왑 수수료는 출금 시 최대 네 가지 목적지로 분배됩니다:
+
+```
+                         total swap fee
+                              │
+              ┌───────────────┼───────────────┬──────────────┐
+              ▼               ▼               ▼              ▼
+        LP pool side     Protocol         Fund         Creator
+        (raises k)       treasury         multisig     (LaunchLab pools)
+```
+
+메커니즘:
+
+1. **거래 수수료는 풀에 누적됩니다.** 수수료는 스왑의 입력 측에서 차감되며, *수수료 후* 금액이 상수곱 수식에 적용됩니다. 이것이 "LP가 수수료를 번다"는 의미입니다 — `k`가 상승하고 LP 토큰당 내재 가치도 증가합니다.
+2. **프로토콜/펀드/크리에이터 부분은 LP 측 누적에서 풀별 카운터 계정으로 차감됩니다.** 이들은 누군가가 `CollectProtocolFee` / `CollectFundFee` / `CollectCreatorFee`를 호출할 때까지 풀 상태(`protocol_fees_token{0,1}`, `fund_fees_token{0,1}` 등)에 저장됩니다. 그때까지 풀의 볼트에서 이탈하지 않습니다; 스왑 관점에서는 여전히 "풀 안에" 있습니다.
+3. **수집 시 이동합니다.** 해당 서명자(AmmConfig의 `protocol_owner` / `fund_owner` 키, 또는 LaunchLab 풀의 경우 출시 크리에이터)가 수집 명령어를 호출하면 프로그램이 풀 볼트에서 목적지 ATA로 전송합니다.
+
+핵심 관찰 사항:
+
+- **분배 비율은 거래가 아닌 거래 수수료 기준입니다.** 12% 프로토콜 지분을 가진 0.25% 거래 수수료는 프로토콜이 거래의 `0.25% × 12% = 0.03%`를 받는다는 의미입니다 — 거래의 12%가 아닙니다.
+- **크리에이터 수수료는 LaunchLab 졸업 풀에만 존재합니다.** 표준 CPMM/CLMM 풀은 3방향 분배(LP / 프로토콜 / 펀드)를 가집니다. LaunchLab은 토큰을 출시한 사람에게 라우팅되는 네 번째 슬롯을 추가하며, `Initialize` 시 설정되고 불변입니다.
+- **AMM v4는 두 방향으로만 분배합니다**, 풀별 하드코딩: LP와 프로토콜. 펀드 슬롯 없음, 크리에이터 슬롯 없음.
+- **펀드 vs 프로토콜** — 둘 다 프로토콜 금고 목적지이지만, 서명자가 다르고 의도된 용도가 다릅니다. `protocol`은 역사적으로 운영 자금을 지원하고; `fund`는 장기 금고입니다. 둘 사이의 분배 자체도 조정 가능합니다.
+
+구체적인 비율은 [`reference/fee-comparison`](/ko/reference/fee-comparison)에 있으며, 동적 히스토리는 [`operations/fee-parameters`](/ko/operations/fee-parameters)에 있습니다.
+
+## 4. 관측 계정 (TWAP 링 버퍼)
+
+CPMM과 CLMM 모두 풀당 **관측 계정**을 유지합니다 — 다른 컨트랙트가 조작에 저항하는 TWAP를 도출하는 데 사용할 수 있는 `(타임스탬프, 누적_가격)` 샘플의 고정 크기 링 버퍼입니다.
+
+```rust
+// CPMM ObservationState (abridged)
+pub struct ObservationState {
+    pub initialized: bool,
+    pub observation_index: u16,            // next slot to overwrite
+    pub pool_id: Pubkey,
+    pub observations: [Observation; OBSERVATION_NUM],
+    pub padding: [u64; 4],
+}
+
+pub struct Observation {
+    pub block_timestamp: u64,
+    pub cumulative_token_0_price_x32: u128,  // sum of (price × dt) since init
+    pub cumulative_token_1_price_x32: u128,
+}
+```
+
+작동 방식:
+
+- **모든 스왑은 `update_observation`을 호출합니다.** 프로그램은 현재 가격을 읽고, 이전 관측 이후 경과된 초를 곱하여 누적 카운터에 추가합니다. 새 항목은 가장 오래된 슬롯을 덮어씁니다 (링 버퍼 방식).
+- **윈도우 기반 TWAP** = `(cumul[end] − cumul[start]) / (timestamp[end] − timestamp[start])`. 소비자는 원하는 윈도우를 괄호로 묶는 두 관측값을 선택하고 나눕니다.
+- **Raydium 자체는 가격 책정에 TWAP를 사용하지 않습니다.** AMM 수식은 스팟 리저브를 직접 읽습니다. 관측은 외부 효과입니다 — Raydium은 다른 컨트랙트가 읽을 수 있도록 쓰기 비용을 지불합니다.
+- **AMM v4에는 관측 계정이 없습니다.** ObservationState 설계보다 오래되었습니다; v4 TWAP를 원하는 통합자는 로그 히스토리에서 오프체인으로 계산해야 합니다.
+
+레이아웃 세부 사항과 인덱싱 수식은 [`products/cpmm/accounts`](/ko/products/cpmm/accounts)와 [`products/clmm/accounts`](/ko/products/clmm/accounts)에 있습니다.
+
+## 5. REST API + SDK + IDL
+
+오프체인 표면은 모든 제품에서 사용되는 단일 트리오입니다:
+
+- **REST API** — `https://api-v3.raydium.io`. 모든 온체인 상태의 읽기 중심 인덱싱된 뷰와 쿼트 엔진. 하나의 호스트, 하나의 스키마.
+- **TypeScript SDK** — NPM의 `@raydium-io/raydium-sdk-v2`. 모든 프로그램에 대한 트랜잭션을 빌드하고 서명합니다. 쿼트/메타데이터는 API에서, 사전 서명 상태 갱신은 Solana RPC에서 가져옵니다.
+- **IDL 레지스트리** — 모든 게시된 프로그램에 대한 Anchor IDL로, `raydium-sdk-V2`의 `src/raydium/*/idl/` 아래에 번들되어 있으며, 별도의 `raydium-idl` 레포가 검색 인덱스 역할을 합니다.
+
+이들 간의 경계는 명확합니다:
+
+| 구성 요소 | 읽기 소스 | 쓰기 대상 | 지연 허용 범위 |
+|-------|-----------|-----------|-----------------|
+| REST API | 인덱서 (체인 로그 파싱) | — (통합자에게는 읽기 전용) | 수 초 |
+| SDK | API + RPC | 트랜잭션 빌드; 브로드캐스트하지 않음 | 없음 — 서명 전 상태 재조회 필요 |
+| IDL | 프로그램 소스 | — | 프로그램 업그레이드별 버전 관리 |
+
+흔한 실수는 REST API 출력을 트랜잭션에 직접 입력하는 것입니다. 그렇게 하지 마세요 — 서명할 슬롯의 Solana RPC에서 관련 풀/포지션 상태를 재조회하세요. SDK는 자체 플로우에서 이를 자동으로 수행합니다; SDK를 우회하면 직접 해야 합니다.
+
+전체 레퍼런스는 [`sdk-api/`](/ko/sdk-api)에 있으며, IDL 표면은 구체적으로 [`sdk-api/anchor-idl`](/ko/sdk-api/anchor-idl)에 있습니다.
+
+## 6. 인덱서와 가격 피드
+
+REST API는 Raydium의 자체 인덱서가 지원하며, 이 인덱서는 Solana RPC 플릿에서 프로그램 로그를 구독하고 비정규화된 레코드를 SQL 저장소에 씁니다. 통합자를 위한 두 가지 결과:
+
+- **인덱서만이 크로스 프로그램 상태를 "알고 있습니다".** CPMM 풀을 CLMM 대응 풀에 매핑하고, 프로그램 버전 전반의 24시간 거래량을 계산하고, LP 민트와 연결된 팜을 찾는 것 — 이 모든 것이 인덱서 작업입니다. 프로그램 자체는 하지 않습니다.
+- **인덱서 다운타임은 API 다운타임입니다.** API가 지연되거나 빈 데이터를 반환하면 인덱서가 의심스럽습니다. 온체인 상태는 영향받지 않습니다; 자체 RPC와 SDK를 가진 통합자는 계속 트랜잭션할 수 있습니다. 이것이 [`operations/emergency-procedures`](/ko/operations/emergency-procedures) 플레이북이 "API 다운"과 "프로그램 다운"을 명시적으로 구별하는 이유입니다.
+
+가격 피드는 별도의 사안입니다. API는 대부분의 풀 응답에 `priceUsd` 필드를 게시합니다; 이는 인덱서의 풀 리저브 스냅샷과 참조 가격(USDC 풀을 공통 피벗으로)으로 오프체인에서 계산됩니다. UI 용도로는 충분하지만, 온체인 오라클로 사용하기에는 안전하지 않습니다. 그 용도로는 관측 TWAP를 사용하세요.
+
+## 공유되지 않는 것
+
+새로운 독자들이 종종 실제보다 더 많은 공유가 있다고 가정하기 때문에 명시적으로 나열할 가치가 있습니다:
+
+- **프로그램들은 서로 호출하지 않습니다.** CPMM 스왑은 절대 CLMM이나 AMM v4에 CPI를 호출하지 않습니다. 여러 AMM을 구성하는 유일한 프로그램은 AMM 라우팅 프로그램입니다 — 그리고 그것 자체는 얇게, 각 AMM에 순서대로 CPI를 발행할 뿐입니다.
+- **프로그램 간 공유 업그레이드 권한이 없습니다.** 각 온체인 프로그램은 자체 프로그램 업그레이드 키(3/4 멀티시그 + 24시간 타임락)를 가집니다. 연결되어 있지 않습니다.
+- **팜과 AMM 간 공유 상태가 없습니다.** 팜은 스테이킹하는 LP가 CPMM 풀에서 온 것인지, CLMM 포지션 NFT 민트인지, 또는 관련 없는 SPL 토큰인지 알지 못합니다. 팜 프로그램은 스테이킹 민트를 불투명하게 취급합니다.
+- **오라클 의존성이 없습니다.** 가격 책정은 온체인 리저브 기반입니다. Pyth/Switchboard 폴백이 없습니다; AMM은 청산 전 오라클을 확인하지 않습니다.
+
+## 포인터
+
+- [`protocol-overview/architecture`](/ko/protocol-overview/architecture) — 이 구성 요소들이 어떻게 결합되는지 보여주는 공식 다이어그램.
+- [`protocol-overview/versions-and-migration`](/ko/protocol-overview/versions-and-migration) — 프로그램 버전 전반에 걸쳐 규약이 어떻게 진화했는지.
+- [`security/admin-and-multisig`](/ko/security/admin-and-multisig) — AmmConfig 뒤의 키를 누가 제어하는지.
+- [`reference/fee-comparison`](/ko/reference/fee-comparison) — 제품별 수수료율 매트릭스.
+- [`reference/program-addresses`](/ko/reference/program-addresses) — 공식 프로그램 ID.
+
+출처:
+
+- [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2) — PDA 시드, 계정 레이아웃, IDL 정의의 신뢰 원천.
+- [Raydium IDL 레지스트리](https://github.com/raydium-io/raydium-idl) — Anchor IDL.
+- 위에서 인라인으로 인용된 제품별 계정 페이지.

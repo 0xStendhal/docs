@@ -1,0 +1,174 @@
+---
+title: "Versionen und Migration"
+description: "Versions-Releasehistorie für alle Raydium-Programme, der Deprecation-Status jeder Generation und die praktischen Migrationspfade zwischen ihnen."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/protocol-overview/versions-and-migration)
+</Info>
+
+<Info>
+  Raydium existiert seit fünf Jahren. Einige seiner Programme befinden sich bereits in der dritten oder vierten Generation. Diese Seite bietet die Betreiberperspektive: „Welche Programmversion nutze ich, was ist der Status der älteren Versionen, und wie wechsle ich von A nach B, wenn ich heute noch auf der älteren Version laufe?"
+</Info>
+
+## Status auf einen Blick
+
+| Programm | Aktuell | Veraltet | Neue Deployments | Bestehende Instanzen |
+|----------|---------|----------|------------------|----------------------|
+| **AMM v4** | v4 (eine Generation) | Nein | Nicht empfohlen, aber akzeptiert | Voll betriebsfähig |
+| **CPMM** | v1 | — | **Empfohlener Standard** | Voll betriebsfähig |
+| **CLMM** | v1 | — | Empfohlen für bereichsbegrenzte LPs | Voll betriebsfähig |
+| **Farm** | v6 | v3, v5 | Nur v6 | v3 + v5 im Wind-down (größtenteils read-only) |
+| **LaunchLab** | v1 | — | Empfohlen für neue Launches | Voll betriebsfähig |
+
+Die wichtigste Erkenntnis aus dieser Tabelle: **AMM v4 ist nicht veraltet**, und **CPMM ist der neue Standard** — aber beide koexistieren bewusst. AMM v4-Pools haben jahrelange Handelshistorie und werden nicht zwangsweise migriert. Die Wahl, auf welchem Programm ein neuer Pool gestartet wird, ist eine Empfehlung, keine Verpflichtung.
+
+## AMM v4 — Status und Entwicklung
+
+AMM v4 ist das ursprüngliche Raydium-Pool-Design: Constant-Product-Pricing (`x · y = k`). Es startete als hybrides AMM mit einer OpenBook-(ehemals Serum-)Orderbuch-Integration, die Teile der Kurve als Limit-Orders auf einem gebundenen Markt spiegelte. **Die OpenBook-Integration wurde seitdem deaktiviert** — Pools leiten keine Liquidität mehr an OpenBook weiter, und alle Swaps werden rein gegen die Kurve über die V2-Swap-Entrypoints ausgeführt. AMM v4 ist heute in der Praxis ein reines Constant-Product-AMM, bei dem die OpenBook-Accounts als inaktiver Zustand erhalten bleiben.
+
+### Was eingefroren ist
+
+- **Keine weiteren neuen Fee-Tiers.** Die AMM v4-Gebührenstruktur ist pro Pool und wurde beim Deployment festgelegt. Neue Pools akzeptieren dieselbe fest kodierte Handelsgebühr von ~0,25 %, ~12 % an das Protokoll.
+- **Keine neuen Funktionen.** Das Team hat seit CPMM als neuer Standard keine neuen Instruktionen zu AMM v4 hinzugefügt. Das Programm befindet sich im Betreuungsmodus — nur Fehlerbehebungen, keine Erweiterungen.
+- **Kein Token-2022-Support.** AMM v4 wurde geschrieben, bevor Token-2022 existierte, und die Integration wurde nie nachgerüstet. Token-2022-Mints müssen CPMM (oder CLMM, wo angemessen) verwenden.
+- **OpenBook-Integration deaktiviert.** Jeder AMM v4-Pool ist nach wie vor an ein entsprechendes OpenBook-Market-Account on-chain gebunden, aber der Pool stellt keine Orders auf diesem Markt mehr ein oder pflegt sie. Ein OpenBook-Ausfall beeinflusst AMM v4-Swaps nicht mehr.
+
+### Was noch funktioniert
+
+- **Bestehende Pools handeln normal.** Es wurde keine State-Migration erzwungen; v4-Pools aus dem Jahr 2021 sind 2026 für viele hochvolumige Paare nach wie vor der aktive Handelsplatz.
+- **LPs können wie gewohnt einzahlen, abheben und Farm-Rewards ernten.** Die Migration zu CPMM ist opt-in.
+- **Aggregatoren routen weiterhin durch sie.** Jupiter und die Raydium Trade API indizieren v4-Pools als erstklassige Handelsplätze.
+
+### Wann AMM v4 noch verwendet werden sollte
+
+Ehrlich gesagt: selten. Die Fälle, in denen v4 die bessere Wahl ist, sind begrenzt:
+
+- Das Paar hat bereits einen tiefen, gut gehandelten v4-Pool, und man möchte Liquidität zur bestehenden Tiefe hinzufügen, anstatt einen Markt zu teilen.
+
+(OpenBook-integriertes Routing ist kein Grund mehr, AMM v4 zu wählen — diese Integration ist deaktiviert.)
+
+In allen anderen Fällen gilt: **Neue Pools auf CPMM starten.** Siehe [`user-flows/choosing-a-pool-type`](/de/user-flows/choosing-a-pool-type) für den vollständigen Entscheidungsbaum.
+
+## CPMM — Adoptionskurve und die v4 → CPMM-Migration
+
+CPMM (Constant-Product Market Maker, interner Name `raydium-cp-swap`) wurde 2024 als saubere Neuentwicklung eingeführt, die als neuer Standard-Constant-Product-Pool dienen soll. Es ist strukturell das einfachste der Raydium-Programme: reines `x · y = k`, kein Orderbuch, nativer Token-2022-Support, kleinerer Transaktions-Footprint.
+
+### Was CPMM gegenüber AMM v4 bietet
+
+- **Bessere LP-Ökonomie standardmäßig.** Der Standard-AmmConfig von CPMM leitet 100 % der Handelsgebühren an LPs weiter (mit der Protokollgebühr umschaltbar pro Tier). AMM v4 kodiert ~12 % an das Protokoll fest.
+- **Geringere Pool-Erstellungskosten.** Kein OpenBook-Markt erforderlich. Die Erstellung ist eine Transaktion, ~0,15 SOL Miete vs. ~0,6 SOL für v4.
+- **Token-2022.** Transfer-Fee-Mints, Transfer-Hook-Mints (mit Einschränkungen), Confidential Transfers — alle auf CPMM unterstützt, keines auf v4.
+- **Sauberere Integrator-Oberfläche.** CPMM hat einen Anchor-CPI-freundlichen veröffentlichten Crate (`raydium-cp-swap`), eine einfachere Account-Liste und ein stabiles IDL. AMM v4 liefert ein IDL, hatte aber nie einen gepflegten Rust-CPI-Crate.
+- **Kleinere Account-Liste pro Swap.** ~10 Accounts vs. ~17 für v4 (das die OpenBook-Market-Accounts mitführt, auch wenn es sie nicht anspricht).
+
+### Wann sich Migration lohnt
+
+Bei einem aktiv gehandelten Pool rechtfertigt der LP-Gebühren-Uplift allein die Migration in der Regel innerhalb weniger Monate. Die Rechnung: Ein Pool mit 0,25 % × $X täglichem Volumen gibt 0,03 % an das Protokoll bei v4 (die fehlenden 12 %). Bei CPMM kehren diese zu den LPs zurück. Über ein Jahr hinweg ergibt das eine bedeutsame Aufzinsung.
+
+Bei einem Niedrig-Volumen-Pool geht es bei der Migration eher um Zukunftssicherheit — bessere Standards, Token-2022-Support falls benötigt, einfachere Integrationen.
+
+### Wie Migration funktioniert
+
+Es gibt kein In-Place-Upgrade. Migration ist eine *Erstelle-neuen-Pool, Leere-alten-Pool, Befülle-neuen-Pool*-Sequenz. Die vollständige Schritt-für-Schritt-Anleitung befindet sich in [`user-flows/migrate-amm-v4-to-cpmm`](/de/user-flows/migrate-amm-v4-to-cpmm); die grobe Struktur:
+
+1. Erstelle einen neuen CPMM-Pool für dasselbe Paar, auf demselben Fee-Tier, das erhalten bleiben soll.
+2. LPs koordinieren: Ankündigung eines Zeitfensters, in dem der alte Pool geleert und der neue Pool befüllt wird.
+3. Jeder LP hebt aus dem v4-Pool ab und zahlt in den neuen CPMM-Pool ein.
+4. (Optional) Richte eine CPMM-seitige Farm ein, um incentivierte LPs zum neuen Pool zu locken.
+5. Beobachte, wie das Volumen migriert, während Aggregatoren zum tieferen Pool hin umgewichten.
+
+Die Chain selbst erzwingt nichts davon — Raydiums API und Frontend bevorzugen einfach den tieferen Pool, und Aggregatoren routen durch den für den Nutzer günstigsten.
+
+## CLMM — ein Programm, stabil über Versionen hinweg
+
+CLMM befindet sich in seiner ersten Programmversion. Es gab kein v2 — Verbesserungen wurden als In-Place-Upgrades an derselben Programm-ID (hinter dem 24h-timelocked Multisig) geliefert, nicht als neue Generation.
+
+Das bedeutet, es gibt **keine CLMM-Migrationsgeschichte**: Bestehende Positionen bleiben, wo sie sind, und das Verhalten des Programms kann sich bei einem Upgrade subtil ändern, aber die Account-Layouts und PDAs sind stabil.
+
+Was sich über CLMM-Upgrades hinweg geändert hat:
+
+- **`SwapV2`-Instruktion** hinzugefügt, um Token-2022-Transfer-Fee-Mathematik korrekt zu unterstützen. Das alte `Swap` ist weiterhin aufrufbar; neue Integrationen sollten `SwapV2` ansteuern.
+- **Reward-Stream-Erweiterungen** — die `RewardInfo`-Slot-Anzahl wurde erhöht (ursprünglich 3 → aktuell noch 3, aber das Reservierungsmuster wurde gestrafft). Keine Datenmigration erforderlich.
+- **Tick-Array-Komprimierung** — interne Optimierung zur Reduzierung von CUs bei Swaps, die viele Ticks kreuzen. Extern nicht sichtbar.
+
+Das IDL ist pro Release in [`raydium-sdk-V2/src/raydium/clmm/idl/`](https://github.com/raydium-io/raydium-sdk-V2) versioniert. Wenn du ein älteres SDK gegen das aktuelle Programm ausführst, ist der schlimmste Fall, dass neue Instruktionen fehlen.
+
+## Farm v3 → v5 → v6
+
+Von allen Raydium-Programmen hat Farm die expliziteste Versionshistorie und den einzigen erzwungenen Migrationspfad. Die drei Generationen sind separate Programme mit separaten Programm-IDs und separaten State-Layouts.
+
+### Generationen
+
+| Version | Veröffentlicht | Status | Hauptmerkmale |
+|---------|---------------|--------|---------------|
+| **v3** | 2021 | **Wind-down.** Bestehende Farms laufen; keine neuen Farms akzeptiert. | Einzelner Reward-Stream. Slot-basierte Emission. |
+| **v5** | Okt. 2022 | **Wind-down.** Bestehende Farms laufen; keine neuen Farms akzeptiert. | Bis zu 2 Reward-Streams. Slot-basierte Emission. Integer `per_second`. |
+| **v6** | 2024 | **Aktuell.** Alle neuen Farms. | Bis zu 5 Reward-Streams. Wall-Clock-Emission. Q64.64 Festkomma-`per_second`. Token-2022-Staking + Reward-Support. |
+
+### Warum es drei Generationen gibt
+
+- **v3 → v5**: Es wurden mehrere gleichzeitige Reward-Streams benötigt (z. B. Dual-Incentive-Farms). Das Single-Stream-Design von v3 konnte das ohne Neugestaltung nicht unterstützen.
+- **v5 → v6**: Die `u64`-Integer-Emissionsrate von v5 begrenzt die minimal darstellbare Rate auf „1 Token-Unit pro Sekunde". Für einen 9-Dezimalstellen-Mint sind das 1 Lamport/Sek. — viel zu grob für Niedrig-Emissions-Programme. Fixes das die fraktionale Rate Q64.64 von v6. v6 hob auch die slot-basierte Aktualisierung auf Wall-Clock an und fügte Token-2022-Support hinzu.
+
+### Was über Generationen hinweg gleich bleibt
+
+- Das Abrechnungsmuster „LP einzahlen, per-share-Counter aufbauen, beim Abheben beanspruchen" ist über v3/v5/v6 identisch. Die Mathematik ändert sich nicht; nur die Präzision des Ratenzählers und die Anzahl der unterstützten Streams.
+- `UserStake` (v3/v5) und `UserLedger` (v6) sind konzeptuell derselbe Datensatz, mit unterschiedlichen Layouts. Das SDK normalisiert beide.
+
+### Migrationspfad
+
+Es gibt keine In-Place-Migration zwischen Farm-Versionen. Um von v3/v5 zu v6 zu wechseln:
+
+1. Warte, bis die Emissionen der bestehenden Farm enden (oder lasse sie auslaufen).
+2. Staker heben Guthaben ab und beanspruchen ausstehende Rewards auf der alten Farm.
+3. Der Farm-Operator erstellt eine neue v6-Farm gegen denselben Staking-Mint.
+4. Staker staken erneut in die neue Farm ein.
+
+Die On-Chain-Realität sind zwei nicht verwandte Farm-Accounts. Ein Nutzer mit Stake in beiden hat zwei `UserLedger` (v6) / `UserStake` (v5)-Einträge.
+
+### Was „Wind-down" für v3 und v5 bedeutet
+
+- Die v3- und v5-Programme sind weiterhin deployed und aufrufbar. Bestehende Farms können weiterhin ausstehende Rewards verteilen und Abhebungen akzeptieren.
+- Die Raydium-UI zeigt v3- und v5-Farms mit aktiven Rewards weiterhin an; sobald der `end_time` einer v3/v5-Farm verstrichen ist, verbirgt die UI sie vor „aktiv", lässt aber das Beanspruchen weiterhin zu.
+- Das Team wird keine neuen v3/v5-Farms erstellen. SDK-Helfer für „Farm erstellen" leiten nur zu v6 weiter.
+- v3 und v5 *erhalten Sicherheitsupdates, aber keine neuen Funktionen*. Wenn ein kritischer Fehler gefunden wird, wird er behoben; wenn eine Funktion nützlich sein könnte, wird sie stattdessen zu v6 hinzugefügt.
+
+Vollständige Details pro Version finden sich in [`products/farm-staking/accounts`](/de/products/farm-staking/accounts) und [`products/farm-staking/instructions`](/de/products/farm-staking/instructions).
+
+## LaunchLab — ein Programm, sich entwickelnde Konfiguration
+
+LaunchLab befindet sich in seiner ersten Programmversion. Wie CLMM werden Verbesserungen als In-Place-Upgrades hinter dem 24h-Timelock geliefert — nicht als neue Generationen.
+
+Was sich durch Upgrades und DAO-Abstimmungen entwickelt hat:
+
+- **Per-Launch-Abschluss-Schwellenwerte** (RIP-13). Ursprünglich war der Kurven-Abschluss-Schwellenwert ein fester Protokollparameter; jetzt kann jeder Launch beim `Initialize` seinen eigenen festlegen.
+- **Creator-Fee-Slot.** Hinzugefügt, damit Launches einen Teil der CPMM-Handelsgebühren nach dem Abschluss an den ursprünglichen Ersteller weiterleiten können. Siehe [`products/launchlab/creator-fees`](/de/products/launchlab/creator-fees).
+- **Kurvenformel-Konfigurierbarkeit.** Ursprünglich fest kodiert quadratisch; jetzt wählt die `LaunchConfig` aus einer kleinen Menge von Kurvenformen aus.
+
+Bestehende LaunchLab-Launches werden durch Upgrades nicht beeinträchtigt — sobald ein Launch initialisiert ist, sind seine Parameter bis zum Abschluss eingefroren.
+
+## Versionsübergreifende Kompatibilität
+
+Einige Kompatibilitätshinweise, auf die Integratoren routinemäßig stoßen:
+
+- **CLMM `SwapV2` ist nicht dieselbe Instruktion wie `Swap`.** Wenn dein Client nur `Swap` spricht, wird er Token-2022-Transfer-Fees stillschweigend falsch handhaben — die Mathematik ist um den Gebührenbetrag falsch. Auf `SwapV2` aktualisieren.
+- **Farm v6-Staking mit CLMM-Positionen** wird nicht so unterstützt wie LP-Token-Staking. CLMM-Positionen sind NFTs, keine fungiblen LP-Token. CLMM hat stattdessen seinen eigenen nativen Reward-Mechanismus — siehe [`products/clmm/fees`](/de/products/clmm/fees).
+- **CPMM-Pools, die durch Token-2022-Mints gedeckt sind, funktionieren in Farms nur auf Farm v6.** v3 und v5 lehnen Token-2022-Staking-Mints ab.
+- **AMM v4-Pools haben niemals Token-2022-LP-Mints.** Wenn du einen siehst, ist es ein Fake — AMM v4 unterstützt diese Kombination nicht.
+
+## Weiterführende Lektüre
+
+- [`introduction/history-and-milestones`](/de/introduction/history-and-milestones) — die chronologische Release-Timeline und warum jede Version wann erschienen ist.
+- [`user-flows/migrate-amm-v4-to-cpmm`](/de/user-flows/migrate-amm-v4-to-cpmm) — das Betreiber-Runbook für den v4 → CPMM-Wechsel.
+- [`user-flows/choosing-a-pool-type`](/de/user-flows/choosing-a-pool-type) — Entscheidungsbaum für neue Pool-Deployments.
+- [`products/farm-staking/accounts`](/de/products/farm-staking/accounts) — Nebeneinander-Schema für v3 / v5 / v6.
+- [`reference/changelog`](/de/reference/changelog) — was sich in dieser Dokumentation geändert hat, während Programmversionen sich entwickelten.
+
+Quellen:
+
+- Pro-Produkt-Kapitelseiten wie oben inline zitiert.
+- [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2) — versionsabhängige Dispatch-Logik bestätigt, zu welchem Programm ein gegebener Pool gehört.
+- [`reference/program-addresses`](/de/reference/program-addresses) — kanonische IDs pro Version.

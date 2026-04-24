@@ -1,0 +1,194 @@
+---
+title: "创建 CPMM 流动性池"
+description: "从两种代币到上线的 CPMM 池，涵盖网页 UI 路径和程序化路径，以及创建后的验证步骤。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/user-flows/create-cpmm-pool)
+</Info>
+
+<Info>
+  CPMM 是 2026 年大多数新流动性池的首选产品——创建成本比 AMM v4 更低（约 0.15 SOL vs 约 0.6 SOL），支持 Token-2022，并且是无需许可上币的推荐默认选项。本页将带你从"我有两种代币"到"任何人都可以在我的池中进行 swap"。
+</Info>
+
+## 前提条件
+
+- 一个 Solana 钱包，持有：
+  - 足够数量的两种 mint 代币以注入初始流动性。最低 USD 价值实际上未做强制要求，但总池 TVL 低于约 \$5,000 时交易体验很差，用户会流失。
+  - 约 0.2 SOL，用于支付池创建租金 + ATA 创建 + 优先费。
+- 两个代币的 mint 地址。顺序不限，程序会自动规范化。
+- 可选：如果你希望使用非默认费率档位，可指定特定的 **`AmmConfig`**。CPMM 默认 AmmConfig 为 0.25% 费率（25 / 10,000），适合大多数交易对。
+
+## UI 操作指南
+
+在 [raydium.io/liquidity/create-pool](https://raydium.io/liquidity/create-pool) 上：
+
+1. **选择池类型。** 选择 *Standard AMM (CPMM)*。除非你了解 tick 数学，否则不要选择 *Concentrated (CLMM)*——CPMM 是正确的默认选项。
+
+2. **输入两种代币。** 粘贴 mint 地址或按符号搜索。对于 Token-2022 mint，UI 会用小"2022"标签标注，并警告转账费用 / 转账钩子。
+
+3. **设置费率档位。** 下拉菜单显示可用的 `AmmConfig`：
+   - 0.25%（默认）——适合稳定/波动性一般的交易对
+   - 1.0%——异类交易对、高波动性 meme 代币
+   - 0.01%——稳定币-稳定币交易对（USDC-USDT 类型）
+
+   根据代币组合，显示的配置项可能更少。
+
+4. **设置初始价格和存款金额。** 输入代币 A 的数量，UI 会根据你指定的初始价格计算对应的代币 B 数量。两种金额在池创建时均会被扣除。
+
+5. **确认信息。** 摘要面板显示：
+   - 池 mint 地址
+   - 初始 LP 供应量（计算得出）
+   - 将归属于 LP 的手续费
+   - 一次性创建租金（不可退还）
+
+6. **确认并签名。** 该交易一次性创建池状态、LP mint 和两个 vault，并将初始 LP 代币铸造至你的钱包。
+
+7. **等待索引。** 池在链上立即可交易，但 Raydium 前端需要 1–5 分钟才能检测到（API-v3 索引周期）。聚合器通常在 30 秒内通过链上扫描发现它。
+
+## 程序化操作指南
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const connection = new Connection("https://api.mainnet-beta.solana.com", "confirmed");
+const owner      = Keypair.fromSecretKey(/* ... */);
+
+const raydium = await Raydium.load({
+  connection,
+  owner,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
+});
+
+// 1. Pick the AmmConfig. getCpmmConfigs() returns all available fee tiers.
+const feeConfigs = await raydium.api.getCpmmConfigs();
+const chosenConfig = feeConfigs.find(c => c.tradeFeeRate === 2500); // 0.25%
+if (!chosenConfig) throw new Error("Fee config not found");
+
+// 2. Token info for both mints. If one is Token-2022, the SDK detects it.
+const mintA = await raydium.token.getTokenInfo(new PublicKey("So111..."));   // WSOL
+const mintB = await raydium.token.getTokenInfo(new PublicKey("EPjFW..."));   // USDC
+
+// 3. Build and submit the create-pool transaction.
+const { execute, extInfo } = await raydium.cpmm.createPool({
+  programId:       new PublicKey("CPMMoo8L3F4NbTegBCKVNunggL7H1Zpdmwpwh8KMoZ0F"),
+  poolFeeAccount:  chosenConfig.protocolOwner,
+  mintA,
+  mintB,
+  mintAAmount: new BN(10_000_000_000),     // 10 SOL (9 decimals)
+  mintBAmount: new BN(1_000_000_000),      // 1000 USDC (6 decimals)
+  startTime:   new BN(0),                  // 0 = live immediately
+  feeConfig:   chosenConfig,
+  associatedOnly:      false,
+  ownerInfo: { useSOLBalance: true },      // wrap SOL for us
+  txVersion:           TxVersion.V0,
+  computeBudgetConfig: { units: 600_000, microLamports: 50_000 },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+
+console.log("Pool ID:   ", extInfo.address.poolId.toBase58());
+console.log("LP mint:   ", extInfo.address.lpMint.toBase58());
+console.log("Vault A:   ", extInfo.address.vaultA.toBase58());
+console.log("Vault B:   ", extInfo.address.vaultB.toBase58());
+console.log("Tx sig:    ", txId);
+```
+
+### 选择初始价格
+
+池的初始现货价格为 `mintBAmount / mintAAmount`（已计入小数位）。如果你存入 10 SOL 和 1000 USDC，SOL 的初始价格为 \$100。请选择接近市场价格的数值——如果你以 10 SOL 和 100 USDC 开始（隐含 \$10/SOL），套利者会在市场重新对齐的几分钟内抽干池子。
+
+### 权限与排序
+
+`mintA` / `mintB` 的顺序**不是**随意的——CPMM 程序按公钥字节强制要求 `mintA < mintB`。如果你传入顺序有误，SDK 会自动交换并相应调整存款金额，但最终池的 `token0/token1` 分配遵循规范顺序，而非你的输入顺序。
+
+## 创建后检查清单
+
+1. **确认池已在链上存在。** 获取状态：
+   ```ts
+   const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId });
+   console.log(pool.poolInfo.price, pool.poolInfo.tvl);
+   ```
+
+2. **测试 swap。** 发送一笔小额 swap（例如 0.01 SOL）以确认数学计算正确，且没有奇怪的 Token-2022 扩展阻止转账：
+   ```ts
+   const quote = raydium.cpmm.computeAmountOut({
+     poolInfo: pool.poolInfo,
+     amountIn: new BN(10_000_000),  // 0.01 SOL
+     mintIn:   pool.poolInfo.mintA.address,
+     mintOut:  pool.poolInfo.mintB.address,
+     slippage: 0.01,
+   });
+   console.log("Expected out:", quote.amountOut.toString());
+   ```
+
+3. **确认钱包中有 LP 代币。** 检查所有者持有初始 LP 供应量：
+   ```ts
+   const lpBalance = await connection.getTokenAccountBalance(ownerLpAta);
+   console.log(lpBalance.value.uiAmountString);
+   ```
+
+4. **确认可被发现。** 等待 5 分钟后执行：
+   ```bash
+   curl "https://api-v3.raydium.io/pools/info/ids?ids=<POOL_ID>"
+   ```
+   应返回结果。如果 30 分钟后仍无结果，该池可能被标记为 `hide`（欺诈筛查）；请联系 Raydium Telegram。
+
+## Token-2022 注意事项
+
+如果任一 mint 是带有**转账费用**扩展的 Token-2022，请注意：
+
+- 每笔 swap 的输入/输出都会向 mint 权限方支付转账费用。池的数学计算已正确考虑此情况（用户收到扣费后的净额），但这意味着实际 swap 费用为 `pool_fee + transfer_fee`。显示的 LP APR 应扣除转账费用部分。
+- 池 vault 本身**不**支付转账费用（Token-2022 豁免白名单账户；Raydium vault 默认已加入白名单）。
+- 详细数学公式请参见 [`algorithms/token-2022-transfer-fees`](/zh/algorithms/token-2022-transfer-fees)。
+
+如果任一 mint 具有**转账钩子**扩展，钩子程序 ID 会记录在池状态中。每笔 swap 都会调用钩子；如果钩子程序被升级为恶意程序，池将无法进行 swap。这是应向用户警示的风险；UI 会在池信息面板中显示钩子程序 ID。
+
+**不可转让** mint 不能用于 CPMM 池——池创建会回滚。
+
+## 常见陷阱
+
+### 1. 初始价格设置错误
+
+过高：套利者抽干你的 mintB。过低：套利者抽干你的 mintA。无论哪种情况，你都要为他们的再平衡买单。签名前请对照市场价格仔细核对。
+
+### 2. 主网忘记设置优先费
+
+不设置优先费的情况下，池创建交易在拥堵期间落链时间超过 60 秒并过期。请始终在 `computeBudgetConfig` 中设置非零的 `microLamports`。
+
+### 3. 初始流动性注入不足
+
+初始 LP 供应量为 `sqrt(mintAAmount * mintBAmount)`。如果两侧均低于 10,000（最小单位），LP mint 供应量极小，后续 LP 数学运算容易出现舍入问题。每侧至少注入 10,000+ 单位。
+
+### 4. 重复池
+
+CPMM 允许同一 `(mintA, mintB)` 交易对存在多个池，只要它们的 AmmConfig 不同即可。SDK 会发出警告但不阻止创建。相同费率档位的重复池会分散流动性，造成 TVL 碎片化；请先检查已有池：
+
+```ts
+const existing = await raydium.api.fetchPoolByMints({
+  mint1: mintA.address,
+  mint2: mintB.address,
+});
+```
+
+### 5. 受限 mint
+
+具有 `freeze_authority` 的 mint 可以冻结池的 vault——导致所有 LP 被锁定。主流 mint（USDC 等）可被发行方冻结；对于信任发行方的 LP 来说通常没问题。对于未知 mint，在提供大量流动性前，请验证冻结权限为 null 或合理的多签。
+
+## 参考链接
+
+- [`products/cpmm/accounts`](/zh/products/cpmm/accounts) — PoolState 布局。
+- [`products/cpmm/instructions`](/zh/products/cpmm/instructions) — `initialize` 指令。
+- [`products/cpmm/code-demos`](/zh/products/cpmm/code-demos) — 更多 SDK 示例。
+- [`user-flows/add-remove-liquidity`](/zh/user-flows/add-remove-liquidity) — 池创建后的下一步操作。
+
+来源：
+
+- Raydium SDK v2 `cpmm.createPool` 辅助函数。
+- 通过 `api-v3.raydium.io` 池端点进行创建后验证。

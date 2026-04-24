@@ -1,0 +1,194 @@
+---
+title: "CPMM プールを作成する"
+description: "2つのトークンからライブの CPMM プールまで、Web UI とプログラム的アプローチの両方を解説し、作成後の検証も含みます。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/user-flows/create-cpmm-pool)
+</Info>
+
+<Info>
+  CPMM は 2026 年における新規プールの大半に適した選択肢です。AMM v4 より作成コストが安く（~0.15 SOL 対 ~0.6 SOL）、Token-2022 をサポートし、パーミッションレス上場の推奨デフォルトです。このページでは「2つのトークンがある」状態から「誰でもプールでスワップできる」状態までを説明します。
+</Info>
+
+## 必要なもの
+
+- 以下を保有する Solana ウォレット:
+  - 初期流動性の供給に必要な各 mint の十分な量。最低 USD 価値は事実上強制されませんが、プール TVL が合計 ~\$5,000 未満だと取引が機能していないように見えます。
+  - プール作成レント + ATA 作成 + 優先手数料をまかなうための ~0.2 SOL。
+- 2つのトークン mint アドレス。順序はどちらでも構いません。プログラムが正規化します。
+- オプション: デフォルト以外の手数料ティアを希望する場合は特定の **`AmmConfig`** の選択。CPMM のデフォルト AmmConfig は 0.25% 手数料（25 / 10,000）で、ほとんどのペアに適しています。
+
+## UI ウォークスルー
+
+[raydium.io/liquidity/create-pool](https://raydium.io/liquidity/create-pool) にて:
+
+1. **プールタイプを選択する。** *Standard AMM (CPMM)* を選択します。tick の数学を理解していない限り *Concentrated (CLMM)* は選ばないでください — CPMM が適切なデフォルトです。
+
+2. **両方のトークンを入力する。** mint アドレスを貼り付けるか、シンボルで検索します。Token-2022 の mint については、UI が小さな「2022」チップでラベル付けし、振替手数料 / 振替フックについて警告します。
+
+3. **手数料ティアを設定する。** ドロップダウンに利用可能な `AmmConfig` が表示されます:
+   - 0.25%（デフォルト） — 安定/ボラティリティ一般ペア
+   - 1.0% — エキゾチックペア、高ボラティリティのミームトークン
+   - 0.01% — 安定-安定ペア（USDC-USDT スタイル）
+
+   トークンの組み合わせによって表示される設定数が異なる場合があります。
+
+4. **初期価格と預け入れ額を設定する。** トークン A の量を入力すると、UI が指定した初期価格でトークン B の対応量を計算します。両方の量はプール作成時に差し引かれます。
+
+5. **確認する。** 概要パネルに以下が表示されます:
+   - プール mint アドレス
+   - 初期 LP 供給量（算出値）
+   - LP に累積される手数料
+   - 一回限りの作成レント（返金不可）
+
+6. **確認して署名する。** トランザクションがプールステート、LP mint、両ボールトを一度に作成し、初期 LP トークンをウォレットに mint します。
+
+7. **インデックス作成を待つ。** プールはオンチェーンで即座に取引可能ですが、Raydium のフロントエンドが認識するまでに 1〜5 分かかります（API-v3 インデックスサイクル）。アグリゲーターはオンチェーンスキャンにより通常 30 秒以内に認識します。
+
+## プログラム的ウォークスルー
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const connection = new Connection("https://api.mainnet-beta.solana.com", "confirmed");
+const owner      = Keypair.fromSecretKey(/* ... */);
+
+const raydium = await Raydium.load({
+  connection,
+  owner,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
+});
+
+// 1. Pick the AmmConfig. getCpmmConfigs() returns all available fee tiers.
+const feeConfigs = await raydium.api.getCpmmConfigs();
+const chosenConfig = feeConfigs.find(c => c.tradeFeeRate === 2500); // 0.25%
+if (!chosenConfig) throw new Error("Fee config not found");
+
+// 2. Token info for both mints. If one is Token-2022, the SDK detects it.
+const mintA = await raydium.token.getTokenInfo(new PublicKey("So111..."));   // WSOL
+const mintB = await raydium.token.getTokenInfo(new PublicKey("EPjFW..."));   // USDC
+
+// 3. Build and submit the create-pool transaction.
+const { execute, extInfo } = await raydium.cpmm.createPool({
+  programId:       new PublicKey("CPMMoo8L3F4NbTegBCKVNunggL7H1Zpdmwpwh8KMoZ0F"),
+  poolFeeAccount:  chosenConfig.protocolOwner,
+  mintA,
+  mintB,
+  mintAAmount: new BN(10_000_000_000),     // 10 SOL (9 decimals)
+  mintBAmount: new BN(1_000_000_000),      // 1000 USDC (6 decimals)
+  startTime:   new BN(0),                  // 0 = live immediately
+  feeConfig:   chosenConfig,
+  associatedOnly:      false,
+  ownerInfo: { useSOLBalance: true },      // wrap SOL for us
+  txVersion:           TxVersion.V0,
+  computeBudgetConfig: { units: 600_000, microLamports: 50_000 },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+
+console.log("Pool ID:   ", extInfo.address.poolId.toBase58());
+console.log("LP mint:   ", extInfo.address.lpMint.toBase58());
+console.log("Vault A:   ", extInfo.address.vaultA.toBase58());
+console.log("Vault B:   ", extInfo.address.vaultB.toBase58());
+console.log("Tx sig:    ", txId);
+```
+
+### 初期価格の決め方
+
+プールの初期スポット価格は `mintBAmount / mintAAmount`（小数点を考慮した値）です。10 SOL と 1000 USDC を預け入れた場合、初期 SOL 価格は \$100 になります。市場レートに近い値を選んでください — 10 SOL と 100 USDC（\$10/SOL を意味する）で開始すると、アービトラージャーがマーケットが均衡するまでの間に数分でプールを枯渇させます。
+
+### パーミッションと順序
+
+`mintA` / `mintB` の順序は**自由ではありません** — CPMM プログラムは公開鍵のバイト順で `mintA < mintB` を強制します。SDK は順序が逆の場合に自動的に入れ替え、預け入れ額を対応して調整しますが、結果として生成されるプールの `token0/token1` の割り当ては入力順ではなく正規順に従います。
+
+## 作成後チェックリスト
+
+1. **プールがオンチェーンに存在する。** 状態を取得する:
+   ```ts
+   const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId });
+   console.log(pool.poolInfo.price, pool.poolInfo.tvl);
+   ```
+
+2. **テストスワップを行う。** 小さなスワップ（例: 0.01 SOL）を送信し、計算が正しく機能し、Token-2022 の拡張機能が振替をブロックしていないことを確認する:
+   ```ts
+   const quote = raydium.cpmm.computeAmountOut({
+     poolInfo: pool.poolInfo,
+     amountIn: new BN(10_000_000),  // 0.01 SOL
+     mintIn:   pool.poolInfo.mintA.address,
+     mintOut:  pool.poolInfo.mintB.address,
+     slippage: 0.01,
+   });
+   console.log("Expected out:", quote.amountOut.toString());
+   ```
+
+3. **ウォレット内の LP トークン。** オーナーが初期 LP 供給量を保有していることを確認する:
+   ```ts
+   const lpBalance = await connection.getTokenAccountBalance(ownerLpAta);
+   console.log(lpBalance.value.uiAmountString);
+   ```
+
+4. **発見可能か確認する。** 5 分待った後:
+   ```bash
+   curl "https://api-v3.raydium.io/pools/info/ids?ids=<POOL_ID>"
+   ```
+   ヒットが返されるはずです。30 分後も返されない場合、プールはおそらく `hide`（スパム検知）タグが付いています。Raydium Telegram に問い合わせてください。
+
+## Token-2022 に関する注意点
+
+いずれかの mint が **振替手数料** 拡張機能を持つ Token-2022 の場合:
+
+- スワップのたびに mint authority への振替手数料が発生します。プールの計算はこれを正しく考慮します（ユーザーは手数料控除後の正味金額を受け取ります）が、実質的なスワップ手数料は `pool_fee + transfer_fee` となります。表示される LP APR は振替手数料の分を差し引く必要があります。
+- プールボールト自体は振替手数料を支払いません（Token-2022 はホワイトリスト登録されたアカウントを免除します。Raydium のボールトはデフォルトでホワイトリストに登録されています）。
+- 計算の詳細については [`algorithms/token-2022-transfer-fees`](/ja/algorithms/token-2022-transfer-fees) を参照してください。
+
+いずれかの mint が **振替フック** 拡張機能を持つ場合、フックプログラム ID がプールステートに記録されます。すべてのスワップがフックを呼び出します。フックプログラムが悪意のあるものにアップグレードされると、プールはスワップ不可能になります。これはユーザーに警告すべきリスクです。UI はプール情報パネルにフックプログラム ID を表示します。
+
+**Non-transferable** な mint は CPMM プールで使用できません — プール作成がリバートします。
+
+## よくある落とし穴
+
+### 1. 初期価格の誤り
+
+高すぎる場合: アービトラージャーが mintB を枯渇させます。低すぎる場合: アービトラージャーが mintA を枯渇させます。どちらの場合も、リバランスのコストを負担することになります。署名前に市場レートと照合して確認してください。
+
+### 2. メインネットで優先手数料を忘れる
+
+優先手数料なしでは、混雑時にプール作成トランザクションの着地が 60 秒を超えて期限切れになることがあります。常に `computeBudgetConfig` に非ゼロの `microLamports` を設定してください。
+
+### 3. 初期流動性が不十分
+
+初期 LP 供給量は `sqrt(mintAAmount * mintBAmount)` です。両サイドが 10,000（最小単位）未満だと、LP mint の供給量が非常に少なくなり、その後の LP 計算で端数処理が問題になります。各サイドに少なくとも 10,000 以上をシードしてください。
+
+### 4. 重複プール
+
+CPMM は AmmConfig が異なる限り、同じ `(mintA, mintB)` ペアの複数プールを許可します。SDK は警告しますが作成をブロックしません。同じ手数料ティアの重複プールは TVL を分断して流動性を損ないます。事前に既存プールを確認してください:
+
+```ts
+const existing = await raydium.api.fetchPoolByMints({
+  mint1: mintA.address,
+  mint2: mintB.address,
+});
+```
+
+### 5. パーミッション付き mint
+
+`freeze_authority` を持つ mint はプールのボールトをフリーズできます — すべての LP がロックされます。主要な mint（USDC など）は発行者がフリーズ可能ですが、発行者を信頼する LP にとっては通常問題ありません。未知の mint については、重要な流動性を提供する前に freeze authority が null または適切なマルチシグであることを確認してください。
+
+## 関連リンク
+
+- [`products/cpmm/accounts`](/ja/products/cpmm/accounts) — PoolState レイアウト。
+- [`products/cpmm/instructions`](/ja/products/cpmm/instructions) — `initialize` インストラクション。
+- [`products/cpmm/code-demos`](/ja/products/cpmm/code-demos) — 追加の SDK サンプル。
+- [`user-flows/add-remove-liquidity`](/ja/user-flows/add-remove-liquidity) — プール作成後の次のステップ。
+
+ソース:
+
+- Raydium SDK v2 の `cpmm.createPool` ヘルパー。
+- `api-v3.raydium.io` プールエンドポイントによる作成後の検証。

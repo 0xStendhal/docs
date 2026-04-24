@@ -1,0 +1,161 @@
+---
+title: "Routing-Mathematik"
+description: "Der Router führt selbst keine Preisberechnungen durch; jeder Hop delegiert an die Kurve seines Pool-Programms. Multi-Hop-Slippage summiert sich; CLMM-Hops verwenden limit_prices."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/products/routing/math)
+</Info>
+
+## Der Router führt keine Mathematik durch
+
+Das Routing-Programm **implementiert keinerlei Preislogik**. Es ist ein reiner Orchestrator: Es akzeptiert eine Route, übergibt Konten an untergeordnete Programme und verkettet Token-Flows.
+
+Jeder Hop berechnet den Preis anhand der Kurve seines eigenen Pool-Programms:
+
+- **AMM v4-Hops:** verwenden die Constant-Product-Formel (`x · y = k`) mit OpenBook-Hybrid-Pricing. Siehe [`products/amm-v4/math`](/de/products/amm-v4/math).
+- **CPMM-Hops:** verwenden die Constant-Product-Formel mit konfigurierbaren Gebührentarifen. Siehe [`products/cpmm/math`](/de/products/cpmm/math).
+- **CLMM-Hops:** verwenden die konzentrierte Liquiditäts-Tick-Mathematik. Siehe [`algorithms/clmm-math`](/de/algorithms/clmm-math).
+- **Stable-Hops:** verwenden die Stable-Swap-Kurve für gleichartige Assets. Siehe [`products/stable/math`](/de/products/stable/math).
+
+Die einzige Beteiligung des Routers ist:
+
+1. Aufruf der Swap-Instruktion jedes Pools via CPI.
+2. Erfassen des Ausgabebetrags.
+3. Weitergabe als Eingabebetrag an den nächsten Hop.
+4. Überprüfung des endgültigen Ausgabebetrags gegen das Slippage-Limit des Aufrufers.
+
+## Slippage-Kompoundierung
+
+Bei einer Multi-Hop-Route summiert sich der Slippage bei jedem Hop. Ein geringer Slippage bei Hop 1 führt zu einem größeren Slippage bei Hop 2, da das Volumen in Hop 2 bereits reduziert ist.
+
+**Beispiel:**
+
+```
+Route: USDC → SOL → STEP
+
+Pool 1 (USDC / SOL):
+  Input: 1000 USDC
+  Slippage: 1% (spot would give 0.5 SOL, but you get 0.495 SOL)
+  Output: 0.495 SOL
+
+Pool 2 (SOL / STEP):
+  Input: 0.495 SOL (already reduced)
+  Slippage: 1% (spot would give 495 STEP, but you get 490 STEP)
+  Output: 490 STEP
+
+Total effective slippage on USDC → STEP: 1.99%, not 1% + 1% = 2%.
+```
+
+Wenn du `minimum_amount_out` angibst, vergleicht der Router deinen endgültigen Output mit diesem globalen Limit. Jeder Hop prüft auch seinen eigenen Swap gegen seine lokale Gebührenstruktur, aber der Router stellt die Route nicht neu in der Mitte an – du musst die Route vorab berechnen und ausreichend Slippage-Toleranz einkalkulieren.
+
+## CLMM-Hops und limit_prices
+
+Für jeden Hop in einen CLMM-Pool prüft der Router, ob der aktuelle `sqrt_price_x64` des Pools innerhalb eines festgelegten Rahmens liegt. Die Grenzen werden als `VecDeque<u128>` namens `limit_prices` übergeben:
+
+- Ein `sqrt_price_x64` pro CLMM-Hop in der Route.
+- `sqrt_price_x64` ist die tickbasierte Preisdarstellung, die von CLMM verwendet wird. Siehe [`algorithms/clmm-math`](/de/algorithms/clmm-math) für die Definition.
+- Der Router erzwingt:
+
+```
+  sqrt_price_lower <= pool.sqrt_price_x64 <= sqrt_price_upper
+```
+
+für jeden CLMM-Hop und lehnt den Swap ab, wenn der Preis außerhalb der Grenzen liegt.
+
+### Instruktionsvarianten und limit_prices
+
+- **`SwapBaseInWithUserAccount`, `SwapBaseOutWithUserAccount` (Legacy, Tags 0 und 1):** die `limit_prices`-VecDeque ist **erforderlich**. Eine leere Deque wird mit einem Fehler abgelehnt, wenn ein Hop ein CLMM-Pool ist. Du musst einen Preis pro CLMM-Hop in der richtigen Reihenfolge angeben.
+
+- **`SwapBaseIn`, `SwapBaseOut` (Aktuell, Tags 8 und 9):** die `limit_prices`-VecDeque ist **optional**. Eine leere Deque wird stillschweigend ignoriert; es wird keine Preisüberprüfung durchgeführt. Neuer Code sollte diese verwenden.
+
+### Aufbau von limit_prices
+
+Für eine Route mit M CLMM-Hops sollte die Deque genau M Einträge enthalten. Ordne sie nach Hop:
+
+```
+limit_prices = [
+  sqrt_price_for_first_clmm_hop,
+  sqrt_price_for_second_clmm_hop,
+  ...
+]
+```
+
+### Wann limit_prices geprüft werden
+
+Der `sqrt_price_x64` ist eine Momentaufnahme des aktuellen Preises des Pools. Er ändert sich kontinuierlich, während Swaps ausgeführt werden. Du solltest:
+
+1. Den aktuellen On-Chain-Zustand des Pools abrufen.
+2. Akzeptable Grenzen berechnen (z. B. ±0,5 % des aktuellen Preises).
+3. Diese Grenzen in `limit_prices` kodieren.
+4. Die Grenzen in deine Router-Instruktion aufnehmen.
+
+Wenn der Preis des Pools vor dem Abschluss der Transaktion über deine Grenzen hinausdriftet, wird der Router sie ablehnen.
+
+## Gebührenbehandlung
+
+Jeder Pool erhebt seine eigene Gebühr gemäß seiner Konfiguration:
+
+- **AMM v4:** 0,25 % (fest), aufgeteilt zwischen LP, Protokoll und Fonds.
+- **CPMM:** konfigurierbar pro `AmmConfig` (Standard 0,25 %, Aufteilung variiert je nach Tier).
+- **CLMM:** konfigurierbar pro Pool, vom Eingabebetrag abgezogen.
+- **Stable:** wie AMM v4, 0,25 % Aufteilung.
+
+Der Router **erhebt keine eigene Gebühr**. Die gesamte Gebührenbehandlung wird an jeden untergeordneten Pool delegiert. Der Output von Hop N hat die Gebühr dieses Hops bereits abgezogen.
+
+Siehe die Gebührendokumentation der einzelnen Pools:
+
+- [`products/amm-v4/fees`](/de/products/amm-v4/fees)
+- [`products/cpmm/fees`](/de/products/cpmm/fees)
+- [`products/clmm/fees`](/de/products/clmm/fees) (falls verfügbar)
+- [`products/stable/fees`](/de/products/stable/fees) (falls verfügbar)
+
+## Multi-Hop-Abrechnungsbeispiel
+
+Angenommen, du routest USDC → SOL → STEP über zwei Constant-Product-Pools, jeweils mit einer Gebühr von 0,25 %:
+
+```
+Input: 1000 USDC
+Pool 1 (USDC/SOL):
+  Fee taken: ceil(1000 * 0.25%) = 2.5 USDC
+  Net input to curve: 997.5 USDC
+  Curve output (before slippage): 0.5 SOL
+  Slippage margin: assume 1%, so you get ~0.495 SOL
+
+Pool 2 (SOL/STEP):
+  Input: 0.495 SOL
+  Fee taken: ceil(0.495 * 0.25%) ≈ 0.001 SOL
+  Net input to curve: 0.494 SOL
+  Curve output: ~494 STEP
+  Slippage margin: 1%, so you get ~489 STEP
+
+Final output: ~489 STEP
+```
+
+Der Router überprüft:
+
+```
+489 >= minimum_amount_out  // specified by caller
+```
+
+Falls falsch, schlägt die gesamte Route atomar fehl.
+
+## Überlegungen zur Präzision
+
+Wie alle Solana-Programme verwendet der Router Integer-Arithmetik:
+
+- Alle Beträge sind `u64` (Lamports oder kleinste Token-Einheiten).
+- Kurvenberechnungen verwenden `u128`-Zwischenwerte, wo nötig, um Überlauf zu vermeiden.
+- Rundungskonventionen hängen vom untergeordneten Programm ab. Der Router rundet nicht erneut.
+
+Wenn ein Hop aufgrund extremer Preisverhältnisse einen Nullbetrag erzeugt (z. B. Swap von 1 Lamport in einem 1B:1-Pool), propagiert der Router diese Null an den nächsten Hop, der sie möglicherweise als unzureichend ablehnt. Siehe die Fehlercodes des jeweiligen Pools.
+
+## Wie es weitergeht
+
+- [`products/amm-v4/math`](/de/products/amm-v4/math) — Constant-Product-Mathematik.
+- [`products/cpmm/math`](/de/products/cpmm/math) — CPMM Constant-Product mit Token-2022.
+- [`algorithms/clmm-math`](/de/algorithms/clmm-math) — Preisgestaltung für konzentrierte Liquidität.
+- [`products/stable/math`](/de/products/stable/math) — Stable-Swap-Kurve.
+- [`products/routing/code-demos`](/de/products/routing/code-demos) — Beispiele für Preisabfragen vor dem Routing.

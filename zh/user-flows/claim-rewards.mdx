@@ -1,0 +1,202 @@
+---
+title: "领取奖励"
+description: "从 Raydium Farm 收割奖励，以及从 CLMM 仓位收集手续费和奖励。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/user-flows/claim-rewards)
+</Info>
+
+<Info>
+  奖励会自动累积，以"待领取"状态挂起，直到你主动领取为止。本页介绍两种领取方式：**Farm 收割**（针对已质押的 Farm 仓位）和 **CLMM 收集**（针对集中流动性仓位，包含 swap 手续费和可选奖励流）。
+</Info>
+
+## Farm 收割
+
+### 累积方式
+
+对于每个活跃奖励流 `i`：
+
+```
+pending_i = user_stake × (reward_per_share_i_now - user.reward_debt_i) / 2^64
+```
+
+`reward_per_share` 根据 `emission_per_second / total_staked × elapsed` 持续增加。只要持有质押，待领余额就会不断增长；收割时将其转入你的钱包并重置债务。
+
+### 界面操作
+
+1. 访问 [raydium.io/portfolio](https://raydium.io/portfolio) 查看你的 Farm 仓位。
+2. 点击 **Harvest**。界面会显示每个奖励流的待领金额。
+3. 确认。一笔交易即可一次性收割所有奖励流。
+
+收割不会提取质押——你的 LP 仍处于质押状态，收割后继续累积奖励。
+
+### 编程方式
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({ connection, owner, cluster: "mainnet" });
+
+// 1. 从 API 查找用户已质押的仓位。
+const positions = await fetch(
+  `https://api-v3.raydium.io/positions/staking?wallet=${owner.publicKey.toBase58()}`
+).then(r => r.json());
+
+// 2. 按 Farm 逐一收割。
+for (const p of positions.data.stakings) {
+  const { execute } = await raydium.farm.harvest({
+    farmId:     p.farmId,
+    txVersion:  TxVersion.V0,
+    computeBudgetConfig: { units: 300_000, microLamports: 50_000 },
+  });
+  const { txId } = await execute({ sendAndConfirm: true });
+  console.log("Harvested from", p.farmId, "- tx:", txId);
+}
+```
+
+### 存款 + 收割合并
+
+Farm v6 的 `deposit` / `withdraw` 指令会在执行过程中自动结算待领奖励（程序会根据最新的 per-share 计数器更新每个奖励流的 `reward_debt`）；SDK 辅助函数会自动将结算金额转入你的奖励 ATA。如果你打算先收割再追加存款，只需一次 `amount: X` 的存款操作即可在一笔交易中完成两件事：
+
+```ts
+await raydium.farm.deposit({
+  farmId,
+  amount: new BN(10_000_000),   // depositing 10 LP
+  txVersion: TxVersion.V0,
+});
+// This auto-harvests any pending rewards before adjusting stake.
+```
+
+`withdraw` 同理。如果你只想收割（不改变质押量），可以向 `deposit` 传入 `amount: 0`，或直接使用 `harvest`。
+
+## CLMM 收集手续费
+
+CLMM 仓位在两个池子 mint 上均可赚取 **swap 手续费**。手续费以 `tokenFeesOwedA` 和 `tokenFeesOwedB` 的形式累积在仓位 PDA 上，收集时转入你的钱包。
+
+### 界面操作
+
+1. 进入 [Portfolio 页面](https://raydium.io/portfolio) → CLMM 板块 → 你的仓位。
+2. 点击仓位卡片上的 **Collect Fees**。
+3. 确认。
+
+### 编程方式
+
+```ts
+const pool = await raydium.clmm.getPoolInfoFromRpc({ poolId });
+const position = await raydium.clmm.getPositionInfo({ nftMint });
+
+const { execute } = await raydium.clmm.collectFee({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: nftMint,
+  txVersion:       TxVersion.V0,
+  computeBudgetConfig: { units: 200_000, microLamports: 50_000 },
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+### 何时收集
+
+只要仓位在价格区间内，手续费就会持续累积。收集不会自动复利——收集到的手续费进入你的钱包，不会重新注入仓位。若要复利：
+
+1. 收集手续费。
+2. 将一侧代币 swap 成另一侧以平衡比例。
+3. 使用重新平衡后的金额调用 `increasePositionFromBase`。
+
+有第三方自动复利工具通过 CPI 实现这一流程。vault 模式详见 [`integration-guides/cpi-integration`](/zh/integration-guides/cpi-integration)。
+
+## CLMM 收集奖励
+
+如果池子设有奖励流（可选，由池子创建者配置），奖励会按仓位单独累积，与手续费分开。
+
+```ts
+const { execute } = await raydium.clmm.collectRewards({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: nftMint,
+  txVersion:       TxVersion.V0,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+### 合并收集手续费和奖励
+
+大多数用户希望在一笔交易中同时完成两者。使用 `harvestAllRewards`：
+
+```ts
+await raydium.clmm.harvestAllRewards({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: nftMint,
+  txVersion:       TxVersion.V0,
+});
+```
+
+这会在单笔交易中同时发出 `collectFee` 和 `collectRewards`。
+
+## 时机与 Gas 经济性
+
+一次收割约花费 ~\$0.003 优先费（适中费率下约 0.00002 SOL）。以 APR 为参考框架：
+
+- **每日收割**：每月约 \$1 手续费。适合质押量 >\$5k 的情况。
+- **每周收割**：每月约 \$0.14。适合大多数用户。
+- **每月收割**：每月约 \$0.04。适合小额仓位。
+
+如果待领奖励的价值不足优先费的 10 倍，跳过本次收割，让奖励继续累积。奖励没有截止时间，不会过期。
+
+## 常见陷阱
+
+### 1. 在奖励流结束前夕收割
+
+如果奖励流在你有未领余额时结束，不会有任何损失——该奖励流的待领余额只是停止增长。你仍可在 Farm 管理员调用 `withdrawReward` 回收剩余 vault 余额之前随时领取（管理员通常会为用户保留剩余金额；仅在紧急关闭时才需关注此问题）。
+
+### 2. 奖励 mint 上的转账手续费
+
+收割带有转账手续费的 Token-2022 奖励时，实际到账金额少于待领余额显示值。界面应显示扣费后的净额。如果你直接调用程序，请自行计入手续费。
+
+### 3. 缺少 `user_ledger` / 仓位 PDA
+
+长期未操作后首次收割可能因 `AccountNotFound` 失败——如果你的 user_ledger 从未被创建（例如你只收到过空投质押，从未主动存款）。解决方法：先执行一次 `deposit` 存入 0 以初始化 ledger，再进行收割。
+
+### 4. CLMM 奖励需要 remaining accounts
+
+`collectRewards` 需要为每个活跃奖励流提供 remaining accounts：`(reward_vault, user_reward_ata)` 对。SDK 会自动处理；手动构建指令时经常漏掉而导致回滚。
+
+### 5. 优先费过低
+
+网络拥堵时，收割交易会在队列中等待。如果你的奖励发放对时间敏感（例如具有自动复利机会的池子），请临时提高优先费。
+
+### 6. 跨多个 Farm 批量领取
+
+从 10 个以上 Farm 批量收割时，若每个 Farm 有多个奖励流，可能触及交易大小限制。请拆分为多笔交易，每笔处理 3–5 个 Farm。
+
+## 验证
+
+收割后：
+
+```ts
+// Your reward mint balance should have increased.
+const pre  = /* previously recorded */;
+const post = await connection.getTokenAccountBalance(userRewardAta);
+console.log("Received:", Number(post.value.uiAmount) - Number(pre.uiAmount));
+
+// Farm pending should reset.
+const farm = await raydium.farm.fetchFarmInfo({ farmId });
+const userLedger = await raydium.farm.fetchUserLedger({ farmId, owner });
+// userLedger.reward_debts should now equal farm.reward_per_share × userLedger.deposited
+```
+
+## 相关链接
+
+- [`products/farm-staking/instructions`](/zh/products/farm-staking/instructions) — 收割指令详情。
+- [`products/clmm/fees`](/zh/products/clmm/fees) — CLMM 内置奖励机制。
+- [`integration-guides/cpi-integration`](/zh/integration-guides/cpi-integration) — 自动复利 vault。
+- [`integration-guides/wallet-integration`](/zh/integration-guides/wallet-integration) — 在钱包 UI 中展示待领奖励。
+
+来源：
+
+- Raydium SDK v2 `farm.harvest` / `clmm.collectFee` / `clmm.collectRewards`。

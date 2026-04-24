@@ -1,0 +1,146 @@
+---
+title: "LaunchLab 概要"
+description: "Raydiumのボンディングカーブ型ローンチベニューがどのように機能するか：卒業前のカーブに対するトレーディング、卒業をトリガーする資金調達しきい値、そして標準CPMMプールへの自動マイグレーション。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/launchlab/overview)
+</Info>
+
+## LaunchLabが解決する問題
+
+LaunchLab以前は、Raydiumで新しいトークンをローンチするためには、作成者がペアの両サイドにAMMプールを事前にシードする必要がありました。つまり、チームは自腹でクオートサイドの流動性（SOLまたはUSDC）を提供しなければなりませんでした。これは資金力のあるプロジェクトに有利であり、初期資本によってローンチパッドのメカニズムへのアクセスが制限されていました。
+
+LaunchLabはその最初のステップを**ボンディングカーブ**で置き換えます。トークンはクオートミント（通常はSOLまたはUSDC）で価格設定されたカーブに対してデプロイされます。購入者はクオートをカーブに送ることでトークンを取得し、カーブはカーブの数式と現在の供給量によって決定される価格でベーストークンをアトミックにミントまたはリリースします。事前にシードされた流動性は不要です。
+
+カーブが実際のAMMプールの流動性の数式に見合う十分なクオートを集めると、**卒業（Graduate）**します。プログラムはカーブのベースリザーブとクオートリザーブでシードされたCPMMプールをメインネット上に作成し、その時点からトレーディングはAMMに移行します。
+
+## ライフサイクル
+
+```
+             ┌───────────────────────┐
+creator  ──▶ │  Initialize (Launch)  │   ▸ mints the base token, funds the curve vaults,
+             │                        │     sets curve params and graduation threshold
+             └───────────┬────────────┘
+                         │
+                         ▼
+             ┌───────────────────────┐       repeated N times
+             │   Buy  /  Sell        │ ◀─── traders interact with the curve
+             └───────────┬────────────┘
+                         │ curve quote_reserve
+                         │ crosses threshold
+                         ▼
+             ┌───────────────────────┐   ▸ snapshots curve state
+             │      Graduate         │   ▸ deploys CPMM pool seeded with curve reserves
+             │                        │   ▸ locks / burns remaining base supply per policy
+             └───────────┬────────────┘
+                         │
+                         ▼
+             ┌───────────────────────┐
+             │   CPMM pool live      │   ▸ standard CPMM behavior going forward
+             └───────────────────────┘
+```
+
+すべてのローンチはこのシーケンスをちょうど1回通過します。`Buy`と`Sell`は中間フェーズでユーザーが呼び出せる唯一の命令です。`Graduate`はパーミッションレス（しきい値を超えれば誰でも呼び出せる）ですが、実際にはSDKがしきい値を超えるトランザクション内で自動的に呼び出します。
+
+## 2つの固定パーティ
+
+LaunchLabの状態には2つの特別なアカウントがあります：
+
+- **ベースミント** — ローンチされるトークン。そのミント権限は卒業まではLaunchLabプログラムが保持し、卒業後は失効します。
+- **クオートミント** — 担保。常にメインストリームのミント（SOL / USDC / RAY）。ローンチコンフィグは`Initialize`時に1つを選択し、変更することはできません。
+
+さらに2つのバルト：
+
+- **`base_vault`** — カーブに事前ミントされたがまだ売却されていないベース供給の一部を保持します。ユーザーが購入するにつれて減少します。
+- **`quote_vault`** — 購入者が支払ったクオートを蓄積します。ユーザーが購入するにつれて増加します。このバランスが卒業しきい値と照合されます。
+
+## 価格モデル
+
+LaunchLabは複数のカーブ数式をサポートしています（[`bonding-curve`](/ja/products/launchlab/bonding-curve)を参照）。最も一般的なのは、Pump.fun / Curve.fi / Bancorの系統に類似した**二次**ボンディングカーブです：
+
+```
+price(s) = k × (s / S_max)²     (or similar — exact formula is curve-config dependent)
+```
+
+ここで`s`はユーザーにすでに売却されたベースの量、`S_max`はカーブの最大供給量です。価格は購入のたびに単調に上昇し、売却のたびに下落します。プログラムはAMMで積分されたコストを正確に計算するため、任意のサイズの購入に対して正確な積分量が返されます。カーブ自体の凸性を超えた取引ごとのスリッページはありません。
+
+## 卒業（Graduate）
+
+ローンチは`quote_vault.balance ≥ graduation_threshold`のときに卒業します。しきい値は`Initialize`時に設定され、通常、卒業時にカーブの暗示価格が集めたリザーブでAMMプールが開く価格と一致するように選ばれます。具体的には：
+
+```
+threshold ≈ S_graduate × price(S_graduate) × f
+```
+
+ここで`S_graduate`はすでに売却されたベース量、`price(S_graduate)`はその時点でのカーブの限界価格、`f`は手数料ライン（1〜2%）を考慮するための小さな係数です。
+
+卒業時：
+
+1. プログラムは`(base_vault_remaining, quote_vault)`をスナップショットします。
+2. これら2つのリザーブを使ってCPMM `CreatePool` CPIを呼び出し、プログラム所有の権限（通常はポリシーに従ってバーン/ロック）に初期LPをミントします。
+3. ベースミントのミント権限を失効させます（これ以降ベーストークンをミントできなくなります）。
+4. `LaunchState.status`が`Graduated`に変わります。
+
+卒業後、`Buy`と`Sell`は拒否されます。トレーディングは結果として得られるCPMMプールで継続され、他のRaydiumのCPMMプールと区別がつきません。
+
+## 手数料
+
+カーブフェーズでは、各`Buy`と`Sell`に以下の間で分割される手数料が発生します：
+
+- **カーブLPサイド** — カーブの暗示`k`を増加させ、後の購入者に利益をもたらします（より厳しい価格）。
+- **プロトコル** — LaunchLabの管理者に蓄積され、`CollectFees`で収集されます。
+- **クリエイター** — オプションで、`Initialize`時に設定可能。一部のローンチは進行中の収益ストリームとしてクリエイターに取り分を向けます。
+
+デフォルトのレートは[`bonding-curve`](/ja/products/launchlab/bonding-curve)に記載されています。正確な分割は`LaunchState.fees`に保存されており、ローンチごとに異なる場合があります。
+
+卒業後の手数料は、プールが作成されたCPMMコンフィグ（通常は`AmmConfig[0]`、0.25%ティア）に従います。
+
+## 卒業後にLPを誰が保有するか？
+
+LaunchLabはいくつかの卒業後LPポリシーをサポートしています：
+
+- **バーン** — LPはデッドアドレスにミントされます。プールは永続的になり、誰も流動性を除去できません。
+- **ロック** — LPは時間ロックエスクローにミントされ、ベスティング期間後にクリエイターにリリースされます。
+- **クリエイターへの即時付与** — パーミッション付きローンチにのみ使用されます。
+
+ポリシーは`Initialize`時に設定され、変更できません。ほとんどのオープンローンチは**バーン**を使用します。一度プールが存在すると、その流動性は永遠にそこに存在します。
+
+## 重要な不変条件
+
+- **ベースミントは卒業後インフレーションがありません。** `mint_authority`は失効し、`freeze_authority`は一度も設定されませんでした。
+- **Token-2022は`initialize_with_token_2022`でサポートされています。** 標準の`Initialize` / `InitializeV2`はSPL Tokenローンチを作成し、専用の`InitializeWithToken2022`命令はToken-2022をベースミントとするローンチを作成します（オプションの`TransferFeeConfig`付き）。Token-2022ローンチはCPMMプールに卒業しなければなりません。SPL Tokenのみに対応しているAMM v4には卒業できません。
+- **カーブ状態は一方向で単調です。** `base_sold`はBuy中にのみ上昇し、`quote_vault`はBuy中にのみ上昇します（Sell中は下落し、対称的に`base_sold`も減少します）。プログラムはカーブが負になることを決して許しません。
+- **卒業は一方通行のゲートです。** 卒業後のトレーディングがAMMプールの価格を卒業価格以下に押し下げても、ローンチはカーブに戻りません。
+
+## LaunchLabを使用するタイミング
+
+- 事前の市場がない新しいトークンをローンチする場合。
+- オープニングのCPMM価格を事前に宣言するのではなく、市場が決定するようにしたい場合。
+- チーム自身を含む誰もが同じカーブ決定価格で購入できるようにしたい場合（インサイダーへの割引による事前割り当てではなく）。
+
+LaunchLabを使用**しない**でください：
+
+- 既存の市場を持つトークン（CPMMで直接`CreatePool`を使用してください）。
+- オープニングのAMM価格を正確にコントロールする必要があるローンチ（慎重なカーブコンフィグで近似できますが、メカニズムはまだカーブ駆動です）。
+- LaunchLabがホワイトリストに載せていないToken-2022拡張を必要とするトークン（ローンチプログラムはToken-2022パスでも`TransferHook`や`PermanentDelegate`などの拡張を拒否します）。
+
+## 章の内容
+
+- [`bonding-curve`](/ja/products/launchlab/bonding-curve) — カーブの数式、コストと収益の計算、卒業しきい値の導出。
+- [`accounts`](/ja/products/launchlab/accounts) — `LaunchConfig`、`LaunchState`、バルト、権限PDA。
+- [`instructions`](/ja/products/launchlab/instructions) — `Initialize`、`Buy`、`Sell`、`Graduate`、`CollectFees`、`SetParams`。
+- [`code-demos`](/ja/products/launchlab/code-demos) — エンドツーエンドのTypeScriptサンプル。
+
+## 次に進む場所
+
+- [`products/cpmm/overview`](/ja/products/cpmm/overview) — ローンチが卒業した後に何が起こるか。
+- [`user-flows/create-cpmm-pool`](/ja/user-flows/create-cpmm-pool) — カーブを必要としないトークンの代替パス。
+- [`reference/program-addresses`](/ja/reference/program-addresses) — LaunchLabのプログラムID。
+
+ソース：
+
+- [Raydium SDK v2 `LaunchLab`モジュール](https://github.com/raydium-io/raydium-sdk-V2)（IDLは`src/raydium/launchpad/`以下）。
+- LaunchLabプログラムのソースは現在スタンドアロンリポジトリとして公開されていません。上記SDKにバンドルされているIDLが正規のインターフェースです。

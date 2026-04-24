@@ -1,0 +1,202 @@
+---
+title: "어그리게이터 통합"
+description: "Raydium 풀 탐색, CPMM / CLMM / AMM v4에 걸친 가격 산출, 그리고 적절한 프로그램 집합을 통한 원자적 스왑 라우팅 방법. DEX 어그리게이터 및 지갑 스왑 UI 개발자를 위해 작성되었습니다."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/integration-guides/aggregator)
+</Info>
+
+<Info>
+  어그리게이터의 역할은 사용자에게 많은 풀에 걸쳐 최선의 가격을 제공하는 것입니다. 단일 입력을 여러 풀 경로에 나누어 실행하고, 이를 원자적으로 처리합니다. 이 페이지는 그 작업 중 Raydium에 특화된 부분인 탐색(discovery), 가격 산출(quoting), 트랜잭션 조립(transaction assembly)을 다룹니다.
+</Info>
+
+## 탐색(Discovery)
+
+### 풀 목록 확보
+
+각 제품별 Raydium 라이브 풀 전체 목록이 필요합니다. 세 가지 옵션:
+
+1. **REST API** (가장 간단): `GET https://api-v3.raydium.io/pools/info/list?poolType=all&pageSize=1000&page=1` 는 1000개 단위로 풀을 반환합니다. 전부 확보할 때까지 페이지를 넘기세요. 1–5분 단위로 캐시하세요.
+2. **온체인 스캔**: CPMM, CLMM, AMM v4 프로그램 ID에 대해 상태 계정 discriminator로 필터링하여 `getProgramAccounts`를 실행합니다. RPC 시간 약 10초로 거의 모든 라이브 풀을 얻을 수 있습니다. API가 다운되거나 rate-limit에 걸렸을 때 유용합니다.
+3. **하이브리드**: API를 주요 소스로 사용하고, 매일 온체인 스캔을 보조 검증 수단으로 활용합니다. 팀은 API를 포괄적으로 유지하기로 약속하지만, 직접 CPI(프론트엔드 없이)로 생성된 풀은 간혹 지연될 수 있습니다.
+
+### Mint 쌍 조회
+
+특정 `(mintA, mintB)` 쌍에 대해서는 `GET /pools/info/mint?mint1=...&mint2=...&poolType=all&sort=liquidity`를 사용하세요. 모든 수수료 티어와 제품 유형의 풀을 반환합니다. 거래량이 많은 mint에서는 쌍당 최대 약 10개의 결과가 나올 수 있습니다. TVL로 정렬하여 상위 몇 개를 라우팅에 사용하세요.
+
+## 가격 산출(Quoting)
+
+가격 산출 수학은 제품마다 다릅니다. SDK의 순수 수학 함수를 사용하여 재구현을 피하세요:
+
+```ts
+// CPMM
+const cpmmQuote = raydium.cpmm.computeAmountOut({
+  poolInfo: cpmmPool,
+  amountIn,
+  mintIn,
+  mintOut,
+  slippage: 0,        // compute exact expected; layer slippage at route level
+});
+
+// CLMM — crosses ticks; deterministic but more expensive.
+// `computeAmountOutFormat` is the canonical helper exposed via `PoolUtils` in
+// raydium-sdk-v2: the `*Format` suffix signals that it returns the output
+// pre-shaped for transaction building (including `remainingAccounts` for tick arrays).
+const { output: clmmOut, remainingAccounts } = PoolUtils.computeAmountOutFormat({
+  poolInfo:  clmmPool,
+  poolState: clmmPoolState,
+  tickArrayCache,
+  amountIn,
+  tokenIn:   mintIn,
+  slippage:  0,
+});
+
+// AMM v4
+const ammV4Quote = raydium.liquidity.computeAmountOut({
+  poolInfo: ammV4Pool,
+  amountIn,
+  mintIn: mintIn,
+  mintOut: mintOut,
+  slippage: 0,
+});
+```
+
+세 가지 모두 반환값: `{ amountOut, fee, priceImpact, minAmountOut }`. 어그리게이터 비교에는 `amountOut`(슬리피지 이전)을 사용하세요.
+
+### 캐시 신선도
+
+풀 상태는 빠르게 오래됩니다. 권장 신선도 목표:
+
+| 풀 유형 | 재조회 주기 | 이유 |
+|-----------|---------------------|-----|
+| TVL `<$100k` CPMM | `<10s` | 매 거래마다 예치금이 변동됩니다. |
+| TVL `>$10M` CPMM | 30–60s | 예치금이 지배적이며 소규모 거래는 노이즈입니다. |
+| CLMM | `<30s` | 틱 경계; 단일 대형 거래가 유동성을 재구성할 수 있습니다. |
+| AMM v4 | `<30s` | OpenBook 측 변동이 vault에 포착되지 않습니다. |
+
+인터랙티브 레이턴시에서 가격을 산출하는 어그리게이터라면, 각 관련 풀 상태에 WebSocket 계정 업데이트(`accountSubscribe`)를 구독하세요. 폴링 모델에서 푸시 모델로 전환됩니다.
+
+### Token-2022 조정
+
+라우트의 mint에 Token-2022 전송 수수료가 있으면, 가격 산출 수학은 [`algorithms/token-2022-transfer-fees`](/ko/algorithms/token-2022-transfer-fees)에 따라 입출력을 조정해야 합니다. SDK는 `poolInfo.mintA.extensions.transferFeeConfig`가 채워져 있으면 이를 처리합니다. 가격을 신뢰하기 전에 `.extensions` 필드를 확인하세요.
+
+## 라우팅(Routing)
+
+### 단일 풀 라우트
+
+대부분의 라우트는 단일 풀입니다. `amountOut`이 가장 높은 풀을 선택하세요. 여러 풀이 비슷하다면 수수료 티어(낮을수록 좋음), 그 다음 TVL(높을수록 안전)로 타이브레이크하세요.
+
+### 분할 라우팅
+
+단일 풀에서 가격 영향이 5% 이상인 대규모 거래의 경우, 풀을 분산시키세요. 간단한 탐욕적 알고리즘:
+
+```
+remaining = amountIn
+routes    = []
+while remaining > 0:
+    best_pool, best_size = argmax over pools of:
+        marginal_out_per_in(pool, current_size_toward_pool + epsilon)
+    size = min(remaining, best_pool.max_size_at_target_impact)
+    routes.append((best_pool, size))
+    remaining -= size
+```
+
+이는 총 가격 영향을 최소화하는 라우팅 벡터 `[(pool_A, 0.6), (pool_B, 0.3), (pool_C, 0.1)]`를 생성합니다. 적절한 볼록 최적화 솔루션(예: 풀 간 한계 가격 균등화)은 실제로 탐욕적 결과와 약 1% 이내입니다.
+
+### 멀티홉 라우트
+
+직접 `USDC-SOL` 풀이 좋은 가격을 제공하지 않을 때(드묾), 두 개의 별도 풀을 통한 `USDC → RAY → SOL`이 일반적입니다. 홉별 슬리피지 한도를 적용하세요. 각 홉은 자체 `minAmountOut`을 적용합니다. [`algorithms/slippage-and-price-impact`](/ko/algorithms/slippage-and-price-impact) 참고.
+
+동일 풀에 대한 멀티홉(예: `SOL-USDC`에서 두 번 CLMM 홉)은 단일 홉에 비해 항상 비효율적입니다 — 이런 라우트는 생성하지 마세요.
+
+## 트랜잭션 조립(Transaction Assembly)
+
+### 단일 홉, 단일 풀
+
+SDK의 `raydium.trade.swap`을 직접 사용하세요:
+
+```ts
+const { execute } = await raydium.trade.swap({
+  poolKeys:        poolInfo,
+  amountIn,
+  amountOut:       quote.minAmountOut,
+  fixedSide:       "in",
+  inputMint:       mintIn,
+  txVersion:       TxVersion.V0,
+  computeBudgetConfig: {
+    units:         250_000,
+    microLamports: priorityFee,
+  },
+});
+```
+
+### 분할 및 멀티홉
+
+ATA + 명령어를 수동으로 조합하세요. 패턴:
+
+```
+[1] ComputeBudget set_compute_unit_limit
+[2] ComputeBudget set_compute_unit_price
+[3] createATA (if needed, once per mint the user doesn't hold)
+[4..N] SwapInstruction for each (pool, size) in routes
+[N+1] CloseAccount (if you wrap/unwrap SOL)
+```
+
+원자성을 위해 모두 하나의 트랜잭션 안에 담으세요. 주소 조회 테이블이 있는 V0의 3풀 분할은 일반적으로 약 1100바이트 안에 맞습니다. 4개 이상의 풀에서는 트랜잭션 크기 제한으로 인해 멀티-tx 또는 허브 mint에서의 통합이 필요합니다.
+
+### 원자성(Atomicity)
+
+어그리게이터는 원자성을 보장해야 합니다: 전체 라우트가 실행되거나 전혀 실행되지 않아야 합니다. Raydium의 스왑 명령어는 `ExceededSlippage` 시 되돌아가므로, 한 홉이 실패하면 멀티풀 라우트 전체가 되돌아갑니다. 추가 작업 없이 가능합니다.
+
+한 가지 예외: 라우트가 Raydium과 서드파티 DEX를 통과하는 경우, 해당 DEX도 슬리피지 초과 시 되돌아가는 모델인지 확인하세요. 일부 프로그램은 슬리피지 한도를 무시합니다(드묾).
+
+## 주의사항(Pitfalls)
+
+### 1. 오래된 가격
+
+사용자가 "125.43 RAY를 받습니다"를 보는 시점과 트랜잭션이 확정되는 시점 사이에 예치금이 변동될 수 있습니다. 제출 직전에 풀 상태를 다시 조회하고 재산출하세요. 새 가격이 1% 이상 나쁘면, 사용자에게 재확인을 요청하세요.
+
+### 2. 풀 블랙리스트
+
+일부 Raydium 풀은 전송 수수료가 99%로 설정되거나 양도 불가 extension이 있는 스캠 토큰입니다. REST API는 이를 태그합니다(`tags` 필드 참고). `scam` 또는 `honeypot` 태그가 붙은 풀은 건너뛰세요. Raydium의 태그 외에 자체 안전 검사를 추가하는 것이 바람직합니다.
+
+### 3. CLMM의 observation-state 요구사항
+
+CLMM `SwapV2`는 `observation_state` 계정이 필요합니다. SDK는 이를 자동으로 채워주지만, 수동으로 작성한 명령어에서는 이를 빠뜨리는 경우가 많아 프로그램이 `AccountNotFound`로 되돌아갑니다. 항상 포함하세요.
+
+### 4. 주소 조회 테이블(Address Lookup Tables)
+
+Raydium은 가장 많이 사용되는 계정(주요 mint, 프로그램 ID, AmmConfig)에 대한 공개 조회 테이블을 유지합니다. 어그리게이터는 이를 활용해야 합니다 — 트랜잭션당 약 100바이트를 절약하고 더 큰 라우트를 V0에 맞출 수 있습니다. LUT 주소 가져오기:
+
+```ts
+const raydiumLUTs = await raydium.getRaydiumLutAddresses();
+```
+
+### 5. 혼잡 처리
+
+트래픽이 많은 시간대에는 트랜잭션이 여러 블록 동안 mempool에 머물 수 있습니다. TX 만료 시 적극적인 재시도(되돌아감이 아닌 경우 — 되돌아감은 결정론적)를 권장합니다. SDK의 `sendAndConfirm` 옵션은 기본 재시도를 제공하며, 프로덕션 어그리게이터는 자체 로직(Jito 번들, 멀티-RPC 브로드캐스트)을 추가합니다.
+
+## 체크리스트
+
+라이브 전에 다음을 확인하세요:
+
+- [ ] 풀 탐색이 CPMM + CLMM + AMM v4를 포괄적으로 포함합니다.
+- [ ] 몇 가지 테스트 거래에서 가격이 Raydium 자체 UI 가격과 1 basis point 이내로 일치합니다.
+- [ ] 단일 풀에서 영향이 5% 이상인 거래에 분할 라우팅이 작동합니다.
+- [ ] 우선순위 수수료가 최근 풀 프로그램 수수료를 기준으로 산정됩니다([`integration-guides/priority-fee-tuning`](/ko/integration-guides/priority-fee-tuning) 참고).
+- [ ] Token-2022 전송 수수료가 계산되어 사용자에게 표시됩니다.
+- [ ] 슬리피지 초과 시 트랜잭션이 깔끔하게 되돌아갑니다.
+- [ ] 재시도 로직이 tx 만료(재시도)와 되돌아감(재시도 안 함)을 구분합니다.
+
+## 참고 링크
+
+- [`integration-guides/routing-and-mev`](/ko/integration-guides/routing-and-mev) — 샌드위치 저항, 번들.
+- [`integration-guides/priority-fee-tuning`](/ko/integration-guides/priority-fee-tuning) — compute-budget 명령어 크기 조정.
+- [`sdk-api/rest-api`](/ko/sdk-api/rest-api) — 풀 목록 엔드포인트.
+
+출처:
+
+- [Raydium SDK v2 `trade` 모듈](https://github.com/raydium-io/raydium-sdk-V2)

@@ -1,0 +1,334 @@
+---
+title: "CLMM 指令"
+description: "完整的 CLMM 指令参考：池生命周期、仓位管理、swap 及奖励流。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/clmm/instructions)
+</Info>
+
+<Info>
+  本页与 [`products/clmm/accounts`](/zh/products/clmm/accounts)（账户说明）和 [`products/clmm/math`](/zh/products/clmm/math)（数学说明）配套使用。本页是参数和账户顺序的权威参考；具体的字节布局以 IDL 为准。
+</Info>
+
+## 指令清单
+
+| 分组 | 指令 | 说明 |
+|------|------|------|
+| 管理员 | `CreateAmmConfig` | 定义新的费率档位。 |
+| 管理员 | `UpdateAmmConfig` | 修改现有档位的费率。 |
+| 管理员 | `UpdatePoolStatus` | 暂停/恢复池的操作。 |
+| 管理员 | `CreateSupportMintAssociated` | 将 Token-2022 mint 扩展配置加入白名单，以便在 CLMM 池中使用。 |
+| 管理员 | `CreateOperationAccount` | 初始化程序级操作账户（一次性操作）。 |
+| 管理员 | `UpdateOperationAccount` | 修改操作账户的白名单。 |
+| Pool | `CreatePool` | 初始化绑定到 `AmmConfig` 的 CLMM 池。 |
+| Position | `OpenPosition` / `OpenPositionV2` / `OpenPositionWithToken22Nft` | 铸造仓位 NFT。`OpenPositionV2` 取代 V1（更新的账户布局，含 bitmap 扩展槽）；`OpenPositionWithToken22Nft` 以 Token-2022 而非 SPL Token 发行仓位 NFT。新代码应使用 V2 或 Token-2022 变体。 |
+| Position | `IncreaseLiquidity` / `IncreaseLiquidityV2` | 向已有仓位增加流动性。 |
+| Position | `DecreaseLiquidity` / `DecreaseLiquidityV2` | 移除流动性；同时收取应得手续费。 |
+| Position | `ClosePosition` | 销毁 NFT 并关闭 `PersonalPositionState`。 |
+| Position | `CloseProtocolPosition` | 管理员：在所有引用该仓位的 `PersonalPosition` 记录关闭后，注销 `ProtocolPositionState` PDA。 |
+| Swap | `Swap` / `SwapV2` | 恒定流动性 swap；V2 增加对 Token-2022 vault 的支持。 |
+| Swap | `SwapRouterBaseIn` | 多跳 swap，由路由器使用。 |
+| 手续费 | `CollectProtocolFee` | 管理员提取协议手续费。 |
+| 手续费 | `CollectFundFee` | 管理员提取基金手续费。 |
+| 奖励 | `InitializeReward` | 向池附加新的奖励流。 |
+| 奖励 | `SetRewardParams` | 修改现有奖励的排放速率/结束时间。 |
+| 奖励 | `UpdateRewardInfos` | 将奖励增长结算到当前时间（每次 swap / 仓位变动时调用）。 |
+| 奖励 | `TransferRewardOwner` | 转移可设置或补充奖励流的权限。 |
+| 奖励 | `CollectRemainingRewards` | 奖励流 `end_time` 到期后，将未分配的代币归还给资助方。 |
+| 工具 | `InitTickArray` | 初始化 tick-array 账户（通常与 `OpenPosition` 捆绑）。 |
+
+大多数仅限管理员的指令（`CreateAmmConfig`、`UpdateAmmConfig`、`UpdatePoolStatus`、`CreateSupportMintAssociated`、`CreateOperationAccount`、`UpdateOperationAccount`、`CloseProtocolPosition`）受程序硬编码的 `admin` 公钥保护。奖励流管理员指令（`TransferRewardOwner`、`CollectRemainingRewards`）受奖励资助方保护，而非程序管理员。
+
+V2 后缀表示"支持 vault / NFT 上的 Token-2022，需要 bitmap 扩展槽"。SDK 默认为新池选择 V2。
+
+## `CreatePool`
+
+**参数**
+
+```
+sqrt_price_x64: u128           // initial price
+open_time:      u64            // swaps rejected before this time
+```
+
+**账户（简略）**
+
+| # | 名称 | W | S | 说明 |
+|---|------|---|---|------|
+| 1 | `pool_creator` | W | S | |
+| 2 | `amm_config` |   |   | 选择的费率档位。 |
+| 3 | `pool_state` | W |   | 在此 `init`。 |
+| 4 | `token_mint_0` |   |   | 已排序。 |
+| 5 | `token_mint_1` |   |   | |
+| 6 | `token_vault_0` | W |   | 在此 `init`，由池权限 PDA 持有。 |
+| 7 | `token_vault_1` | W |   | |
+| 8 | `observation_state` | W |   | 在此 `init`。 |
+| 9 | `tick_array_bitmap_extension` | W |   | 在此 `init`（V2）。 |
+| 10 | `token_program` |   |   | |
+| 11 | `token_program_2022` |   |   | |
+| 12 | `system_program`, `rent` |   |   | |
+
+**前置条件**
+
+- `token_mint_0 < token_mint_1`（按字节序）。
+- `amm_config.disable_create_pool == false`。
+- Mint 不被 Token-2022 扩展白名单拒绝。
+
+**后置条件**
+
+- `pool_state.sqrt_price_x64 = sqrt_price_x64`，`tick_current = floor(log_{1.0001}(price))`。
+- `pool_state.liquidity = 0`（尚无仓位）。
+
+## `OpenPositionV2` / `OpenPositionWithToken22Nft`
+
+在现有池中创建新仓位。
+
+**参数**
+
+```
+tick_lower_index: i32
+tick_upper_index: i32
+tick_array_lower_start_index: i32
+tick_array_upper_start_index: i32
+liquidity:  u128              // desired L (or 0 to use amounts below)
+amount_0_max: u64
+amount_1_max: u64
+with_metadata: bool           // write NFT metadata (Metaplex)
+base_flag: Option<bool>       // true = fit to amount0; false = fit to amount1
+```
+
+**账户（简略）**
+
+| # | 名称 | W | S |
+|---|------|---|---|
+| 1 | `payer` | W | S |
+| 2 | `position_nft_owner` |   |   |
+| 3 | `position_nft_mint` | W | S (keypair) |
+| 4 | `position_nft_account` | W |   | 持有 NFT 的用户 ATA。 |
+| 5 | `metadata_account` | W |   | Metaplex（可选，若 `with_metadata`）。 |
+| 6 | `pool_state` | W |   |
+| 7 | `protocol_position` | W |   | 如为该范围内第一个仓位则创建。 |
+| 8 | `tick_array_lower` | W |   | 未初始化则创建。 |
+| 9 | `tick_array_upper` | W |   | 同上。 |
+| 10 | `personal_position` | W |   | 在此创建。 |
+| 11 | `token_account_0`, `token_account_1` | W |   | 用户源 ATA。 |
+| 12 | `token_vault_0`, `token_vault_1` | W |   | |
+| 13 | `rent`, `system_program`, `token_program` |   |   | |
+| 14 | `associated_token_program` |   |   | |
+| 15 | `metadata_program` |   |   | 可选。 |
+| 16 | `token_program_2022` |   |   | V2。 |
+| 17 | `vault_0_mint`, `vault_1_mint` |   |   | V2。 |
+| 18 | `tick_array_bitmap_extension` | W |   | V2（若被触及）。 |
+
+**数学** — 参见 [`products/clmm/math`](/zh/products/clmm/math)。根据 `base_flag`，程序将 `liquidity` 或 `(amount_0_max, amount_1_max)` 解析为实际的 `L` 及实际消耗的代币数量。
+
+**前置条件**
+
+- `tick_lower < tick_upper`，均为 `pool.tick_spacing` 的倍数，且在 `[MIN_TICK, MAX_TICK]` 范围内。
+- 所需 tick array 已传入并已初始化（或在本交易中通过 `InitTickArray` CPI 创建）。
+- 用户源 ATA 中至少有 `amount_0_max` 和 `amount_1_max`。
+
+**后置条件**
+
+- `personal_position` 存在，`liquidity` 已设置，`fee_growth_inside_last` 已快照。
+- `protocol_position.liquidity += L`，手续费增长快照已更新。
+- `tick_lower` 和 `tick_upper` 对应的 tick-array 条目已更新（`liquidity_gross += L`，`liquidity_net ± L`）。
+- 若仓位在范围内（`tick_lower ≤ tick_current < tick_upper`），则 `pool_state.liquidity += L`。
+
+**常见错误** — `InvalidTickIndex`、`NotApproved`、`ZeroAmountSpecified`、`TransactionTooLarge`（tick array 过多时）。
+
+## `IncreaseLiquidityV2`
+
+向已开启的仓位增加流动性。
+
+**参数**
+
+```
+liquidity: u128
+amount_0_max: u64
+amount_1_max: u64
+base_flag: Option<bool>
+```
+
+**账户** — 与 `OpenPosition` 类似，但不含 NFT mint（仓位已存在；NFT 以用户持有 1 个 token 的 ATA 形式传入）。
+
+**效果**
+
+- 将 `amount_0_actual` / `amount_1_actual` 从用户转移至 vault。
+- 递增 `personal_position.liquidity`、`protocol_position.liquidity`、`pool_state.liquidity`（若在范围内）。
+- **收集自上次操作以来应得的手续费和奖励**，并计入 `tokens_fees_owed_{0,1}` / `reward_amount_owed`。这些款项仅在 `DecreaseLiquidity` 或 `CollectReward` 时支付，不在增加流动性时支付。
+
+## `DecreaseLiquidityV2`
+
+从仓位中移除流动性。
+
+**参数**
+
+```
+liquidity: u128
+amount_0_min: u64
+amount_1_min: u64
+```
+
+**账户** — 形式与 `IncreaseLiquidity` 相同。
+
+**效果**
+
+- 根据当前 `sqrt_price_x64` 计算移除 `L` 对应的 `(amount_0, amount_1)`。
+- 结算自上次操作以来的手续费/奖励，与 `IncreaseLiquidity` 相同。
+- 将 `amount_0 + fees_owed_0` 和 `amount_1 + fees_owed_1` 从 vault 转移给用户。
+- 递减流动性计数器；若新的 `personal_position.liquidity == 0`，该仓位可执行 `ClosePosition`。
+
+**滑点** — `amount_0_min` 和 `amount_1_min` 是用户在扣除输出端 Token-2022 转账手续费后可接受的最低金额。
+
+## `ClosePosition`
+
+销毁仓位 NFT 并关闭 `PersonalPositionState`。
+
+**前置条件**
+
+- `personal_position.liquidity == 0`。
+- `tokens_fees_owed_{0,1} == 0`。
+- 所有奖励计数器 `reward_amount_owed == 0`。
+
+（即先收取所有款项并减至零。）
+
+**效果**
+
+- 销毁 NFT。
+- 关闭 NFT mint 账户和 `personal_position` 账户，将租金退还给 `payer`。
+
+## `SwapV2`
+
+沿流动性曲线进行 swap；根据 `is_base_input` 选择精确输入*或*精确输出。
+
+**参数**
+
+```
+amount: u64                  // input if is_base_input=true, output otherwise
+other_amount_threshold: u64  // min out or max in
+sqrt_price_limit_x64: u128   // hard bound; 0 ⇒ unbounded
+is_base_input: bool
+```
+
+**账户（简略）**
+
+| # | 名称 | W | S | 说明 |
+|---|------|---|---|------|
+| 1 | `payer` |   | S | |
+| 2 | `amm_config` |   |   | |
+| 3 | `pool_state` | W |   | |
+| 4 | `input_token_account` | W |   | |
+| 5 | `output_token_account` | W |   | |
+| 6 | `input_vault` | W |   | |
+| 7 | `output_vault` | W |   | |
+| 8 | `observation_state` | W |   | |
+| 9 | `token_program` |   |   | |
+| 10 | `token_program_2022` |   |   | V2。 |
+| 11 | `memo_program` |   |   | V2（某些 Token-2022 路径必需）。 |
+| 12 | `input_vault_mint`, `output_vault_mint` |   |   | V2。 |
+| 13 | `tick_array_bitmap_extension`（可选） | W |   | 若 swap 延伸至扩展区。 |
+| 14+ | `tick_array`（remaining） | W |   | 足以覆盖预期 swap 范围的 tick array。 |
+
+调用方传入一个按优先级排列的 tick array 列表，覆盖预期的 swap 路径；程序按需使用。SDK 通过 `PoolUtils.computeAmountOutFormat` 或 API 报价端点计算此列表。
+
+**前置条件**
+
+- `pool_state.status` 允许 swap。
+- `now >= open_time`。
+- `sqrt_price_limit_x64` 在正确的方向一侧（相对于 `sqrt_price_x64`）。
+
+**常见错误** — `ExceededSlippage`、`SqrtPriceLimitOverflow`、`TickArrayNotFound`、`LiquidityInsufficient`。
+
+## `CollectProtocolFee` / `CollectFundFee`
+
+与 CPMM 的 `CollectProtocolFee` / `CollectFundFee` 形式完全相同。签名者必须与 `AmmConfig.owner` / `AmmConfig.fund_owner` 匹配。将池 vault 中累积的协议/基金手续费转移给接收方，并将对应的 `PoolState.protocol_fees_*` / `fund_fees_*` 字段清零。
+
+## `InitializeReward`
+
+向池添加新的奖励流。最多可同时激活 3 个奖励流。
+
+**参数**
+
+```
+open_time:     u64
+end_time:      u64
+emissions_per_second_x64: u128   // Q64.64
+```
+
+**账户**
+
+| # | 名称 | W | S |
+|---|------|---|---|
+| 1 | `reward_funder` | W | S |
+| 2 | `funder_token_account` | W |   |
+| 3 | `amm_config` |   |   |
+| 4 | `pool_state` | W |   |
+| 5 | `operation_state` |   |   | CLMM 操作状态 PDA，控制奖励创建权限。 |
+| 6 | `reward_token_mint` |   |   |
+| 7 | `reward_token_vault` | W |   | 在此 `init`。 |
+| 8 | `reward_token_program` |   |   |
+| 9 | `system_program`, `rent` |   |   |
+
+**前置条件**
+
+- 池当前激活的奖励流少于 3 个。
+- 资助方在本指令中向 vault 存入 `total_emission = emissions_per_second × (end_time − open_time)` 数量的奖励代币。
+- 奖励 mint 已通过 `operation_state` 白名单验证。
+
+## `SetRewardParams`
+
+延长、补充或修改现有奖励流的排放速率。通常由池创建者或 Raydium 多签调用。限制条件存储在链上：通常可以延长 `end_time` 或增加排放量，但不能溯及既往地减少。请查阅 `operation_state` 的所有者列表。
+
+## `UpdateRewardInfos`
+
+纯账务操作 — 通过 `emissions_per_second × Δt / liquidity` 将 `reward_growth_global_x64` 结算至当前时间。每次触及流动性的指令都会在内部调用此指令。作为独立指令对外开放，是因为外部参与者（UI、定时任务）有时希望主动触发它。
+
+## `CollectReward`
+
+仓位持有者领取应得的奖励代币。
+
+**账户**
+
+| # | 名称 | W | S |
+|---|------|---|---|
+| 1 | `nft_owner` |   | S |
+| 2 | `nft_account` |   |   | 持有仓位 NFT 的用户 ATA。 |
+| 3 | `personal_position` | W |   |
+| 4 | `pool_state` | W |   |
+| 5 | `protocol_position` | W |   |
+| 6 | `reward_token_vault` | W |   |
+| 7 | `recipient_token_account` | W |   |
+| 8 | `token_program` |   |   |
+| 9 | `token_program_2022` |   |   |
+
+**效果**
+
+- 结算奖励增长（与手续费处理方式相同）。
+- 将应得金额转移至接收方 ATA，并将 `reward_amount_owed[i]` 清零。
+
+## 状态变更矩阵
+
+| 指令 | `pool.liquidity` | `pool.fee_growth_global` | `pool.reward_growth_global` | `personal_position.liquidity` | Tick array |
+|------|-----------------|--------------------------|------------------------------|-------------------------------|------------|
+| `CreatePool` | 0 | 0 | — | — | — |
+| `OpenPosition` | 在范围内则 + | — | — | 新建 | 增加 liquidity_gross/net |
+| `IncreaseLiquidity` | 在范围内则 + | 结算应得 | 结算应得 | + | 调整 |
+| `DecreaseLiquidity` | 在范围内则 − | 结算应得 | 结算应得 | − | 调整 |
+| `ClosePosition` | — | — | — | 销毁 | — |
+| `SwapV2` | 穿越时 ± | + | — | — | 穿越并翻转 outside |
+| `UpdateRewardInfos` | — | — | + | — | — |
+| `CollectReward` | — | — | 结算应得 | — | — |
+
+## 下一步
+
+- [`products/clmm/code-demos`](/zh/products/clmm/code-demos) — 可运行的 TypeScript 示例。
+- [`products/clmm/fees`](/zh/products/clmm/fees) — 手续费和奖励累计的详细说明。
+- [`reference/error-codes`](/zh/reference/error-codes) — 完整的 CLMM Anchor 错误码表。
+
+资料来源：
+
+- [`raydium-io/raydium-clmm` — `programs/amm/src/instructions`](https://github.com/raydium-io/raydium-clmm)
+- Raydium SDK v2 — `@raydium-io/raydium-sdk-v2`

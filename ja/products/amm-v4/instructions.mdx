@@ -1,0 +1,307 @@
+---
+title: "AMM v4 インストラクション"
+description: "AMM v4 の全インストラクション：引数、プールと OpenBook アカウント、各インストラクションの事前・事後条件。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/amm-v4/instructions)
+</Info>
+
+<Info>
+  AMM v4 インストラクションは、**プール側**（AMM v4 プログラムアカウント）と**マーケット側**（バインドされたマーケットの OpenBook アカウント）の両方を一律に要求します。どちらかのセットを省略または不一致にするとリバートします。以下のアカウントリストでは、明確化のために Raydium SDK のフィールド名を使用しています。基礎となる IDL では `serum_*` プレフィックスが使われる場合があります。
+</Info>
+
+## インストラクション一覧
+
+| グループ | インストラクション | 備考 |
+|-------|-------------|-------|
+| プールライフサイクル | `Initialize` | レガシー。`Initialize2` に置き換えられました。 |
+| プールライフサイクル | `Initialize2` | 現在のプール作成インストラクション（依然として機能します。UI では新規プールのデフォルトは CPMM）。 |
+| プールライフサイクル | `PreInitialize` | `Initialize2` の前に OpenBook の open-orders / target-orders アカウントを事前割り当てします。 |
+| 流動性 | `Deposit` | 流動性を追加し、LP を受け取ります。 |
+| 流動性 | `Withdraw` | LP をバーンし、両側をプロラタで受け取ります。 |
+| スワップ | `SwapBaseIn` | 入力額固定スワップ（フルパス: vault + OpenBook）。 |
+| スワップ | `SwapBaseOut` | 出力額固定スワップ（フルパス）。 |
+| スワップ | `SwapBaseInV2` | OpenBook をバイパスする入力額固定スワップ — vault のみ、アカウント数が少ない。 |
+| スワップ | `SwapBaseOutV2` | OpenBook をバイパスする出力額固定スワップ。 |
+| メンテナンス | `MonitorStep` | クランク: OpenBook を更新し、グリッドを再投稿します。 |
+| メンテナンス | `SetParams` | 管理者: プールパラメータを変更します。 |
+| メンテナンス | `WithdrawPnl` | 蓄積されたプロトコル PnL を PnL オーナーアカウントにスイープします。 |
+| メンテナンス | `WithdrawSrm` | レガシー: 一部の初期マーケットが蓄積した SRM リベートをスイープします。 |
+| メンテナンス | `AdminCancelOrders` | 管理者: OpenBook 上のプールオーダーをすべてキャンセルします。 |
+| メンテナンス | `MigrateToOpenBook` | Serum-v3 プールを OpenBook に再バインドします。歴史的なものです。 |
+| メンテナンス | `CreateConfigAccount` | 管理者: プログラムレベルの `AmmConfig` PDA を初期化します。 |
+| メンテナンス | `UpdateConfigAccount` | 管理者: プログラムレベルの設定パラメータを変更します。 |
+| 診断 | `SimulateInfo` | SDK / クライアントが使用する読み取り専用クォートヘルパー。 |
+
+SDK はユーザー向けインストラクションのビルダーのみを公開しています。メンテナンス系インストラクションは通常、Raydium のキーパーが呼び出します。
+
+## `Initialize2`
+
+既存の OpenBook マーケットにバインドされた新しい AMM v4 プールをブートストラップします。
+
+**引数**
+
+```
+nonce:        u8
+open_time:    u64
+init_pc_amount:   u64
+init_coin_amount: u64
+```
+
+**アカウント**（書き込み可能 `W`、署名者 `S`）
+
+| # | 名前 | W | S | 備考 |
+|---|------|---|---|-------|
+| 1 | `token_program` |   |   | SPL Token。 |
+| 2 | `system_program` |   |   | |
+| 3 | `rent` |   |   | |
+| 4 | `amm` | W |   | `AmmInfo` アカウント（シードキー）。 |
+| 5 | `amm_authority` |   |   | プログラム PDA。 |
+| 6 | `amm_open_orders` | W |   | OpenBook `OpenOrders`（シード）。 |
+| 7 | `lp_mint` | W |   | |
+| 8 | `coin_mint` |   |   | |
+| 9 | `pc_mint` |   |   | |
+| 10 | `pool_coin_token_account` | W |   | |
+| 11 | `pool_pc_token_account` | W |   | |
+| 12 | `pool_withdraw_queue` | W |   | |
+| 13 | `pool_target_orders_account` | W |   | |
+| 14 | `pool_lp_token_account` | W |   | 作成者の LP ATA。 |
+| 15 | `pool_temp_lp_token_account` | W |   | スクラッチアカウント。 |
+| 16 | `market_program` |   |   | OpenBook プログラム。 |
+| 17 | `market` |   |   | OpenBook マーケット。 |
+| 18 | `user_wallet` | W | S | 作成者。レントを支払い、初期デポジットに資金を提供します。 |
+| 19 | `user_token_coin` | W |   | |
+| 20 | `user_token_pc` | W |   | |
+
+**事後条件**
+
+- `lp_supply = sqrt(init_coin_amount × init_pc_amount) − INIT_BURN`。ここで `INIT_BURN` ≈ 100 LP ユニットが流通から除外されます。
+- OpenBook オーダーはまだ投稿されていません。最初の `MonitorStep` が初期グリッドを投稿します。
+
+**よくあるエラー** — `InvalidInput`（小数点の不一致、ソートされていない）、`NotApproved`、OpenBook 側の `InvalidMarketState`。
+
+## `Deposit`
+
+流動性を追加します。
+
+**引数**
+
+```
+max_coin_amount: u64
+max_pc_amount:   u64
+base_side:       u64    // 0 = コインをベースにする, 1 = pc をベースにする
+// (一部の SDK バリアントは other_amount_min も受け付けます)
+```
+
+**アカウント**（省略版）
+
+| # | 名前 | W | S |
+|---|------|---|---|
+| 1 | `token_program` |   |   |
+| 2 | `amm` | W |   |
+| 3 | `amm_authority` |   |   |
+| 4 | `amm_open_orders` |   |   |
+| 5 | `amm_target_orders` | W |   |
+| 6 | `lp_mint` | W |   |
+| 7 | `pool_coin_token_account` | W |   |
+| 8 | `pool_pc_token_account` | W |   |
+| 9 | `market` |   |   |
+| 10 | `user_coin_token_account` | W |   |
+| 11 | `user_pc_token_account` | W |   |
+| 12 | `user_lp_token_account` | W |   |
+| 13 | `user_owner` |   | S |
+
+**計算式** — 標準的なプロラタ。プールの*実効*リザーブ（vault + オンブック）を使用し、SDK は指定された LP 量を生み出す coin/pc ペアを計算し、`max_*` と比較します。いずれかの側が上限を超えると `ExceededSlippage` でリバートします。
+
+## `Withdraw`
+
+LP をバーンし、両側を受け取ります。
+
+**引数**
+
+```
+amount: u64    // バーンする LP 量
+```
+
+**アカウント** — `Deposit` と同様ですが方向が逆です。`lp_mint` はバーンのために書き込み可能で、ユーザーの ATA が受取先になります。プロラタ計算の前に OpenBook からの精算ステップが内部的に行われるため、リデンプションは最新のリザーブを使用します。
+
+## `SwapBaseIn`
+
+入力額固定スワップ。常に **AMM パス**スワップ（OpenBook のマッチングを経由しません）。
+
+<Note>
+  **新しいコードには V2 バリアントを使用してください。** AMM v4 はもはや OpenBook に流動性を共有しないため、V1 エントリポイント（`SwapBaseIn`、`SwapBaseOut`）— 検証のために OpenBook アカウントのフルセットを依然として要求します — は機能的に冗長です。新しいインテグレーションでは [`SwapBaseInV2` / `SwapBaseOutV2`](#swapbaseinv2-swapbaseoutv2) を使用してください。これらははるかに小さいアカウントリストを取り、現在の標準的な実行パスを表します。V1 の形式は完全性のため、および既存のオンチェーントランザクションを読むために文書化されています。
+</Note>
+
+**引数**
+
+```
+amount_in:            u64
+minimum_amount_out:   u64
+```
+
+**アカウント**（省略版）
+
+| # | 名前 | W | S |
+|---|------|---|---|
+| 1 | `token_program` |   |   |
+| 2 | `amm` | W |   |
+| 3 | `amm_authority` |   |   |
+| 4 | `amm_open_orders` | W |   |
+| 5 | `amm_target_orders` | W |   |
+| 6 | `pool_coin_token_account` | W |   |
+| 7 | `pool_pc_token_account` | W |   |
+| 8 | `market_program` |   |   |
+| 9 | `market` | W |   |
+| 10 | `market_bids` | W |   |
+| 11 | `market_asks` | W |   |
+| 12 | `market_event_queue` | W |   |
+| 13 | `market_coin_vault` | W |   |
+| 14 | `market_pc_vault` | W |   |
+| 15 | `market_vault_signer` |   |   |
+| 16 | `user_source_token_account` | W |   |
+| 17 | `user_dest_token_account` | W |   |
+| 18 | `user_owner` |   | S |
+
+**計算式** — [`products/amm-v4/math`](/ja/products/amm-v4/math) を参照してください。
+
+**事前条件**
+
+- `amm.status` がスワップを許可している（ステータスビットマスクのビット 0 が設定されていない）。
+- `amm.state_data.pool_open_time <= now`。
+- `amount_in > 0`。
+- `user_source_token_account` が少なくとも `amount_in` を保有している。
+
+**事後条件**
+
+- ユーザーはソーストークンの `amount_in` を失い、デスティネーショントークンの `amount_out ≥ minimum_amount_out` を受け取ります。
+- `state_data.swap_*_in_amount` と `swap_*_out_amount` がインクリメントされます（分析用）。
+- `need_take_pnl_*` がプロトコル手数料分だけインクリメントされます。
+
+**よくあるエラー** — `ExceededSlippage`、`InvalidInput`、`InvalidStatus`、`InvalidMarket`。
+
+## `SwapBaseOut`
+
+出力額固定。`SwapBaseIn` の逆。同じアカウントを使用します。
+
+**引数**
+
+```
+max_amount_in: u64
+amount_out:    u64
+```
+
+## `SwapBaseInV2` / `SwapBaseOutV2`
+
+**OpenBook アカウントを完全にスキップ**するバリアントのスワップエントリポイント。計算式は V1 パスと同一ですが、アカウントリストは AMM 側のみに縮小されます：
+
+| # | 名前 | W | S |
+|---|------|---|---|
+| 1 | `token_program` |   |   |
+| 2 | `amm` | W |   |
+| 3 | `amm_authority` |   |   |
+| 4 | `amm_open_orders` |   |   |
+| 5 | `pool_coin_token_account` | W |   |
+| 6 | `pool_pc_token_account` | W |   |
+| 7 | `user_source_token_account` | W |   |
+| 8 | `user_dest_token_account` | W |   |
+| 9 | `user_owner` |   | S |
+
+プールの実効リザーブは依然として OpenBook に投稿されたトークンを考慮するため、クォート計算は変わりません。同一トランザクション内で OpenBook クランクが不要な場合は、V2 を使用してコンピュートを節約し、マーケットアカウントの受け渡しを避けてください。Raydium ルーターは AMM v4 を経由するルーティング時に常に V2 形式を使用します。
+
+引数は V1 形式と同じです（`SwapBaseInV2` の場合は `amount_in / minimum_amount_out`、`SwapBaseOutV2` の場合は `max_amount_in / amount_out`）。
+
+## `MonitorStep`（レガシー / 非アクティブ）
+
+<Note>
+  **クランクは行われなくなりました。** AMM v4 はもはや OpenBook に流動性を共有しないため、`MonitorStep` は何もすることがありません — プールには精算、キャンセル、または置き換えるオーダーが投稿されていません。このインストラクションは後方互換性のためにオンチェーンプログラムに残っていますが、Raydium のキーパーはもはや呼び出しません。手動で呼び出しても事実上 no-op（ゼロ化された状態の更新を除く）であり、インテグレーターには必要ありません。
+</Note>
+
+元々このインストラクションはプールの OpenBook インタラクションをクランクしていました。
+
+**引数**
+
+```
+plan_order_limit:   u16
+place_order_limit:  u16
+cancel_order_limit: u16
+```
+
+**アカウント** — スワップの上記すべてに加え、管理用の OpenBook アカウント。
+
+**元々の効果**（実際にはもはや関係ありません）：
+
+- 約定済みオーダーを精算しました（その収益は OpenBook CPI 経由で `market_coin_vault`/`market_pc_vault` からプールの vault に移動）。
+- `target_orders` と価格またはサイズが一致しなくなった古いオーダーをキャンセルしました。
+- `target_orders` と `amm_open_orders` のギャップを埋めるための新しいオーダーを投稿しました。
+
+パーミッションレス。任意のアカウントが呼び出すことができ、歴史的には Raydium のキーパーが定期的に行っていました。
+
+## `WithdrawPnl` / `TakePnl`
+
+蓄積されたプロトコル手数料の管理者スイープ。
+
+**引数**
+
+- `WithdrawPnl` は引数を取りません。`need_take_pnl_*` を読み取り、その正確な量を移動します。
+
+**アカウント**（省略版）
+
+| # | 名前 | W | S |
+|---|------|---|---|
+| 1 | `token_program` |   |   |
+| 2 | `amm` | W |   |
+| 3 | `amm_authority` |   |   |
+| 4 | `amm_config` |   |   |
+| 5 | `amm_open_orders` | W |   |
+| 6 | `pool_coin_token_account` | W |   |
+| 7 | `pool_pc_token_account` | W |   |
+| 8 | `pnl_coin_token_account` | W |   | 受取先。`AmmConfig` に保存されています。 |
+| 9 | `pnl_pc_token_account` | W |   |
+| 10 | `pnl_owner` |   | S | 管理者マルチシグ。 |
+| 11 | `market_program` |   |   |
+| 12 | `market` | W |   |
+| 13 | `market_event_queue` | W |   |
+| 14 | `market_coin_vault` | W |   |
+| 15 | `market_pc_vault` | W |   |
+| 16 | `market_vault_signer` |   |   |
+
+**効果**
+
+- `pool_coin_token_account` から `pnl_coin_token_account` に `need_take_pnl_coin` を転送します。
+- pc についても同様です。
+- `need_take_pnl_coin` と `need_take_pnl_pc` をゼロにします。
+
+蓄積された PnL はすでにインバリアントから除外されていたため、リザーブの変化はありません。
+
+## `SetParams`
+
+管理者によるパラメータ変更: ステータスビットマスク、オーダーグリッドの深さ、amount waves、手数料（まれに）など。Raydium マルチシグによって呼び出されます。引数は `param: u8` タグ + ペイロードであり、CPMM の `UpdateAmmConfig` に類似しています。
+
+## 状態変化マトリクス
+
+| インストラクション | `lp_mint` 供給量 | Vault | PnL カウンター | OpenBook |
+|-------------|------------------|--------|--------------|----------|
+| `Initialize2` | 初期供給量が作成者にミント | `+ init_coin_amount`、`+ init_pc_amount` | 0 | OpenOrders 作成 |
+| `Deposit` | + | + 両側 | — | 約定を精算 |
+| `Withdraw` | − | − 両側 | — | 約定を精算 |
+| `SwapBaseIn` | — | + 入力、− 出力 | + pnl 分 | グリッドを再投稿する場合あり |
+| `SwapBaseOut` | — | + 入力、− 出力 | + pnl 分 | グリッドを再投稿する場合あり |
+| `MonitorStep` | — | 約定を精算 | — | キャンセル / 投稿 |
+| `WithdrawPnl` | — | − （pnl スイープ） | 0 | — |
+| `SetParams` | — | — | — | — |
+
+## 次のステップ
+
+- [`products/amm-v4/code-demos`](/ja/products/amm-v4/code-demos) — スワップと LP フローの TypeScript サンプル。
+- [`products/amm-v4/fees`](/ja/products/amm-v4/fees) — `WithdrawPnl` の詳細と手数料の分割。
+- [`reference/error-codes`](/ja/reference/error-codes) — 前方参照テーブル（AMM v4 エラーはそのページに記載されています）。
+
+出典：
+
+- [Raydium AMM プログラム — `raydium-io/raydium-amm`](https://github.com/raydium-io/raydium-amm)
+- Raydium SDK v2 `Liquidity` モジュール
+- OpenBook プログラム — マーケット側のアカウント検証

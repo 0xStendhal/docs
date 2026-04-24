@@ -1,0 +1,241 @@
+---
+title: Aperçu de l'API Transaction
+description: Constructeur de transactions swap côté serveur pour Solana.
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/api-reference/route-api-v2/overview)
+</Info>
+
+## Qu'est-ce que l'API Transaction ?
+
+L'API Transaction Raydium (Route V2) est un service côté serveur qui construit des transactions Solana swap sérialisées sans que les clients aient besoin de maintenir une connexion RPC ou d'intégrer l'intégralité du SDK Raydium. Cela simplifie considérablement l'intégration pour :
+
+- Les frontends web qui ne peuvent pas exécuter un client RPC local
+- Les applications mobiles aux ressources limitées
+- Les bots de trading headless
+- Les agrégateurs et fournisseurs de wallets
+
+Au lieu d'effectuer un routage de pool complexe et la construction de transactions côté client, vous demandez des quotes de swap et la construction de transactions à notre API, puis signez et diffusez le résultat via n'importe quel RPC Solana.
+
+## Aperçu du flux de travail
+
+L'API Transaction sépare les responsabilités en deux phases :
+
+### 1. Phase de calcul : obtenir un quote
+Appelez `/compute/swap-base-in` ou `/compute/swap-base-out` pour recevoir le résultat attendu du swap (ou l'entrée requise) en fonction des états actuels des pools. Cet endpoint est **en lecture seule** et ne nécessite aucune signature :
+
+```bash
+GET /compute/swap-base-in?inputMint=EPjF...&outputMint=So111...&amount=1000000&slippageBps=50&txVersion=V0
+```
+
+La réponse inclut :
+- Le montant de sortie attendu
+- La décomposition du routage (quels pools et sources de liquidité sont utilisés)
+- L'impact sur le prix
+
+### 2. Phase de transaction : construire et signer
+Une fois que vous avez la réponse de calcul, transmettez-la (avec le wallet et la configuration) à `/transaction/swap-base-in` ou `/transaction/swap-base-out` :
+
+```bash
+POST /transaction/swap-base-in
+Content-Type: application/json
+
+{
+  "wallet": "YourWalletAddress",
+  "swapResponse": { ...response from /compute/swap-base-in },
+  "txVersion": "V0",
+  "computeUnitPriceMicroLamports": "1000",
+  "wrapSol": false,
+  "unwrapSol": false,
+  "inputAccount": "TokenAccount1...",
+  "outputAccount": "TokenAccount2..."
+}
+```
+
+La réponse contient :
+- Une transaction versionnée encodée en base64 prête à être signée
+- Les adresses des tables de correspondance d'adresses (si txVersion=V0)
+
+Votre client doit ensuite :
+1. Décoder la transaction
+2. La signer avec le keypair de l'utilisateur
+3. La diffuser via n'importe quel RPC Solana
+4. Attendre la confirmation
+
+## Endpoints de calcul
+
+### `GET /compute/swap-base-in`
+**Cas d'usage** : L'utilisateur spécifie le montant d'entrée, nous calculons la sortie.
+
+**Paramètres de requête obligatoires** :
+- `inputMint` – Adresse mint du token que vous envoyez
+- `outputMint` – Adresse mint du token que vous souhaitez recevoir
+- `amount` – Montant d'entrée en lamports (plus petite unité)
+- `slippageBps` – Slippage maximum acceptable en points de base (0–10000)
+- `txVersion` – `V0` ou `LEGACY`
+
+**Optionnels** :
+- `referrerBps` – Si vous avez une autorité référente, points de base de la sortie à collecter comme frais référent
+
+### `GET /compute/swap-base-out`
+**Cas d'usage** : L'utilisateur spécifie la sortie souhaitée, nous calculons l'entrée requise.
+
+**Paramètres de requête obligatoires** :
+- `inputMint`, `outputMint`, `amount` (sortie souhaitée), `slippageBps`, `txVersion`
+
+**Note** : Pas de points de base référent pour base-out (pas encore implémenté).
+
+## Endpoints de transaction
+
+### `POST /transaction/swap-base-in`
+Construit une transaction pour un montant d'entrée fixe.
+
+**Corps obligatoire** :
+- `wallet` – L'adresse de votre wallet de signature
+- `swapResponse` – L'objet de réponse de calcul complet
+- `txVersion` – Version de la transaction
+- `computeUnitPriceMicroLamports` – Frais de priorité en micro-lamports
+
+**Optionnels** :
+- `wrapSol` – Si true, enveloppe le SOL natif pour l'entrée
+- `unwrapSol` – Si true, désenveloppe le WSOL en SOL en sortie
+- `inputAccount` – Compte token pour l'entrée (requis si vous n'enveloppez pas le SOL)
+- `outputAccount` – Compte token pour la sortie
+- `nonceInfo` – Nonce durable pour la signature hors ligne
+- `jitoInfo` – Paramètres de bundle de protection MEV Jito
+- `referrerWallet` – Wallet référent pour la collecte des frais
+
+### `POST /transaction/swap-base-out`
+Construit une transaction pour un montant de sortie fixe.
+
+**Mêmes paramètres que base-in**, sauf :
+- Le champ `referrerInfo` est actuellement commenté (pas encore implémenté)
+
+## Enveloppe de réponse
+
+Tous les endpoints retournent une enveloppe standard :
+
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "success": true,
+  "version": "V1",
+  "data": { ... }
+}
+```
+
+En cas d'erreur, `success` est `false` et `msg` contient le code d'erreur (ex. : `REQ_WALLET_ERROR`, `REQ_SLIPPAGE_BPS_ERROR`).
+
+## Structure de la réponse de transaction
+
+Une réponse de transaction réussie ressemble à :
+
+```json
+{
+  "id": "...",
+  "success": true,
+  "version": "V1",
+  "data": {
+    "transaction": "AgABB...",  // Base64-encoded transaction
+    "addressLookupTableAddresses": ["Address1...", "Address2..."]  // For V0 only
+  }
+}
+```
+
+## Exemple d'intégration
+
+Voici un flux typique en pseudocode :
+
+```typescript
+// 1. Get quote
+const quote = await fetch(
+  'https://transaction-v1.raydium.io/compute/swap-base-in?' +
+  'inputMint=EPjF...&outputMint=So111...&amount=1000000&slippageBps=50&txVersion=V0'
+).then(r => r.json());
+
+// 2. Validate quote
+if (!quote.success) {
+  throw new Error(quote.msg);
+}
+
+// 3. Build transaction
+const tx = await fetch(
+  'https://transaction-v1.raydium.io/transaction/swap-base-in',
+  {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      wallet: userWalletAddress,
+      swapResponse: quote,
+      txVersion: 'V0',
+      computeUnitPriceMicroLamports: '1000',
+      inputAccount: userInputTokenAccount,
+      outputAccount: userOutputTokenAccount,
+    }),
+  }
+).then(r => r.json());
+
+// 4. Decode and sign
+const transaction = VersionedTransaction.deserialize(
+  Buffer.from(tx.data.transaction, 'base64')
+);
+transaction.sign([userKeypair]);
+
+// 5. Send via RPC
+const rpc = new Connection('https://api.mainnet-beta.solana.com');
+const sig = await rpc.sendTransaction(transaction);
+await rpc.confirmTransaction(sig);
+```
+
+## Explication des paramètres clés
+
+### `txVersion`
+- **V0** : Transaction Solana moderne avec Address Lookup Tables (ALTs). Taille de sérialisation plus petite, frais réduits.
+- **LEGACY** : Format de transaction pré-ALT. Plus volumineux, mais compatible avec tous les endpoints RPC.
+
+Choisissez **V0** dans la mesure du possible ; revenez à **LEGACY** si votre RPC ou wallet ne prend pas en charge les ALTs.
+
+### `computeUnitPriceMicroLamports`
+Frais de priorité pour une inclusion plus rapide dans les blocs. Définissez à `0` pour aucun frais de priorité, ou des valeurs plus élevées (ex. : `1000`) pour être compétitif sur les réseaux encombrés. Les unités sont des micro-lamports par unité de calcul.
+
+### `slippageBps`
+Tolérance de slippage maximale en points de base. `100` = 1%, `50` = 0.5%.
+- Utilisez des valeurs basses (ex. : 25–50 bps) pour la plupart des swaps stables
+- Augmentez pour les paires volatiles ou à faible liquidité
+
+### `wrapSol` et `unwrapSol`
+- **wrapSol** : Si `true`, l'API enveloppe votre SOL natif en WSOL. Aucun `inputAccount` n'est nécessaire.
+- **unwrapSol** : Si `true`, l'API désenveloppe le WSOL de sortie en SOL natif. Aucun `outputAccount` n'est nécessaire.
+
+Si les deux sont `false`, vous devez fournir des comptes token explicites.
+
+## Endpoints réseau
+
+| Réseau | Mainnet | Devnet |
+|--------|---------|--------|
+| Hôte   | `transaction-v1.raydium.io` | `transaction-v1-devnet.raydium.io` |
+| Protocole | HTTPS | HTTPS |
+
+## Codes d'erreur
+
+Messages d'erreur courants :
+
+| Code | Signification |
+|------|--------------|
+| `REQ_SLIPPAGE_BPS_ERROR` | Le slippage est invalide ou hors plage |
+| `REQ_INPUT_MINT_ERROR` | L'adresse mint d'entrée est invalide |
+| `REQ_OUTPUT_MINT_ERROR` | L'adresse mint de sortie est invalide |
+| `REQ_AMOUNT_ERROR` | Le montant n'est pas un nombre valide |
+| `REQ_TX_VERSION_ERROR` | txVersion doit être V0 ou LEGACY |
+| `REQ_WALLET_ERROR` | L'adresse du wallet est invalide |
+| `REQ_INPUT_ACCOUT_ERROR` | Compte token d'entrée manquant ou invalide |
+| `REQ_OUTPUT_ACCOUT_ERROR` | Compte token de sortie manquant ou invalide |
+| `UNKNOWN_ERROR` | Erreur côté serveur ; vérifiez vos paramètres de requête |
+
+## Voir aussi
+
+- [Spécification OpenAPI](/fr/api-reference/openapi/route-api-v2.yaml)
+- [Guide d'intégration agrégateur](/fr/integration-guides/aggregator)

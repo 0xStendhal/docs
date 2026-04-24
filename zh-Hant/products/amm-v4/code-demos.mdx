@@ -1,0 +1,283 @@
+---
+title: "AMM v4 程式碼範例"
+description: "TypeScript 範例：對現有 AMM v4 池進行 swap 及提供流動性。新池建立不在範圍內——請改用 CPMM。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/amm-v4/code-demos)
+</Info>
+
+<Info>
+  **版本說明。** 所有範例以 `@raydium-io/raydium-sdk-v2@0.2.41-alpha` 為目標，對應 Solana mainnet-beta，驗證日期 2026-04。Program ID：`675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8`（參見 [`reference/program-addresses`](/zh-Hant/reference/program-addresses)）。
+</Info>
+
+<Info>
+  **此處不涵蓋新池建立。** Raydium UI 已不再提供 AMM v4 建池功能——新交易對預設使用 [CPMM](/zh-Hant/products/cpmm/code-demos)。AMM v4 程式本身仍接受鏈上的 `Initialize2`，但這不是建議的路徑。以下範例涵蓋每位整合者仍需使用的上線池操作：swap、存入、提取。
+</Info>
+
+## 環境設定
+
+```ts
+import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import fs from "node:fs";
+
+const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-beta"));
+const owner = Keypair.fromSecretKey(
+  new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
+);
+const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+```
+
+## 透過 id 查詢池
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+
+const poolId = new PublicKey("<AMM_V4_POOL_ID>");
+
+// Pull the SDK-normalized pool object. For AMM v4 this includes the OpenBook
+// accounts the instruction builders will need.
+const data = await raydium.liquidity.getPoolInfoFromRpc({ poolId });
+const { poolInfo, poolKeys, poolRpcData } = data;
+
+console.log("Pair:", poolInfo.mintA.symbol, "/", poolInfo.mintB.symbol);
+console.log("Version:", poolInfo.version);       // 4 for AMM v4
+console.log("Market:", poolKeys.marketId.toBase58());
+```
+
+`poolKeys` 是指令建構器所使用的結構體，其中包含程式預期順序的所有 AMM v4 及 OpenBook 帳戶。
+
+## Swap（base-in）
+
+```ts
+import BN from "bn.js";
+
+const amountIn = new BN(1_000_000);            // 1 USDC (6-decimal quote)
+const inputMint = new PublicKey(poolInfo.mintB.address);  // USDC
+const slippage  = 0.005;
+
+const computed = raydium.liquidity.computeAmountOut({
+  poolInfo,
+  amountIn,
+  mintIn: inputMint,
+  mintOut: new PublicKey(poolInfo.mintA.address),
+  slippage,
+});
+
+const { execute } = await raydium.liquidity.swap({
+  poolInfo,
+  poolKeys,
+  amountIn,
+  amountOut: computed.minAmountOut,
+  fixedSide: "in",
+  inputMint,
+  txVersion: TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Swap tx:", txId);
+```
+
+SDK 會自動加入所有 OpenBook 帳戶。請勿嘗試手動替換——程式會驗證每個插槽。
+
+## Swap（base-out）
+
+```ts
+const amountOut = new BN(1_000_000_000);       // 1 SOL (9-decimal base)
+const slippage  = 0.005;
+
+const computed = raydium.liquidity.computeAmountIn({
+  poolInfo,
+  amountOut,
+  mintOut: new PublicKey(poolInfo.mintA.address),
+  mintIn: new PublicKey(poolInfo.mintB.address),
+  slippage,
+});
+
+const { execute } = await raydium.liquidity.swap({
+  poolInfo,
+  poolKeys,
+  amountIn: computed.maxAmountIn,
+  amountOut,
+  fixedSide: "out",
+  inputMint: new PublicKey(poolInfo.mintB.address),
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+## 新增流動性
+
+```ts
+const amountA = new BN(100_000_000);           // 0.1 SOL
+
+const { anotherAmount, maxAnotherAmount } = raydium.liquidity.computePairAmount({
+  poolInfo,
+  amount: amountA,
+  baseIn: true,
+  slippage: 0.01,
+});
+
+const { execute } = await raydium.liquidity.addLiquidity({
+  poolInfo,
+  poolKeys,
+  amountInA: amountA,
+  amountInB: maxAnotherAmount,
+  fixedSide: "a",
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+`fixedSide: "a"` 告訴 SDK 你提供了精確的 `amountInA`，而 `amountInB` 應最多為 `maxAnotherAmount`。池的掛單流動性會在按比例計算前先行結算，使存入比例符合最新的儲備量。
+
+## 移除流動性
+
+```ts
+const lpAmount = new BN(50_000);               // LP to burn
+
+const { execute } = await raydium.liquidity.removeLiquidity({
+  poolInfo,
+  poolKeys,
+  lpAmount,
+  baseAmountMin: new BN(0),
+  quoteAmountMin: new BN(0),
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+Slippage 最小值可防止池的狀態在你的預報價與交易上鏈之間發生偏移。
+
+## 計算單元 / 優先費用調整
+
+AMM v4 的 swap 計算負擔較重，因為每筆指令都要驗證完整的 OpenBook 狀態。一般的 swap 會使用 180k–250k CU，視途中需要結算的掛單數量而定。請務必傳入計算單元限制：
+
+```ts
+import { ComputeBudgetProgram } from "@solana/web3.js";
+
+const { execute, innerTransactions } = await raydium.liquidity.swap({
+  /* ...params... */
+  computeBudgetConfig: {
+    units: 400_000,
+    microLamports: 50_000,       // priority fee
+  },
+});
+```
+
+若省略 `computeBudgetConfig`，SDK 可能仍會使用其預設值；請檢查 `innerTransactions` 加以確認。參見 [`integration-guides/priority-fee-tuning`](/zh-Hant/integration-guides/priority-fee-tuning)。
+
+## 直接使用 Rust CPI
+
+如果你必須從自己的 Anchor 程式 CPI 呼叫 AMM v4，需要逐字建立 `SwapBaseIn` 的帳戶列表。以下為最簡略的示意：
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_lang::solana_program::program::invoke_signed;
+use anchor_lang::solana_program::instruction::Instruction;
+
+const AMM_V4_PROGRAM_ID: Pubkey = pubkey!("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8");
+
+#[derive(Accounts)]
+pub struct ProxyAmmV4Swap<'info> {
+    /// CHECK:
+    pub token_program: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub amm:          UncheckedAccount<'info>,
+    /// CHECK:
+    pub amm_authority: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub amm_open_orders: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub amm_target_orders: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub pool_coin_token_account: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub pool_pc_token_account: UncheckedAccount<'info>,
+    /// CHECK:
+    pub market_program: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub market: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub market_bids: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub market_asks: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub market_event_queue: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub market_coin_vault: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub market_pc_vault: UncheckedAccount<'info>,
+    /// CHECK:
+    pub market_vault_signer: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub user_source: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub user_dest: UncheckedAccount<'info>,
+    pub user_owner: Signer<'info>,
+}
+
+pub fn proxy_swap(
+    ctx: Context<ProxyAmmV4Swap>,
+    amount_in: u64,
+    minimum_amount_out: u64,
+) -> Result<()> {
+    // Instruction discriminator for SwapBaseIn is 9 on AMM v4.
+    let mut data = vec![9u8];
+    data.extend_from_slice(&amount_in.to_le_bytes());
+    data.extend_from_slice(&minimum_amount_out.to_le_bytes());
+
+    let ix = Instruction {
+        program_id: AMM_V4_PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new_readonly(ctx.accounts.token_program.key(), false),
+            AccountMeta::new(ctx.accounts.amm.key(), false),
+            AccountMeta::new_readonly(ctx.accounts.amm_authority.key(), false),
+            AccountMeta::new(ctx.accounts.amm_open_orders.key(), false),
+            AccountMeta::new(ctx.accounts.amm_target_orders.key(), false),
+            AccountMeta::new(ctx.accounts.pool_coin_token_account.key(), false),
+            AccountMeta::new(ctx.accounts.pool_pc_token_account.key(), false),
+            AccountMeta::new_readonly(ctx.accounts.market_program.key(), false),
+            AccountMeta::new(ctx.accounts.market.key(), false),
+            AccountMeta::new(ctx.accounts.market_bids.key(), false),
+            AccountMeta::new(ctx.accounts.market_asks.key(), false),
+            AccountMeta::new(ctx.accounts.market_event_queue.key(), false),
+            AccountMeta::new(ctx.accounts.market_coin_vault.key(), false),
+            AccountMeta::new(ctx.accounts.market_pc_vault.key(), false),
+            AccountMeta::new_readonly(ctx.accounts.market_vault_signer.key(), false),
+            AccountMeta::new(ctx.accounts.user_source.key(), false),
+            AccountMeta::new(ctx.accounts.user_dest.key(), false),
+            AccountMeta::new_readonly(ctx.accounts.user_owner.key(), true),
+        ],
+        data,
+    };
+    invoke_signed(&ix, &ctx.accounts.to_account_infos(), &[])?;
+    Ok(())
+}
+```
+
+AMM v4 未提供 Anchor crate 供 CPI 使用。上述示意採用手動建構的 `Instruction`。
+
+## 常見陷阱
+
+- **缺少 OpenBook 帳戶。** 每次 swap、存入及提取都需要全部 8 個 OpenBook 端帳戶；SDK 會處理這部分，但手動建構的指令常常遺漏。
+- **讀取原始 vault 餘額。** 這不會反映掛單託管金額或已累積的 PnL。請使用 SDK 的報價功能或 `api-v3.raydium.io/pools/info/ids`。
+- **OpenBook event queue 已滿。** 當市場的 event queue 需要 cranking 時，池可能會以 `SerumOrderError` 回退 swap。Cranking 是無需許可的（在市場 OpenBook 帳戶上執行 `MonitorStep`）。
+- **Token-2022 mint。** 不支援。AMM v4 池無法針對 Token-2022 mint 建立；任何 Token-2022 交易對應使用 CPMM 或 CLMM。
+
+## 下一步
+
+- [`products/amm-v4/instructions`](/zh-Hant/products/amm-v4/instructions) — 這些範例背後的指令層級介面。
+- [`user-flows/migrate-amm-v4-to-cpmm`](/zh-Hant/user-flows/migrate-amm-v4-to-cpmm) — 若你是正在考慮遷移的 LP。
+- [`integration-guides/priority-fee-tuning`](/zh-Hant/integration-guides/priority-fee-tuning) — AMM v4 重量 swap 的優先費用設定。
+
+來源：
+
+- [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2)
+- [Raydium AMM program](https://github.com/raydium-io/raydium-amm)

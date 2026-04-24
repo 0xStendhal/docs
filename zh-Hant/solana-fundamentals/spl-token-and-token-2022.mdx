@@ -1,0 +1,287 @@
+---
+title: "SPL Token 與 Token-2022"
+description: "Raydium 運作的兩種代幣標準——舊版 SPL Token 程式及支援擴充功能的 Token-2022 程式。各自的特性、差異，以及 Raydium 各產品的支援情況。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/solana-fundamentals/spl-token-and-token-2022)
+</Info>
+
+<Info>
+  Solana 上每一個可交易資產——包括 Raydium 每個流動池的基礎代幣與報價代幣——都是由兩個程式之一所鑄造的代幣：舊版 **SPL Token** 程式，或其繼任者 **Token-2022**。這兩者是位於不同地址的獨立程式，帳戶結構與擴充功能語意也各不相同。Raydium 兩者皆支援，但並非在所有地方都支援：CPMM、CLMM 和 Farm v6 接受 Token-2022 的 mint；AMM v4 則不接受。在整合任何流動池之前，了解這項區別至關重要。
+</Info>
+
+## 兩種程式
+
+| | SPL Token | Token-2022 |
+|--|-----------|------------|
+| Program ID | `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` | `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb` |
+| 推出時間 | 2020 | 2022 |
+| 帳戶大小（token account） | 165 B | 165 B + 擴充功能（可變） |
+| 擴充功能 | 無 | 有——17+ 個官方擴充功能 |
+| 舊版相容性 | 完整 | 每個 mint 個別選擇啟用 |
+
+兩者皆由 Solana Labs 團隊（現為 Anza）維護，並托管於 `solana-program-library` 倉庫。
+
+## 為何有兩個程式？
+
+SPL Token 為了向前相容性而被凍結——其位元組碼實際上不可變更，為整個生態系統提供了乾淨的基準線。隨著使用情境增加（穩定幣需要轉帳手續費、機構 mint 需要更細緻的凍結權限、NFT 需要元數據指標），Solana 團隊推出了 **Token-2022** 作為獨立、可擴充的程式，而非升級 SPL Token。這樣既能保留現有整合，又讓每個 mint 可以精確選擇所需的擴充功能。
+
+Token-2022 在功能上是 SPL Token 的嚴格超集，但在地址空間上不是：兩個程式並存，某一地址的 mint 恰好屬於其中一個程式。
+
+## 帳戶結構
+
+### Mint 帳戶
+
+定義代幣的身分識別資訊。
+
+SPL Token mint（82 bytes）：
+
+```
+u32   mint_authority_option
+Pubkey mint_authority
+u64   supply
+u8    decimals
+bool  is_initialized
+u32   freeze_authority_option
+Pubkey freeze_authority
+```
+
+Token-2022 mint：相同的基礎結構，加上零個或多個附加於後的 **extension TLV**（type-length-value）記錄。
+
+### Token 帳戶
+
+儲存特定擁有者對特定 mint 的餘額。
+
+SPL Token account（165 bytes）：
+
+```
+Pubkey mint
+Pubkey owner
+u64    amount
+u32    delegate_option
+Pubkey delegate
+u8     state         // initialized, frozen
+u32    is_native_option
+u64    is_native
+u64    delegated_amount
+u32    close_authority_option
+Pubkey close_authority
+```
+
+Token-2022 account：相同基礎結構，若有啟用任何擴充功能則附加 extension TLV 記錄。
+
+## Token-2022 擴充功能
+
+擴充功能是可附加至 mint 或帳戶的模組化功能。每個擴充功能都是獨立的 TLV 記錄。以下是與 Raydium 相關的重要擴充功能：
+
+### 轉帳手續費（Transfer fee）
+
+Mint 可對每筆轉帳收取百分比手續費，費用歸入已設定的提款授權方。Raydium CPMM 和 CLMM 透過 `SwapV2` 支援此擴充——程式在計算兌換率時會計入手續費，使流動池的數學運算保持一致性。
+
+```rust
+let extension = TransferFeeConfig {
+    transfer_fee_config_authority,
+    withdraw_withheld_authority,
+    withheld_amount: 0,
+    older_transfer_fee: ...,
+    newer_transfer_fee: ...,
+};
+```
+
+### 轉帳 Hook（Transfer hook）
+
+Mint 指向一個程式，runtime 在每次轉帳時會呼叫該程式。Hook 程式可以拒絕轉帳或執行附帶效果（更新合規狀態、記錄日誌等）。Raydium CPMM/CLMM 透過 `SwapV2` 呼叫 hook——交易中包含 hook 程式及其所需的額外帳戶。
+
+### 計息（Interest-bearing）
+
+鏈上餘額以設定的利率累積利息。這是純顯示功能（餘額隨時間增加），並非實際鑄造；底層供應量不變。
+
+### Mint 關閉授權（Mint close authority）
+
+允許在供應量歸零後關閉 mint。
+
+### 永久委託（Permanent delegate）
+
+指定的錢包可無條件從任何帳戶轉移或銷毀代幣。**Raydium 封鎖帶有此擴充功能的 mint 建立流動池**——這與流動池儲備不可被沒收的不變式不相容。
+
+### 不可轉移（Non-transferable）
+
+代幣無法從其被鑄造進入的帳戶移出。**Raydium 封鎖建立流動池**——不可交易的資產無法成為 LP 池的基礎代幣或報價代幣。
+
+### 預設帳戶狀態（Default account state）
+
+此 mint 的新代幣帳戶預設為凍結狀態，必須由凍結授權方解凍。可使用但較罕見。
+
+### 機密轉帳（Confidential transfer）
+
+餘額和轉帳金額經過加密。Raydium 不支援機密轉帳 mint（流動池數學運算需要明文餘額）。
+
+### 元數據指標 + 代幣元數據（Metadata pointer + token metadata）
+
+為 Token-2022 mint 取代 Metaplex 元數據。Raydium 流動池列表支援此功能。
+
+### 群組/成員指標（Group / Member pointer）
+
+宣告某個 mint 屬於某個群組（例如 NFT 收藏集）。為資訊性用途；Raydium 用於顯示。
+
+完整清單請參閱 [Token-2022 擴充功能官方頁面](https://spl.solana.com/token-2022/extensions)。
+
+## Raydium 各產品的支援情況
+
+| 產品 | SPL Token | Token-2022 | 備註 |
+|---------|-----------|------------|-------|
+| AMM v4 | 是 | 否 | OpenBook 整合需要 SPL Token |
+| CPMM | 是 | 是 | Token-2022 池需要 `SwapV2` |
+| CLMM | 是 | 是 | Token-2022 池需要 `SwapV2` |
+| Farm v6 | 是 | 是 | 質押 mint 和獎勵 mint 均支援 |
+| LaunchLab | 是 | 是 | 畢業後的 CPMM 池繼承 Token-2022 支援 |
+
+Raydium 流動池的 Mint 資格——除下列情況外，所有擴充功能均允許：
+
+- **封鎖**：不可轉移、永久委託、機密轉帳、預設帳戶狀態（在被拒絕的配置中）。
+- **有條件允許**（LP 須接受風險）：轉帳手續費、轉帳 hook、凍結授權啟用。
+- **完全允許**：計息、元數據指標、群組指標、mint 關閉授權。
+
+`getPoolInfoFromRpc` 的回應包含 mint 的擴充功能標誌——客戶端應在提供流動性前進行確認。
+
+## Token 帳戶標準
+
+### 關聯代幣帳戶（Associated Token Account，ATA）
+
+兩個程式都遵循 **Associated Token Account** 慣例：透過 Associated Token Program（`ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL`）以 `[owner, programId, mint]` 衍生的 PDA。Solana 上幾乎所有使用者的代幣帳戶都是 ATA。
+
+```ts
+import { getAssociatedTokenAddressSync } from "@solana/spl-token";
+
+// SPL Token
+const ata = getAssociatedTokenAddressSync(mint, owner);
+
+// Token-2022
+const ata22 = getAssociatedTokenAddressSync(
+  mint,
+  owner,
+  false,               // allowOwnerOffCurve
+  TOKEN_2022_PROGRAM_ID,
+);
+```
+
+ATA 程式會根據擁有 mint 的程式，建立歸屬於對應代幣程式的帳戶。
+
+### 非 ATA 代幣帳戶
+
+一個錢包可以對單一 mint 擁有多個代幣帳戶；ATA 只是慣例。例如，流動池的金庫（vault）就不是 ATA——它們是流動池程式的 PDA，持有流動池的儲備。
+
+## 偵測 mint 屬於哪個程式
+
+每個 mint 的帳戶都有一個 `owner` 欄位，指向 SPL Token 或 Token-2022：
+
+```ts
+const mintInfo = await connection.getAccountInfo(mintPubkey);
+if (mintInfo.owner.equals(TOKEN_PROGRAM_ID)) {
+  console.log("SPL Token mint");
+} else if (mintInfo.owner.equals(TOKEN_2022_PROGRAM_ID)) {
+  console.log("Token-2022 mint");
+}
+```
+
+Raydium SDK 會自動處理此偵測——`getPoolInfoFromRpc` 會為每個代幣回傳對應的 `programId`，讓客戶端可以建構正確的 ATA。
+
+## 依程式分類的 Swap 指令
+
+Raydium 的 CPMM 和 CLMM 各有兩個 swap 指令：
+
+| 指令 | 支援的 mint |
+|-------------|-----------------|
+| `Swap` / `SwapBaseInput`（舊版） | 僅限 SPL Token |
+| `SwapV2` / `SwapBaseInputV2` | SPL Token 與 Token-2022 皆支援 |
+
+`SwapV2` 需要額外的帳戶：兩側的 mint 帳戶、每側的代幣程式（因為可能不同），以及——對於有轉帳 hook 的 mint——hook 程式及其所需帳戶。
+
+當至少一側為 Token-2022 時，客戶端應始終使用 `SwapV2`；`SwapV2` 也適用於純 SPL 池，但舊版 `Swap` 在運算成本上更便宜。
+
+SDK 會自動選擇正確的變體。
+
+## 將 SPL Token 專案遷移至 Token-2022
+
+Token-2022 在 mint 層級並非即插即用的替代品——地址 X 的 mint 要麼是 SPL，要麼是 Token-2022，這在建立時就已固定。若要「遷移」，你必須：
+
+1. 在 Token-2022 下建立一個帶有所需擴充功能的新 mint。
+2. 為舊 SPL mint 的持有者提供兌換/包裝機制，使其可換取新 mint。
+3. 更新所有 LP 池、農場和整合以引用新 mint。
+
+這是一項繁重的工作。大多數在 SPL 下推出的專案都會繼續使用 SPL，除非特定的擴充功能需求迫使遷移。
+
+## 實作範例：建立帶有轉帳手續費的 Token-2022 Mint
+
+```ts
+import {
+  Connection, Keypair, SystemProgram, Transaction, sendAndConfirmTransaction,
+} from "@solana/web3.js";
+import {
+  TOKEN_2022_PROGRAM_ID, ExtensionType, createInitializeMintInstruction,
+  getMintLen, createInitializeTransferFeeConfigInstruction,
+} from "@solana/spl-token";
+
+const connection = new Connection("https://api.mainnet-beta.solana.com");
+const payer      = Keypair.generate();
+const mint       = Keypair.generate();
+
+const extensions    = [ExtensionType.TransferFeeConfig];
+const mintLen       = getMintLen(extensions);
+const rentLamports  = await connection.getMinimumBalanceForRentExemption(mintLen);
+
+const tx = new Transaction().add(
+  SystemProgram.createAccount({
+    fromPubkey:       payer.publicKey,
+    newAccountPubkey: mint.publicKey,
+    space:            mintLen,
+    lamports:         rentLamports,
+    programId:        TOKEN_2022_PROGRAM_ID,
+  }),
+  createInitializeTransferFeeConfigInstruction(
+    mint.publicKey,
+    payer.publicKey,                  // transfer fee authority
+    payer.publicKey,                  // withdraw-withheld authority
+    50,                               // 50 bps = 0.5%
+    BigInt(1_000_000),                // max fee per transfer (smallest units)
+    TOKEN_2022_PROGRAM_ID,
+  ),
+  createInitializeMintInstruction(
+    mint.publicKey,
+    9,                                // decimals
+    payer.publicKey,                  // mint authority
+    null,                             // freeze authority
+    TOKEN_2022_PROGRAM_ID,
+  ),
+);
+
+await sendAndConfirmTransaction(connection, tx, [payer, mint]);
+```
+
+此 mint 可被加入 Raydium CPMM 流動池；交換者除了支付流動池的 swap 手續費外，還需支付 0.5% 的轉帳手續費。
+
+## 安全注意事項
+
+在向 Token-2022 mint 提供流動性或透過其進行交換之前：
+
+- **確認 `freeze_authority`**。若非空值且由中心化方持有，對方可凍結你的 ATA（乃至流動池金庫）。
+- **確認 `transfer_hook`**。Hook 程式可任意封鎖轉帳——請自行研究 hook 的原始碼。
+- **確認 `transfer_fee`**。在預期的 swap 輸出中計入手續費。
+- **確認 `permanent_delegate` 和 `non_transferable`**。Raydium 程式會拒絕這些，但若建立自定義整合，請自行驗證。
+
+完整的風險承擔框架，請參閱 [`security/oracle-and-token-risks`](/zh-Hant/security/oracle-and-token-risks)。
+
+## 延伸閱讀
+
+- [`solana-fundamentals/account-model`](/zh-Hant/solana-fundamentals/account-model) — 通用帳戶模型。
+- [`reference/token-2022-support`](/zh-Hant/reference/token-2022-support) — CPMM 和 CLMM 的 Token-2022 詳細說明。
+- [`security/oracle-and-token-risks`](/zh-Hant/security/oracle-and-token-risks) — 惡意 mint 擴充功能的風險。
+
+資料來源：
+
+- [SPL Token 文件](https://spl.solana.com/token)。
+- [Token-2022 文件](https://spl.solana.com/token-2022) — 完整擴充功能清單。
+- [Associated Token Account](https://spl.solana.com/associated-token-account)。

@@ -1,0 +1,143 @@
+---
+title: "Mathématiques du Stable AMM"
+description: "Recherche binaire et interpolation linéaire pour obtenir des prix depuis la table de correspondance. Application des frais identique à AMM v4. Intégration OpenBook et MonitorStep."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/products/stable/math)
+</Info>
+
+## La courbe de la table de correspondance
+
+Le Stable AMM remplace la formule x·y=k par une **table de correspondance clairsemée** de tuples (x, y, prix). Lors de la tarification d'un swap, le programme :
+
+1. Calcule le ratio actuel du pool à partir des réserves.
+2. **Effectue une recherche binaire** dans la table pour trouver les deux entrées qui encadrent ce ratio.
+3. **Interpole linéairement** entre elles pour obtenir un prix intermédiaire.
+4. Applique les frais et retourne le devis.
+
+Cette approche échange le déterminisme d'une formule contre une **flexibilité administrative** dans la modélisation des prix, et elle est suffisamment efficace pour tenir dans le budget de calcul de Solana.
+
+## Structure de la table et recherche binaire
+
+Le `ModelDataInfo` contient jusqu'à 50 000 entrées `DataElement`, indexées par l'admin. Seules les premières `valid_data_count` sont actives. Chaque entrée :
+
+```
+DataElement {
+  x: u64,      // X coordinate (coin-side amount, scaled)
+  y: u64,      // Y coordinate (pc-side amount, scaled)
+  price: u64,  // price = x/y, scaled by multiplier
+}
+```
+
+Pour trouver un prix aux réserves actuelles du pool (x_real, y_real) :
+
+1. Calculer le ratio : `target_ratio = (x_real * multiplier) / y_real`.
+2. Recherche binaire des entrées où `(element.x * multiplier) / element.y` encadre `target_ratio`.
+3. Lorsqu'un encadrement `[min_idx, max_idx]` est trouvé, interpoler.
+
+Le code de recherche binaire du programme s'étend sur ~150 lignes dans `state.rs::ModelDataInfo::get_mininum_range_by_xy_real`. L'invariant clé : **les entrées doivent être triées** (x croissant, y décroissant, prix croissant) pour que la recherche fonctionne.
+
+## Interpolation linéaire
+
+Une fois que deux points de la table encadrent le ratio, l'interpolation calcule un prix intermédiaire et une paire de réserves :
+
+```
+target = (x_real * multiplier) / y_real
+
+[x1, y1, p1] = table[min_idx]
+[x2, y2, p2] = table[max_idx]
+
+// Interpolate price
+p = p1 + (p2 - p1) * (target - ratio1) / (ratio2 - ratio1)
+
+// Interpolate reserve
+x = x1 + (x2 - x1) * (target - ratio1) / (ratio2 - ratio1)
+y = y1 + (y2 - y1) * (target - ratio1) / (ratio2 - ratio1)
+```
+
+Le résultat est une courbe linéaire par morceaux qui relie harmonieusement les points de la table.
+
+## Mise à l'échelle : le multiplicateur
+
+Les réserves du pool et les prix sont stockés à des échelles différentes. Le champ `multiplier` sur `ModelDataInfo` en tient compte. Un schéma courant :
+
+- Le coin a 6 décimales, le PC en a 18.
+- Multiplicateur = 10^6 (ou similaire).
+- Les entrées de la table sont stockées à une échelle réduite pour tenir dans les limites d'un u64.
+
+Le programme remet à l'échelle en lecture/écriture via :
+
+```
+real_value = table_value * ratio / multiplier
+table_value = real_value * multiplier / ratio
+```
+
+## Tarification des swaps : `SwapBaseIn` et `SwapBaseOut`
+
+### SwapBaseIn (entrée exacte)
+
+Étant donné le montant d'entrée `amount_in` :
+
+1. Obtenir le ratio actuel depuis `(coin_vault, pc_vault)`.
+2. Trouver les entrées de table encadrantes et interpoler pour obtenir le ratio dans l'espace de la table.
+3. Convertir l'entrée dans l'espace de la table : `dx_table = amount_in * multiplier / ratio`.
+4. Interroger la table à la nouvelle coordonnée X pour trouver le nouveau Y.
+5. `dy_table = y_old - y_new`.
+6. Reconvertir : `dy_real = dy_table * ratio / multiplier`.
+7. Appliquer les frais de transaction : `dy_output = dy_real - (dy_real * trade_fee_numerator / trade_fee_denominator)`.
+8. Retourner `dy_output`.
+
+### SwapBaseOut (sortie exacte)
+
+Symétrique : étant donné le `amount_out` souhaité, résoudre pour trouver le `amount_in` requis.
+
+Les deux chemins règlent d'abord les ordres OpenBook exécutés (via une logique interne semblable à `MonitorStep`), de sorte que les réserves effectives reflètent les exécutions du bloc précédent.
+
+## Application des frais
+
+Identique à AMM v4 : voir [`products/amm-v4/math`](/fr/products/amm-v4/math) pour la dérivation complète.
+
+```
+gross_fee = amount_in * (swap_fee_numerator / swap_fee_denominator)    // e.g., 0.25%
+lp_portion = gross_fee - (gross_fee * pnl_numerator / pnl_denominator) // e.g., 0.22%
+pnl_portion = gross_fee * (pnl_numerator / pnl_denominator)            // e.g., 0.03%
+```
+
+La `pnl_portion` va dans `need_take_pnl_*` et est collectée par l'admin via `WithdrawPnl`. La `lp_portion` reste dans le vault, faisant croître `k` et bénéficiant aux détenteurs de tokens LP.
+
+## MonitorStep et OpenBook
+
+Comme AMM v4, `MonitorStep` est une **instruction crank** qui :
+
+1. Règle les exécutions d'ordres OpenBook en attente (déplace les tokens des vaults vers le pool).
+2. Met à jour `AmmInfo.target_orders` avec une nouvelle grille de créneaux d'ordres limites.
+3. Publie la nouvelle grille sur OpenBook.
+
+La grille est calculée à partir de la table : le programme utilise la table de correspondance pour trouver des points de prix et les traduit en ordres OpenBook.
+
+**Coût en calcul** de `MonitorStep` : ~150k–180k CU (similaire à AMM v4).
+
+## Résumé : pourquoi ça fonctionne
+
+La conception table de correspondance + interpolation est **efficace et flexible** :
+
+- **Efficacité :** La recherche binaire est en O(log 50 000) ≈ 16 itérations, chacune à environ 300–500 CU. L'interpolation représente quelques multiplications/divisions. Le coût total de la tarification est d'environ 5k–15k CU, bien moins cher que de recalculer une formule à chaque swap.
+- **Flexibilité :** L'admin peut encoder n'importe quelle courbe linéaire par morceaux. Les paires de stablecoins bénéficient d'une haute densité autour de 1:1 ; les paires collatéralisées obtiennent des courbes personnalisées.
+- **Composabilité avec OpenBook :** La même logique `MonitorStep` / `TargetOrders` d'AMM v4 s'applique. La découverte de prix via la table alimente la génération de la grille d'ordres.
+
+Pour des analyses approfondies de la logique d'interpolation, voir `raydium-stable/program/src/state.rs`, méthodes `get_data_by_x`, `get_data_by_y`, `get_dy_by_dx_base_in`, etc.
+
+## Où aller ensuite
+
+- [Comptes](/fr/products/stable/accounts) — référence des champs `ModelDataInfo` et `DataElement`.
+- [Instructions](/fr/products/stable/instructions) — `InitModelData`, `UpdateModelData` pour peupler la table.
+- [Frais](/fr/products/stable/fees) — application des frais et `WithdrawPnl`.
+- [`products/amm-v4/math`](/fr/products/amm-v4/math) — pour la logique de tarification des ordres intégrant les frais OpenBook.
+
+Sources :
+
+- `raydium-stable/program/src/state.rs` (implémentations de l'interpolation et de la recherche binaire)
+- `raydium-stable/program/src/math.rs` (utilitaires de calcul)

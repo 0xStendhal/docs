@@ -1,0 +1,112 @@
+---
+title: "AMM v4 수수료"
+description: "0.25% 거래 수수료, LP/프로토콜 분배, OpenBook 체결을 통한 PnL 생성, 그리고 관리자가 누적된 프로토콜 수수료를 수거하는 방법."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/products/amm-v4/fees)
+</Info>
+
+## 유일한 공개 티어
+
+CPMM 및 CLMM과 달리, AMM v4에는 **`AmmConfig` 계정이 없습니다**. 수수료는 각 풀의 `AmmInfo.fees` 구조체에 직접 저장되며 풀 생성 시 고정됩니다. 현재 운영 중인 거의 모든 AMM v4 풀에 적용되는 기본값:
+
+| 온체인 필드 | 기본값 | 의미 |
+|----------------|---------|---------|
+| `swap_fee_numerator / swap_fee_denominator` | `25 / 10_000` | **AMM 경로 스왑의 총 거래 수수료: 입력 거래량의 0.25%.** |
+| `trade_fee_numerator / trade_fee_denominator` | `25 / 10_000` | OpenBook 통합에서 수수료 포함 지정가 주문 가격 산정에 사용됩니다. 기본적으로 `swap_fee`와 동일한 `0.25%`. |
+| `pnl_numerator / pnl_denominator` | `12 / 100` | **스왑 수수료 중 프로토콜 몫: 12%** — 즉, 거래량의 `0.25% × 12% = 0.03%`. `need_take_pnl_*` 카운터에 누적됩니다. |
+| `min_separate_numerator / min_separate_denominator` | `5 / 10_000` | 수수료 분할 반올림 로직에서 사용하는 내부 정밀도 하한값. |
+
+`pnl_numerator / pnl_denominator`는 거래량의 분수가 아니라 **스왑 수수료의 분수**라는 점에 유의하세요 — 흔히 잘못 이해하는 부분입니다. LP 몫은 보완값(`수수료의 88% = 거래량의 0.22%`)이며 암묵적으로 존재합니다. 별도의 "LP 몫" 분자는 없습니다.
+
+일부 초기 풀은 다른 분자값으로 생성되었으므로, 항상 `AmmInfo.fees`를 읽은 후 견적을 제공하세요.
+
+**펀드 수수료**와 **크리에이터 수수료** 항목은 **없습니다**: 이들은 AMM v4의 원래 수수료 모델에 존재하지 않았던 CPMM/CLMM의 개념입니다.
+
+## 분할 계산 방식
+
+각 스왑 시, 풀은 입력 금액에서 총 거래 수수료를 차감한 후 다음과 같이 배분합니다:
+
+```
+gross_fee   = ceil(amount_in * swap_fee_numerator / swap_fee_denominator)        // amount_in의 0.25%
+pnl_portion = gross_fee * pnl_numerator / pnl_denominator                        // gross_fee의 12%
+lp_portion  = gross_fee − pnl_portion                                            // gross_fee의 88%
+```
+
+- `lp_portion`은 vault에 남겨지며 다음 `k`에 기여합니다. LP는 나중에 LP 토큰을 상환함으로써 이를 확보합니다.
+- `pnl_portion`은 스왑 입력 측에 따라 `AmmInfo.state_data.need_take_pnl_coin` 또는 `need_take_pnl_pc`를 증가시킵니다.
+
+CPMM과 동일한 불변량 보존 방식: PnL 금액은 물리적으로 vault에 존재하지만 곡선에서 사용되는 준비금에서 차감되므로, `TakePnl`이 가격을 변동시키지 않고 토큰을 이동시킵니다.
+
+## OpenBook의 PnL (과거)
+
+<Note>
+  **더 이상 누적되지 않습니다.** OpenBook 통합이 비활성화되어 이 섹션에 설명된 *두 번째* PnL 스트림은 더 이상 생성되지 않습니다. 기존 풀의 `total_pnl_{coin,pc}` 카운터에는 과거 값이 남아 있을 수 있지만, 새로운 금액은 추가되지 않습니다. 위의 0.03% 프로토콜 수수료 경로는 영향을 받지 않으며 여전히 활성 상태입니다.
+</Note>
+
+과거에 AMM v4는 *두 번째* 수수료 유사 수익 스트림을 가지고 있었습니다: OpenBook의 지정가 주문이 체결될 때, 풀은 체결의 테이커 측이 되어 시장의 메이커/테이커 스프레드를 얻거나 지불할 수 있었습니다. 이 PnL 이벤트는 `MonitorStep` 중에 풀 vault에 정산되었으며, 프로그램은 이를 정보성 카운터로서 `state_data.total_pnl_{coin,pc}`에 기록했습니다.
+
+- 풀의 게시된 그리드가 곡선 가격 주변에 올바르게 조정되었을 때, OpenBook 체결은 풀에 **수수료 플러스**가 되는 경향이 있었습니다 — AMM이 사실상 OpenBook에서 시장 조성을 하며 메이커 리베이트를 획득하는 방식이었습니다.
+- OpenBook이 일시 중지되거나 이벤트 큐가 가득 찼을 때, 풀은 불리한 가격에 체결되는 오래된 주문을 보유할 수 있었고, 이는 음수 PnL을 발생시켰습니다. 이러한 운영상의 결합은 하이브리드 설계에서 벗어나게 된 동기 중 하나였습니다.
+
+이 OpenBook PnL은 0.03% 프로토콜 수수료와 **동일하지 않았습니다**. OpenBook PnL은 풀 준비금을 직접 증가시켰으며(수수료 분할에 비례하여 LP + 프로토콜 모두 혜택), 반면 0.03% 프로토콜 수수료는 관리자 수거를 위해 특별히 태그되었습니다. OpenBook 측이 중단된 지금, 오늘날 유일한 수수료 누적은 AMM 스왑의 0.25%와 그 22/3 분할입니다.
+
+## 수거
+
+관리자(Raydium 멀티시그)는 `WithdrawPnl` / `TakePnl`을 호출하여 `need_take_pnl_*`을 프로그램의 `AmmConfig`에 설정된 풀 레벨 "PnL 소유자" 계정으로 수거합니다(이는 풀별 CPMM 스타일의 AmmConfig가 아닌 프로그램 범위의 별도 설정입니다). 수거 과정:
+
+1. 먼저 보류 중인 OpenBook 체결을 정산합니다. *(OpenBook이 비활성화된 현재 No-op입니다.)*
+2. 풀 vault에서 PnL 목적지로 `need_take_pnl_coin` / `need_take_pnl_pc`를 이전합니다.
+3. 카운터를 0으로 초기화합니다.
+
+이 작업은 곡선을 이동시키지 않습니다. LP는 `TakePnl` 호출 전후로 가격 변동을 느끼지 않아야 합니다.
+
+## LP 수수료 상환
+
+별도의 "LP 수수료 수거" 명령어는 없습니다. LP 수수료는 vault에 누적되어 시간이 지남에 따라 `k`를 증가시킵니다. LP는 `Withdraw`를 통해 LP 토큰을 소각함으로써 이를 실현합니다. LP 토큰의 가치는 `(coin_reserve_effective, pc_reserve_effective)`가 증가함에 따라 단조롭게 성장합니다.
+
+## 시각화: 1,000 USDC 거래량의 흐름
+
+기본 파라미터 풀에 대한 \$1,000의 USDC 스왑 시:
+
+```
+총 거래 수수료 (0.25%):   $2.50
+  LP 몫   (0.22%):         $2.20   → 풀에 잔류, k 증가
+  PnL 몫  (0.03%):         $0.30   → need_take_pnl_pc, TakePnl로 수거
+사용자에게 전송된 잔여:   $997.50   (곡선 기반 가격 영향 제외)
+```
+
+CPMM `AmmConfig[0]`(0.25% 티어, 크리에이터 수수료 없음)과 비교: LP는 \$2.10, 프로토콜 \$0.30, 펀드 \$0.10을 받습니다. CPMM은 AMM v4의 동등 티어에서 LP 몫이 될 것에서 펀드 라인을 분리하여 도입합니다.
+
+## 비교표
+
+| | AMM v4 | CPMM `index=0` | CLMM `index=2` |
+|---|---|---|---|
+| 거래 수수료 | 0.25% | 0.25% | 0.25% |
+| LP | 0.22% | 0.21% | 이미션에 따라 다름 |
+| 프로토콜 | 0.03% | 0.03% | 티어별 |
+| 펀드 | N/A | 0.01% | 티어별 |
+| 크리에이터 (선택사항) | N/A | 기본 0 | N/A |
+| 수수료 위치 | Pool vault + need_take_pnl_* | Pool vault + protocol_fees_* + fund_fees_* | Global + per-tick + per-position |
+
+전체 매트릭스는 [`reference/fee-comparison`](/ko/reference/fee-comparison)를 참조하세요.
+
+## 통합자 참고사항
+
+- **견적.** SDK 또는 `api-v3.raydium.io/pools/info/ids`를 통해 `AmmInfo`를 가져오세요. 원시 vault 잔액에 대해 직접 견적을 계산하지 **마세요** — OpenBook 에스크로 금액과 PnL 제외 모두 `getTokenAccountBalance`가 표시하는 값에서 유효 준비금을 벗어나게 합니다.
+- **오래된 수수료 파라미터.** 원칙적으로 `SetParams`는 `swap_fee_numerator`를 변경할 수 있지만, 실제로 Raydium 멀티시그는 운영 중인 어떤 풀에 대해서도 기본값을 변경하지 않았습니다. 그래도 하드코딩하지 말고 항상 온체인 상태에서 읽으세요.
+- **리워드 없음.** AMM v4는 풀 내 리워드 이미션을 지원하지 않습니다. 레거시 에코시스템 팜(Farm v3 / v5 / v6)이 스테이킹 레이어에 해당합니다 — [`products/farm-staking`](/ko/products/farm-staking)를 참조하세요.
+
+## 다음 단계
+
+- [`products/amm-v4/math`](/ko/products/amm-v4/math) — 곡선 내 거래 수수료 도출.
+- [`products/amm-v4/instructions`](/ko/products/amm-v4/instructions) — `WithdrawPnl` / `SetParams` 계정 목록.
+- [`reference/fee-comparison`](/ko/reference/fee-comparison) — 나란히 보는 매트릭스.
+
+출처:
+
+- [Raydium AMM 프로그램 — `raydium-io/raydium-amm`](https://github.com/raydium-io/raydium-amm)
+- 온체인 AMM v4 수수료 분자/분모 필드 (메인넷 `AmmInfo` 계정 대조 검증).

@@ -1,0 +1,256 @@
+---
+title: "Einen CLMM-Pool erstellen"
+description: "CLMM-Pool-Erstellung von Anfang bis Ende: Fee-Tier wählen, Anfangspreis festlegen, erste Position eröffnen, verifizieren."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/user-flows/create-clmm-pool)
+</Info>
+
+<Info>
+  Ein CLMM-Pool benötigt zwei Dinge, die ein CPMM-Pool nicht braucht: einen **Fee-Tier** (vorkonfigurierte `AmmConfig` mit festem `tickSpacing`) und einen **initialen Tick / sqrt-Preis**. Beide Entscheidungen sind permanent — der Fee-Tier kann nach der Erstellung nicht geändert werden, und ein falscher Anfangspreis bedeutet in der Regel, dass der Pool aufgegeben werden muss. Sei sorgfältig.
+</Info>
+
+## Was du brauchst
+
+- Wallet mit:
+  - Den beiden Token-Mints in beliebiger Menge (klein — die Position wird separat bemessen).
+  - ~0.3 SOL für Pool + Position Creation Rent + Priority Fees.
+- Klare Vorstellung über das Fee-Tier und den typischen Preisbereich des Paares.
+
+CLMM unterstützt sowohl SPL Token als auch Token-2022 Mints.
+
+## Fee-Tiers (tickSpacing)
+
+Jeder Fee-Tier entspricht einem festen `tickSpacing`. Kleineres Spacing = feinere Preisgranularität = besser für stabile Paare; größeres Spacing = gröber = besser für volatile Paare.
+
+| Fee-Tier | tickSpacing | Am besten für |
+|----------|-------------|---------------|
+| 0.01% | 1 | Stablecoin–Stablecoin (USDC/USDT-Stil) |
+| 0.05% | 10 | Korrelierte Paare (SOL/mSOL, USDC/USDY) |
+| 0.25% | 60 | Mehrheit der volatilen Paare |
+| 1% | 200 | Long-Tail / exotische Paare |
+
+Frage dich: Bleibt der Preisbereich dieses Paares wochenlang innerhalb von ~1% (→ 0.01% Tier) oder schwankt er täglich um 50%+ (→ 1% Tier)? Ein zu niedriger Tier für ein volatiles Paar lässt LPs ständig außerhalb ihrer Range, ohne Einnahmen zu erzielen.
+
+Das SDK stellt verfügbare Configs bereit:
+
+```ts
+const clmmConfigs = await raydium.api.getClmmConfigs();
+// Each config: { id, index, tickSpacing, tradeFeeRate, ... }
+```
+
+## UI-Walkthrough
+
+Auf [raydium.io/clmm/create-pool](https://raydium.io/clmm/create-pool):
+
+1. **Token-Paar.** Wie bei CPMM: zwei Mint-Adressen einfügen.
+
+2. **Fee-Tier.** Aus den paarspezifischen Vorschlägen auswählen. Die UI hebt den empfohlenen Tier basierend auf der historischen Volatilität ähnlicher Paare hervor.
+
+3. **Anfangspreis.** Den Startpreis eingeben. Die UI passt ihn auf die nächste gültige Tick-Grenze an (Tick-Breite = `tickSpacing × 0.0001 × price`).
+
+   Wenn bereits Pools bei anderen Fee-Tiers für dieses Paar existieren, füllt die UI den Preis aus diesen vor, damit keine Arbitrage-Möglichkeit direkt bei der Erstellung entsteht.
+
+4. **Range für die erste Position.** Auswählen:
+   - Mindestpreis (tickLower)
+   - Höchstpreis (tickUpper)
+
+   Die UI schlägt ±25% für normale volatile Paare und ±5% für korrelierte Paare vor.
+
+5. **Einzahlungsmenge.** Die Menge jedes Tokens eingeben. Die UI berechnet das erforderliche Verhältnis aus deiner Range (stärker einseitig, wenn der aktuelle Preis nah an einem Rand liegt).
+
+6. **Prüfen und signieren.** Eine Transaktion erstellt den Pool-State, Tick-Arrays für deine Range, die initiale Position-NFT und prägt dir LP-äquivalente Liquidität.
+
+## Programmatischer Walkthrough
+
+```ts
+import { Raydium, TxVersion, TickUtils } from "@raydium-io/raydium-sdk-v2";
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+import Decimal from "decimal.js";
+
+const raydium = await Raydium.load({
+  connection: new Connection("https://api.mainnet-beta.solana.com"),
+  owner,
+  cluster: "mainnet",
+});
+
+// 1. Pick the fee config.
+const clmmConfigs = await raydium.api.getClmmConfigs();
+const chosen = clmmConfigs.find(c => c.tradeFeeRate === 2500); // 0.25% → tickSpacing 60
+
+// 2. Token info.
+const mintA = await raydium.token.getTokenInfo("So11111111111111111111111111111111111111112");
+const mintB = await raydium.token.getTokenInfo("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+// 3. Create the pool. Note the price is in token_b-per-token_a units.
+const initialPrice = new Decimal("100.0");  // 100 USDC per SOL
+
+const { execute, extInfo } = await raydium.clmm.createPool({
+  programId:     CLMM_PROGRAM_ID,
+  mint1:         mintA,
+  mint2:         mintB,
+  ammConfig:     chosen,
+  initialPrice,
+  startTime:     new BN(0),
+  txVersion:     TxVersion.V0,
+  computeBudgetConfig: { units: 400_000, microLamports: 50_000 },
+});
+
+await execute({ sendAndConfirm: true });
+const poolId = extInfo.address.id;
+console.log("Pool created:", poolId.toBase58());
+
+// 4. Open the first position.
+const lowerTick = TickUtils.getTickWithPriceAndTickspacing(
+  new Decimal("75"),   // min price
+  chosen.tickSpacing,
+  mintA.decimals,
+  mintB.decimals,
+);
+const upperTick = TickUtils.getTickWithPriceAndTickspacing(
+  new Decimal("125"),  // max price
+  chosen.tickSpacing,
+  mintA.decimals,
+  mintB.decimals,
+);
+
+const pool = await raydium.clmm.getPoolInfoFromRpc({ poolId });
+
+const { execute: openExec } = await raydium.clmm.openPositionFromBase({
+  poolInfo:  pool.poolInfo,
+  poolKeys:  pool.poolKeys,
+  tickLower: lowerTick,
+  tickUpper: upperTick,
+  base:      "MintA",
+  baseAmount: new BN(1_000_000_000),       // 1 SOL
+  otherAmountMax: new BN(200_000_000),     // up to 200 USDC cap
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 500_000, microLamports: 50_000 },
+});
+
+await openExec({ sendAndConfirm: true });
+```
+
+### `openPositionFromBase` vs `openPositionFromLiquidity`
+
+- `openPositionFromBase` — du gibst die Menge eines Mints an, das SDK berechnet den anderen.
+- `openPositionFromLiquidity` — du gibst den Liquiditätswert `L` direkt an. Nützlich, wenn die Form einer bestehenden Position nachgebildet werden soll.
+
+Verwende `FromBase` für benutzerseitigen Code. `FromLiquidity` ist für Vaults/Bots, die `L` verfolgen.
+
+## Anfangspreis korrekt setzen
+
+Das CLMM-Programm initialisiert einen Pool mit `sqrtPriceX64 = sqrt(initialPrice) * 2^64`, gerundet auf den nächsten gültigen Tick. Wenn bereits andere CLMM-Pools für dasselbe Paar existieren, verwende deren aktuellen Preis als Anfangspreis. Andernfalls verwende den CPMM-Pool-Preis, falls einer existiert. Wenn beides nicht vorhanden ist, nutze den Marktpreis aus einer Off-Chain-Quelle (CoinGecko, Pyth).
+
+**Wenn du den Anfangspreis falsch setzt:** Der erste Trade wird eine Arbitrage sein, die die unterbewertete Seite leert. Du verlierst die Spanne. Es gibt keine „Preis zurücksetzen"-Anweisung; entweder nimmst du den Verlust hin oder schließt den Pool (was das Abziehen aller Liquidität erfordert — zu diesem Zeitpunkt nur deine eigene).
+
+## Erste Position: Auswahl der Range
+
+Die initiale Position bestimmt, wo sich die Liquidität konzentriert. Richtlinien:
+
+- **Enge Range (±2–5%)** für korrelierte Paare. Kapitaleffizient, erfordert aber Rebalancing, wenn der Preis driftet.
+- **Mittlere Range (±15–30%)** für normale volatile Paare wie SOL/USDC.
+- **Weite Range (±50–100%)** für Pools, bei denen du „set and forget" anwendest — niedrigere Kapitaleffizienz, aber weniger aktives Management.
+- **Volle Range** (`tickLower = MIN_TICK, tickUpper = MAX_TICK`) simuliert CPMM-Verhalten innerhalb von CLMM. Nützlich für abwärtskompatible Liquidität, verfehlt aber den Sinn konzentrierter Liquidität.
+
+Das Verhältnis zwischen den beiden Einzahlungsmengen wird durch die Range bestimmt:
+
+- Wenn `current_price == (lower + upper) / 2`: 50/50-Aufteilung.
+- Wenn `current_price` bei `lower` liegt: 100% in mintA, 0% in mintB.
+- Wenn `current_price` bei `upper` liegt: 0% in mintA, 100% in mintB.
+
+Die Formeln befinden sich in [`algorithms/clmm-math`](/de/algorithms/clmm-math).
+
+## Checkliste nach der Erstellung
+
+1. **Pool existiert.** `raydium.clmm.getPoolInfoFromRpc({ poolId })` sollte erfolgreich sein.
+
+2. **Tick-Arrays existieren.** Die, die den Bereich deiner ersten Position abdecken, sollten initialisiert sein:
+   ```ts
+   const tickArrayAddrs = TickUtils.getTickArrayAddressesForPosition({
+     poolId,
+     tickLower: lowerTick,
+     tickUpper: upperTick,
+     tickSpacing: chosen.tickSpacing,
+   });
+   for (const addr of tickArrayAddrs) {
+     const info = await connection.getAccountInfo(addr);
+     console.assert(info !== null, "Tick array missing:", addr.toBase58());
+   }
+   ```
+
+3. **Position-NFT im Wallet.**
+   ```ts
+   const positions = await raydium.clmm.getOwnerPositionInfo({ programId: CLMM_PROGRAM_ID });
+   console.log(positions.map(p => p.nftMint.toBase58()));
+   ```
+
+4. **Test-Swap.** Ein kleiner In-Range-Swap sollte ausgeführt werden:
+   ```ts
+   const { remainingAccounts } = PoolUtils.computeAmountOutFormat({
+     poolInfo: pool.poolInfo,
+     poolState: pool.poolState,
+     amountIn:  new BN(10_000_000),
+     tokenIn:   mintA.address,
+     slippage:  0.01,
+   });
+   // Sanity check: remainingAccounts should have at least 1 tick array.
+   ```
+
+## Fallstricke
+
+### 1. Tick-Array-Rent
+
+Jedes Tick-Array kostet ~0.06 SOL an Rent. Wenn deine erste Position viele Tick-Arrays überspannt, kann die Erstellung mehr als 0.3 SOL kosten. Im schlimmsten Fall (größte Range, kleines tickSpacing): ~0.5 SOL. Plane entsprechend.
+
+### 2. Token-Reihenfolge
+
+Wie bei CPMM ist die Mint-Reihenfolge wichtig. Das SDK kümmert sich darum; manuell erstellter Code muss `mintA.pubkey < mintB.pubkey` sortieren, bevor das Programm aufgerufen wird.
+
+### 3. Fee-Tier für immer
+
+Du kannst `AmmConfig` nach der Erstellung nicht ändern. Wenn du 1% für ein stabiles Paar gewählt hast, schließe den Pool (ziehe alle Liquidität ab) und erstelle einen neuen mit dem richtigen Tier.
+
+### 4. Pool ohne Liquidität
+
+Einen Pool zu erstellen ohne eine Position zu eröffnen, hinterlässt ihn mit null `liquidity`. Swaps in einen Pool ohne Liquidität werden abgewiesen. Das SDK's `createPool` erstellt nur den State; du musst `openPosition` separat aufrufen (oder sie für die UX in einer Transaktion kombinieren).
+
+### 5. Außerhalb-der-Range initiale Position
+
+Wenn der Bereich deiner initialen Position den Anfangspreis nicht enthält, ist die Position „einseitig" — nur ein Mint wird eingezahlt, der andere ist 0. Nutzer finden das überraschend. Überprüfe, ob der Anfangspreis zwischen deinem gewählten `tickLower` und `tickUpper` liegt.
+
+### 6. Reward-Setup
+
+Neue CLMM-Pools haben keine Reward-Streams. Um später Rewards hinzuzufügen, rufe `initializeReward` auf:
+
+```ts
+await raydium.clmm.initRewards({
+  poolInfo:    pool.poolInfo,
+  ownerInfo:   { useSOLBalance: true },
+  rewardInfos: [{
+    mint:         rewardMintInfo,
+    rewardPerSecond: new Decimal("0.001"),
+    openTime:     Math.floor(Date.now() / 1000),
+    endTime:      Math.floor(Date.now() / 1000) + 30 * 86400,  // 30 days
+  }],
+  txVersion: TxVersion.V0,
+});
+```
+
+Siehe [`products/clmm/fees`](/de/products/clmm/fees) für Details.
+
+## Weiterführende Links
+
+- [`products/clmm/overview`](/de/products/clmm/overview) — konzeptionelles Modell.
+- [`products/clmm/accounts`](/de/products/clmm/accounts) — PoolState und PersonalPositionState Layouts.
+- [`algorithms/clmm-math`](/de/algorithms/clmm-math) — Tick- und sqrt-Preis-Mathematik.
+- [`user-flows/add-remove-liquidity`](/de/user-flows/add-remove-liquidity) — Verwaltung einer Position nach der Erstellung.
+
+Quellen:
+
+- Raydium SDK v2 `clmm.createPool` / `clmm.openPositionFromBase`.
+- [Uniswap V3 Whitepaper](https://uniswap.org/whitepaper-v3.pdf) — Ursprung der CLMM-Mathematik.

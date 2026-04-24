@@ -1,0 +1,224 @@
+---
+title: "Farm / Staking 계정"
+description: "FarmState, UserStake / Ledger, reward vault, 권한 PDA — farm v3, v5, v6의 레이아웃 및 PDA 시드."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/products/farm-staking/accounts)
+</Info>
+
+<Info>
+  **세 개의 프로그램, 세 개의 스키마.** Farm v3, v5, v6은 각각 별도의 프로그램으로 별도의 상태 레이아웃을 가집니다. 이 페이지에서는 각각을 나란히 설명합니다. 실제로 대부분의 신규 통합은 v6을 대상으로 합니다. v3와 v5는 대부분의 통합자에게 읽기 전용입니다 (스테이킹은 이미 오래전에 이루어졌으며 풀은 종료 중입니다).
+</Info>
+
+## 계정 목록 (farm별, 모든 버전)
+
+| 계정 | 소유자 | 목적 |
+|---------|-------|---------|
+| `FarmState` | Farm 프로그램 (v3/v5/v6) | 루트 상태: 스테이킹 민트, 총 스테이킹 수량, 리워드 스트림. |
+| `farm_authority` | Farm 프로그램 | 스테이킹 vault와 리워드 vault를 소유하는 PDA. |
+| `staking_vault` | SPL Token | 스테이킹된 LP (또는 스테이킹 민트)를 보관. |
+| `reward_vault_{i}` | SPL Token | 리워드 스트림 `i`의 미배분 예산을 보관. 스트림당 하나. |
+| `UserStake` (v3/v5) / `UserLedger` (v6) | Farm 프로그램 | `(farm, user)` 쌍별 원장: 스테이킹 수량 + 스트림별 리워드-per-share 스냅샷. |
+
+SDK는 `raydium.farm.getFarmById`에서 전체 세트를 반환합니다. 임의의 서드파티 farm의 경우, API 엔드포인트 `GET https://api-v3.raydium.io/main/farms/info?ids=<FARM_ID>`에서도 반환됩니다.
+
+## `FarmState` 레이아웃 — v6
+
+v6은 현재 버전입니다. 계정 구조가 가장 범용적입니다.
+
+```rust
+// programs/farm_v6/src/state/farm.rs (abridged)
+pub struct FarmState {
+    pub state: u64,                // bitfield: 0 = live, 1 = paused, ...
+    pub nonce: u64,                 // bump for farm_authority
+    pub creator: Pubkey,            // original creator (can add rewards / transfer admin)
+    pub staking_mint: Pubkey,
+    pub staking_vault: Pubkey,
+    pub staking_token_program: Pubkey, // SPL Token or Token-2022
+    pub lp_mint_decimals: u8,
+    pub reward_period_len: u64,     // minimum duration between SetRewards edits
+    pub reward_period_min: u64,
+    pub total_staked: u64,
+    pub reward_info_count: u8,
+    pub _reserved: [u8; ...],
+    pub reward_infos: [RewardInfo; 5], // up to 5 reward streams
+}
+
+pub struct RewardInfo {
+    pub reward_state: u8,           // 0 = unused, 1 = running, 2 = ended
+    pub open_time: u64,             // start_time
+    pub end_time: u64,
+    pub last_update_time: u64,
+    pub emission_per_second_x64: u128, // Q64.64 fixed-point rate
+    pub reward_total_emissioned: u64,   // sum of emissions so far
+    pub reward_claimed: u64,            // sum paid out to stakers
+    pub reward_vault: Pubkey,
+    pub reward_mint: Pubkey,
+    pub reward_sender: Pubkey,          // who deposited the budget; can top up
+    pub reward_token_program: Pubkey,   // SPL or Token-2022
+    pub reward_per_share_x64: u128,     // Q64.64 counter
+}
+```
+
+통합자를 위한 주요 필드:
+
+- **`staking_mint`, `staking_vault`** — 무엇이 스테이킹되며 어디에 보관되는지.
+- **`total_staked`** — 현재 총 스테이킹 수량. APR 계산에 필요: `reward_per_second × 86400 / total_staked`.
+- **`reward_infos[i].emission_per_second_x64`** — Q64.64 비율. 실제 초당 토큰 수를 얻으려면 `2^64`로 나누세요.
+- **`reward_infos[i].open_time` / `end_time`** — UI의 "X일 남음" 표시용.
+- **`reward_infos[i].reward_per_share_x64`** — `UserLedger`가 차감하는 카운터.
+
+## `FarmState` 레이아웃 — v5
+
+```rust
+pub struct FarmStateV5 {
+    pub state: u64,
+    pub nonce: u64,
+    pub lp_vault: Pubkey,            // aka staking_vault
+    pub reward_vaults: [Pubkey; 2],
+    pub owner: Pubkey,
+    pub reward_mints: [Pubkey; 2],
+    pub reward_total_emissioned: [u64; 2],
+    pub reward_claimed: [u64; 2],
+    pub reward_per_second: [u64; 2],  // integer, not fixed-point
+    pub reward_open_time: [u64; 2],
+    pub reward_end_time: [u64; 2],
+    pub reward_per_share: [u128; 2],  // Q56.8 or similar; check program source
+    pub total_staked: u64,
+    pub last_slot: u64,               // v5 updates per-slot on mainnet
+    pub _reserved: [u8; 256],
+}
+```
+
+v6과의 차이점:
+
+- **초당이 아닌 슬롯당.** v5의 업데이트 루프는 실제 시계가 아닌 슬롯 기준으로 실행됩니다. SDK는 UI를 위해 이를 "초당"으로 정규화하지만, 온체인 단위는 슬롯입니다.
+- **정수 발행 비율.** `reward_per_second`는 `u64`입니다. 이로 인해 최소 표현 가능 비율이 초당 1단위로 제한되어, 9자리 소수점 민트의 저발행 스트림에는 너무 조잡합니다. v6에서 Q64.64 비율로 이를 해결했습니다.
+- **`reward_sender` 없음.** v5에서는 소유자가 암묵적 발신자이며, `owner`만 추가 예산을 넣을 수 있습니다.
+
+## `FarmState` 레이아웃 — v3
+
+```rust
+pub struct FarmStateV3 {
+    pub state: u64,
+    pub nonce: u64,
+    pub lp_vault: Pubkey,
+    pub reward_vault: Pubkey,          // single reward
+    pub owner: Pubkey,
+    pub reward_mint: Pubkey,
+    pub reward_total_emissioned: u64,
+    pub reward_claimed: u64,
+    pub reward_per_slot: u64,
+    pub reward_per_share: u128,
+    pub total_staked: u64,
+    pub last_slot: u64,
+    pub _reserved: [u8; 256],
+}
+```
+
+단일 리워드. 슬롯 기반. v5 이전에 만들어진 RAY-USDC 및 SOL-USDC farm을 위해 유지되는 가장 오래된 프로그램 세대입니다.
+
+## `UserLedger` (v6) / `UserStake` (v5/v3)
+
+사용자별 상태로, `(farm, user)` 쌍당 하나의 계정. 시드 PDA:
+
+```ts
+// v6
+const [ledgerPda] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer(), user.toBuffer(), Buffer.from("user_stake_info_v2")],
+  FARM_V6_PROGRAM_ID,
+);
+
+// v5
+const [stakePda] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer(), user.toBuffer(), Buffer.from("user_stake_info")],
+  FARM_V5_PROGRAM_ID,
+);
+
+// v3
+const [stakePda] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer(), user.toBuffer(), Buffer.from("staker_info")],
+  FARM_V3_PROGRAM_ID,
+);
+```
+
+(시드 문자열은 SDK에서 실제로 사용하는 값입니다. 프로그램 버전에 따라 역사적으로 다를 수 있습니다. 보안에 중요한 사항은 v6 소스에서 확인하세요.)
+
+```rust
+// v6
+pub struct UserLedger {
+    pub version: u64,
+    pub farm_id: Pubkey,
+    pub owner: Pubkey,
+    pub deposited: u64,                          // current stake
+    pub reward_debts: [u128; 5],                 // snapshot of reward_per_share_x64 × deposited
+}
+```
+
+스트림별 debt는 개요에서 설명한 회계 오프셋입니다:
+
+```
+pending_for_stream_i = deposited × reward_per_share_x64[i] / 2^64  − reward_debts[i]
+```
+
+각 `Deposit`, `Withdraw`, 또는 `Harvest` 후, debt는 현재 `deposited × reward_per_share_x64[i] / 2^64`로 재설정됩니다.
+
+## 권한 PDA
+
+```ts
+// v6
+const [farmAuthorityV6] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer()],
+  FARM_V6_PROGRAM_ID,
+);
+
+// v5
+const [farmAuthorityV5] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer()],
+  FARM_V5_PROGRAM_ID,
+);
+
+// v3
+const [farmAuthorityV3] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer()],
+  FARM_V3_PROGRAM_ID,
+);
+```
+
+세 버전 모두 단일 시드로 farm별 farm 권한을 도출합니다. 이 PDA는 스테이킹 vault와 각 리워드 vault의 권한입니다. farm이 수행하는 모든 전송에 서명합니다.
+
+## Vault
+
+스테이킹 및 리워드 vault는 `owner`가 farm 권한 PDA인 표준 SPL Token 계정입니다. 주소는 `FarmState`에 저장되어 있으므로 재도출하지 말고 상태에서 읽으세요. 스테이킹 민트의 동결 권한은 v5/v6에서 비활성화되어야 합니다 (프로그램이 확인).
+
+Token-2022 참고사항:
+
+- **v3**: SPL Token만 지원.
+- **v5**: SPL Token만 지원.
+- **v6**: `staking_token_program` / `reward_token_program` 필드를 통해 스테이킹 및 리워드 민트 모두에서 Token-2022를 지원. Token-2022 리워드 민트의 전송 수수료는 발행 시 (vault → 사용자) 부과됩니다.
+
+## APR 관찰 및 계산
+
+Farm은 APR을 온체인에 저장하지 않습니다. 계산 방법:
+
+```
+annualized_rewards_value_usd = reward_per_second × 86400 × 365 × reward_usd_price
+tvl_usd                     = total_staked / 10^decimals × staking_mint_usd_price
+apr                         = annualized_rewards_value_usd / tvl_usd
+```
+
+소비자는 일반적으로 `staking_mint_usd_price`를 해당 LP가 속한 풀에서 (`api-v3.raydium.io/pools/info/ids`를 통해), `reward_usd_price`는 임의의 가격 오라클에서 가져옵니다.
+
+## 다음 단계
+
+- [`products/farm-staking/instructions`](/ko/products/farm-staking/instructions) — 버전별 명령어 레퍼런스.
+- [`products/farm-staking/code-demos`](/ko/products/farm-staking/code-demos) — SDK를 통한 스테이킹, 수확, farm 생성.
+- [`reference/program-addresses`](/ko/reference/program-addresses) — 세 가지 프로그램 ID 전체.
+
+출처:
+
+- [Raydium SDK v2 `Farm` 모듈](https://github.com/raydium-io/raydium-sdk-V2)
+- Farm v6 프로그램 소스는 현재 독립 저장소로 공개되어 있지 않습니다. IDL은 SDK의 [`raydium-io/raydium-sdk-V2`](https://github.com/raydium-io/raydium-sdk-V2) `src/raydium/farm/` 경로에 번들로 포함되어 있습니다.

@@ -1,0 +1,257 @@
+---
+title: "Token-2022 支援矩陣"
+description: "Raydium 各程式對 Token-2022 的支援情況、每個程式在建立池時強制執行的擴充功能允許清單，以及允許原本被拒絕的 mint 通過的繞過路徑（靜態 mint 白名單、每個 mint 的登錄表、Superstate 偵測）。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/reference/token-2022-support)
+</Info>
+
+<Info>
+  Raydium **不**接受任意 Token-2022 mint。CPMM 和 CLMM 都採用嚴格的**允許清單模式**：預設只有少數幾種擴充功能可通過；其他所有擴充功能在建立池時都會被拒絕。少數受信任的 mint 透過硬編碼地址被允許；CLMM 額外支援由管理員管理的每個 mint 登錄表，以及執行時的 Superstate token 偵測。本頁是關於所有強制執行內容及位置的單頁參考，並附有程式原始碼的檔案與行號引用。
+</Info>
+
+## 程式層級支援
+
+| 程式 | Token-2022 base/quote mint？ | 模式 |
+|---|---|---|
+| **CPMM** | 是 — 有限制 | 嚴格擴充功能允許清單 + 4 個 mint 靜態白名單。 |
+| **CLMM** | 是 — 有限制 | 嚴格擴充功能允許清單 + 6 個 mint 靜態白名單 + 管理員每個 mint 登錄表 + Superstate 偵測。 |
+| **AMM v4** | 否 | 此程式早於 Token-2022；兩個 mint 必須是傳統 SPL Token。 |
+| **Stable AMM** | 否 | 與 AMM v4 相同的限制。 |
+| **Farm v6** | 是，部分支援 | Reward mint 可以是 Token-2022（當 farm 包裝 CPMM/CLMM LP 時受相同允許清單限制）；使用者質押 LP mint 繼承自所包裝的池。 |
+| **LaunchLab** | 是，由程式管理 | Base mint 可以是 Token-2022，但只能透過專用的 `initialize_with_token_2022` 指令；程式本身以 `MetadataPointer`（始終）和可選的 `TransferFeeConfig`（費率 ≤ 5%）建立 mint。帶有任意擴充功能的既有 Token-2022 mint 不能作為 base 使用。 |
+| **Burn & Earn** | 鏡像池程式 | 繼承 CPMM / CLMM 的限制。 |
+
+允許清單檢查位於：
+
+- **CPMM**：`is_supported_mint` 在 [`raydium-cp-swap/programs/cp-swap/src/utils/token.rs:178`](https://github.com/raydium-io/raydium-cp-swap)，由 `Initialize` 呼叫。
+- **CLMM**：`is_supported_mint` 在 [`raydium-clmm/programs/amm/src/util/token.rs:280`](https://github.com/raydium-io/raydium-clmm)，由 `CreatePool` 呼叫。
+- **LaunchLab**：`initialize_with_token_2022` 在 [`raydium-launchpad/programs/launchpad/src/instructions/initialize_with_token_2022.rs:148`](https://github.com/raydium-io/raydium-launchpad)。
+
+CPMM 或 CLMM **沒有** swap 時的 mint 檢查——關卡只在建立池時觸發。池一旦存在，swap 就信任 mint 沒有改變，這對 Token-2022 mint 狀態的不可變部分而言是正確的。
+
+## CPMM 和 CLMM 擴充功能允許清單
+
+在靜態白名單短路（詳見下方）之後，程式會迭代 mint 的擴充功能，並在其包含以下五種以外的**任何**擴充功能時拒絕該 mint：
+
+| 擴充功能 | 允許的原因 |
+|---|---|
+| `TransferFeeConfig` | 池數學運算會扣除入帳費用；Token-2022 程式處理出帳費用。請參閱 [`algorithms/token-2022-transfer-fees`](/zh-Hant/algorithms/token-2022-transfer-fees)。 |
+| `MetadataPointer` | 裝飾性——指向鏈上 metadata。 |
+| `TokenMetadata` | 裝飾性——內嵌 metadata。 |
+| `InterestBearingConfig` | 池看到本金金額；UI 乘數只是裝飾性的，底層餘額不變。 |
+| `ScaledUiAmount` | 與 interest-bearing 形狀相同——縮放因子只適用於 UI 顯示。 |
+
+不在此清單中的任何擴充功能——`TransferHook`、`NonTransferable`、`ConfidentialTransferMint`、`PermanentDelegate`、`MintCloseAuthority`、`DefaultAccountState`、`GroupPointer`、`GroupMemberPointer`、`MemberPointer`、`Pausable` 等——都會導致 `is_supported_mint` 回傳 `false` 並使建立池的交易回滾。
+
+相關行（CPMM，CLMM 結構相同）：
+
+```rust
+for e in extensions {
+    if e != ExtensionType::TransferFeeConfig
+        && e != ExtensionType::MetadataPointer
+        && e != ExtensionType::TokenMetadata
+        && e != ExtensionType::InterestBearingConfig
+        && e != ExtensionType::ScaledUiAmount
+    {
+        return Ok(false);
+    }
+}
+Ok(true)
+```
+
+— [`cp-swap/src/utils/token.rs:190–200`](https://github.com/raydium-io/raydium-cp-swap)
+
+## 繞過路徑
+
+不符合允許清單的 Token-2022 mint 仍可透過以下三種明確的繞過路徑之一被允許。這些路徑在擴充功能迭代執行之前依序嘗試。
+
+### 1. 靜態 mint 白名單
+
+每個程式中都硬編碼了一個 base58 字串的常數 `MINT_WHITELIST` 陣列。如果 mint 的地址符合，函式會立即回傳 `true`，不執行任何擴充功能檢查。
+
+| 程式 | 白名單 mint |
+|---|---|
+| CPMM | `HVbpJAQGNpkgBaYBZQBR1t7yFdvaYVp2vCQQfKKEN4tM`、`Crn4x1Y2HUKko7ox2EZMT6N2t2ZyH7eKtwkBGVnhEq1g`、`FrBfWJ4qE5sCzKm3k3JaAtqZcXUh4LvJygDeketsrsH4`、`2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo` |
+| CLMM | 以上四個，加上 `DAUcJBg4jSpVoEzASxYzdqHMUN8vuTpQyG2TvDcCHfZg`、`AUSD1jCcCyPLybk1YnvPWsHQSrZ46dxwoMniN4N2UEB9` |
+
+這些地址已嵌入程式中；更新清單需要透過 3/4 升級多簽進行程式升級。
+
+### 2. 每個 mint 登錄表——僅限 CLMM
+
+CLMM 額外查詢以 `[b"support_mint", mint]` 為種子的 `SupportMintAssociated` PDA。如果該 PDA 對該 mint 存在，則無論其擴充功能集為何，都會被允許。
+
+PDA 由 `CreateSupportMintAssociated`（[`admin/create_support_mint_associated.rs`](https://github.com/raydium-io/raydium-clmm)）建立。此指令的簽名者限於兩人：
+
+- `crate::admin::ID` — 標準 Raydium 管理員權限。
+- `crate::create_support_mint_associated_owner::ID` — 專為此目的設立的權限：`RayVyjyJQz9vAi126A4sGexKnSU1XeZaHTRcM1mZMPY`（主網），`rayf3nEbb3bnfN6RDGFpqPbjc5uUa3tRUzu6UVYrRx5`（開發網）。
+
+效果：CLMM 團隊可以在不進行程式升級的情況下，將特定 Token-2022 mint 加入允許建立池的範圍。CPMM 沒有等效機制——其允許清單嚴格寫死於原始碼中。
+
+### 3. Superstate 偵測——僅限 CLMM
+
+CLMM 有第三條路徑，專門針對 Superstate 的代幣化資產，這些資產使用 `ScaledUiConfig` 擴充功能，而 CLMM 程式所連結的 `spl-token-2022` 版本無法解包。CLMM 不升級依賴項，而是透過 Superstate token 的權限形狀來偵測：
+
+```rust
+superstate_allowlist::ID == freeze_authority
+    && *mint_account_info.owner == spl_token_2022::ID
+    && default_account_state_freeze
+    && maybe_permanent_delegate
+```
+
+— [`raydium-clmm/programs/amm/src/util/token.rs:485`](https://github.com/raydium-io/raydium-clmm)
+
+若 mint 滿足以下**全部四個**條件，則通過此分支：
+
+- 其擁有程式是 Token-2022 程式。
+- 其 freeze authority 等於 `superstate_allowlist::ID`。主網：`2Yq4T3mPNfjtEyTxSbRjRKqLf1pwbTasuCQrWe6QpM7x`。開發網：`3TRuL3MFvzHaUfQAb6EsSAbQhWdhmYrKxEiViVkdQfXu`。
+- 其 `DefaultAccountState` 擴充功能設定為 `Frozen`。
+- 其 permanent delegate 也是 `superstate_allowlist::ID`。
+
+這是一種啟發式方法，而非登錄表——任何未來 Superstate 以相同權限形狀發行的 mint 都會自動被允許。
+
+## 繞過路徑不豁免的內容
+
+繞過路徑會跳過擴充功能允許清單，但程式仍然強制執行：
+
+- Mint 必須由 `Token` 或 `Token-2022` 擁有。自訂 token 程式會在上游被拒絕。
+- 池 vault 會以 Token-2022 池正確的 ATA 擴充功能（`ImmutableOwner` 等）建立。
+- 所有轉帳都透過 `transfer_checked` 進行——帶費用的 mint 會將正確金額存入 vault。
+
+被加入白名單或 PDA 登錄的 mint，若事後新增了 `TransferHook`，不會獲得 swap 時的檢查；hook 只會在每次轉帳時執行，可能導致 swap 中斷。因此，將 mint 加入白名單是一項高信任度的行動。
+
+## 「被拒絕」的語義
+
+當 `is_supported_mint` 回傳 `false` 時，建立池的交易會以 `ErrorCode::NotSupportMint`（CPMM）/ `ErrorCode::NotSupportMint`（CLMM）回滾。數字代碼請參閱 [`reference/error-codes`](/zh-Hant/reference/error-codes)。
+
+現有池無法追溯性地失敗此檢查——關卡只在建立時執行。Raydium 拒絕的擴充功能類別（transfer hook、non-transferable、confidential transfer 在建立後無法新增）對 mint 擴充功能而言是不可變的，因此靜態檢查已足夠。
+
+## 各被排除擴充功能的排除原因
+
+- **TransferHook** — 在每次轉帳時呼叫自訂程式，具有任意的 CU 消耗、任意的失敗條件，以及重入呼叫程式的能力。目前不存在安全的沙盒機制。部分 DEX 維護 hook 允許清單；Raydium 不維護。
+- **NonTransferable** — `Transfer` 始終失敗。池無法取得保管權。
+- **ConfidentialTransfer** — 轉帳金額已加密；曲線無法為 swap 定價。
+- **PermanentDelegate** — delegate 的持有者可以掃空任何 token 帳戶，包括池 vault。僅透過靜態白名單允許受信任的發行者使用（例如，受監管的穩定幣）。
+- **MintCloseAuthority** — mint 可以被關閉；現有池將無法使用。預設不允許。
+- **DefaultAccountState (Frozen)** — 池 ATA 將以 `Frozen` 狀態建立，需要逐帳戶解凍。僅透過 Superstate 偵測允許，假設發行者在機構帳戶加入時進行解凍。
+- **Group/Member pointers** — 並非積極有害，但未經審查。預設不允許以縮小攻擊面。
+
+## 轉帳費用計算
+
+對於帶有 `TransferFeeConfig` 的 mint，每次 swap、存款和提款移動的金額都少於名義金額。SDK 同時提供計算的兩個部分：
+
+```ts
+const { amountIn, amountOut, feeAmount, token2022FeeIn, token2022FeeOut } =
+  await raydium.cpmm.computeSwapAmount({ ... });
+```
+
+正確的 UI 應顯示：
+
+- `amountIn + token2022FeeIn` 為「您發送」
+- `amountOut - token2022FeeOut` 為「您收到」
+- `feeAmount` 為池費用（LP + 協議），與 Token-2022 轉帳費用分開
+
+只顯示 `amountIn → amountOut` 的簡單 UI 會低估成本。
+
+### `maximumFee` 上限
+
+Token-2022 轉帳費用每次轉帳都有上限。對於費率 1%、上限 10,000 個 token 的 mint，100,000,000 個 token 的轉帳只需支付 10,000 的費用。SDK 的 `computeSwapAmount` 已套用上限；直接呼叫程式的使用者必須自行複製此邏輯。
+
+### Epoch 轉換
+
+Mint authority 可以排程費率變更，在下一個 epoch 生效。在轉換視窗期間，mint 上同時存在兩個設定（`older`、`newer`），`TransferChecked` 依當前 epoch 選擇。CPMM `SwapV2` 和 CLMM `SwapV2` 都在 `accounts` 中傳入完整的 mint 帳戶，因此程式無需額外查詢即可讀取正確的設定。
+
+如果您透過 Trade API 或 SDK 報價超過一個 epoch，實際執行的費用可能與報價費用不同——差距以舊設定的 `maximum_fee_basis_points` 為界。
+
+## Interest-bearing 和 ScaledUiAmount
+
+池持有本金金額；「UI 金額」是本金乘以時間相關或管理員設定的縮放因子。Swap 數學運算基於本金：
+
+```
+principal_in = ui_amount_in / ui_multiplier(now)
+```
+
+SDK 會自動轉換。直接使用 RPC 的讀取者應將 `pool.token0Vault.amount` 視為本金。
+
+## 「Token-2022 池」的定義
+
+若**任一** mint 的 `programId == TokenzQdB...`，則該池為 Token-2022 池。API 提供此資訊：
+
+```
+GET /pools/info/ids?ids=<POOL_ID>
+```
+
+```json
+{
+  "data": [{
+    "mintA": { "programId": "TokenzQdB...", "hasTransferFee": true, ... },
+    "mintB": { "programId": "Tokenkeg...", ... }
+  }]
+}
+```
+
+使用 `programId` 進行分派，並使用 `hasTransferFee` 在 UI 顯示警告。
+
+## SDK 輔助工具
+
+```ts
+import { Raydium, TOKEN_2022_PROGRAM_ID } from "@raydium-io/raydium-sdk-v2";
+import { ExtensionType, getExtensionTypes, unpackMint } from "@solana/spl-token";
+
+const raydium = await Raydium.load({ owner, connection });
+
+const acct = await connection.getAccountInfo(mintPubkey);
+if (!acct) throw new Error("mint not found");
+const mint = unpackMint(mintPubkey, acct, acct.owner);
+
+if (acct.owner.equals(TOKEN_2022_PROGRAM_ID)) {
+  const extensions = getExtensionTypes(mint.tlvData);
+  const accepted = new Set([
+    ExtensionType.TransferFeeConfig,
+    ExtensionType.MetadataPointer,
+    ExtensionType.TokenMetadata,
+    ExtensionType.InterestBearingConfig,
+    ExtensionType.ScaledUiAmount,
+  ]);
+  const rejecting = extensions.filter(e => !accepted.has(e));
+  if (rejecting.length) {
+    console.warn("Pool creation will revert unless this mint is whitelisted:", rejecting);
+  }
+}
+```
+
+## 常見整合錯誤
+
+- **僅預先檢查程式 ID。** Mint 可能同時是 Token-2022 *且*不被支援。在允許建立池之前，請對照允許清單（和靜態白名單）逐一檢查擴充功能清單。
+- **在 mint 完全不被接受時信任 SDK 的報價。** 報價 API 不會拒絕報價——建立池時才會回滾。在您的 UI 中開放建立池之前，請先在鏈下確認 `is_supported_mint` 的語義。
+- **報價時未扣除轉帳費用。** 雙邊都有 1% 轉帳費 mint 的 0.25% CPMM 池，有效費率約為 2.25%，而非 0.25%。請使用 SDK 報價或 Trade API 報價——切勿僅根據池的費率等級手動計算費用。
+- **在 Token-2022 池上呼叫舊版 `Swap` 指令。** `Swap` 早於 Token-2022。只要任一 mint 是 Token-2022，請使用 `SwapV2`。
+- **自動上架新的 Token-2022 mint。** 錢包和聚合器在向用戶展示 mint 之前，應檢查 `TransferHook` 和 `NonTransferable`；兩者都對 Raydium 不友好。
+
+## 未來工作
+
+Solana 生態系統和協議路線圖中可能改變此矩陣的項目：
+
+- 在 Solana 層級允許清單化的 transfer-hook 程式（生態系統慣例持續演進中）。
+- 相容 Confidential Transfer 的 AMM（研究階段）。
+- 更廣泛的 CPMM 每個 mint 登錄表（與 CLMM 功能對齊）。
+- 升級依賴項，使 CLMM 的 `ScaledUiConfig` 解碼無需 Superstate 啟發式方法即可運作。
+
+任何項目落地時，本頁將會更新。
+
+## 參考連結
+
+- [`algorithms/token-2022-transfer-fees`](/zh-Hant/algorithms/token-2022-transfer-fees) — swap 中的費用數學運算。
+- [`products/cpmm/instructions`](/zh-Hant/products/cpmm/instructions) — `SwapV2`、`Initialize`。
+- [`products/clmm/instructions`](/zh-Hant/products/clmm/instructions) — `SwapV2`、`CreatePool`、`CreateSupportMintAssociated`。
+- [`reference/error-codes`](/zh-Hant/reference/error-codes) — 各程式的 `NotSupportMint` 數字代碼。
+
+資料來源：
+
+- `raydium-cp-swap/programs/cp-swap/src/utils/token.rs` — `MINT_WHITELIST`、`is_supported_mint`。
+- `raydium-clmm/programs/amm/src/util/token.rs` — `MINT_WHITELIST`、`superstate_allowlist`、`is_superstate_token`、`is_supported_mint`。
+- `raydium-clmm/programs/amm/src/instructions/admin/create_support_mint_associated.rs` — 每個 mint 登錄表指令。
+- `raydium-launchpad/programs/launchpad/src/instructions/initialize_with_token_2022.rs` — LaunchLab Token-2022 base mint 建立。

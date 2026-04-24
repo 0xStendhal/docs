@@ -1,0 +1,253 @@
+---
+title: "集中流动性数学"
+description: "sqrt 价格表示、流动性转换金额公式、单 tick 与多 tick 交换步骤、费用增长计账——Raydium CLMM 背后的数学原理。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/algorithms/clmm-math)
+</Info>
+
+<Info>
+  本页汇总了 CLMM 背后的推导过程。关于链上实现，请参见 [`products/clmm/math`](/zh/products/clmm/math)（引用本页内容）和 [`products/clmm/ticks-and-positions`](/zh/products/clmm/ticks-and-positions)（说明 tick 网格的动机）。
+</Info>
+
+## 为什么使用 sqrt-price 而非 price
+
+Uniswap v3 系列的 CLMM 将价格表示为其平方根，以定点数 `Q64.64` 存储：
+
+```
+sqrt_price_x64 = floor(sqrt(price) · 2^64)
+```
+
+三个原因：
+
+1. **线性流动性数学。** 价格区间内 token0 或 token1 的数量实际上是 `sqrt_price` 的线性函数，而非 `price` 的线性函数。存储 `sqrt_price` 使交换步骤无需计算平方根即可求解这些线性公式。
+2. **溢出控制。** 对于所有合理参数，`sqrt_price · L` 能放入 `u256`；而 `price · L` 可能更快溢出。
+3. **Tick 数学统一。** 因为 tick 被定义为 `1.0001^i`，`sqrt(price) = 1.00005^i` 同样是精确的 1.00005 幂次阶梯。每次 tick 穿越在 `sqrt_price_x64` 空间中对应一次小的乘法运算。
+
+价格和 sqrt-price 是一一对应的；转换公式为 `price = (sqrt_price_x64 / 2^64)^2`。
+
+## Tick 网格
+
+价格被离散到一个网格上：
+
+```
+price(tick_i) = 1.0001^i
+```
+
+`tick_i` 是一个 `i32`。有效范围为 `[MIN_TICK, MAX_TICK] = [−443636, 443636]`，对应的价格范围大约为 `[2^−128, 2^128]`。每个池的 `tick_spacing` 由其费率等级决定：紧密交易对使用较小间距（例如稳定币 0.01% 费率等级使用间距 1），波动性交易对使用较大间距（0.25% 等级使用 60，1% 等级使用 200）。
+
+仓位的 `tick_lower` 和 `tick_upper` 必须与 `tick_spacing` 对齐。池的活跃 tick（即有流动性在该处开始或结束的 tick）是交换步骤唯一关心的 tick。
+
+## 流动性转换金额
+
+对于流动性为 `L`、价格区间为 `[sqrt_lo, sqrt_hi]`（均为 `sqrt_price` 值）的仓位：
+
+| 池状态 | token0 数量 | token1 数量 |
+|--------|-------------|-------------|
+| 价格高于区间（`sqrt_p ≥ sqrt_hi`） | 0 | `L · (sqrt_hi − sqrt_lo)` |
+| 价格在区间内 | `L · (sqrt_hi − sqrt_p) / (sqrt_p · sqrt_hi)` | `L · (sqrt_p − sqrt_lo)` |
+| 价格低于区间（`sqrt_p ≤ sqrt_lo`） | `L · (sqrt_hi − sqrt_lo) / (sqrt_lo · sqrt_hi)` | 0 |
+
+推导：对 CPMM 不变量在局部求微分。在任何单个 tick 区间内，仓位的行为类似于具有虚拟储备 `(x_v, y_v)` 的 CPMM，其中虚拟储备的选取使得池当前的 `(sqrt_p, L)` 与 `L = sqrt(x_v · y_v)` 一致。从 `sqrt_p` 积分到区间边界即可得到上述金额。
+
+**逆向公式**（在为给定 `amount0` 或 `amount1` 铸造仓位时使用）：
+
+```
+L_from_amount0(amount0, sqrt_lo, sqrt_hi, sqrt_p) =
+    amount0 · sqrt_p · sqrt_hi / (sqrt_hi − sqrt_p)
+
+L_from_amount1(amount1, sqrt_lo, sqrt_hi, sqrt_p) =
+    amount1 / (sqrt_p − sqrt_lo)
+
+// 对于价格在区间内的对称存入，取最小值。
+L = min(L_from_amount0, L_from_amount1)
+```
+
+## 单 tick 交换步骤
+
+在单个 tick 区间内，池的行为类似 CPMM。给定当前 `sqrt_p` 和目标 `sqrt_target`：
+
+```
+Δamount0_step = L · (sqrt_target − sqrt_p) / (sqrt_p · sqrt_target)     // 如果换出 token0
+Δamount1_step = L · (sqrt_target − sqrt_p)                              // 如果换出 token1
+```
+
+### 精确输入步骤
+
+给定 `Δin_remaining`：
+
+```
+// 如果填满至 tick 边界的候选新 sqrt_p：
+sqrt_after_full = sqrt_target
+amount_to_full  = Δamount_in_to_reach(sqrt_p → sqrt_target)
+
+if Δin_remaining ≥ amount_to_full:
+    // 消耗该区间剩余的所有流动性
+    sqrt_p'         = sqrt_target
+    Δin_consumed    = amount_to_full
+    Δout            = amount_out_at_boundary
+else:
+    // 不穿越；求解最终 sqrt_p
+    sqrt_p'         = L · sqrt_p / (L + Δin_remaining · sqrt_p)      // 用于 0→1 交换
+    Δin_consumed    = Δin_remaining
+    Δout            = L · (sqrt_p − sqrt_p')                          // 与 Δsqrt 成比例
+```
+
+`0→1` 交换使 `sqrt_p` 降低（当我们卖出 token0 时价格下降）。`1→0` 交换使其升高。将 `sqrt_p` 和 `sqrt_target` 互换，公式对称。
+
+### 精确输出步骤
+
+结构相同，改为求解 `Δin`。
+
+## 多 tick 交换循环
+
+一次交换在各个 tick 上迭代，直到输入耗尽或达到价格限制：
+
+```
+while Δin_remaining > 0 and sqrt_p != sqrt_price_limit:
+    next_tick = find_next_initialized_tick(pool.tick_current, direction)
+    sqrt_target = min(next_tick.sqrt_price, sqrt_price_limit)       // 按方向
+
+    (Δin, Δout, sqrt_p') = single_step(sqrt_p, sqrt_target, L, Δin_remaining)
+
+    Δin_remaining -= Δin
+    accumulated_out += Δout
+
+    if sqrt_p' == next_tick.sqrt_price:
+        // 穿越 tick
+        L += next_tick.liquidity_net * direction_sign
+        flip_fee_growth_outside(next_tick)
+        pool.tick_current = next_tick.tick_index
+    sqrt_p = sqrt_p'
+```
+
+每个 `single_step` 使用池当前的 `L`。`L` **只在**穿越已初始化的 tick 时发生变化。tick 之间的流动性是常数，这正是步骤数学能够给出闭合解的原因。
+
+tick 处的 `liquidity_net` 是在该 tick 开始的仓位流动性之和减去在该 tick 结束的仓位流动性的有符号值。向上穿越时加上 `liquidity_net`；向下穿越时减去它。
+
+## 费用增长累加器
+
+CLMM 按每单位活跃流动性、每个代币方向，在全局和每个 tick 上跟踪费用：
+
+```
+fee_growth_global_0_x64     // Q64.64，单调递增
+fee_growth_global_1_x64
+tick.fee_growth_outside_0_x64   // "该 tick 位于活跃区间外时累积的费用"
+tick.fee_growth_outside_1_x64
+```
+
+每个 `single_step` 执行时：
+
+```
+step_lp_fee = (Δin · fee_rate) · (1 − protocol_fraction − fund_fraction)
+fee_growth_global += step_lp_fee · 2^64 / L     // 仅针对输入方
+```
+
+（另一方的 `fee_growth_global` 在此步骤中不移动，因为该方没有代币作为输入被支付。）
+
+穿越 tick 时，程序**翻转** `fee_growth_outside`：
+
+```
+tick.fee_growth_outside_0_x64 = fee_growth_global_0_x64 − tick.fee_growth_outside_0_x64
+tick.fee_growth_outside_1_x64 = fee_growth_global_1_x64 − tick.fee_growth_outside_1_x64
+```
+
+"外部"是相对于 `tick_current` 而言的。当 `tick_current` 高于该 tick 时，外部表示"低于"。当 `tick_current` 低于该 tick 时，外部表示"高于"。翻转操作互换了这两种解释。
+
+### 仓位的 `fee_growth_inside`
+
+给定仓位 `[tick_lower, tick_upper]` 和当前 `tick_current`：
+
+```
+if tick_current >= tick_upper:
+    inside = tick_lower.fee_growth_outside − tick_upper.fee_growth_outside
+else if tick_current < tick_lower:
+    inside = tick_upper.fee_growth_outside − tick_lower.fee_growth_outside
+else:     // 仓位在区间内
+    inside = fee_growth_global
+           − tick_lower.fee_growth_outside
+           − tick_upper.fee_growth_outside
+```
+
+仓位在代币方向 `s` 上未收取的费用为：
+
+```
+tokens_owed_s += L · (fee_growth_inside_s − fee_growth_inside_last_s) / 2^64
+fee_growth_inside_last_s = fee_growth_inside_s
+```
+
+此更新在每次与仓位交互时执行（`IncreaseLiquidity`、`DecreaseLiquidity`、`CollectFees`）。
+
+## 实例演算——穿越一个 tick
+
+池（简化）：
+
+- `sqrt_p_x64 = 2^64 · 1.0 = 2^64`（价格 = 1.0）
+- `L = 1_000_000`
+- `tick_current = 0`
+- 下方最近的已初始化 tick：`tick = −60`，`sqrt_price = 1.0001^(−30) ≈ 0.99700`，`liquidity_net = −400_000`（该 tick 结束一个仓位，因此向下穿越时移除 400k）
+- 费率：0.25%
+
+交换：`Δin = 10_000` token0，方向 = 0→1。
+
+**步骤 1 — 直至 `sqrt_target = 0.99700 · 2^64`**：
+
+```
+amount_in_to_target = L · (1/sqrt_target − 1/sqrt_p)
+                    = 1_000_000 · (1/0.99700 − 1/1.0)
+                    ≈ 1_000_000 · 0.003009
+                    ≈ 3_009
+```
+
+3,009 < 10,000，因此我们完整填满此步骤：
+
+```
+Δin_step  = 3_009 / (1 − 0.0025)  = 3_017    // 含费用的总额
+Δout_step = L · (sqrt_p − sqrt_target) ≈ 1_000_000 · 0.00299 ≈ 2_990
+sqrt_p    = 0.99700 · 2^64
+tick_current = −60
+L         = 1_000_000 + (−400_000)  = 600_000         // 穿越 tick
+tick −60 处的 fee_growth_outside 被翻转
+Δin_remaining = 10_000 − 3_017 = 6_983
+```
+
+**步骤 2 — 使用新的 `L = 600_000`**：
+
+下一个已初始化 tick（假设 `tick = −120`）位于 `sqrt = 0.99402`。重新计算 `amount_in_to_target`：
+
+```
+amount_in_to_target = 600_000 · (1/0.99402 − 1/0.99700)
+                    ≈ 600_000 · 0.003010
+                    ≈ 1_806
+```
+
+仍小于 `Δin_remaining`。再次穿越。继续直到 `Δin_remaining` 归零。
+
+所有 `Δout` 的累计之和即为最终的交换输出。
+
+## 初始化与溢出保护
+
+- `MIN_SQRT_PRICE_X64` 和 `MAX_SQRT_PRICE_X64` 对应于 `tick = ±443636`。任何会将 `sqrt_p` 推出此范围的交换都会回滚。
+- 用户的 `sqrt_price_limit` 参数必须在同一区间内；程序会进行检查。
+- `L · Δsqrt` 的乘积在 `u256` 中计算，然后移位回 `u128` 以避免溢出。
+
+## 与 Uniswap v3 的差异
+
+- **预言机。** Raydium 的 `ObservationState` 存储 `(block_timestamp, tick_cumulative, seconds_per_liquidity_cumulative)` 环形缓冲区；与 Uniswap 的格式略有不同，但 TWAP 数学相同。
+- **Token-2022。** Raydium CLMM 支持 Token-2022 mint；带有转账费用的变体需要额外的交换前/后金额调整。参见 [`algorithms/token-2022-transfer-fees`](/zh/algorithms/token-2022-transfer-fees)。
+- **Tick 位图。** Raydium 将已初始化 tick 的位图打包为每个池 `[u64; 16]`，以便快速执行 `find_next_initialized_tick`；Uniswap 使用每个字的链上映射。这是租金与查找成本之间的权衡。
+- **奖励槽位。** Raydium 支持每个池 3 个奖励流，具有独立的 `reward_growth_global_x64` 计数器；结构与费用增长累加器相同。
+
+## 参考链接
+
+- [`products/clmm/math`](/zh/products/clmm/math) — 链上实现及包含实际 CLMM 结构体字段的实例演算。
+- [`products/clmm/ticks-and-positions`](/zh/products/clmm/ticks-and-positions) — tick 网格、`liquidity_net`/`gross`、活跃区间语义。
+- [`products/clmm/fees`](/zh/products/clmm/fees) — 费用增长累加器的实际应用。
+
+参考来源：
+
+- Uniswap v3 白皮书（sqrt-price 数学的权威推导）。
+- Raydium CLMM 程序源代码。

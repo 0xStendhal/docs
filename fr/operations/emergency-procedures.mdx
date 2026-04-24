@@ -1,0 +1,231 @@
+---
+title: "Procédures d'urgence"
+description: "Ce que Raydium peut mettre en pause ou modifier lors d'un incident de sécurité, qui exécute, quels sont les canaux de communication et ce que les utilisateurs peuvent attendre en cas d'urgence."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/operations/emergency-procedures)
+</Info>
+
+<Info>
+  Raydium n'est pas entièrement pausable par conception — les LPs doivent toujours pouvoir retirer leurs fonds. Mais plusieurs leviers opérationnels existent pour la gestion des incidents : indicateurs au niveau du pool, désactivation de l'AmmConfig, mises à jour protégées par timelock, atténuations hors chaîne. Cette page est le guide opérationnel pour les incidents, destiné à être public afin que les utilisateurs et les intégrateurs puissent calibrer leurs attentes.
+</Info>
+
+## Philosophie de conception
+
+Raydium préfère **l'atténuation opérationnelle à la mise en pause du programme**. Dans la mesure du possible, la réponse est :
+
+1. Maintenir l'accès aux fonds des utilisateurs (les retraits fonctionnent toujours).
+2. Atténuer via la couche opérationnelle (tags API/frontend, notifications aux agrégateurs).
+3. Mettre à niveau via un multisig sous timelock si des modifications de code sont nécessaires.
+4. Communiquer de manière transparente tout au long du processus.
+
+Une mise en pause complète du protocole est possible dans des cas extrêmes, mais c'est le dernier recours — un protocole en pause est une crise en soi, brisant les attentes des utilisateurs et exposant le système à des risques systémiques.
+
+## Ce qui peut être modifié lors d'un incident
+
+### Par pool
+
+- **AMM v4** : l'indicateur `status` peut mettre le pool en `Disabled` — les nouveaux swaps sont rejetés, les retraits fonctionnent. Défini par le multisig trésorerie 3/5.
+- **CPMM** : Aucun indicateur de désactivation par pool dans le programme. Un pool ne peut être effectivement « désactivé » que par un changement de listing.
+- **CLMM** : Aucun indicateur de désactivation par pool.
+
+### Par AmmConfig
+
+- **CPMM/CLMM** : L'AmmConfig peut être marquée comme dépréciée (affecte tous les pools qui l'utilisent pour la création de nouveaux pools ; les pools existants continuent de fonctionner).
+
+### Par programme
+
+- **Mise à niveau sous timelock** (24h) peut modifier toute logique de programme — y compris l'introduction d'un mécanisme de pause si nécessaire.
+
+### Hors chaîne
+
+- **Tags API** : les pools peuvent être tagués `scam`, `hide`, `honeypot`. Les agrégateurs consommant l'API filtrent en fonction de ces tags.
+- **Masquage frontend** : raydium.io peut masquer n'importe quel pool de l'interface ; le pool on-chain reste directement accessible.
+- **Coordination avec les agrégateurs** : l'équipe principale notifie Jupiter, le propre routeur de Raydium et les principaux wallets pour mettre sur liste noire/signaler des pools spécifiques.
+
+## Niveaux de réponse aux incidents
+
+### Niveau 1 — Informatif (ex. : un émetteur de mint annonce un changement de frais de transfert différé)
+
+Réponse :
+
+- Publier une annonce sur Twitter et le forum.
+- Ajouter le tag `TRANSFER_FEE_CHANGE_PENDING` aux pools utilisant le mint affecté.
+- Aucune action on-chain.
+
+Délai : communication le jour même.
+
+### Niveau 2 — Risque contenu (ex. : un pool spécifique est découvert avec un mint Token-2022 dont l'autorité de gel est abusée)
+
+Réponse :
+
+- Communication d'urgence : Twitter, Discord, Telegram, liste de diffusion email.
+- Taguer le(s) pool(s) affecté(s) `hide` dans l'API.
+- Retirer des listings frontend.
+- Travailler avec les agrégateurs pour mettre sur liste noire.
+- On-chain : aucune action sauf si des fonds sont en danger — les retraits continuent normalement.
+
+Délai : dans les heures suivant l'identification.
+
+### Niveau 3 — Exploit actif (ex. : un bug de programme est exploité en temps réel)
+
+Réponse :
+
+- Convocation immédiate du multisig.
+- Si l'exploit est dans les transactions exclusives d'un utilisateur malveillant que Raydium ne peut pas interrompre directement : se concentrer sur la protection des utilisateurs — avertir largement, arrêter les nouveaux dépôts dans la mesure du possible (via le frontend).
+- Si l'exploit nécessite des conditions préalables spécifiques que Raydium peut perturber : désactiver l'AmmConfig (bloquant la création de nouveaux pools) ; désactiver les pools AMM v4 affectés ; émettre une mise à niveau d'urgence si le correctif est prêt.
+- Coordonner avec les auditeurs et les rapporteurs de bug bounty.
+
+Délai : de l'ordre de minutes à heures. Le timelock de mise à niveau de 24h complique cela — les réponses aux incidents nécessitant des modifications de code ne peuvent pas se produire instantanément. Les atténuations doivent fonctionner dans le comportement existant du programme pendant les 24 premières heures.
+
+### Niveau 4 — Systémique (ex. : bug de consensus au niveau de Solana ou exploit massif multi-pool)
+
+Réponse :
+
+- Alerte complète de l'équipe protocole.
+- Si au niveau de Solana : aucun correctif spécifique à Raydium possible ; conseiller aux utilisateurs de faire une pause jusqu'à ce que Solana patche.
+- Coordonner avec la Solana Foundation et les opérateurs de validateurs.
+
+Délai : heures à jours, conduit par la réponse au niveau de Solana.
+
+## Chemin d'exécution
+
+### Qui décide
+
+- **Réponse immédiate** (Niveaux 1-2) : l'équipe opérationnelle peut agir (taguer des pools, masquer du frontend). Aucun vote nécessaire.
+- **Changements de statut de pool on-chain** (désactivation AMM v4) : multisig trésorerie 3/5.
+- **Changements d'AmmConfig** : multisig trésorerie 3/5.
+- **Mises à niveau de programme** : multisig de mise à niveau 3/4 + timelock 24h.
+- **Débours de trésorerie** (ex. : pour la réparation des victimes) : vote DAO requis.
+
+### Chaîne d'autorité
+
+```
+Incident identifié
+       │
+       ▼
+Responsable opérationnel (security@raydium.io) triage
+       │
+       ▼
+┌──────────────────────┐
+│ Tier 1-2: Ops action │──▶ Twitter / forum
+└──────────────────────┘
+       │
+       ▼
+┌──────────────────────┐
+│ Tier 3: Convene multisig │──▶ On-chain action (pool disable, AmmConfig update)
+└──────────────────────┘
+       │
+       ▼
+┌──────────────────────┐
+│ Code fix needed: draft upgrade │──▶ 24h timelock ──▶ Deploy
+└──────────────────────┘
+```
+
+## Communication avec les utilisateurs
+
+### Canaux principaux
+
+- **X (@Raydium)** — actualités en direct, annonces.
+- **Discord `#announcements`** — même contenu, archivé pour la postérité.
+- **Canal d'annonce Telegram** — même contenu.
+- **Bandeau raydium.io** — alertes critiques affichées en haut du frontend.
+
+### Ce que Raydium s'engage à faire
+
+- **Accusé de réception initial** d'un incident dans les 30 minutes suivant la confirmation.
+- **Mises à jour régulières** au minimum toutes les 4 heures lors d'une réponse active.
+- **Post-mortem détaillé** dans les 2 semaines suivant la résolution.
+- **Reconnaissance du bug bounty** si l'incident a été signalé via une divulgation responsable.
+
+### Ce que Raydium ne s'engage pas à faire
+
+- Rembourser les pertes des utilisateurs suite à des exploits (sauf si des fonds de trésorerie sont utilisés via un vote DAO).
+- Protéger contre les actions au niveau de l'émetteur de mint (un gel USDC, une mise à niveau de contrat de token).
+- Donner un préavis des urgences (par définition, elles sont soudaines).
+
+## Préparations côté utilisateur
+
+Les utilisateurs et les intégrateurs peuvent se préparer aux urgences :
+
+### Pour les utilisateurs
+
+- **Diversifiez l'exposition aux pools.** Ne mettez pas 100% de liquidité dans un seul pool.
+- **Surveillez Twitter / Discord.** Activez les notifications.
+- **Sachez comment retirer directement.** Si raydium.io est hors service, vous pouvez retirer via le SDK ou directement on-chain.
+
+### Pour les intégrateurs
+
+- **Consommez le champ `tags`** sur l'API des pools. Ignorez les pools tagués `scam`, `hide`, `honeypot`.
+- **Surveillez la page de statut de Raydium.** La santé du SDK et des endpoints est publiée sur [doctor-v2.raydium.io](https://doctor-v2.raydium.io).
+- **Testez le fallback direct on-chain.** Votre wrapper SDK doit être capable de récupérer l'état du pool depuis RPC sans passer par l'API Raydium.
+- **Documentez votre propre plan de réponse aux incidents.** Que faites-vous si un pool que vous utilisez pour le routage est signalé ?
+
+## Options de contournement : accès direct on-chain
+
+Si l'interface Raydium et l'API sont toutes deux hors service, les utilisateurs peuvent toujours interagir directement avec les pools.
+
+### Retirer des LP CPMM via le SDK
+
+```ts
+const raydium = await Raydium.load({ connection, owner });
+
+// Construct the withdrawal by hand rather than via raydium.api.
+const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId });
+const { execute } = await raydium.cpmm.withdrawLiquidity({
+  poolInfo: pool.poolInfo,
+  poolKeys: pool.poolKeys,
+  lpAmount: myLpBalance,
+});
+await execute({ sendAndConfirm: true });
+```
+
+### Retirer via Anchor brut
+
+Dans le pire des cas : le SDK lui-même est cassé. Construisez l'instruction directement en utilisant l'Anchor IDL ([`sdk-api/anchor-idl`](/fr/sdk-api/anchor-idl)).
+
+## Incidents historiques
+
+### Décembre 2022 : Compromission de l'autorité de pool
+
+Incident de niveau 3. Un attaquant a obtenu accès à la clé privée de l'autorité de pool AMM v4. Réponse :
+
+- Multisig convoqué dans l'heure.
+- L'autorité des pools restants transférée au multisig Squads.
+- Communauté notifiée dans les 2 heures.
+- Les pools compromis vidés avant la réponse ; pertes documentées.
+- Fonds de trésorerie utilisés (via le vote DAO RIP-3) pour partiellement rembourser les LPs affectés.
+
+Résumé du post-mortem : voir [`security/audits#historical-incidents`](/fr/security/audits) pour la chronologie croisée.
+
+### Janvier 2023 : Gel de l'intégration OpenBook
+
+Incident de niveau 2. La mise à niveau du programme OpenBook a cassé les cranks MonitorStep d'AMM v4. Réponse :
+
+- Identifié dans les 2 heures via la surveillance.
+- Correctif rédigé et soumis au multisig ; déployé après le timelock de 24h.
+- Les pools ont continué à fonctionner pour les swaps ; le règlement PnL suspendu pendant ~2 jours.
+- Aucune perte pour les utilisateurs.
+
+### Incidents mineurs ultérieurs
+
+Plusieurs événements de niveau 1 et niveau 2 depuis 2023 ; aucun n'a entraîné de perte pour les utilisateurs. Suivis dans l'archive de la page de statut.
+
+## Pour les rapporteurs d'incidents
+
+Si vous êtes celui qui découvre un incident ou une vulnérabilité, suivez [`security/disclosure`](/fr/security/disclosure). Ne divulguez pas publiquement avant de vous coordonner avec l'équipe de sécurité de Raydium.
+
+## Références
+
+- [`security/disclosure`](/fr/security/disclosure) — bug bounty / divulgation.
+- [`security/admin-and-multisig`](/fr/security/admin-and-multisig) — qui peut exécuter quoi.
+- [`security/attack-vectors`](/fr/security/attack-vectors) — classes d'attaques qui déclenchent les réponses de niveau 3.
+- [`operations/dao-and-ray`](/fr/operations/dao-and-ray) — utilisation de la trésorerie pour la réparation.
+
+Sources :
+
+- Résumés d'incidents historiques croisés depuis [`security/audits`](/fr/security/audits).
+- Guide opérationnel de l'équipe (résumé avec permission).

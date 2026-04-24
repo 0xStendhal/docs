@@ -1,0 +1,219 @@
+---
+title: "Аккаунты LaunchLab"
+description: "PoolState (корневой аккаунт запуска), хранилища base и quote, PDA authority и граф аккаунтов на уровне запуска. GlobalConfig на уровне протокола и PlatformConfig на уровне платформы описаны на отдельных страницах."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/products/launchlab/accounts)
+</Info>
+
+<Info>
+  Эта страница документирует граф аккаунтов **на уровне запуска**: `PoolState` (корневой аккаунт состояния одного запуска), два хранилища, PDA authority и ссылки, которые появляются после завершения запуска.
+
+  Информацию о конфигурации на уровне протокола, ограничивающей каждый запуск, см. на [`products/launchlab/global-config`](/ru/products/launchlab/global-config). Информацию о настройке на уровне платформы см. на [`products/launchlab/platform-config`](/ru/products/launchlab/platform-config). Информацию об аккаунтах вестинга (`VestingSchedule` в `PoolState`, `VestingRecord` для каждого бенефициара) см. на [`products/launchlab/vesting`](/ru/products/launchlab/vesting).
+</Info>
+
+## Перечень аккаунтов
+
+| Аккаунт | Владелец | Назначение |
+|---------|-------|---------|
+| [`GlobalConfig`](/ru/products/launchlab/global-config) | LaunchLab program | Правила на уровне протокола: комиссии, минимальное предложение, кошельки для миграции. По одному на `(curve_type, index)`. |
+| [`PlatformConfig`](/ru/products/launchlab/platform-config) | LaunchLab program | Настройки на уровне платформы: брендинг, комиссия платформы, распределение NFT при graduation, белый список форм кривой. |
+| `PoolState` | LaunchLab program | Корневое состояние запуска: mint'ы, хранилища, параметры кривой, счётчики продаж и комиссий, расписание вестинга, статус graduation. |
+| `authority` | LaunchLab program | Единый PDA по seed `[b"vault_auth_seed"]`, владеющий хранилищами всех запусков и подписывающий CPI после graduation. |
+| `base_vault` | SPL Token / Token-2022 | Хранилище на уровне запуска, содержащее непроданные base-токены. |
+| `quote_vault` | SPL Token | Хранилище на уровне запуска, содержащее накопленные quote-токены. |
+| [`VestingRecord`](/ru/products/launchlab/vesting) | LaunchLab program | Запись cliff + линейная разблокировка для каждого бенефициара. Опционально. |
+| `creator_fee_vault` | SPL Token | Хранилище комиссий создателя (на уровне создателя + quote-mint), освобождаемое инструкцией `ClaimCreatorFee`. |
+| `platform_fee_vault` | SPL Token | Хранилище комиссий платформы (на уровне платформы + quote-mint), освобождаемое инструкцией `ClaimPlatformFeeFromVault`. |
+| (после graduation) `cpmm_pool_state` *или* `amm_pool_state` | CPMM / AMM v4 program | Pool, созданный инструкцией `MigrateToCpswap` / `MigrateToAmm`. |
+| (после graduation) Fee Key NFT | LP-Lock program | Оборачивает долю LP создателя при graduation в CPMM; даёт держателю право на `ClaimCreatorFee` в CPMM-пуле. |
+
+Метод SDK `raydium.launchpad.getLaunchById` возвращает `PoolState` и флаг, указывающий, завершился ли запуск graduation; если да — включается ID пула после миграции.
+
+## `PoolState`
+
+Корневое состояние запуска. Имена полей ниже соответствуют on-chain Rust-структуре (`states/pool.rs`); некоторые значения упрощены для удобства чтения — для точной раскладки в памяти обращайтесь к исходному коду.
+
+```rust
+// states/pool.rs (abridged)
+pub struct PoolState {
+    pub epoch:                     u64,        // recent_epoch tracker
+    pub auth_bump:                 u8,
+    pub status:                    u8,         // PoolStatus enum
+    pub base_decimals:             u8,
+    pub quote_decimals:            u8,
+    pub migrate_type:              u8,         // 0 = AMM v4, 1 = CPMM
+    pub supply:                    u64,        // total base tokens (no decimals)
+    pub total_base_sell:           u64,        // base supply allocated to the curve
+    pub virtual_base:              u64,        // virtual-reserve seed
+    pub virtual_quote:             u64,        // virtual-reserve seed
+    pub real_base:                 u64,        // base sold so far
+    pub real_quote:                u64,        // quote raised so far (excl. fees)
+    pub total_quote_fund_raising:  u64,        // graduation threshold in quote
+
+    pub quote_protocol_fee:        u64,        // accrued, pending CollectFee
+    pub platform_fee:              u64,        // accrued, pending ClaimPlatformFee
+    pub migrate_fee:               u64,        // accrued, pending CollectMigrateFee
+    pub vesting_schedule:          VestingSchedule,
+
+    pub global_config:             Pubkey,
+    pub platform_config:           Pubkey,
+    pub creator:                   Pubkey,
+    pub base_mint:                 Pubkey,
+    pub quote_mint:                Pubkey,
+    pub base_vault:                Pubkey,
+    pub quote_vault:               Pubkey,
+
+    pub amm_creator_fee_on:        u8,         // 0 = QuoteToken, 1 = BothToken (CPMM-only)
+    pub token_program_flag:        u8,         // bit flags for SPL Token vs Token-2022
+    pub padding:                   [u8; 54],
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct VestingSchedule {
+    pub total_locked_amount:    u64,
+    pub cliff_period:           u64,
+    pub unlock_period:          u64,
+    pub start_time:             u64,           // set at graduation
+    pub allocated_share_amount: u64,           // running sum across VestingRecords
+}
+```
+
+Значения `PoolStatus` (из Anchor IDL):
+
+```
+0 = Funding         — принимает покупки / продажи; ниже quote_reserve_target
+1 = Migrate         — quote_reserve_target достигнут; ожидает MigrateTo*
+2 = Migrated        — MigrateTo* уже выполнен; счётчик вестинга запущен
+```
+
+Поля, важные для интеграторов:
+
+- **`status`** — три значения, монотонный переход (Funding → Migrate → Migrated). Чтение всегда безопасно; запись ограничена.
+- **`real_base`**, **`real_quote`** — текущее состояние кривой. В сочетании с `virtual_base` / `virtual_quote` достаточны для вычисления spot-цены без обращения к хранилищам. См. [`bonding-curve`](/ru/products/launchlab/bonding-curve).
+- **`total_base_sell`** vs `real_base` — соотношение «прогресс к graduation» для UI.
+- **`migrate_type`** — определяет, какой путь graduation допустим: `MigrateToAmm` или `MigrateToCpswap`. Запуски с Token-2022 обязаны использовать CPMM.
+- **`amm_creator_fee_on`** — актуально только при graduation в CPMM. Выбирает `creator_fee_on = OnlyQuoteToken` (`0`) или `BothToken` (`1`) на CPMM-пуле после graduation. *Несмотря на название, этот enum фактически также определяет цель миграции — `BothToken` в текущей практике сопряжён с `MigrateToAmm`; `QuoteToken` — с `MigrateToCpswap`.* См. [`creator-fees`](/ru/products/launchlab/creator-fees).
+- **`quote_protocol_fee` / `platform_fee` / `migrate_fee`** — три независимых счётчика комиссий. У каждого своя инструкция для получения; см. [`instructions`](/ru/products/launchlab/instructions).
+- **`vesting_schedule`** — присутствует в каждом `PoolState`, но неактивен, когда `total_locked_amount == 0`. Полный жизненный цикл см. на [`vesting`](/ru/products/launchlab/vesting).
+
+## PDA authority
+
+LaunchLab использует **единый** PDA authority для всех запусков, выводимый без seed'а на уровне запуска:
+
+```ts
+const LAUNCHLAB_PROGRAM_ID = new PublicKey("<LAUNCHLAB_ID>"); // see reference/program-addresses
+
+const [authority, bump] = PublicKey.findProgramAddressSync(
+  [Buffer.from("vault_auth_seed")],
+  LAUNCHLAB_PROGRAM_ID,
+);
+```
+
+Этот единственный PDA является:
+
+- Authority на `base_vault` и `quote_vault` каждого запуска.
+- `mint_authority` на `base_mint` каждого запуска (до graduation).
+- Подписантом на post-graduation CPI к AMM v4 / CPMM (`MigrateTo*`).
+- Подписантом на переводы `ClaimVestedToken` из base vault.
+
+`mint_authority` отзывается сразу после выполнения `MigrateToAmm` / `MigrateToCpswap`, фиксируя предложение навсегда.
+
+Два дополнительных PDA контролируют доступ к fee vault'ам:
+
+```ts
+const [creatorFeeVaultAuthority] = PublicKey.findProgramAddressSync(
+  [Buffer.from("creator_fee_vault_auth_seed")],
+  LAUNCHLAB_PROGRAM_ID,
+);
+
+const [platformFeeVaultAuthority] = PublicKey.findProgramAddressSync(
+  [Buffer.from("platform_fee_vault_auth_seed")],
+  LAUNCHLAB_PROGRAM_ID,
+);
+```
+
+Они подписывают перевод из соответствующих fee vault'ов во время выполнения `ClaimCreatorFee` и `ClaimPlatformFeeFromVault`.
+
+## Base mint
+
+Создаётся инструкцией `Initialize` со следующими параметрами:
+
+- `mint_authority = authority` (отзывается при graduation).
+- `freeze_authority = None`.
+- `supply = supply`, полностью mint'ится в `base_vault`.
+- `decimals` выбирается создателем при `Initialize` (обычно 6).
+
+Поскольку всё предложение премint'ится заранее, `base_mint.supply` остаётся константным на протяжении всего запуска. Покупки по кривой перемещают токены из `base_vault` к покупателю, но не вызывают `mint_to`.
+
+`Initialize` / `InitializeV2` создают SPL Token-запуски. Специальная инструкция `InitializeWithToken2022` позволяет использовать Token-2022 mint в качестве base mint (с опциональным `TransferFeeConfig`); quote mint при этом остаётся SPL Token. Запуски с Token-2022 обязаны завершаться graduation в CPMM-пул, поскольку AMM v4 поддерживает только SPL Token-хранилища.
+
+## Хранилища
+
+`base_vault` и `quote_vault` — стандартные SPL Token-аккаунты, принадлежащие PDA `authority` LaunchLab. Адреса хранятся в `PoolState` и могут быть выведены следующим образом:
+
+```ts
+const [baseVault] = PublicKey.findProgramAddressSync(
+  [Buffer.from("pool_vault"), poolState.toBuffer(), baseMint.toBuffer()],
+  LAUNCHLAB_PROGRAM_ID,
+);
+const [quoteVault] = PublicKey.findProgramAddressSync(
+  [Buffer.from("pool_vault"), poolState.toBuffer(), quoteMint.toBuffer()],
+  LAUNCHLAB_PROGRAM_ID,
+);
+```
+
+(Перед использованием в production проверьте точные seed-префиксы в структуре аккаунтов `Initialize` в исходном коде.)
+
+## Fee vault'ы
+
+Два PDA агрегируют комиссии по всем запускам:
+
+- **Creator fee vault** — PDA по seed'ам `[creator, quote_mint]`. Каждый запуск с одинаковыми комиссиями создателя на одном quote mint пополняет один vault. Создатель выводит средства через `ClaimCreatorFee`.
+- **Platform fee vault** — PDA по seed'ам `[platform_config, quote_mint]`. Каждый запуск через одну платформу с одним quote mint пополняет один vault. Кошелёк `platform_fee_wallet` платформы выводит средства через `ClaimPlatformFeeFromVault`. Существует также вариант вывода на уровне запуска (`ClaimPlatformFee`), который тянет средства напрямую из `quote_vault` запуска, минуя агрегированный vault.
+
+Паттерн с агрегированным vault'ом позволяет высокообъёмному создателю или платформе амортизировать стоимость rent на накопление комиссий по многим запускам.
+
+## Quote vault ↔ `real_quote`
+
+`quote_vault.balance` и `PoolState.real_quote` должны быть синхронизированы. Они могут расходиться не более чем на сумму трёх счётчиков ожидающих комиссий (`quote_protocol_fee`, `platform_fee`, `migrate_fee`), которые находятся в vault'е, но принадлежат счётчикам комиссий, а не резерву кривой. Математика кривой всегда использует `real_quote`, но никогда — сырой баланс vault'а.
+
+Инвариант до graduation:
+
+```
+quote_vault.balance ==
+   real_quote
+ + quote_protocol_fee
+ + platform_fee
+ + migrate_fee
+```
+
+## Переходы аккаунтов в жизненном цикле
+
+| Событие | Status | `real_base` | `real_quote` | Пул после graduation |
+|-------|--------|-------------|--------------|----------------------|
+| `Initialize` | Funding | 0 | 0 | — |
+| `BuyExactIn` / `BuyExactOut` | Funding | `+base_out` | `+quote_in_after_fee` | — |
+| `SellExactIn` / `SellExactOut` | Funding | `−base_in` | `−quote_out_before_fee` | — |
+| `MigrateToAmm` / `MigrateToCpswap` | Funding → Migrate → Migrated | (заморожен) | (заморожен) | создан, LP распределяется согласно `PlatformConfig` |
+| `ClaimCreatorFee` / `ClaimPlatformFee*` | любой | — | — | опустошает fee vault |
+| `CreateVestingAccount` | Funding | — | — | увеличивает `vesting_schedule.allocated_share_amount` |
+| `ClaimVestedToken` | только Migrated | — | — | опустошает `base_vault` |
+
+## Куда двигаться дальше
+
+- [`products/launchlab/bonding-curve`](/ru/products/launchlab/bonding-curve) — математика за `real_base` ↔ `real_quote`.
+- [`products/launchlab/instructions`](/ru/products/launchlab/instructions) — списки аккаунтов по каждой инструкции.
+- [`products/launchlab/global-config`](/ru/products/launchlab/global-config) — ограничения на уровне протокола.
+- [`products/launchlab/platform-config`](/ru/products/launchlab/platform-config) — настройки платформы.
+- [`products/launchlab/vesting`](/ru/products/launchlab/vesting) — механика заблокированного предложения.
+- [`products/cpmm/accounts`](/ru/products/cpmm/accounts) — как выглядит `cpmm_pool_state` после graduation.
+
+Источники:
+
+- `raydium-launch/programs/launchpad/src/states/pool.rs` — `PoolState`, `PoolStatus`, `VestingSchedule`, `AmmCreatorFeeOn`.
+- `raydium-launch/programs/launchpad/src/lib.rs` — константы seed'ов PDA (`AUTH_SEED`, `CREATOR_FEE_VAULT_AUTH_SEED`, `PLATFORM_FEE_VAULT_AUTH_SEED`).
+- [Raydium SDK v2, модуль `launchpad`](https://github.com/raydium-io/raydium-sdk-V2).

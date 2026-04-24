@@ -1,0 +1,269 @@
+---
+title: "發行代幣（LaunchLab）"
+description: "透過 LaunchLab 進行端對端代幣發行：曲線選擇、初始設定、監控畢業前的 bonding curve 活動，以及驗證已畢業的 CPMM 池。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/user-flows/launch-token-launchlab)
+</Info>
+
+<Info>
+  LaunchLab 是 Raydium 的一級市場發行平台。專案將其代幣供應量存入 bonding curve；買家使用 SOL（或其他報價 mint）對 curve 進行交易；當達到畢業門檻時，curve 的資產會自動遷移至 CPMM 池，代幣即可自由交易。本頁從專案方的角度完整介紹整個流程。
+</Info>
+
+## 所需準備
+
+- **Token mint** — 您想要出售的代幣。必須是全新鑄造的，並符合以下條件：
+  - 全部供應量鑄造至您的錢包（以便存入 curve）。
+  - 在發行前撤銷 mint authority（否則 curve 價格可能因新鑄造而被操控）。
+- **Metadata** — 名稱、符號、圖像、社群連結。Metaplex metadata 或類似格式。
+- **錢包** — 約 1 SOL，用於創建租金 + 資金庫充值 + 優先費用（畢業本身由畢業執行者支付，而非您）。
+- **決策項目**：
+  - 曲線類型（二次方 vs 虛擬儲備 CPMM）。
+  - 畢業門檻。
+  - LP 處置政策（Burn / Lock / ToCreator）。
+  - 初始價格與上限。
+
+## 曲線選擇
+
+LaunchLab 支援兩種曲線類型：
+
+### 二次方曲線（`curve_type = 0`）
+
+價格隨已售出供應量呈二次方增長。典型的「公平發行」感受——早期買家獲得價格優勢，晚期買家支付更多，價格平滑加速。
+
+```
+price(s) = a * s^2 + b * s + c
+```
+
+其中 `s` 為已售出供應量。通常 `a > 0`（凸形）。在給定 `a, b, c` 和上限的情況下，初始價格與畢業價格之間的差距是確定性的。
+
+適合：新奇發行、迷因幣、社群驅動專案。
+
+### 虛擬儲備 CPMM（`curve_type = 1`）
+
+使用*虛擬*儲備來模擬常數乘積 AMM——curve 的行為如同 `x * y = k` 的 CPMM，但池子最初以從不提取的合成代幣作為種子。
+
+```
+price = virtual_quote_reserve / virtual_base_reserve
+```
+
+隨著買家購買，`virtual_base_reserve` 減少，`virtual_quote_reserve` 增加——curve 看起來與畢業後的 CPMM 完全相同。交接更為平滑。
+
+適合：希望在畢業後維持可預測價格連續性的發行專案。
+
+## UI 操作說明
+
+在 [raydium.io/launchpad/create](https://raydium.io/launchpad/create)：
+
+1. **代幣。** 貼上 mint 地址。UI 會獲取 metadata 並顯示。
+2. **曲線類型。** 選擇二次方或虛擬 CPMM；UI 會為每種類型顯示價格圖表預覽。
+3. **畢業門檻。** 預設：curve 在全部 `total_base_supply` 售出後結束。替代方案：在特定 `graduation_quote_amount` 時結束（例如 85 SOL）。
+4. **報價 mint。** SOL（預設）、USDC 或任何其他 mint。SOL 為標準。
+5. **LP 處置政策：**
+   - **Burn** — LP 代幣在畢業時發送至無法使用的地址。創建者無法提取流動性；用戶永久信任該池。
+   - **Lock** — LP 代幣發送至鎖定時長為 `lock_duration` 的時間鎖定託管合約。
+   - **ToCreator** — LP 代幣發送給創建者。最靈活，但最低程度的去信任。
+
+   大多數受尊重的發行使用 Burn。
+
+6. **確認。** UI 摘要：預期價格範圍、curve 售完時的初始募資，以及畢業 CPMM 配置。
+7. **簽署。** 單一交易創建發行狀態 + base vault + quote vault，並將 `total_base_supply` 從您的錢包轉移至 base vault。
+
+## 程式化操作說明
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({ connection, owner, cluster: "mainnet" });
+
+const baseMint  = new PublicKey("MyNewToken...");
+const quoteMint = new PublicKey("So11111111111111111111111111111111111111112"); // SOL
+
+const { execute, extInfo } = await raydium.launchpad.createLaunchpad({
+  programId:      LAUNCHPAD_PROGRAM_ID,
+  baseMint,
+  quoteMint,
+  curveType:      0,                           // quadratic
+  totalBaseSupply:    new BN("1000000000000000000"),   // 1B tokens with 9 decimals
+  graduationQuoteAmount: new BN("85000000000"),         // 85 SOL
+  lpDisposalPolicy:   "Burn",
+  priceCurveParams: {
+    a: new BN("1"),
+    b: new BN("0"),
+    c: new BN("0"),
+  },
+  startTime: new BN(Math.floor(Date.now() / 1000) + 300),  // start in 5 min
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 400_000, microLamports: 50_000 },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Launch ID:", extInfo.launchId.toBase58());
+console.log("Base vault:", extInfo.baseVault.toBase58());
+console.log("Quote vault:", extInfo.quoteVault.toBase58());
+```
+
+## 畢業前監控
+
+透過 API 追蹤活動：
+
+```ts
+const status = await fetch(
+  `https://api-v3.raydium.io/launchpad/status?launchId=${launchId}`
+).then(r => r.json());
+
+console.log("Sold so far:",       status.baseSold.toString());
+console.log("Quote raised:",      status.quoteRaised.toString());
+console.log("Current price:",     status.currentPriceUsd);
+console.log("Graduation progress:", status.graduationProgress, "%");
+```
+
+或直接解碼鏈上狀態：
+
+```ts
+const launchState = await raydium.launchpad.fetchLaunchState(launchId);
+console.log({
+  baseSold:   launchState.baseSold.toString(),
+  quoteHeld:  launchState.quoteHeld.toString(),
+  graduated:  launchState.graduated,
+});
+```
+
+### 需要關注的指標
+
+- **售出率**：已售出 base 代幣的百分比。畢業門檻通常在售出 80–100% 時達到。
+- **當前價格**：根據當前 `baseSold` 從 curve 推導。
+- **獨立買家數量**：透過索引器統計不同付款方的數量。
+- **買入與賣出比率**：早期發行通常見到大量買入壓力，之後逐漸減緩。
+
+如果 24 小時後售出率低於 `10%`，請考慮行銷力度是否足夠。LaunchLab 不會拯救宣傳不足的發行專案。
+
+## 畢業
+
+畢業是一個獨立的交易，任何人都可以呼叫（通常是第一個注意到門檻已達到的人可獲得小額的 `graduation_bounty`）。作為創建者，除初始設置外，您無需採取任何行動。
+
+### 畢業的作用
+
+1. 讀取資金庫餘額。
+2. 關閉 curve（不再對其進行買賣）。
+3. 以資金庫餘額作為初始流動性創建新的 CPMM 池。
+4. 根據資金庫餘額鑄造初始 LP 代幣。
+5. 根據配置的政策處置 LP 代幣（Burn / Lock / ToCreator）。
+
+畢業後，CPMM 池上線，並透過正常的 Raydium 路由進行交易。
+
+### 監控畢業狀態
+
+```ts
+const launchState = await raydium.launchpad.fetchLaunchState(launchId);
+if (launchState.graduated) {
+  const cpmmPoolId = launchState.graduatedCpmmPool;
+  console.log("Graduated to CPMM pool:", cpmmPoolId.toBase58());
+}
+```
+
+### 手動畢業
+
+如果沒有人領取賞金而您想強制畢業，可以自行呼叫：
+
+```ts
+await raydium.launchpad.graduate({
+  launchId,
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 600_000, microLamports: 100_000 },
+});
+```
+
+畢業需要大量 CU；請預算 600k。
+
+## 畢業後
+
+### 驗證 CPMM 池
+
+```ts
+const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId: cpmmPoolId });
+console.log("CPMM price:", pool.poolInfo.price);
+console.log("CPMM TVL:  ", pool.poolInfo.tvl);
+```
+
+CPMM 池應（大約）具有：
+
+- Base 代幣餘額：`total_base_supply - baseSold` + curve 剩餘。
+- Quote 代幣餘額：`quoteRaised - graduationFee`。
+- 價格：與最後的 curve 價格一致。
+
+### 驗證 LP 處置
+
+- **Burn**：LP mint 的供應量顯示已發送至 1nc1nerator11111111111111111111111111111111 或類似地址。
+- **Lock**：LP 代幣在具有解鎖時間戳的託管 PDA 中。
+- **ToCreator**：LP 代幣在創建者的錢包中。
+
+### 收取創建者費用
+
+如果您配置了創建者費用分成，請定期呼叫：
+
+```ts
+await raydium.launchpad.collectCreatorFees({
+  launchId,
+  txVersion: TxVersion.V0,
+});
+```
+
+費用來自畢業前的 curve 交易，以及畢業後的 CPMM 池（如果是 `ToCreator` LP）。
+
+## 公告清單
+
+畢業後的公告應包含：
+
+- [ ] 畢業交易哈希。
+- [ ] 新的 CPMM 池 ID。
+- [ ] LP 處置證明（burn tx / lock tx / 創建者錢包）。
+- [ ] 聚合器收錄預計時間（錢包通常在 5 分鐘內完成索引）。
+- [ ] 代幣合約驗證（在各公告渠道確認 mint 地址一致）。
+
+## 常見陷阱
+
+### 1. 未撤銷 Mint Authority
+
+如果 `baseMint.mintAuthority` 仍是您控制的密鑰，您可以鑄造新供應量並賣入自己的 curve。未撤銷的發行會被聚合器和上架網站視為詐騙。請在發行前撤銷。
+
+### 2. 錯誤的曲線參數
+
+`a` 值過高的二次方曲線會讓早期代幣幾乎免費（價格 ≈ 0），而後期代幣變得荒謬昂貴。`a` 值過低的曲線幾乎是線性的（失去「bonding」感受）。請先在 devnet 上測試參數。
+
+### 3. 畢業門檻過高
+
+如果畢業所需資金超過實際需求，curve 永遠無法畢業，買家將被困在只能以更差的價格賣回 curve 的代幣中。請選擇您實際能達到的門檻。
+
+### 4. 報價 mint 詐騙
+
+如果您的報價 mint 是自訂代幣（非 SOL/USDC），用戶不會信任它。報價請使用 SOL 或 USDC。
+
+### 5. 忘記充值 base vault
+
+SDK 在創建時會從您的錢包轉移 `totalBaseSupply`。如果您的錢包沒有足夠餘額，交易將回滾。簽署前請確認餘額。
+
+### 6. LP 處置 = Burn 是不可逆的
+
+一旦 LP 發送至 1nc1nerator，任何人都無法提取流動性，*包括您*。這正是重點——去信任化。如果您不確定，請勿選擇 Burn。
+
+### 7. 畢業後 CPMM 費率層級
+
+畢業池使用 LaunchLab 的預設 CPMM 配置（0.25%）。如果您想要 1% 或 0.01%，需要在畢業後自行創建第二個 CPMM 池並遷移流動性——這很麻煩，且會分散流動性。請接受預設值，或改用直接創建 CPMM 而非 LaunchLab 的方式發行。
+
+## 相關連結
+
+- [`products/launchlab/overview`](/zh-Hant/products/launchlab/overview) — LaunchLab 概念說明。
+- [`products/launchlab/bonding-curve`](/zh-Hant/products/launchlab/bonding-curve) — 曲線數學。
+- [`products/launchlab/instructions`](/zh-Hant/products/launchlab/instructions) — 指令參考。
+- [`algorithms/bonding-curves`](/zh-Hant/algorithms/bonding-curves) — 通用 bonding curve 數學。
+
+來源：
+
+- Raydium SDK v2 `launchpad` 模組。
+- 透過 `api-v3.raydium.io` 端點取得的發行狀態。

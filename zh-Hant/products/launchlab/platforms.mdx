@@ -1,0 +1,120 @@
+---
+title: "LaunchLab 平台"
+description: "第三方如何在 LaunchLab 上註冊 Platform PDA，以提供自有品牌的代幣發行體驗、設定平台費用，以及配置遷移後參數。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/launchlab/platforms)
+</Info>
+
+<Info>
+  LaunchLab 中的**平台（Platform）**是建立在 Raydium LaunchLab 程式之上的第三方發行環境。平台可以打造自己的品牌、收取自訂費用，並為旗下每個代幣配置 bonding curve 畢業後的遷移參數，而無需另外部署獨立的鏈上程式。Raydium 自家的發行 UI 只是眾多平台之一。
+</Info>
+
+## 為何需要平台機制
+
+Raydium 希望 LaunchLab 成為一個**共享基礎元件（shared primitive）**，而非單一品牌產品。Platform PDA 系統讓生態系、工具提供商、社群及 meme 團隊都能提供專屬或有品牌特色的發行體驗，而所有代幣最終都在同一個底層 LaunchLab bonding curve 程式中結算，並進入相同的 CPMM（或 AMM v4）遷移後流動池。
+
+你可能會在實際環境中看到的平台範例：
+
+- **Raydium 自家的 LaunchLab UI**（位於 raydium.io/launchlab）— 參考實作。
+- **合作夥伴發行台** — 已註冊自有 Platform PDA 以打造品牌發行體驗的第三方。
+- **利基平台** — 例如某個社群專屬平台，只發行與特定 meme / DAO 相關的 memecoin，並透過自訂費用分潤資助其財庫。
+
+所有這些代幣仍然存在於同一個 LaunchLab 程式中，畢業後進入同一個 CPMM 程式，也可被相同的聚合器路由。
+
+## Platform PDA
+
+每個平台由儲存在 LaunchLab 程式中的一個 Platform PDA 表示，其欄位包括：
+
+| 欄位 | 說明 |
+|---|---|
+| `platform_key` | 平台的種子（seed）/ 識別碼，用於派生 Platform PDA。 |
+| `platform_fee_destination` | 接收平台在遷移前後交易費用分潤的帳戶。 |
+| `platform_fee_bps` | 遷移前 swap 的平台費用分潤（依平台而異）。 |
+| `creator_fee_enabled` | 此平台是否透過 Burn & Earn 啟用遷移後的創作者費用分享。 |
+| `creator_fee_share_bps` | 若啟用，流向創作者 Fee Key NFT 的 LP 費用比例。 |
+| `cp_config_id` | 若遷移目標為 CPMM，所使用的 `AmmConfig`，用於選擇費用級別。 |
+| `name`、`description`、`image_url` | 供支援平台品牌的錢包和 UI 使用的顯示元資料。 |
+| `tokens_launched` | 在此平台下建立的代幣計數器或鏈上索引。 |
+
+精確的欄位名稱請參閱 LaunchLab IDL（[`sdk-api/anchor-idl`](/zh-Hant/sdk-api/anchor-idl)）。上表僅為描述性概覽。
+
+## 平台可控制的項目
+
+**費用捕獲：**
+
+- 每筆遷移前買入／賣出的**平台費用分潤**。
+- **遷移後分潤** — 當代幣畢業時，LP 代幣將依平台設定的多方分配方式鑄造：一部分用於銷毀（Burn & Earn — 一種流動性鎖定模式，讓已鎖定的 LP 持續領取其池子費用份額，詳見 [`user-flows/burn-and-earn`](/zh-Hant/user-flows/burn-and-earn)），一部分給創作者（Fee Key NFT），另一部分給平台本身。
+
+**遷移後目標：**
+
+- **CPMM（若啟用創作者費用則為預設）**，透過 `cp_config_id` 選擇 `AmmConfig`。不同的 `AmmConfig` 有不同的費用級別；若平台的代幣是高交易量的投機資產，可選擇較高費用的級別。
+- **AMM v4（若停用創作者費用）** — 為向後相容原本的 LaunchLab 流程。
+
+**使用者體驗：**
+
+- **品牌元資料**，供 Raydium 應用程式及任何顯示 LaunchLab 代幣的錢包／區塊鏈瀏覽器使用。
+- **發行頁面自訂** — 自行架設前端的平台可過濾代幣，僅顯示其平台的發行項目。
+
+## 平台無法控制的項目
+
+- **Bonding curve 數學模型。** 曲線形狀（logistic、exponential 等）是 LaunchLab 程式本身的一部分。平台可從支援的曲線中選擇，但無法新增任意自訂曲線。
+- **遷移閾值邏輯。** 觸發畢業至 CPMM / AMM v4 的條件（達到目標市值）由程式強制執行。
+- **核心安全性／審計態勢。** 每個平台都繼承 LaunchLab 的審計歷史；惡意平台無法透過修改程式繞過這些保護。
+
+## 註冊平台
+
+LaunchLab 程式提供 `create_platform` 指令（精確名稱來自 IDL）。呼叫者需傳入：
+
+- 用於派生 Platform PDA 的種子。
+- 費用接收帳戶。
+- 所需的費用 bps（受程式層級上限約束）。
+- 遷移後配置（若適用，CPMM `AmmConfig` ID）。
+- 品牌元資料。
+
+Platform PDA 的租金（rent）由創建者支付。品牌資料及部分費用參數可在建立後由平台授權方更新；結構性參數（遷移目標程式）通常不可更改。
+
+精確的指令簽章請參閱 [`products/launchlab/instructions`](/zh-Hant/products/launchlab/instructions)，位於目前的 LaunchLab IDL 中。
+
+## 經濟互動
+
+在 LaunchLab bonding curve 上的單筆 swap，大致如下分配價值（確切比例由平台設定）：
+
+```
+Buyer pays:                  100 SOL
+Protocol fee (LaunchLab):    – small %
+Platform fee:                – platform_fee_bps%
+Creator fee (pre-migration): – creator_fee_bps% (if enabled)
+Remainder (to curve):        ~ rest
+```
+
+遷移後，LP 代幣依平台配置進行分配：
+
+```
+LP tokens minted at graduation:  100%
+  → Burn & Earn (burned):          X%  (default on Raydium: 90)
+  → Creator Fee Key NFT:           Y%  (default on Raydium: 10)
+  → Platform:                      Z%  (platform-configured; may be 0)
+```
+
+**Burn & Earn 份額**轉化為分配給 Fee Key 持有人的共享費用收入 — 在 Raydium 的預設設定下，即為代表廣泛市場費用支撐（用於代幣信任基礎）的銷毀「金庫」。
+
+## 整合者注意事項
+
+- **依平台列出代幣。** 使用 API pool-info / mint 端點並加上 `platform` 過濾器（若支援），僅列出在特定 Platform PDA 下發行的代幣。
+- **品牌顯示。** 若你開發了顯示 LaunchLab 代幣的錢包或瀏覽器，從 Platform PDA 讀取平台名稱／圖片 URL，遠比對每個代幣都顯示「LaunchLab」提供更好的使用者體驗。
+- **費用計算。** 每筆 bonding curve 報價除了協議費和創作者費用外，還必須加計平台費用。當提供 Platform PDA 時，SDK 的報價輔助函式會自動處理這部分。
+
+## 後續步驟
+
+- [`products/launchlab/overview`](/zh-Hant/products/launchlab/overview) — LaunchLab 程式模型。
+- [`products/launchlab/creator-fees`](/zh-Hant/products/launchlab/creator-fees) — 創作者費用與平台費用在遷移後的互動方式。
+- [`user-flows/burn-and-earn`](/zh-Hant/user-flows/burn-and-earn) — 遷移後 LP 使用的鎖定機制。
+
+資料來源：
+
+- Raydium SDK v2 中附帶的 LaunchLab 程式 IDL：[`raydium-io/raydium-sdk-V2`](https://github.com/raydium-io/raydium-sdk-V2)，位於 `src/raydium/launchpad/`。
+- `api-v3.raydium.io/launchlab/platforms` 端點（若可用）。

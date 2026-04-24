@@ -1,0 +1,170 @@
+---
+title: "Anchor IDL"
+description: "Dónde encontrar el IDL de cada programa de Raydium, cómo regenerar clientes en TS / Rust / Python a partir de él, y la política de cambios de IDL del protocolo."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/sdk-api/anchor-idl)
+</Info>
+
+## Qué es un IDL
+
+Los programas Anchor en Solana publican un archivo **IDL** (Interface Definition Language) que describe sus instrucciones, diseños de cuentas, enumeraciones de errores y esquemas de structs. El IDL es la fuente de verdad para la generación de código cliente — el TS SDK, el crate de Rust para CPI y los clientes de terceros se generan a partir de él (o se escriben manualmente siguiéndolo).
+
+Raydium publica IDLs para CPMM, CLMM y farm v6. AMM v4 y farm v3 / v5 son anteriores a Anchor y no tienen IDLs oficiales — sus estructuras de cuentas se mantienen manualmente en el SDK.
+
+## Dónde encontrarlos
+
+Los IDLs se encuentran en el repositorio del SDK:
+
+```
+https://github.com/raydium-io/raydium-sdk-V2/tree/master/src/raydium/*/idl/
+```
+
+Específicamente:
+
+| Programa | Archivo IDL |
+|---------|----------|
+| CPMM | `src/raydium/cpmm/idl/cpmm.json` |
+| CLMM | `src/raydium/clmm/idl/clmm.json` |
+| Farm v6 | `src/raydium/farm/idl/farmV6.json` |
+| LaunchLab | `src/raydium/launchpad/idl/launchpad.json` |
+| AMM v4 | sin IDL oficial — consulta `src/raydium/liquidity/layout.ts` para los layouts escritos manualmente |
+
+Los IDLs se versionan junto con las releases del SDK; fija una versión del SDK en tus dependencias para fijar también el IDL.
+
+Los IDLs también pueden obtenerse directamente de los programas desplegados mediante la función de **IDL on-chain** de Anchor (si el publicador del programa lo habilitó):
+
+```bash
+anchor idl fetch <PROGRAM_ID> --provider.cluster mainnet
+```
+
+CPMM, CLMM, farm v6 y LaunchLab tienen IDLs on-chain. AMM v4 no (programa pre-Anchor).
+
+## Regenerar un cliente TypeScript
+
+El codegen de Anchor genera un cliente tipado a partir del IDL:
+
+```bash
+# Usando el CLI de anchor
+anchor build
+anchor idl parse \
+  --file target/idl/cpmm.json \
+  --out target/types/cpmm.ts
+
+# O con los helpers de TS de `@coral-xyz/anchor` en tiempo de ejecución:
+```
+
+```ts
+import { Program, AnchorProvider } from "@coral-xyz/anchor";
+import cpmmIdl from "@raydium-io/raydium-sdk-v2/dist/raydium/cpmm/idl/cpmm.json";
+
+const provider = new AnchorProvider(connection, wallet, {});
+const program  = new Program(cpmmIdl as any, CPMM_PROGRAM_ID, provider);
+
+// Typed method builders auto-generated:
+await program.methods
+  .swapBaseInput(new BN(amountIn), new BN(minAmountOut))
+  .accounts({ ... })
+  .rpc();
+```
+
+La mayoría de los integradores **no** hacen esto — usan el helper de alto nivel `raydium.cpmm.swap(...)`, que envuelve los métodos de Anchor más toda la gestión auxiliar (creación de ATAs, ajuste de transfer fees, compute budget, enrutamiento del programa Token-2022). Regenera solo cuando necesites una capa por debajo del SDK.
+
+## Regenerar un cliente Rust (crate de CPI)
+
+Raydium publica crates de Anchor para los programas que tienen IDLs:
+
+```toml
+# Cargo.toml
+[dependencies]
+raydium_cp_swap = { git = "https://github.com/raydium-io/raydium-cp-swap", branch = "main", features = ["cpi"] }
+raydium_amm_v3 = { git = "https://github.com/raydium-io/raydium-clmm",    branch = "main", features = ["cpi"] }
+```
+
+El feature `cpi` expone las structs de cuentas `cpi::accounts::<Ix>` y los invocadores `cpi::<ix>()` — wrappers de CPI listos para usar. Consulta [`sdk-api/rust-cpi`](/es/sdk-api/rust-cpi) para patrones de uso.
+
+Si prefieres generar bindings nuevos:
+
+```bash
+# Desde el IDL, usando anchor-client
+anchor idl parse \
+  --file src/raydium/cpmm/idl/cpmm.json \
+  --out src/generated/cpmm_bindings.rs
+```
+
+## Regenerar un cliente Python
+
+No existe un SDK oficial de Raydium en Python. Los generadores de terceros incluyen:
+
+- **`anchorpy`** — puerto en Python de `@coral-xyz/anchor`. Genera constructores de métodos tipados a partir de IDLs.
+- **`solders`** — primitivas de Solana de bajo nivel (transacciones, keypairs, pubkeys) en bindings de Rust; se usa por debajo de `anchorpy`.
+
+```bash
+pip install anchorpy solders solana
+```
+
+```python
+from anchorpy import Program, Provider
+from solana.rpc.async_api import AsyncClient
+from pathlib import Path
+import json
+
+idl = json.loads(Path("cpmm.json").read_text())
+provider = Provider(AsyncClient("https://api.mainnet-beta.solana.com"), wallet)
+program  = Program(idl, CPMM_PROGRAM_ID, provider)
+
+await program.rpc["swap_base_input"](amount_in, min_amount_out, ctx=Context(accounts={...}))
+```
+
+Consulta [`sdk-api/python-integration`](/es/sdk-api/python-integration) para una guía más completa.
+
+## Política de cambios de IDL
+
+Raydium sigue estas reglas para la estabilidad del IDL:
+
+1. **Los discriminadores de instrucciones nunca cambian.** Agregar nuevas instrucciones extiende el enum al final; los discriminadores existentes permanecen estables.
+2. **Los layouts de structs de cuentas evolucionan solo de forma aditiva.** Los nuevos campos se añaden al final, precedidos de un incremento de tamaño en el esquema on-chain. Los campos existentes mantienen sus offsets.
+3. **Los códigos del enum de errores son solo de adición.** Un código de error existente siempre significa lo mismo.
+4. **Los cambios incompatibles se publican en nuevos programas.** Cuando se necesita un rediseño, el equipo despliega un nuevo ID de programa (p. ej., CPMM como programa nuevo en lugar de actualizar AMM v4). Los pools antiguos siguen funcionando en el programa anterior; los nuevos van al nuevo.
+
+Esta política hace que los clientes regenerados sean retrocompatibles: un cliente generado contra un IDL de dos versiones atrás seguirá decodificando el estado actual correctamente (verá los bytes adicionales al final como padding).
+
+## Qué hacer cuando cambia el IDL
+
+1. **Actualiza el SDK.** `npm update @raydium-io/raydium-sdk-v2`.
+2. **Regenera el código de tu cliente** si usas directamente el codegen de Anchor.
+3. **Compara el layout de cuentas.** Los campos al final del nuevo layout son lo único que tu código no ha visto; confirma si los necesitas.
+4. **No asumas que los discriminadores de instrucciones anteriores son inválidos.** Según la regla 1, siguen funcionando.
+5. **Vuelve a ejecutar las pruebas de integración** contra devnet antes de pasar a mainnet.
+
+## Solución de problemas del IDL
+
+### Errores de "Invalid discriminator"
+
+Normalmente significa que un cliente compilado contra la versión N del IDL está intentando invocar una instrucción que solo existía en una versión pre-despliegue del programa. Vuelve a obtener el IDL del programa en vivo:
+
+```bash
+anchor idl fetch <PROGRAM_ID>
+```
+
+### Fallos al decodificar cuentas
+
+Si `program.account.<Name>.fetch(pubkey)` lanza "Invalid account discriminator", la cuenta fue creada por una versión anterior del programa y Anchor está rechazando su discriminador de 8 bytes. La solución es usar el parser de layout raw del SDK (`PoolInfoLayout.decode(accountData)`), que no aplica los discriminadores de Anchor.
+
+### Instrucciones faltantes en el cliente generado
+
+El codegen de TS de Anchor solo genera métodos para las instrucciones cuya entrada en el IDL tiene un `name` que se puede parsear como un identificador válido. Las instrucciones de Raydium cumplen todas con esto, pero si ves una discrepancia, verifica si el archivo IDL es de la release actual del SDK.
+
+## Referencias
+
+- [`sdk-api/rust-cpi`](/es/sdk-api/rust-cpi) — uso de los crates de Rust para CPI.
+- [`sdk-api/python-integration`](/es/sdk-api/python-integration) — Python mediante `anchorpy`.
+- [`sdk-api/typescript-sdk`](/es/sdk-api/typescript-sdk) — el cliente TS de alto nivel.
+
+Fuentes:
+
+- [Directorio de IDLs del SDK v2 de Raydium](https://github.com/raydium-io/raydium-sdk-V2/tree/master/src/raydium)
+- [Especificación de IDL de Anchor](https://www.anchor-lang.com/docs/idl)

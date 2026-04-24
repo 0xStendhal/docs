@@ -1,0 +1,238 @@
+---
+title: "Trade API"
+description: "Raydiumのサーバーサイドスワップトランザクションエンドポイント：クォート、ビルド、署名、送信。SDKを同梱せずにRaydiumルーティングを利用したいアプリ向けの統合パターン — 返却内容、SDKとの違い、アグリゲーターの利用方法。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/sdk-api/trade-api)
+</Info>
+
+<Info>
+  **Trade API** は `transaction-v1.raydium.io`（および `api-v3.raydium.io` のミラーパス）上にある薄いエンドポイント群で、スワップのクォート取得、署名準備済みSolanaトランザクションのビルド、1回のラウンドトリップでの返却を行います。Raydium UIが使用しているのと同じインターフェースです。TS SDKをバンドルせずにRaydiumルーティングを利用したい場合（バックエンド、Blinksハンドラ、Telegramボット、サードパーティアプリなど）に使用してください。
+</Info>
+
+## Trade API vs SDK — どちらを使うか
+
+| やりたいこと | 使うもの |
+|---|---|
+| npmパッケージをバンドルできないバックエンドへのスワップ統合（例：Pythonボット、Goサービス、Rustサービス） | **Trade API** |
+| ソーシャル投稿にスワップBlinkをレンダリングする | **Trade API** |
+| キロバイト削減が重要なブラウザアプリを作成する | **Trade API** |
+| 別のSolanaプログラム内にルーティングロジックを埋め込む（CPI） | どちらでもない — [`sdk-api/rust-cpi`](/ja/sdk-api/rust-cpi) を使用 |
+| カスタムルートプレビュー、チャートオーバーレイ、優先手数料ヒューリスティクスを備えた本格的なDEXクライアントを構築する | **TS SDK** |
+| ネットワークラウンドトリップなしの決定論的オフラインクォートが必要 | **TS SDK**（ローカルプール状態を使用） |
+
+SDKの方が機能は豊富ですが、Trade APIはよりシンプルです。どちらも同じCPMM/CLMM/AMM v4プログラムをラップしているため、最終的なオンチェーンスワップは同一です。
+
+## 3つのエンドポイント
+
+### 1. `GET /compute/swap-base-in`
+
+入力量を指定し、ルートを選択してクォートを返します。
+
+```
+GET https://transaction-v1.raydium.io/compute/swap-base-in
+  ?inputMint=So11111111111111111111111111111111111111112
+  &outputMint=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v
+  &amount=1000000000
+  &slippageBps=50
+  &txVersion=V0
+```
+
+レスポンス：
+
+```json
+{
+  "id": "b2e4...",
+  "success": true,
+  "version": "V1",
+  "data": {
+    "swapType": "BaseIn",
+    "inputMint":  "So11111111111111111111111111111111111111112",
+    "inputAmount":  "1000000000",
+    "outputMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "outputAmount": "165234567",
+    "otherAmountThreshold": "164408394",
+    "slippageBps": 50,
+    "priceImpactPct": 0.0012,
+    "referrerAmount": "0",
+    "routePlan": [
+      { "poolId": "58oQ...", "inputMint": "So11...", "outputMint": "USDC...", "feeAmount": "2500000", "feeMint": "So11..." }
+    ]
+  }
+}
+```
+
+`id` フィールドは不透明なクォートハンドルで、次のエンドポイントに渡します。クォートは約30秒間有効です。それ以降は再クォートしてください。
+
+### 2. `GET /compute/swap-base-out`
+
+逆形式：「出力としてちょうどNを受け取りたい。必要な入力量をクォートしてほしい。」
+
+```
+GET /compute/swap-base-out
+  ?inputMint=<MINT_IN>
+  &outputMint=<MINT_OUT>
+  &amount=<DESIRED_OUTPUT_AMOUNT>
+  &slippageBps=50
+  &txVersion=V0
+```
+
+`swap-base-in` と対称的なレスポンス形状ですが、`amount` フィールドのセマンティクスが逆になります。
+
+### 3. `POST /transaction/swap-base-in` および `/transaction/swap-base-out`
+
+ステップ1のクォートを受け取り、署名準備済みのバージョン付きトランザクションを返します：
+
+```
+POST https://transaction-v1.raydium.io/transaction/swap-base-in
+Content-Type: application/json
+
+{
+  "computeUnitPriceMicroLamports": "50000",
+  "swapResponse": { ... swap-base-in のdataオブジェクトをここに貼り付け ... },
+  "txVersion": "V0",
+  "wallet": "<user_pubkey>",
+  "wrapSol": true,
+  "unwrapSol": false,
+  "inputAccount": "<optional_token_account>",
+  "outputAccount": "<optional_token_account>"
+}
+```
+
+レスポンス：
+
+```json
+{
+  "id": "9f1c...",
+  "success": true,
+  "version": "V1",
+  "data": [
+    { "transaction": "<base64-encoded-versioned-transaction>" }
+  ]
+}
+```
+
+スワップにセットアップが必要な場合（ATAの作成、SOLのラップなど）、複数のトランザクションが返されることがあります。順番に署名して送信してください。
+
+## 最小限のエンドツーエンド例（Python）
+
+```python
+import base64, requests
+from solders.transaction import VersionedTransaction
+from solders.keypair import Keypair
+from solana.rpc.api import Client
+
+rpc = Client("https://api.mainnet-beta.solana.com")
+kp = Keypair.from_bytes(bytes([...]))    # your signer
+
+SOL  = "So11111111111111111111111111111111111111112"
+USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+
+quote = requests.get(
+    "https://transaction-v1.raydium.io/compute/swap-base-in",
+    params={
+        "inputMint": SOL, "outputMint": USDC,
+        "amount": 1_000_000_000, "slippageBps": 50, "txVersion": "V0",
+    },
+).json()
+
+built = requests.post(
+    "https://transaction-v1.raydium.io/transaction/swap-base-in",
+    json={
+        "computeUnitPriceMicroLamports": "50000",
+        "swapResponse": quote,
+        "txVersion": "V0",
+        "wallet": str(kp.pubkey()),
+        "wrapSol": True,
+        "unwrapSol": False,
+    },
+).json()
+
+for entry in built["data"]:
+    raw = base64.b64decode(entry["transaction"])
+    tx = VersionedTransaction.from_bytes(raw)
+    tx.sign([kp])
+    sig = rpc.send_raw_transaction(bytes(tx)).value
+    print(f"Sent: {sig}")
+```
+
+これは約20行です。TS SDKを使った同等のコードは約30行ですが、より豊富な制御（カスタムルートピッカー、プールごとのCompute Unitバジェット、詳細なエラーメタデータ）が可能です。
+
+## ルーティングとプール選択
+
+Trade APIは**すべての**Raydiumプログラム（CPMM、CLMM、AMM v4）をまたいでルーティングし、クォートされたサイズに対して最適な実行を選択します。特徴：
+
+- **マルチホップ対応。** SOL→USDCスワップは、それが安い場合にwSOL→JUP→USDCを経由することがあります。
+- **同プログラム内マルチプール分割は非対応。** 1回のクォートは正確に1つのパスを通過します。プール間でサイズを分割したい場合はクライアントサイドで行ってください（2回のクォート、2つのトランザクション）。
+- **Stable vs Concentrated。** ルーターはCLMMを優先的に使用しますが、レンジ内の流動性が十分な場合に限り、ロングテールペアにはCPMMにフォールバックします。
+- **AMM v4の包含。** AMM v4プールもルーティングに含まれますが、CPMM/CLMMの代替より良い価格を提供する場合のみ選択されます。
+
+特定のプールを通じたルーティングを強制するにはSDKを使用してください — Trade APIはプール固定パラメータを公開していません。
+
+## リファラーパラメータ
+
+computeエンドポイントに `&referrer=<wallet_pubkey>` を追加すると、スワップの1%リファラルカットを受け取れます。セマンティクスについては [`user-flows/referrals-and-blinks`](/ja/user-flows/referrals-and-blinks) を参照してください。指定した場合：
+
+- クォートレスポンスの `referrerAmount` は、リファラーにルーティングされる絶対量（入力mintで）です。
+- 最終トランザクションには、リファラーのATAへの追加SPLトークン転送が含まれます。
+
+## 優先手数料
+
+ビルドリクエストの `computeUnitPriceMicroLamports` は、返却されるトランザクションの優先手数料を設定します。目安：
+
+- `50_000`（0.00005 lamports/CU × 200k CU ≈ 0.00001 SOL）：最小限、混雑していない時間帯に適しています。
+- `200_000`：中程度の混雑時。
+- `1_000_000`：高度な混雑時。
+
+適応的なチューニングには、まずRPCで `getRecentPrioritizationFees` を呼び出し、中央値を渡してください。詳しくは [`integration-guides/priority-fee-tuning`](/ja/integration-guides/priority-fee-tuning) を参照。
+
+## トランザクションバージョン
+
+- `"V0"` は、共通アカウント用のルックアップテーブルを含むバージョン付き（`MessageV0`）トランザクションを返します。より小さく高速です。**推奨。**
+- `"LEGACY"` はレガシートランザクションを返します。サイズが大きくなります。ウォレット/インフラがV0に対応していない場合のみ使用してください。
+
+## エラーの形式
+
+APIは論理エラーに対してHTTP 200と `success: false` を返し、トランスポート/インフラエラーに対してHTTP 4xx/5xxを返します。
+
+よくある論理エラー：
+
+- `"No route found"` — このサイズでは2つのmint間にパスがありません。`amount` を減らすかペアを再検討してください。
+- `"Insufficient liquidity"` — ルートは存在しますが、`slippageBps` を超えてしまいます。スリッページを広げてください。
+- `"Quote expired"` — `swapResponse` が30秒以上古くなっています。再クォートしてください。
+- `"Unsupported mint"` — mintがRaydiumのユニバースに存在しません（未リスト、または廃止済みプログラム上）。
+
+## レート制限
+
+- **クォートエンドポイント：** IPあたり120リクエスト/分。
+- **ビルドエンドポイント：** IPあたり60リクエスト/分（サーバーコストが高い）。
+- 制限を超えると、`Retry-After` ヘッダー付きのHTTP 429が返されます。
+
+より高いスループットが必要な場合はRaydiumデベロッパーリレーションズにお問い合わせください。アグリゲーター向けキーが利用可能です。
+
+## インテグレーターのためのアーキテクチャパターン
+
+```
+┌─────────────┐   quote   ┌───────────────┐   build   ┌───────────────┐   sign/send   ┌──────────┐
+│ Your front  │──────────►│ Trade API     │──────────►│ Trade API     │──────────────►│ Solana   │
+│   end       │◄──────────│ /compute/...  │◄──────────│ /transaction/ │               │   RPC    │
+└─────────────┘           └───────────────┘           └───────────────┘               └──────────┘
+                              (stateless)                 (stateless)
+```
+
+すべてステートレスです — クォート呼び出しとビルド呼び出しの間でやり取りする必要があるのは、クォートレスポンスボディ自体だけです。
+
+## 次のステップ
+
+- [`sdk-api/typescript-sdk`](/ja/sdk-api/typescript-sdk) — 同じ基盤プログラムを使用したより豊富なプログラムインターフェース。
+- [`sdk-api/rest-api`](/ja/sdk-api/rest-api) — Trade APIの書き込み側を補完する読み取り側エンドポイント（プール情報、mint情報）。
+- [`user-flows/swap`](/ja/user-flows/swap) — エンドツーエンドのUIスワップフロー。
+- [`integration-guides/aggregator`](/ja/integration-guides/aggregator) — 多数のDEXをまたいでルーティングするアグリゲーター向けパターン。
+
+出典：
+
+- `transaction-v1.raydium.io` ライブエンドポイント。
+- Raydium UIのネットワークタブ検査（同じサーフェスを使用）。

@@ -1,0 +1,287 @@
+---
+title: "SPL Token y Token-2022"
+description: "Los dos estándares de tokens en los que opera Raydium — el programa SPL Token heredado y el programa Token-2022 con extensiones. Qué es cada uno, en qué se diferencian y qué productos de Raydium admiten cuál."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/solana-fundamentals/spl-token-and-token-2022)
+</Info>
+
+<Info>
+  Todo activo intercambiable en Solana — incluidos los activos base y de cotización de cada pool de Raydium — es un token acuñado por uno de dos programas: el programa **SPL Token** heredado o su sucesor, **Token-2022**. Son programas separados en direcciones distintas, con diseños de cuenta y semántica de extensiones diferentes. Raydium admite ambos, pero no en todas partes: CPMM, CLMM y Farm v6 aceptan mints de Token-2022; AMM v4 no. Comprender esta división es esencial antes de integrarse con cualquier pool.
+</Info>
+
+## Los dos programas
+
+| | SPL Token | Token-2022 |
+|--|-----------|------------|
+| Program ID | `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` | `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb` |
+| Lanzamiento | 2020 | 2022 |
+| Tamaño de cuenta (token account) | 165 B | 165 B + extensiones (variable) |
+| Extensiones | No | Sí — 17+ extensiones oficiales |
+| Compatibilidad heredada | Completa | Opt-in por mint |
+
+Ambos son mantenidos por el equipo de Solana Labs (ahora Anza) y viven bajo el repositorio `solana-program-library`.
+
+## ¿Por qué dos programas?
+
+SPL Token fue congelado para compatibilidad futura — su bytecode es efectivamente inmutable, lo que establece una base limpia para todo el ecosistema. A medida que los casos de uso crecieron (stablecoins que necesitan tarifas de transferencia, mints institucionales que requieren autoridades de congelación con matices, NFTs que necesitan punteros de metadatos), el equipo de Solana introdujo **Token-2022** como un programa separado y extensible en lugar de actualizar SPL Token. Esto preserva las integraciones existentes y permite que cada mint opte exactamente por las extensiones que necesita.
+
+Token-2022 es un superconjunto estricto en funcionalidad, no en espacio de direcciones: los dos programas coexisten, y un mint en una dirección dada pertenece exactamente a uno de ellos.
+
+## Estructura de cuentas
+
+### Cuenta mint
+
+Define la identidad de un token.
+
+Mint de SPL Token (82 bytes):
+
+```
+u32   mint_authority_option
+Pubkey mint_authority
+u64   supply
+u8    decimals
+bool  is_initialized
+u32   freeze_authority_option
+Pubkey freeze_authority
+```
+
+Mint de Token-2022: mismo diseño base, más cero o más registros **TLV de extensión** (tipo-longitud-valor) añadidos después de la base.
+
+### Token account
+
+Almacena un saldo de un mint específico para un propietario específico.
+
+Token account de SPL Token (165 bytes):
+
+```
+Pubkey mint
+Pubkey owner
+u64    amount
+u32    delegate_option
+Pubkey delegate
+u8     state         // initialized, frozen
+u32    is_native_option
+u64    is_native
+u64    delegated_amount
+u32    close_authority_option
+Pubkey close_authority
+```
+
+Token account de Token-2022: misma base, más registros TLV de extensión si hay extensiones activas.
+
+## Extensiones de Token-2022
+
+Las extensiones son características modulares que se pueden adjuntar a mints o cuentas. Cada extensión es un registro TLV separado. Las más relevantes para Raydium:
+
+### Transfer fee (tarifa de transferencia)
+
+El mint puede cobrar una tarifa porcentual en cada transferencia. La tarifa va a una autoridad de retiro configurada. Compatible con Raydium CPMM y CLMM mediante `SwapV2` — el programa tiene en cuenta la tarifa al calcular las tasas de cambio, por lo que la matemática del pool se mantiene coherente.
+
+```rust
+let extension = TransferFeeConfig {
+    transfer_fee_config_authority,
+    withdraw_withheld_authority,
+    withheld_amount: 0,
+    older_transfer_fee: ...,
+    newer_transfer_fee: ...,
+};
+```
+
+### Transfer hook (gancho de transferencia)
+
+El mint apunta a un programa que el runtime invoca en cada transferencia. El programa hook puede rechazar la transferencia o realizar efectos secundarios (actualizar un estado de cumplimiento, registrar, etc.). Raydium CPMM/CLMM invoca el hook mediante `SwapV2` — la transacción incluye el programa hook y cualquier cuenta adicional que necesite.
+
+### Interest-bearing (acumulación de interés)
+
+El saldo en cadena acumula interés a una tasa configurada. Solo para visualización (los saldos aparecen más altos con el tiempo) en lugar de una acuñación real; el suministro subyacente no cambia.
+
+### Mint close authority (autoridad de cierre del mint)
+
+Permite cerrar el mint una vez que el suministro llega a cero.
+
+### Permanent delegate (delegado permanente)
+
+Una cartera designada puede transferir o quemar tokens de cualquier cuenta de manera incondicional. **Raydium bloquea la creación de pools para mints con esta extensión** — es incompatible con el invariante de que las reservas del pool no pueden ser incautadas.
+
+### Non-transferable (no transferible)
+
+Los tokens no se pueden mover de la cuenta en la que se acuñaron. **Raydium bloquea la creación de pools** — un activo no intercambiable no puede ser la base o cotización de un pool LP.
+
+### Default account state (estado de cuenta predeterminado)
+
+Las nuevas token accounts para este mint están congeladas por defecto y deben ser descongeladas por la autoridad de congelación. Usable pero poco común.
+
+### Confidential transfer (transferencia confidencial)
+
+El saldo y los montos de transferencia están cifrados. Raydium no admite mints de transferencia confidencial (la matemática del pool requiere saldos en texto claro).
+
+### Metadata pointer + token metadata (puntero de metadatos + metadatos del token)
+
+Reemplaza los metadatos de Metaplex para mints de Token-2022. Compatible con los listados de pools de Raydium.
+
+### Group / Member pointer (puntero de grupo/miembro)
+
+Declara un mint como perteneciente a un grupo (p. ej., una colección de NFTs). Informativo; Raydium lo usa para visualización.
+
+Consulta la [página oficial de extensiones de Token-2022](https://spl.solana.com/token-2022/extensions) para la lista completa.
+
+## Qué productos de Raydium admiten qué
+
+| Producto | SPL Token | Token-2022 | Notas |
+|---------|-----------|------------|-------|
+| AMM v4 | Sí | No | La integración con OpenBook requiere SPL Token |
+| CPMM | Sí | Sí | Requiere `SwapV2` para pools de Token-2022 |
+| CLMM | Sí | Sí | Requiere `SwapV2` para pools de Token-2022 |
+| Farm v6 | Sí | Sí | Compatible tanto para el mint de staking como para los mints de recompensa |
+| LaunchLab | Sí | Sí | Los pools CPMM graduados heredan el soporte de Token-2022 |
+
+Elegibilidad de mints para pools de Raydium — todas las extensiones están permitidas salvo las indicadas:
+
+- **Bloqueadas**: non-transferable, permanent delegate, confidential transfer, default account state (en configuraciones rechazadas).
+- **Permitidas con advertencias** (el LP debe aceptar el riesgo): transfer fee, transfer hook, freeze authority activa.
+- **Totalmente permitidas**: interest-bearing, metadata pointer, group pointer, mint close authority.
+
+La respuesta de `getPoolInfoFromRpc` incluye los indicadores de extensión del mint — los clientes deben verificarlos antes de hacer LP.
+
+## Estándares de token account
+
+### Associated Token Account (ATA)
+
+Ambos programas comparten la convención de **Associated Token Account**: un PDA derivado de `[owner, programId, mint]` mediante el Associated Token Program (`ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL`). Casi todas las token accounts de usuario en Solana son ATAs.
+
+```ts
+import { getAssociatedTokenAddressSync } from "@solana/spl-token";
+
+// SPL Token
+const ata = getAssociatedTokenAddressSync(mint, owner);
+
+// Token-2022
+const ata22 = getAssociatedTokenAddressSync(
+  mint,
+  owner,
+  false,               // allowOwnerOffCurve
+  TOKEN_2022_PROGRAM_ID,
+);
+```
+
+El programa ATA crea cuentas propiedad del programa de tokens apropiado según cuál de los programas sea propietario del mint.
+
+### Token accounts que no son ATA
+
+Una cartera puede tener múltiples token accounts para un solo mint; la ATA es solo la convención. Las bóvedas de los pools, por ejemplo, no son ATAs — son PDAs del programa del pool, que almacenan las reservas del pool.
+
+## Detectar a qué programa pertenece un mint
+
+El campo `owner` de la cuenta de cada mint apunta a SPL Token o a Token-2022:
+
+```ts
+const mintInfo = await connection.getAccountInfo(mintPubkey);
+if (mintInfo.owner.equals(TOKEN_PROGRAM_ID)) {
+  console.log("SPL Token mint");
+} else if (mintInfo.owner.equals(TOKEN_2022_PROGRAM_ID)) {
+  console.log("Token-2022 mint");
+}
+```
+
+El SDK de Raydium maneja esta detección automáticamente — `getPoolInfoFromRpc` devuelve el `programId` apropiado por token para que los clientes puedan construir ATAs correctas.
+
+## Instrucciones de swap por programa
+
+El CPMM y el CLMM de Raydium tienen cada uno dos instrucciones de swap:
+
+| Instrucción | Mints compatibles |
+|-------------|-----------------|
+| `Swap` / `SwapBaseInput` (heredado) | Solo SPL Token |
+| `SwapV2` / `SwapBaseInputV2` | Tanto SPL Token como Token-2022 |
+
+`SwapV2` toma cuentas adicionales: cuentas mint para ambos lados, el programa de tokens para cada lado (ya que pueden diferir) y — para mints con transfer hook — el programa hook y sus cuentas requeridas.
+
+Los clientes siempre deben usar `SwapV2` cuando al menos un lado es Token-2022; `SwapV2` también funciona para pools de solo SPL, pero el `Swap` heredado es más económico en cómputo.
+
+El SDK elige la variante correcta automáticamente.
+
+## Migrar un proyecto SPL Token a Token-2022
+
+Token-2022 no es un reemplazo directo a nivel de mint — un mint en la dirección X es SPL o Token-2022, y eso queda fijo en el momento de la creación. Para "migrar" debes:
+
+1. Crear un nuevo mint bajo Token-2022 con las extensiones que deseas.
+2. Proporcionar un mecanismo de swap/wrap para que los tenedores del antiguo mint SPL lo intercambien por el nuevo.
+3. Actualizar todos los pools LP, farms e integraciones para referenciar el nuevo mint.
+
+Esto es complejo. La mayoría de los proyectos lanzados bajo SPL se quedan bajo SPL a menos que una necesidad específica de extensión obligue el cambio.
+
+## Ejemplo práctico: crear un mint de Token-2022 con transfer fee
+
+```ts
+import {
+  Connection, Keypair, SystemProgram, Transaction, sendAndConfirmTransaction,
+} from "@solana/web3.js";
+import {
+  TOKEN_2022_PROGRAM_ID, ExtensionType, createInitializeMintInstruction,
+  getMintLen, createInitializeTransferFeeConfigInstruction,
+} from "@solana/spl-token";
+
+const connection = new Connection("https://api.mainnet-beta.solana.com");
+const payer      = Keypair.generate();
+const mint       = Keypair.generate();
+
+const extensions    = [ExtensionType.TransferFeeConfig];
+const mintLen       = getMintLen(extensions);
+const rentLamports  = await connection.getMinimumBalanceForRentExemption(mintLen);
+
+const tx = new Transaction().add(
+  SystemProgram.createAccount({
+    fromPubkey:       payer.publicKey,
+    newAccountPubkey: mint.publicKey,
+    space:            mintLen,
+    lamports:         rentLamports,
+    programId:        TOKEN_2022_PROGRAM_ID,
+  }),
+  createInitializeTransferFeeConfigInstruction(
+    mint.publicKey,
+    payer.publicKey,                  // transfer fee authority
+    payer.publicKey,                  // withdraw-withheld authority
+    50,                               // 50 bps = 0.5%
+    BigInt(1_000_000),                // max fee per transfer (smallest units)
+    TOKEN_2022_PROGRAM_ID,
+  ),
+  createInitializeMintInstruction(
+    mint.publicKey,
+    9,                                // decimals
+    payer.publicKey,                  // mint authority
+    null,                             // freeze authority
+    TOKEN_2022_PROGRAM_ID,
+  ),
+);
+
+await sendAndConfirmTransaction(connection, tx, [payer, mint]);
+```
+
+Este mint puede incorporarse como LP a un pool CPMM de Raydium; los intercambiadores pagarán la tarifa de transferencia del 0.5% además de la tarifa de swap del pool.
+
+## Consideraciones de seguridad
+
+Antes de hacer LP o swap a través de un mint de Token-2022:
+
+- **Verifica `freeze_authority`**. Si no es nula y la tiene una parte centralizada, puede congelar tu ATA (y posiblemente la bóveda del pool).
+- **Verifica `transfer_hook`**. El programa hook puede bloquear transferencias de manera arbitraria — investiga por tu cuenta el código fuente del hook.
+- **Verifica `transfer_fee`**. Ten en cuenta la tarifa en la salida esperada del swap.
+- **Verifica `permanent_delegate` y `non_transferable`**. El programa de Raydium rechaza estos, pero verifícalo si estás construyendo una integración personalizada.
+
+Consulta [`security/oracle-and-token-risks`](/es/security/oracle-and-token-risks) para el marco completo de aceptación de riesgos.
+
+## Referencias
+
+- [`solana-fundamentals/account-model`](/es/solana-fundamentals/account-model) — el modelo general de cuentas.
+- [`reference/token-2022-support`](/es/reference/token-2022-support) — especificaciones de Token-2022 para CPMM y CLMM.
+- [`security/oracle-and-token-risks`](/es/security/oracle-and-token-risks) — riesgos de extensiones de mint maliciosas.
+
+Fuentes:
+
+- [Documentación de SPL Token](https://spl.solana.com/token).
+- [Documentación de Token-2022](https://spl.solana.com/token-2022) — lista completa de extensiones.
+- [Associated Token Account](https://spl.solana.com/associated-token-account).

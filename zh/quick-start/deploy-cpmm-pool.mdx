@@ -1,0 +1,151 @@
+---
+title: "部署 CPMM 池"
+description: "可直接粘贴运行的 Node 脚本，用于创建新的 CPMM 池。通过环境变量配置 mint 和初始流动性数量。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/quick-start/deploy-cpmm-pool)
+</Info>
+
+<Info>
+  **此脚本的功能：** 为你指定的两个 mint 创建一个全新的 CPMM 池，选择 0.25% 费率档位，按种子数量隐含的价格注入初始流动性，并打印新池 ID 和交易签名。
+</Info>
+
+## 准备工作
+
+请先阅读[快速开始前提条件](/zh/quick-start)，并确保已配置 `RPC_URL`、`KEYPAIR` 以及所需依赖。
+
+你还需要**在钱包中存入两种 mint 的种子数量**，以及足够的 SOL 来支付一次性建池费用（主网约 0.15 SOL，当前值请参见 [`reference/program-addresses`](/zh/reference/program-addresses)）。
+
+## 脚本内容
+
+将以下内容保存为 `create-cpmm.mjs`：
+
+```ts
+// create-cpmm.mjs
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import {
+  Raydium,
+  TxVersion,
+  CREATE_CPMM_POOL_PROGRAM,
+  CREATE_CPMM_POOL_FEE_ACC,
+} from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+import fs from "node:fs";
+
+// ── Config from env ──────────────────────────────────────────────
+const RPC_URL  = process.env.RPC_URL  ?? "https://api.mainnet-beta.solana.com";
+const KEYPAIR  = process.env.KEYPAIR  ?? `${process.env.HOME}/.config/solana/id.json`;
+const MINT_A   = process.env.MINT_A;   // required, base58
+const MINT_B   = process.env.MINT_B;   // required, base58
+const AMOUNT_A = process.env.AMOUNT_A; // required, integer raw units
+const AMOUNT_B = process.env.AMOUNT_B; // required, integer raw units
+
+if (!MINT_A || !MINT_B || !AMOUNT_A || !AMOUNT_B) {
+  console.error("Set MINT_A, MINT_B, AMOUNT_A, AMOUNT_B env vars.");
+  process.exit(1);
+}
+
+// ── Setup ────────────────────────────────────────────────────────
+const connection = new Connection(RPC_URL, "confirmed");
+const owner = Keypair.fromSecretKey(
+  new Uint8Array(JSON.parse(fs.readFileSync(KEYPAIR, "utf8"))),
+);
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: false,
+  blockhashCommitment: "finalized",
+});
+
+// ── Pick the 0.25% fee tier ─────────────────────────────────────
+const feeConfigs = await raydium.api.getCpmmConfigs();
+const feeConfig  = feeConfigs.find((c) => c.index === 0);
+if (!feeConfig) throw new Error("0.25% fee tier not found in CPMM configs.");
+
+// ── Resolve mint metadata (Token-2022-aware) ────────────────────
+const mintA = await raydium.token.getTokenInfo(new PublicKey(MINT_A));
+const mintB = await raydium.token.getTokenInfo(new PublicKey(MINT_B));
+
+// ── Build and execute ───────────────────────────────────────────
+const { execute, extInfo } = await raydium.cpmm.createPool({
+  programId:       CREATE_CPMM_POOL_PROGRAM,
+  poolFeeAccount:  CREATE_CPMM_POOL_FEE_ACC,
+  mintA,
+  mintB,
+  mintAAmount:     new BN(AMOUNT_A),
+  mintBAmount:     new BN(AMOUNT_B),
+  startTime:       new BN(0), // open immediately
+  feeConfig,
+  associatedOnly:  false,
+  ownerInfo:       { useSOLBalance: true },
+  txVersion:       TxVersion.V0,
+  computeBudgetConfig: {
+    units: 600_000,
+    microLamports: 100_000,
+  },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+
+console.log(`Pool ID:  ${extInfo.address.poolId.toBase58()}`);
+console.log(`LP mint:  ${extInfo.address.lpMint.toBase58()}`);
+console.log(`Vault A:  ${extInfo.address.vaultA.toBase58()}`);
+console.log(`Vault B:  ${extInfo.address.vaultB.toBase58()}`);
+console.log(`Tx:       https://solscan.io/tx/${txId}`);
+```
+
+## 运行脚本
+
+示例：以 1 SOL 和 160 USDC 为种子创建 SOL/USDC 池：
+
+```bash
+export MINT_A="So11111111111111111111111111111111111111112"   # wSOL
+export MINT_B="EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"   # USDC
+export AMOUNT_A="1000000000"   # 1 SOL (9 decimals)
+export AMOUNT_B="160000000"    # 160 USDC (6 decimals)
+
+node create-cpmm.mjs
+```
+
+预期输出：
+
+```
+Pool ID:  HgC5...3kXb
+LP mint:  4ZAS...9rkV
+Vault A:  J9Mu...mP2k
+Vault B:  AaJq...8wxx
+Tx:       https://solscan.io/tx/5dQ...
+```
+
+## 发生了什么
+
+1. **`getCpmmConfigs`** 从 `api-v3.raydium.io` 拉取了最新的费率档位列表，并选取索引 0（即 0.25% 档位——完整列表请见 [`reference/fee-comparison`](/zh/reference/fee-comparison)）。
+2. **`getTokenInfo`** 解析了每个 mint 的元数据，包括其归属的 token 程序。CPMM 同时支持 SPL Token 和 Token-2022 mint；SDK 会自动路由。
+3. **`createPool`** 构建了一笔交易，该交易：
+   - 将两个 mint 排列为规范顺序，
+   - 派生池 PDA、vault、LP mint 和权限账户，
+   - 向 `CREATE_CPMM_POOL_FEE_ACC` 支付一次性 `create_pool_fee`，
+   - 如缺失则创建调用者的 ATA，
+   - 向 vault 注入 `AMOUNT_A` 和 `AMOUNT_B`。
+4. **初始价格**由种子比例决定：`price = AMOUNT_B / AMOUNT_A`（经过小数位调整）。请谨慎设置——池子开放后，套利机器人会在数秒内抹平任何错误定价。
+5. **`startTime: new BN(0)`** 表示立即开放交易。如需在向公众开放前预先注入流动性，可设置未来的 Unix 时间戳。
+
+## 常见错误
+
+- **`pool already exists`** — 该 mint 对在此费率档位下已存在池子。创建前请先查询。
+- **`insufficient funds`** — 钱包中 `MINT_A`、`MINT_B` 或 SOL（用于建池费用和租金）余额不足。
+- **`Token-2022 extension not supported`** — 你的某个 mint 使用了 CPMM 不支持的扩展。请参见 [`reference/token-2022-support`](/zh/reference/token-2022-support)。
+
+## 部署后
+
+你可以立即在新池上进行 swap——[从命令行 Swap](/zh/quick-start/swap-from-cli) 脚本可直接接受你的新 `POOL_ID`。聚合器（Jupiter 等）将在数分钟内索引新池。
+
+## 下一步
+
+- [`products/cpmm/overview`](/zh/products/cpmm/overview) — CPMM 是什么以及何时选择它。
+- [`user-flows/create-cpmm-pool`](/zh/user-flows/create-cpmm-pool) — 通过 Raydium UI 完成相同流程（含截图）。
+- [`user-flows/choosing-a-pool-type`](/zh/user-flows/choosing-a-pool-type) — 你是否应该使用 CLMM？

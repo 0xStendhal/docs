@@ -1,0 +1,224 @@
+---
+title: "Routage et MEV"
+description: "Routage fractionné entre les produits Raydium, stratégies de résistance aux sandwichs, intégration des bundles Jito, et compromis entre les chemins de soumission en mempool privé et public."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/integration-guides/routing-and-mev)
+</Info>
+
+<Info>
+  Le « MEV » sur Solana n'est pas identique au MEV basé sur le mempool d'Ethereum. Les leaders de blocs voient les paquets de transactions à leur arrivée, et non dans un mempool ordonné ; le front-running s'effectue par réordonnancement côté leader ou par des searchers co-localisés, et les attaques sandwich sont exécutées par des bots qui surveillent l'état des pools et concurrencent votre transaction avec des frais plus élevés. Les contre-mesures diffèrent en conséquence.
+</Info>
+
+## Introduction au routage fractionné
+
+Le « routage fractionné » consiste à découper un swap logique sur plusieurs pools de façon à égaliser les prix marginaux — même sortie que si l'on tradait chaque tranche au prix de son propre pool. Cela réduit l'impact de prix effectif lorsqu'un seul pool est peu profond par rapport à la taille du trade.
+
+Le problème : étant donné des pools `P_1, ..., P_n` avec des fonctions `f_i(x)` qui mappent l'entrée `x` sur la sortie, trouver la répartition `x_1 + ... + x_n = X` qui maximise `Σ f_i(x_i)`. Comme chaque `f_i` est concave, l'optimum satisfait `f'_1(x_1) = f'_2(x_2) = ... = f'_n(x_n)` (prix marginaux égaux).
+
+### Implémentation gloutonne
+
+Une approche simple qui se situe à ~1% de l'optimal en pratique :
+
+```
+remaining = X
+routes    = []
+step      = X / 1000     // taille de la tranche
+while remaining > 0:
+    best_pool = argmax over i of f'_i(current_x_i + step)
+    x_i += step
+    routes.append((best_pool, step))
+    remaining -= step
+```
+
+`step` plus fin → plus proche de l'optimal, plus d'itérations. En pratique, 100–500 tranches constituent un bon compromis.
+
+### Implémentation par optimisation convexe
+
+Pour les agrégateurs en production, résolvez l'optimisation directement. Chaque pool a une `f'_i(x)` en forme fermée :
+
+- **Produit constant (CPMM / AMM v4)** : `f'(x) = y * R_y / (R_x + x)^2` où `R_x, R_y` sont les réserves et `y = R_x * R_y / (R_x + x) - R_y` ... (dérivation plus simple : le prix marginal est `R_y / (R_x + x)`, donc égaliser les prix marginaux est une recherche à 1D).
+- **CLMM** : lisse par morceaux — à l'intérieur d'un tick, `f'(x)` est une fonction rationnelle de `sqrt_price` ; lors d'un changement de tick, elle saute discrètement. Utilisez un solveur à petits pas ou traitez chaque ensemble de ticks contigus comme son propre « pool ».
+
+Le résultat du routage fractionné est un vecteur `[(pool_1, x_1), (pool_2, x_2), ...]` que votre étape d'assemblage de transaction convertit en une séquence d'instructions de swap.
+
+### Quand le routage fractionné est utile
+
+| Taille du trade vs TVL | Fractionnement utile ? |
+|------------------------|------------------------|
+| `<0.1%` | Non — un seul pool domine |
+| 0,1–1% | Marginalement |
+| 1–5% | Oui, amélioration de 10–50 bps |
+| `>5%` | Oui, grande amélioration |
+
+Si vous gérez le swap in-UI d'un wallet pour un utilisateur retail effectuant `<$10k` sur un pool profond, ne fractionnez pas — le surcoût en gas dépasse le gain. Pour un agrégateur cotant des flux institutionnels, fractionnez toujours.
+
+## Routes multi-hops
+
+Lorsqu'aucun pool direct n'existe, ou que l'impact du pool direct est énorme, passez par un intermédiaire :
+
+```
+tokenA → tokenHub → tokenB
+```
+
+Hubs courants : USDC, SOL, RAY. Chaque hop implique :
+
+- Sa propre borne de slippage (plus basse sur les hops directs ; par hop sur les multi-hops).
+- Ses propres frais payés.
+- Son propre impact de prix.
+
+L'impact total se compose : `(1 - impact_1) * (1 - impact_2)`. Un impact de 1% deux fois donne 1,99% au total, pas 2%.
+
+**Ne passez jamais deux fois par le même pool.** Faire `A → B → A → B` via le même CLMM ne fait que brûler des frais et du slippage. Les agrégateurs doivent filtrer ces routes lors de la génération. (Remarque : il s'agit de *cycler la même paire*, pas du multi-hop en général — router `A → USDC → B` via des pools différents est le schéma standard et utile décrit ci-dessus.)
+
+**Minimum par hop vs de bout en bout.** Avec la composition CPI ([`integration-guides/cpi-integration`](/fr/integration-guides/cpi-integration)), vous pouvez fixer le `minimum_amount_out` de chaque hop à 0 et imposer un minimum de bout en bout unique dans votre proxy. Sans CPI, chaque hop impose son propre minimum, ce qui nécessite de calculer des bornes intermédiaires raisonnables — généralement `quote_i * (1 - slippage_bps/10000)` par hop.
+
+## Attaques sandwich
+
+### Mécanisme
+
+Un bot surveille le flux de gossip des transactions. Lorsqu'il voit votre swap :
+
+1. Front-run : le bot achète le même token *avant* vous, poussant le prix du pool à la hausse.
+2. Transaction victime : vous swappez au prix détérioré.
+3. Back-run : le bot vend au prix artificiellement élevé, capturant le spread.
+
+Le bot paie des frais de priorité sur ses deux transactions ; le profit est le delta du sandwich moins deux fois le frais de priorité. Rentable uniquement sur les pools où votre trade déplace le prix de manière significative.
+
+### Contre-mesures
+
+**Slippage serré.** Si votre minimum-out est à 0,5% en dessous du devis, un sandwich qui déplace le prix de plus de 0,5% vous fait rater la transaction, mais le pré-trade du bot s'est quand même exécuté à votre ancien prix. Il perd de l'argent. Les bots sandwich ciblent un slippage large (≥1–2%) ; un slippage inférieur à 0,3% est largement immunisé.
+
+**Soumission en mempool privé (Jito).** Soumettez votre transaction dans le cadre d'un bundle Jito. Les bundles n'apparaissent pas sur le flux de gossip public ; les bots ne peuvent pas voir le trade en transit et le front-runner. Compromis : les bundles nécessitent un tip côté validateur, et tous les leaders ne sont pas compatibles Jito (bien que la plupart le soient).
+
+**Tailles de trade plus petites.** Fractionnez le trade sur plusieurs transactions afin qu'aucune transaction ne déplace le prix suffisamment pour être une cible sandwich rentable. Augmente le coût total en gas.
+
+**Randomisation temporelle.** Soumettez pendant les périodes de faible volume si possible. Non applicable pour les swaps interactifs des utilisateurs, mais viable pour les flux de bots planifiés.
+
+Les pools CLMM de Raydium voient généralement moins d'activité sandwich que les CPMM, car la structure de liquidité à tick unique signifie que les petits trades ne déplacent pas du tout le prix (ils restent dans un tick). Les pools CLMM profonds sont naturellement le meilleur environnement de résistance aux sandwichs.
+
+## Bundles Jito
+
+Jito est un client validateur Solana modifié qui accepte des **bundles** — des groupes ordonnés de transactions déposées atomiquement. Les bots utilisent Jito pour l'extraction de MEV ; les utilisateurs réguliers l'utilisent pour se protéger des mêmes bots.
+
+### Fonctionnement des bundles
+
+- Connectez-vous à un endpoint du Jito block engine (ex. `https://mainnet.block-engine.jito.wtf`).
+- Soumettez un bundle de 1 à 5 transactions plus un tip vers l'un des comptes de tip de Jito.
+- Si le leader actuel utilise Jito, votre bundle est pris en compte. Le gagnant de l'enchère pour ce slot (bundle avec le tip-per-CU le plus élevé) est inclus ; les autres sont abandonnés.
+
+### Dimensionner le tip
+
+Les tailles de tip suivent la distribution récente des bundles. Jito publie des percentiles en temps réel :
+
+```ts
+const tipRes = await fetch("https://worker.jito.wtf/api/v1/bundles/tip_floor");
+const tips   = await tipRes.json();
+// { ema_landed_tips_25th_percentile, 50th, 75th, 95th, 99th }
+
+// Un swap orienté utilisateur lors d'une journée normale — le 50e percentile convient.
+const tipSol = tips.ema_landed_tips_50th_percentile_lamports / 1e9;
+
+// Un trade de bot sensible au temps pendant une congestion — 75e–95e percentile.
+```
+
+Plages typiques : 0,0001–0,001 SOL pour les swaps utilisateurs non urgents ; 0,01–0,1 SOL lors de congestions pour les bots haute priorité.
+
+### Construire un bundle
+
+```ts
+import { SearcherClient } from "jito-ts";
+
+const client = new SearcherClient("https://mainnet.block-engine.jito.wtf");
+
+const tipIx = SystemProgram.transfer({
+  fromPubkey: user.publicKey,
+  toPubkey:   JITO_TIP_ACCOUNTS[Math.floor(Math.random() * 8)],  // 8 tip accts
+  lamports:   tipLamports,
+});
+
+const tx1 = new VersionedTransaction(...);  // the swap
+tx1.sign([user]);
+
+const bundleUuid = await client.sendBundle([tx1], tipLamports);
+// Optionally: await confirmation via client.getBundleStatuses([bundleUuid])
+```
+
+Pièges :
+
+- **Le tip doit être dans le bundle.** Incluez le `SystemProgram.transfer` vers un compte de tip Jito comme instruction à l'intérieur de l'une des transactions du bundle (typiquement la dernière). Un tip en transaction séparée qui ne fait pas partie du bundle est ignoré.
+- **Le leader n'est pas compatible Jito.** ~75% des leaders utilisent Jito ; ~25% ne le font pas. Les bundles envoyés lorsqu'un leader non-Jito tient le slot sont abandonnés. Le client retentera automatiquement.
+- **Expiration.** Les bundles utilisent le même modèle d'expiration par blockhash que les transactions normales. Assemblez et envoyez rapidement ; fenêtre de ~60s.
+
+### Bundles vs frais de priorité
+
+Les frais de priorité soudoient le leader pour inclure votre transaction plus tôt. Les bundles Jito masquent en plus la transaction du mempool public. Utilisez les frais de priorité pour l'urgence ; utilisez les bundles pour la protection contre les sandwichs. Ceinture et bretelles : utilisez les deux pour les swaps à haute valeur.
+
+Consultez [`integration-guides/priority-fee-tuning`](/fr/integration-guides/priority-fee-tuning) pour dimensionner les frais de priorité.
+
+## MEV-share / RPC à protection contre les reverts
+
+Certains fournisseurs RPC proposent des endpoints « MEV-share » ou « revert-protected » qui routent en interne votre transaction via des bundles Jito ou des chemins privés équivalents :
+
+- **Helius** — connexions stakées avec support de bundles.
+- **QuickNode** — endpoint « Revert Protect » ; forme automatiquement des bundles autour des transactions soumises.
+- **Triton** — niveau flux privé.
+
+L'utilisation de l'un d'eux est la solution la plus simple pour les projets qui ne souhaitent pas gérer la logique de bundle eux-mêmes. Compromis : internes opaques ; vous faites confiance à la construction de bundle du fournisseur.
+
+## Gestion de la congestion
+
+Lors de fenêtres à volume élevé (lancements mainnet, listings majeurs, rally soutenu), les files de paquets des leaders se remplissent. Symptômes :
+
+- Les transactions restent non confirmées pendant 60+ secondes, puis expirent avec « blockhash not found ».
+- Les frais de priorité qui fonctionnaient hier sont insuffisants aujourd'hui.
+- La simulation réussit mais l'exécution n'aboutit jamais.
+
+Stratégies :
+
+1. **Retry agressif à l'expiration.** Sur `TransactionExpiredBlockheightExceeded`, reconstruisez avec un nouveau blockhash et resoumettez. Ne *jamais* réessayer sur un revert — les reverts sont déterministes.
+2. **Broadcast multi-RPC.** Soumettez la même transaction à plusieurs RPC en parallèle ; celui qui atteint un leader en premier gagne.
+3. **Montée en charge des frais de priorité.** Commencez au 50e percentile ; si la première tentative expire, réessayez au 75e, puis au 95e.
+4. **Bundles Jito comme solution de repli.** Les leaders Jito ont tendance à être moins congestionnés car le block engine trie les bundles par tip-per-CU ; les bundles à tip élevé ont la priorité.
+5. **Simuler moins.** En cas de congestion, simulez une fois en amont ; ne re-simulez pas lors des retries car l'état du pool aura de toute façon évolué. La re-simulation pendant une congestion échoue souvent de façon spurieuse.
+
+## Considérations MEV par produit
+
+**CPMM.** Très exposé aux sandwichs sur les pools à faible TVL. La courbe de produit constant amplifie même les petits pré-trades de bots. Les bundles Jito sont recommandés pour tout trade CPMM représentant >0,5% de la TVL du pool.
+
+**CLMM.** Moins exposé aux sandwichs sur les pools profonds, car les trades intra-tick ne déplacent pas le prix. Mais les trades inter-ticks le font absolument ; les sandwichs ciblant les croisements de ticks sont un schéma connu. Un slippage serré (`<0,3%`) est la meilleure défense.
+
+**AMM v4 + OpenBook.** Les remplissages du carnet d'ordres OpenBook s'exécutent dans la même transaction, donc les bots sandwich qui ignorent l'état du carnet d'ordres sous-estiment l'impact de prix et échouent souvent. Environnement naturellement peu exposé au MEV pour cette raison.
+
+**LaunchLab.** Pendant la phase de courbe de bonding initiale, le front-running est répandu sur les lancements populaires. Les courbes évoluent rapidement et le slippage est large. Les bundles Jito sont fortement recommandés. Après la graduation, le CPMM résultant suit la dynamique CPMM normale.
+
+**Farms.** Les opérations de harvest et de stake ne sont pas des swaps et ne sont pas exposées aux sandwichs. Aucun traitement spécial n'est nécessaire.
+
+## Liste de contrôle
+
+Pour un agrégateur en production / interface de swap de wallet :
+
+- [ ] Le slippage par défaut est ≤0,5% sur les paires normales ; l'utilisateur peut le modifier.
+- [ ] La soumission de bundles Jito est activée par défaut pour les swaps de valeur >\$1k USD.
+- [ ] Les frais de priorité sont issus d'une estimation en temps réel (non codés en dur).
+- [ ] La logique de retry distingue le revert (ne pas réessayer) de l'expiration (réessayer avec un nouveau blockhash).
+- [ ] Les routes multi-hops fixent des minimums par hop, pas de bout en bout.
+- [ ] Le routage fractionné est actif pour les trades représentant >1% de la TVL d'un seul pool.
+- [ ] Fraîcheur du pool : re-fetcher l'état immédiatement avant la soumission ; recalculer le devis si périmé.
+- [ ] Résistance aux sandwichs sur les pools peu profonds : soit Jito uniquement, soit rejet si slippage >1%.
+
+## Références
+
+- [`integration-guides/aggregator`](/fr/integration-guides/aggregator) — découverte de pools, cotation, assemblage de transactions.
+- [`integration-guides/priority-fee-tuning`](/fr/integration-guides/priority-fee-tuning) — dimensionnement des CU et des frais de priorité.
+- [`integration-guides/cpi-integration`](/fr/integration-guides/cpi-integration) — composition multi-hop avec une seule porte de slippage.
+- [`algorithms/slippage-and-price-impact`](/fr/algorithms/slippage-and-price-impact) — définitions formelles.
+
+Sources :
+
+- [Documentation Jito](https://docs.jito.wtf)
+- [Documentation du validateur Solana sur les frais de priorité](https://docs.solana.com/transaction_fees)
+- [jito-ts](https://github.com/jito-labs/mev-protos-js) — client TypeScript pour les bundles.

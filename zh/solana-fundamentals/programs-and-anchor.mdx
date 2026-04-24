@@ -1,0 +1,280 @@
+---
+title: "程序与 Anchor"
+description: "Solana 程序的部署与升级方式，Anchor 框架在原生 Solana 之上提供了哪些能力，以及如何读取 Raydium 的 IDL 并生成自定义客户端。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/solana-fundamentals/programs-and-anchor)
+</Info>
+
+<Info>
+  Raydium 的新版程序（CPMM、CLMM、Farm v6、LaunchLab）均使用 **Anchor** 编写——这是一个基于 Solana 原生程序模型构建的 Rust 框架，提供账户验证、错误处理以及 IDL（接口描述）能力。AMM v4 及更早的 Farm 早于 Anchor 出现。理解这两种范式有助于你阅读代码、从 IDL 生成客户端，以及调试意外错误。
+</Info>
+
+## 程序部署模型
+
+每个 Solana 程序都位于一个 `Pubkey` 地址处。程序的字节码存储在一个**可执行**账户中，该账户由 **BPF Upgradable Loader**（`BPFLoaderUpgradeab1e11111111111111111111111`）拥有。
+
+一次程序部署包含三个账户：
+
+1. **程序账户**：程序 ID 处的小型元数据账户。所有者：BPF Upgradable Loader。
+2. **ProgramData 账户**：存储实际字节码。派生路径为 `[program_id, "programdata"]`。
+3. **Buffer 账户**（临时）：在升级期间存放新字节码，升级完成后丢弃。
+
+ProgramData 账户拥有一个**升级权限**——持有该密钥的人可以将字节码替换为新版本。Raydium 的升级权限由一个带有 24 小时时间锁的多签持有；详见 [`security/admin-and-multisig`](/zh/security/admin-and-multisig)。
+
+### 验证已部署的程序
+
+要确认链上内容与经过审计的源代码一致：
+
+```bash
+# 从主网导出程序
+solana program dump CPMMoo8L3F4NbTegBCKVNunggL7H1Zpdmwpwh8KMoZ0F cpmm-onchain.so
+
+# 从已知源代码构建
+cargo build-bpf --manifest-path raydium-cp-swap/programs/cp-amm/Cargo.toml
+cp target/deploy/raydium_cp_swap.so cpmm-source.so
+
+# 对比
+sha256sum cpmm-onchain.so cpmm-source.so
+```
+
+哈希匹配即可证明你正在与你所认为的源代码交互。Raydium 在发布说明中会公布经过验证的构建说明。
+
+## Anchor：Solana 之上的框架
+
+原生 Solana 程序是具有以下签名的 Rust 函数：
+
+```rust
+pub fn process_instruction(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    instruction_data: &[u8],
+) -> ProgramResult {
+    // 手动解析 instruction_data
+    // 手动验证账户
+    // 手动反序列化账户数据
+    // 手动检查 signer/writable 标志
+    // ... 然后才执行实际逻辑
+}
+```
+
+Anchor 封装了所有样板代码，让你可以这样编写：
+
+```rust
+#[program]
+pub mod cpmm {
+    use super::*;
+
+    pub fn swap_base_input(
+        ctx: Context<Swap>,
+        amount_in: u64,
+        min_out: u64,
+    ) -> Result<()> {
+        // 只需关注业务逻辑 —— ctx 已预先验证
+    }
+}
+
+#[derive(Accounts)]
+pub struct Swap<'info> {
+    pub payer: Signer<'info>,
+    #[account(mut, seeds = [b"pool", config.key().as_ref(), ...], bump)]
+    pub pool_state: AccountLoader<'info, PoolState>,
+    #[account(mut)]
+    pub input_vault: Box<Account<'info, TokenAccount>>,
+    // ... 更多账户
+}
+```
+
+Anchor 的能力：
+
+- 为每条指令和每种账户类型自动生成确定性的 8 字节**判别器（discriminator）**。
+- 在你的代码运行前验证账户约束（所有者、seeds、writable、signer、mint 匹配、token-program 匹配）。
+- 生成 **IDL**——客户端用于调用程序的接口描述文件。
+- 内置 Rust、TypeScript 和 Python 客户端库。
+
+### 8 字节判别器
+
+每个 Anchor 账户和每条 Anchor 指令都以一个 8 字节判别器开头——它是某个固定字符串的 SHA-256 哈希的前 8 字节：
+
+```
+账户判别器：     sha256("account:PoolState")[0..8]
+指令判别器：     sha256("global:swap_base_input")[0..8]
+```
+
+当你调用一条 Anchor 指令时，指令数据的前 8 字节就是该判别器；Anchor 通过查找判别器将请求分发到正确的处理函数。
+
+当你读取一个 Anchor 账户时，前 8 字节告诉你它的类型——这对于像 `getProgramAccounts` 这样枚举某种类型所有账户的工具至关重要。
+
+### 错误
+
+Anchor 程序通过 `#[error_code]` 定义错误：
+
+```rust
+#[error_code]
+pub enum ErrorCode {
+    #[msg("Slippage tolerance exceeded")]
+    SlippageExceeded,
+    #[msg("Pool is disabled")]
+    PoolDisabled,
+    // ...
+}
+```
+
+Anchor 从 6000（0x1770）开始自动为这些错误分配数字编码。Raydium 的完整错误码表见 [`reference/error-codes`](/zh/reference/error-codes)。
+
+## IDL
+
+Anchor **IDL**（接口描述语言）文件是程序的 JSON 描述：包含指令、账户、类型、错误和事件。它相当于以太坊的 ABI。
+
+Raydium 为所有 Anchor 程序发布 IDL。可从链上实时获取：
+
+```bash
+anchor idl fetch CPMMoo8L3F4NbTegBCKVNunggL7H1Zpdmwpwh8KMoZ0F -o cpmm.idl.json
+```
+
+或从 SDK 源代码获取：`src/raydium/*/idl/*.json`。
+
+### IDL 结构
+
+```json
+{
+  "version":      "0.1.0",
+  "name":         "raydium_cp_swap",
+  "instructions": [ { "name": "swap_base_input", "accounts": [ ... ], "args": [ ... ] }, ... ],
+  "accounts":     [ { "name": "PoolState", "type": { ... } }, ... ],
+  "types":        [ { "name": "AmmConfig", "type": { ... } }, ... ],
+  "errors":       [ { "code": 6000, "name": "SlippageExceeded", "msg": "..." }, ... ],
+  "events":       [ { "name": "SwapEvent", "fields": [ ... ] }, ... ]
+}
+```
+
+### 从 IDL 生成客户端
+
+Anchor 的 `anchor` CLI 可生成 TypeScript 和 Rust 类型：
+
+```bash
+anchor idl build -o target/idl/cpmm.json
+# TypeScript 类型由 Anchor 的 ts-client 自动生成
+# Raydium SDK 已包含这些类型
+```
+
+[Kinobi](https://github.com/metaplex-foundation/kinobi) 等第三方工具可从 IDL 生成 Rust、Python、C 或 Go 客户端。
+
+### IDL 的用武之地
+
+如果你想构建一个不经过 Raydium SDK 的自定义集成：
+
+1. 获取 IDL（从链上实时获取或从 SDK 源代码获取）。
+2. 查找你需要的指令（例如 `swap_base_input`）。
+3. 构造指令数据：8 字节判别器 + 编码后的参数。
+4. 按照 IDL 指定的顺序传入账户。
+
+详见 [`sdk-api/anchor-idl`](/zh/sdk-api/anchor-idl) 中的示例。
+
+## 早于 Anchor 的程序：AMM v4 和 Farm v3/v5
+
+这些程序早于 Anchor 出现，使用：
+
+- **手动指令分发**：`instruction_data` 中的 `u8` 标签配合 `match` 语句。
+- **手动账户验证**：`if accounts[0].owner != &expected_program { ... }`。
+- **Borsh 序列化的指令参数**：无判别器，只有 `instruction_data[1..]`。
+- **通过 `#[repr(C, packed)]` 定义布局**：C 结构体二进制布局。
+
+Raydium SDK v2 为非 Anchor 的 AMM v4 指令提供了 TypeScript 布局，使客户端无需 Anchor 即可进行编码/解码：
+
+```ts
+import { liquidityStateV4Layout, swapInstructionData }
+  from "@raydium-io/raydium-sdk-v2";
+
+const data = swapInstructionData.encode({
+  instruction: 9,   // swap
+  amountIn:    1_000_000n,
+  minAmountOut: 950_000n,
+});
+```
+
+集成模式相同——只是无法享受 Anchor 的 IDL 驱动的自动生成。
+
+## 程序升级机制
+
+只有 ProgramData 的 `upgrade_authority` 可以升级。步骤如下：
+
+1. 编译新字节码。
+2. 将其写入 buffer 账户（`solana program write-buffer`）。
+3. 提交升级指令：`BpfLoaderUpgradeable::Upgrade { buffer, program, authority }`。
+4. 运行时原子性地将程序的字节码替换为 buffer 的内容。
+
+Raydium 通过 Squads 多签设置中实现的 **24 小时时间锁**来管控此过程。升级提案在多签批准后必须等待 24 小时才能执行，以防止仓促或被迫的升级。
+
+详见 [`security/admin-and-multisig`](/zh/security/admin-and-multisig)。
+
+### 使程序不可变
+
+升级权限可以设置为 `None`，届时程序将永久不可变。Raydium 尚未对任何产品执行此操作——团队保留推送安全修复的能力。权衡之处：用户必须信任多签 + 时间锁流程。
+
+## 程序与租金
+
+部署程序会消耗免租金所需的 lamports：
+
+- 50 KB 程序：约 0.35 SOL 租金。
+- 200 KB 程序：约 1.4 SOL 租金。
+
+关闭程序（通过 `solana program close`）可取回这些 lamports。Raydium 程序保持活跃状态，不计划关闭。
+
+## 调试 Anchor 程序
+
+### 日志输出
+
+Anchor 的 `msg!` 宏会写入交易日志。模拟交易以查看日志：
+
+```ts
+const sim = await connection.simulateTransaction(tx);
+console.log(sim.value.logs);
+```
+
+日志包含：
+
+- 程序调用（`Program CPMMoo8... invoke [1]`）。
+- 程序代码中的 `msg!` 调用。
+- 计算单元消耗（`consumed 137842 of 400000 compute units`）。
+- 程序成功或错误信息。
+
+### 错误码
+
+如果 Anchor 程序抛出错误，日志会显示：
+
+```
+Program CPMMoo8... failed: custom program error: 0x1770
+```
+
+0x1770 = 十进制 6000 = 第一个 Anchor 错误（例如 `SlippageExceeded`）。与 IDL 的 `errors` 数组交叉对比即可定位。
+
+Raydium 的完整错误表见 [`reference/error-codes`](/zh/reference/error-codes)。
+
+### 账户布局不匹配
+
+如果你在错误的位置传入了错误的账户，Anchor 的账户验证宏会返回如下错误：
+
+```
+AnchorError: AccountNotInitialized. Error Number: 3012
+```
+
+错误编号低于 6000 的是 Anchor 内置错误（参见 Anchor 的 `ErrorCode` 枚举）；大于等于 6000 的是程序自定义错误码。
+
+## 延伸阅读
+
+- [`solana-fundamentals/account-model`](/zh/solana-fundamentals/account-model) — 程序如何拥有账户。
+- [`solana-fundamentals/pdas-and-cpis`](/zh/solana-fundamentals/pdas-and-cpis) — Anchor 中声明的 PDA。
+- [`sdk-api/anchor-idl`](/zh/sdk-api/anchor-idl) — 获取和使用 Raydium 的 IDL。
+- [`reference/program-addresses`](/zh/reference/program-addresses) — 程序 ID。
+- [`reference/error-codes`](/zh/reference/error-codes) — 错误码参考。
+- [`security/admin-and-multisig`](/zh/security/admin-and-multisig) — 升级权限治理。
+
+参考资料：
+
+- [Anchor 手册](https://book.anchor-lang.com)。
+- [Solana 程序部署](https://docs.solana.com/cli/deploy-a-program)。
+- Raydium IDL（发布于 SDK `src/raydium/*/idl/*.json`）。

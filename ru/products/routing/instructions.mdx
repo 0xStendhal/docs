@@ -1,0 +1,269 @@
+---
+title: "Инструкции маршрутизации"
+description: "Справочник по инструкциям AMM Routing, доступным в mainnet — шесть вариантов для точных по входу / выходу свопов и утилит wSOL."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/products/routing/instructions)
+</Info>
+
+<Info>
+  Эта страница является авторитетным справочником инструкций для программы AMM Routing. Примеры кода см. в [`products/routing/code-demos`](/ru/products/routing/code-demos). Значения ошибок см. в [`reference/error-codes`](/ru/reference/error-codes).
+</Info>
+
+## Сводная таблица инструкций
+
+| Тег | Дискриминатор | Точность | Вариант |
+|-----|---------------|----------|---------|
+| 0 | `SwapBaseInWithUserAccount` | По входу | Legacy |
+| 1 | `SwapBaseOutWithUserAccount` | По выходу | Legacy |
+| 5 | `CreateSyncNative` | — | Утилита |
+| 6 | `CloseTokenAccount` | — | Утилита |
+| 8 | `SwapBaseIn` | По входу | Текущий |
+| 9 | `SwapBaseOut` | По выходу | Текущий |
+
+**Пояснения:**
+
+- **Точность:** какая сумма фиксируется вызывающей стороной (По входу = точный вход `amount_in`; По выходу = точный выход `amount_out`).
+- **Вариант:** Legacy-инструкции требуют непустой очереди `limit_prices`, даже если в маршруте нет хопа CLMM. Текущие инструкции (8 / 9) воспринимают пустой `limit_prices` как «без проверок» — это рекомендуемый путь для нового кода.
+
+Все варианты свопа направляют промежуточные токены через **пользовательские ATA** — пользователь владеет входным ATA, всеми промежуточными ATA и выходным ATA. Для новых интеграций используйте **тег 8 (`SwapBaseIn`)** или **тег 9 (`SwapBaseOut`)**, если нет особой причины вызывать Legacy-вариант.
+
+## Текущие инструкции свопа (рекомендуется)
+
+Это точки входа, которые должен использовать новый код. Структура аргументов такая же, как у Legacy-вариантов, но `limit_prices` может быть пустым.
+
+### `SwapBaseIn` (тег 8)
+
+Многоходовой своп с точным входом. Вызывающая сторона фиксирует `amount_in`; роутер выполняет хопы последовательно и проверяет, что итоговая сумма не ниже `minimum_amount_out`.
+
+**Аргументы**
+
+```
+amount_in:            u64
+minimum_amount_out:   u64
+limit_prices:         VecDeque<u128>  // optional; empty deque means no per-hop CLMM price check
+```
+
+**Аккаунты**
+
+```
+[
+  <user_input_ata> W S,         // signer; balance >= amount_in
+  <user_intermediate_ata_1> W,  // one per intermediate hop
+  ... <user_intermediate_ata_N> W,
+  <user_output_ata> W,
+  <token_program>,
+
+  <pool_program_hop_1>,         // identifies which AMM family hop 1 is
+  <pool_state_hop_1> W,
+  ... <other accounts required by hop 1's program>,
+
+  <pool_program_hop_2>,
+  <pool_state_hop_2> W,
+  ... <hop 2 accounts>,
+
+  ... [repeat per hop]
+]
+```
+
+Точный список аккаунтов для каждого хопа зависит от базовой программы AMM (AMM v4 / CPMM / CLMM / Stable). Роутер выполняет CPI в каждую из них по очереди и проверяет, что program ID совпадает с одной из четырёх поддерживаемых программ.
+
+**Предусловия**
+
+- Вызывающая сторона подписывает через `user_input_ata`.
+- `user_input_ata.amount >= amount_in`.
+- Каждый промежуточный пользовательский ATA существует и принадлежит вызывающей стороне.
+- Если какой-либо хоп является CLMM и вы хотите ограничить цену, укажите одну запись `limit_prices` на каждый хоп CLMM.
+
+**Постусловия**
+
+- Баланс `user_input_ata` уменьшается на `amount_in`.
+- Баланс `user_output_ata` увеличивается на ≥ `minimum_amount_out`.
+- Каждый промежуточный ATA остаётся с нулевым чистым изменением (маршрут потребляет то, что было получено на предыдущем хопе).
+
+**Частые ошибки**
+
+- `ExceededSlippage` — итоговый выход < `minimum_amount_out`.
+- `InvalidInput` — пустой маршрут, некорректные аккаунты или неподдерживаемый `pool_program`.
+- `SqrtPriceX64` — цена хопа CLMM вышла за пределы указанного `limit_prices` (только при непустом `limit_prices`).
+
+---
+
+### `SwapBaseOut` (тег 9)
+
+Многоходовой своп с точным выходом. Вызывающая сторона фиксирует `amount_out`; роутер проверяет, что фактический вход не превышает `maximum_amount_in`.
+
+**Аргументы**
+
+```
+maximum_amount_in:   u64
+amount_out:          u64
+limit_prices:        VecDeque<u128>  // optional; empty deque means no per-hop CLMM price check
+```
+
+**Аккаунты** — та же структура, что у тега 8.
+
+**Предусловия**
+
+- Вызывающая сторона подписывает через `user_input_ata`; баланс `>= maximum_amount_in` (худший случай).
+- Каждый промежуточный и выходной ATA существуют.
+
+**Постусловия**
+
+- `user_input_ata` уменьшается на фактически необходимую сумму (≤ `maximum_amount_in`).
+- `user_output_ata` увеличивается ровно на `amount_out`.
+
+**Частые ошибки**
+
+- `ExceededSlippage` — требуемый вход превышает `maximum_amount_in`.
+- `InvalidInput`, `SqrtPriceX64` — аналогично тегу 8.
+
+---
+
+## Legacy-инструкции свопа
+
+Эти более старые варианты по-прежнему доступны в действующей программе и задокументированы здесь для полноты. Для нового кода предпочтительны теги 8 / 9; оба Legacy-варианта требуют непустого `limit_prices`, даже если в маршруте нет хопа CLMM, что делает их неудобными в использовании.
+
+### `SwapBaseInWithUserAccount` (тег 0)
+
+Многоходовой своп с точным входом, по форме идентичный тегу 8, но с более строгим требованием к `limit_prices`.
+
+**Аргументы**
+
+```
+amount_in:           u64
+minimum_amount_out:  u64
+limit_prices:        VecDeque<u128>  // required, non-empty
+```
+
+**Аккаунты** — та же структура, что у `SwapBaseIn` (тег 8). Все промежуточные слоты должны быть ATA, принадлежащими вызывающей стороне.
+
+**Предусловия**
+
+- Вызывающая сторона подписывает через `user_input_ata`.
+- `user_input_ata.amount >= amount_in`.
+- Все промежуточные пользовательские ATA существуют и принадлежат вызывающей стороне.
+- `limit_prices` непустой (одна запись на каждый хоп CLMM; заполните заглушками, если хопов CLMM нет).
+
+**Постусловия**
+
+- Баланс `user_input_ata` уменьшается на `amount_in`.
+- Баланс `user_output_ata` увеличивается на ≥ `minimum_amount_out`.
+
+**Частые ошибки**
+
+- `ExceededSlippage`.
+- `InvalidInput` — пустой `limit_prices` отклоняется в этом Legacy-варианте.
+- `SqrtPriceX64`.
+
+---
+
+### `SwapBaseOutWithUserAccount` (тег 1)
+
+Своп с точным выходом, Legacy-аналог `SwapBaseOut` (тег 9).
+
+**Аргументы**
+
+```
+maximum_amount_in:   u64
+amount_out:          u64
+limit_prices:        VecDeque<u128>  // required, non-empty
+```
+
+**Аккаунты** — та же структура, что у тега 0 / тега 9.
+
+**Предусловия**
+
+- Вызывающая сторона подписывает через `user_input_ata`.
+- `user_input_ata.amount >= maximum_amount_in`.
+- Все промежуточные пользовательские ATA существуют и принадлежат вызывающей стороне.
+- `limit_prices` непустой.
+
+**Постусловия**
+
+- `user_input_ata` уменьшается на фактически необходимую сумму (≤ `maximum_amount_in`).
+- `user_output_ata` увеличивается ровно на `amount_out`.
+
+**Частые ошибки**
+
+- `ExceededSlippage`.
+- `InvalidInput`.
+- `SqrtPriceX64`.
+
+---
+
+## Утилитарные инструкции
+
+### `CreateSyncNative` (тег 5)
+
+Создание (если отсутствует) и синхронизация wSOL ATA за один шаг. Удобно при оборачивании SOL непосредственно рядом со свопом.
+
+**Аргументы**
+
+```
+amount: u64    // SOL to wrap (lamports)
+```
+
+**Аккаунты**
+
+```
+[
+  <user_wsol_ata> W,            // ATA for wSOL; created if missing
+  <user_native_account> W S,    // signer; SOL is debited from here
+  <wsol_mint>,
+  <system_program>,
+  <token_program>,
+  <associated_token_program>,
+]
+```
+
+**Эффект**
+
+- Создаёт `user_wsol_ata`, если он ещё не существует.
+- Переводит `amount` лампортов из нативного баланса SOL подписанта в ATA.
+- Вызывает `SyncNative` на ATA, чтобы токен-баланс отражал новые лампорты.
+
+**Частые ошибки**
+
+- `InvalidOwner` — владелец `user_wsol_ata` не является подписантом.
+
+---
+
+### `CloseTokenAccount` (тег 6)
+
+Закрытие токен-аккаунта и возврат его ренты на целевой кошелёк. Дополняет `CreateSyncNative`: после свопа с ногой wSOL вызовите `CloseTokenAccount`, чтобы вернуть ренту, обеспечивавшую wSOL ATA.
+
+**Аргументы** — отсутствуют.
+
+**Аккаунты**
+
+```
+[
+  <token_account_to_close> W,
+  <destination_for_rent> W,
+  <owner> S,
+  <token_program>,
+]
+```
+
+**Эффект**
+
+- Закрывает `token_account_to_close`.
+- Переводит rent-exempt лампорты (~0.00203928 SOL в mainnet для стандартного SPL Token аккаунта) на `destination_for_rent`.
+- Токен-аккаунт должен иметь нулевой баланс токенов.
+
+**Частые ошибки**
+
+- `InvalidOwner` — вызывающая сторона не является владельцем ATA.
+- Баланс токен-аккаунта ненулевой.
+
+---
+
+## Что дальше
+
+- [`products/routing/code-demos`](/ru/products/routing/code-demos) — создание каждой из этих инструкций на TypeScript.
+- [`products/routing/accounts`](/ru/products/routing/accounts) — ключи диспетчеризации по AMM и разметка аккаунтов для каждого хопа.
+- [`reference/error-codes`](/ru/reference/error-codes) — полный список `RouteError`.

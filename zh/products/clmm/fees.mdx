@@ -1,0 +1,181 @@
+---
+title: "CLMM 费用与奖励"
+description: "CLMM 如何将交易费用拆分给 LP、协议和基金；三槽奖励系统如何向价格范围内的仓位发放奖励；以及两者如何结算到每个仓位的余额中。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/clmm/fees)
+</Info>
+
+## 费率等级
+
+CLMM 池在创建时绑定到一个 `AmmConfig`；该配置决定交易费率、协议和基金份额，以及 **tick 间距**（参见 [`products/clmm/ticks-and-positions`](/zh/products/clmm/ticks-and-positions)）。已发布的典型费率等级（以 `GET https://api-v3.raydium.io/main/clmm-config` 的实时数据为准）：
+
+| `AmmConfig` 索引 | `trade_fee_rate` | Tick 间距 | 典型用途 |
+|---|---|---|---|
+| 0 | `100`（0.01%）| 1 | 稳定币对 |
+| 1 | `500`（0.05%）| 10 | 相关性强的蓝筹资产 |
+| 2 | `2_500`（0.25%）| 60 | 标准币对 |
+| 3 | `10_000`（1.00%）| 200 | 高波动或长尾资产 |
+
+交易费率的单位为 `1/FEE_RATE_DENOMINATOR = 1/1_000_000` 的交易量。协议费率和基金费率使用相同的分母，但应用于**交易费**而非交易量——与 CPMM 的惯例相同。
+
+## 每笔 swap 的费用拆分
+
+在 swap 的每一步中（参见 [`products/clmm/math`](/zh/products/clmm/math)）：
+
+```
+step_trade_fee   = ceil(step_input * trade_fee_rate / 1_000_000)
+step_protocol    = floor(step_trade_fee * protocol_fee_rate / 1_000_000)
+step_fund        = floor(step_trade_fee * fund_fee_rate     / 1_000_000)
+step_lp          = step_trade_fee - step_protocol - step_fund
+```
+
+- `step_lp` 按当前活跃流动性缩放后流入 `fee_growth_global_{input_side}_x64`：`fee_growth_global += step_lp × 2^64 / pool.liquidity`。
+- `step_protocol` 累计到 `PoolState.protocol_fees_token_{input_side}` —— 通过 `CollectProtocolFee` 提取。
+- `step_fund` 累计到 `PoolState.fund_fees_token_{input_side}` —— 通过 `CollectFundFee` 提取。
+
+与 CPMM 相同，协议和基金部分存放在 vault 中，但**不计入曲线的流动性视图**：swap 数学使用 `pool.liquidity`，该值不会因待提取但尚未结算的费用而膨胀。
+
+## 费用为何按方向区分
+
+与 CPMM 不同（CPMM 中 swap 费用始终在输入 token 中收取，协议/基金的应计费用不会影响池子的另一侧），在 CLMM 中，相同的规则在每一步都适用：**费用累计在该步骤的输入 token 一侧**。由于跨多个 tick 的 swap 方向一致，所有步骤都在同一个 token 中收取费用——因此实际上任意一笔 swap 的费用都归属于*一侧*。
+
+如果用户将 token0 换成 token1，`fee_growth_global_0_x64` 会上升；`fee_growth_global_1_x64` 不变。该笔 swap 中，仓位以 token0 赚取费用。下一笔 swap 可能方向相反，转而增加 `fee_growth_global_1_x64`。随着时间推移，一个均衡的池子两侧都会累积费用。
+
+## 每个仓位的费用核算
+
+每个仓位在最后一次被触及时存储：
+
+- `fee_growth_inside_0_last_x64` 和 `fee_growth_inside_1_last_x64` —— 该快照时刻对应价格区间内的费用增长。
+
+每次后续触及时（`IncreaseLiquidity`、`DecreaseLiquidity`，以及任何更新 tick 边界费用增长的状态转换）：
+
+1. 程序根据**全局**费用增长和两个端点 tick 的 `fee_growth_outside_*` 重新计算 `fee_growth_inside_{0,1}_x64`。
+2. 差值按仓位流动性加权后加入 `tokens_fees_owed_{0,1}`：
+
+   ```
+   Δ_fee_growth_inside_0 = fee_growth_inside_now_0 - fee_growth_inside_last_0
+   tokens_fees_owed_0  += Δ_fee_growth_inside_0 * position.liquidity / 2^64
+   ```
+
+3. 更新 `fee_growth_inside_{0,1}_last_x64`。
+
+Token 的实际转移仅发生在 `DecreaseLiquidity` 或专用的 `CollectFees` 路径上（在 Raydium 当前的指令集中，费用作为 `DecreaseLiquidity` 的一部分被提取）。在 `DecreaseLiquidity` 调用中将 `liquidity = 0` 是"仅收取费用"的标准用法。
+
+### 价格范围外的仓位不赚取任何费用
+
+如果仓位的价格范围不包含 `tick_current`，则为其计算的 `fee_growth_inside` **存在上界**，且在价格位于范围外时不会移动。该仓位将停止累积费用，直到价格回到其范围内。这是一个特性，而非缺陷——这正是集中流动性不仅集中*资本*，也集中*费用收益*的体现。
+
+## 奖励流
+
+一个 CLMM 池最多可同时拥有**三个**奖励流。每个奖励流是一个（奖励 mint、排放速率、开始时间、结束时间）元组，存储在 `PoolState.reward_infos[i]` 中。
+
+```rust
+pub struct RewardInfo {
+    pub reward_state: u8,               // Uninitialized | Initialized | Open | Ended
+    pub open_time: u64,
+    pub end_time: u64,
+    pub last_update_time: u64,
+    pub emissions_per_second_x64: u128, // Q64.64 reward tokens per second
+    pub reward_total_emissioned: u64,
+    pub reward_claimed: u64,
+    pub token_mint:    Pubkey,
+    pub token_vault:   Pubkey,
+    pub authority:     Pubkey,           // who can SetRewardParams / fund
+    pub reward_growth_global_x64: u128,  // accumulator, Q64.64
+}
+```
+
+### 结算循环
+
+每条涉及流动性的指令（以及作为独立操作的 `UpdateRewardInfos`）都会将所有活跃奖励流推进到 `now`：
+
+```
+for each reward_info with state in {Open, Ended within grace}:
+    elapsed         = min(now, end_time) − last_update_time
+    if elapsed > 0 && pool.liquidity > 0:
+        reward_growth_global_x64 += emissions_per_second_x64 × elapsed × 2^64 / pool.liquidity
+        reward_total_emissioned  += emissions_per_second × elapsed
+    last_update_time = min(now, end_time)
+```
+
+如果在某段时间内 `pool.liquidity == 0`，该时间段内的排放**不会**被分发（无法分发；没有价格范围内的流动性可以接收）。剩余预算保留在奖励 vault 中。铸造后不管的协议可以通过 `SetRewardParams` 补充或终止奖励流。
+
+### 每个仓位的奖励累计
+
+与费用完全相同，额外增加每个奖励流的维度：
+
+```
+for each stream i:
+    reward_growth_inside_now_i   = compute_inside_i(pool, tick_lower, tick_upper)
+    Δ_i = reward_growth_inside_now_i - personal_position.reward_infos[i].growth_inside_last_x64
+    personal_position.reward_infos[i].reward_amount_owed += Δ_i * personal_position.liquidity / 2^64
+    personal_position.reward_infos[i].growth_inside_last_x64 = reward_growth_inside_now_i
+```
+
+用户通过 `CollectReward` 领取奖励，该指令将 `reward_amount_owed` 从奖励流的 vault 转移给用户，并将计数器清零。
+
+### 只有价格范围内的仓位才能获得奖励
+
+`reward_growth_inside` 使用与 `fee_growth_inside` 相同的公式——通过 tick 外部累加器——因此价格范围外的仓位不会累积奖励。这与 Uniswap v3 "激励流向活跃流动性" 的设计选择一致，并将 LP 利益与现货价格覆盖率对齐。
+
+### 资助和终止奖励流
+
+奖励流通过 `InitializeReward` 创建，该指令预先将全部预算（`emissions_per_second × (end_time − open_time)`）存入奖励流的 vault。如果资助方余额不足，程序将拒绝 `InitializeReward`。`SetRewardParams` 可以延长 `end_time` 或提高排放速率；缩减二者均被禁止，以避免对已向 LP 承诺的排放进行 rug pull。
+
+当 `now > end_time` 时，奖励流转入 `Ended` 状态，但其 `reward_growth_global_x64` 仍可被读取——LP 在排放停止后很长时间内仍可通过 `CollectReward` 领取历史已赚取的金额。
+
+## 管理员收取费用
+
+| 签名者 | 指令 | 效果 |
+|--------|-------------|--------|
+| `amm_config.owner` | `CollectProtocolFee` | 将 `protocol_fees_token_{0,1}` 提取到接收方。 |
+| `amm_config.fund_owner` | `CollectFundFee` | 将 `fund_fees_token_{0,1}` 提取到接收方。 |
+
+两者都不会移动曲线——已累计的金额本就在 `pool.liquidity` 之外。关于主网上谁持有这些签名者，参见 [`security/admin-and-multisig`](/zh/security/admin-and-multisig)。
+
+## Token-2022 交互
+
+费用和奖励均以池子或奖励流的 token 计价。Token-2022 扩展的行为与在 CPMM 中相同：
+
+- **swap 输入 mint 上的转账费用。** 池子收到 `amount_in − mint_transfer_fee`。CLMM 程序的步骤输入基于净额计算，因此池子的费用累加器反映的是 vault 中的实际 token。
+- **输出 mint 上的转账费用。** 池子发送 `amount_out`；用户收到 `amount_out − mint_transfer_fee`。滑点检查应针对用户实际收到的金额进行。
+- **奖励 mint 上的转账费用。** 排放量在 `InitializeReward` 时以"存入 vault"的单位计算（资助方支付 mint 转账费用存入 vault）。在 `CollectReward` 时的提取会再次产生 mint 转账费用；LP 应预期在含转账费用的奖励 token 上会有轻微损耗。
+- **不可转移 / 保密 / group-member mint。** 在 `CreatePool` / `InitializeReward` 时被拒绝。
+
+多跳含转账费用的 swap 的综合影响可能相当显著。忽略此影响的报价器将过度承诺；参见 [`algorithms/token-2022-transfer-fees`](/zh/algorithms/token-2022-transfer-fees) 中的参考计算。
+
+## 链下读取费用和奖励
+
+```ts
+const pool = await raydium.clmm.getPoolInfoFromRpc(poolId);
+const position = await raydium.clmm.getOwnerPositionInfo({
+  wallet: owner.publicKey,
+});
+
+for (const p of position) {
+  console.log("Position", p.nftMint.toBase58(),
+              "range", p.tickLower, "→", p.tickUpper,
+              "L", p.liquidity.toString(),
+              "fees owed:", p.tokenFeesOwed0.toString(),
+              p.tokenFeesOwed1.toString(),
+              "rewards owed:", p.rewardInfos.map(r => r.rewardAmountOwed.toString()));
+}
+```
+
+`tokenFeesOwed*` 和 `rewardAmountOwed` 是仓位最后一次被触及时的快照。要查看**当前**值（反映此后的增长），可在模拟中以零流动性调用 `IncreaseLiquidity`，或直接使用全局 `fee_growth_*` 和两个 tick 外部快照重新计算。
+
+## 下一步
+
+- [`products/clmm/math`](/zh/products/clmm/math) —— `fee_growth_inside` 的完整推导。
+- [`products/clmm/instructions`](/zh/products/clmm/instructions) —— `CollectReward`、`InitializeReward`、`SetRewardParams` 的账户列表。
+- [`algorithms/token-2022-transfer-fees`](/zh/algorithms/token-2022-transfer-fees) —— 使用含转账费用 mint 进行报价。
+- [`reference/fee-comparison`](/zh/reference/fee-comparison) —— CLMM/CPMM/AMM-v4 费用矩阵对比。
+
+参考资料：
+
+- [`raydium-io/raydium-clmm` — `states/pool.rs`, `libraries/fixed_point_64.rs`](https://github.com/raydium-io/raydium-clmm)
+- "Uniswap v3 Core" 白皮书，第 §7 节（费用增长）

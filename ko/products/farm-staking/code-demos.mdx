@@ -1,0 +1,265 @@
+---
+title: "Farm / Staking 코드 예제"
+description: "Raydium의 farm v6 프로그램을 대상으로 farm 생성, LP 스테이킹, 보상 수확, 보상 예산 추가에 관한 TypeScript 예제."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/products/farm-staking/code-demos)
+</Info>
+
+<Info>
+  **버전 안내.** 모든 예제는 Solana mainnet-beta를 대상으로 `@raydium-io/raydium-sdk-v2@0.2.41-alpha`를 기준으로 하며, 2026-04에 검증되었습니다. SDK는 farm의 프로그램 소유자에 따라 내부적으로 v3 / v5 / v6를 선택합니다. 아래 예제는 v6 farm을 가정합니다. 세 가지 프로그램 ID는 [`reference/program-addresses`](/ko/reference/program-addresses)를 참고하세요.
+</Info>
+
+## 설정
+
+```ts
+import { Connection, Keypair, clusterApiUrl, PublicKey } from "@solana/web3.js";
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+import fs from "node:fs";
+
+const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-beta"));
+const owner = Keypair.fromSecretKey(
+  new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
+);
+const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+```
+
+## ID로 farm 조회
+
+```ts
+const farmId = new PublicKey("<FARM_ID>");
+
+const farm = await raydium.farm.getFarmById({ farmId });
+console.log("Staking mint:", farm.symbolMint.toBase58());
+console.log("Total staked:", farm.totalStaked.toString());
+console.log("Rewards:");
+for (const r of farm.rewardInfos) {
+  console.log(
+    "  -", r.mint.toBase58(),
+    "rate(1e-" + r.decimals + "/s):", r.perSecond.toString(),
+    "open:", new Date(r.openTime * 1000).toISOString(),
+    "end: ", new Date(r.endTime * 1000).toISOString(),
+  );
+}
+```
+
+`getFarmById`는 온체인에서 `FarmState`를 가져와 프로그램 버전에 맞게 디코딩하고, 고정소수점 방출 비율을 초당 `Decimal`로 정규화합니다.
+
+## LP 토큰 스테이킹
+
+```ts
+const amount = new BN(1_000_000_000);   // 1 LP (assuming 9 decimals)
+
+const { execute } = await raydium.farm.deposit({
+  farmInfo: farm,
+  amount,
+  txVersion: TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Deposit tx:", txId);
+```
+
+SDK는 미지급 보상의 사전 정산을 처리합니다. 따라서 이 지갑이 이미 해당 farm에 스테이킹되어 있는 경우, 해당 명령어는 동일한 트랜잭션에서 사용자의 ATA로 누적 보상을 지급합니다.
+
+## 수확만 하기 (Claim-only)
+
+```ts
+const { execute } = await raydium.farm.harvestAllRewards({
+  farmInfoList: [farm],
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+`harvestAllRewards`는 목록을 받습니다 — 포트폴리오 뷰를 표시하는 UI의 경우 한 번에 호출하세요. 각 farm은 하나의 트랜잭션 내에서 별도의 명령어로 청구됩니다(1232바이트 크기 제한 적용; farm이 ~6개 이상인 경우 여러 트랜잭션으로 분할).
+
+v6에서 단일 farm의 경우 명시적인 `Harvest` 경로를 사용할 수도 있습니다:
+
+```ts
+const { execute } = await raydium.farm.withdraw({
+  farmInfo: farm,
+  amount: new BN(0),        // 0 = harvest-only path, even on v6
+  txVersion: TxVersion.V0,
+});
+await execute({ sendAndConfirm: true });
+```
+
+v3 및 v5에서는 `amount: 0` 방식이 필수이며, SDK가 이를 올바르게 처리합니다.
+
+## 언스테이킹
+
+```ts
+const amount = new BN(500_000_000);   // 0.5 LP
+
+const { execute } = await raydium.farm.withdraw({
+  farmInfo: farm,
+  amount,
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+## v6 farm 생성
+
+```ts
+import { CurveCalculator } from "@raydium-io/raydium-sdk-v2"; // optional, for APR planning
+
+const stakingMint = new PublicKey("<LP_MINT>");       // e.g. a CPMM LP mint
+const rewardMint  = new PublicKey("<REWARD_MINT>");   // e.g. your project's token
+
+const now      = Math.floor(Date.now() / 1000);
+const openTime = now + 60 * 60;                       // start in 1h
+const duration = 60 * 60 * 24 * 30;                   // 30 days
+const endTime  = openTime + duration;
+
+const totalBudget = new BN(1_000_000).mul(new BN(10).pow(new BN(9))); // 1M reward tokens (9 dec)
+const perSecond   = totalBudget.div(new BN(duration));                // integer, SDK lifts to Q64.64
+
+const { execute, extInfo } = await raydium.farm.create({
+  programId: /* v6 program ID, from reference/program-addresses */,
+  poolInfo: { lpMint: { address: stakingMint, decimals: 9, programId: /* SPL Token */ } as any },
+  rewardInfos: [
+    {
+      mint:           rewardMint,
+      openTime:       new BN(openTime),
+      endTime:        new BN(endTime),
+      perSecond,
+      rewardSender:   owner.publicKey,    // who pays the initial budget
+      mintProgramId:  /* SPL Token or Token-2022 */,
+    },
+  ],
+  txVersion: TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Farm:", extInfo.farmId.toBase58(), "createTx:", txId);
+```
+
+주요 사항:
+
+- `perSecond`는 초당 정수 방출 비율입니다. SDK는 전송 전에 이를 Q64.64로 변환합니다. 소수점 비율의 경우 스케일을 조정하고 duration을 수정하세요.
+- 전체 예산(`perSecond × duration`)이 보상 ATA에 있어야 합니다 — `create`는 이를 atomically하게 보상 vault로 이동시킵니다.
+- 하나의 `create` 호출에서 최대 5개의 보상을 설정할 수 있습니다. 추가 스트림마다 계정 목록이 `(reward_mint, reward_vault, sender_ata, token_program)`씩 증가합니다. 1232바이트 트랜잭션 크기 제한에 유의하세요. 보상이 4개 이상인 경우 1~2개로 생성한 후 이후 트랜잭션에서 `AddReward`를 사용하세요.
+
+## 기존 보상 스트림 추가 충전
+
+```ts
+const additionalDays = 30;
+const extraSeconds   = 60 * 60 * 24 * additionalDays;
+const extraBudget    = perSecond.mul(new BN(extraSeconds));
+
+const { execute } = await raydium.farm.setRewards({
+  farmInfo: farm,
+  rewardInfos: [
+    {
+      rewardMint:  rewardMint,
+      newEndTime:  new BN(farm.rewardInfos[0].endTime + extraSeconds),
+      newPerSecond: perSecond,                   // keep same rate
+      payer:        owner.publicKey,
+    },
+  ],
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+`setRewards`는 `end_time`을 연장하고 추가 예산을 전송합니다. 이 명령어는 스트림을 단축하거나, 활성 스트림의 `per_second`를 낮추거나, 보상 mint를 변경할 수 없습니다. mint를 교체하려면 `end_time`을 기다린 후 해제된 슬롯에 `AddReward`를 사용하거나(있는 경우) 새 farm을 생성하세요.
+
+## 종료된 스트림 재시작
+
+```ts
+const { execute } = await raydium.farm.restartRewards({
+  farmInfo: farm,
+  newRewardInfo: {
+    rewardMint:   rewardMint,
+    openTime:     new BN(Math.floor(Date.now() / 1000) + 60 * 60),
+    endTime:      new BN(Math.floor(Date.now() / 1000) + 60 * 60 + 60 * 60 * 24 * 14),
+    perSecond:    new BN("1000000000"),
+    payer:        owner.publicKey,
+  },
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+대상 슬롯의 `reward_state == 2`(종료됨)일 때만 유효합니다. 호출자는 해당 슬롯의 `reward_sender`(v6) 또는 farm 소유자(v5)여야 합니다.
+
+## Rust CPI
+
+AMM v4와 달리 v6 farm 프로그램은 프론트엔드 및 SDK 소스와 함께 Anchor 크레이트(`raydium_farm_v6`)를 제공합니다. 최소한의 `Deposit` 예시:
+
+```rust
+use anchor_lang::prelude::*;
+use raydium_farm_v6::{self, cpi::accounts::Deposit as RaydiumDeposit};
+
+#[derive(Accounts)]
+pub struct ProxyFarmDeposit<'info> {
+    /// CHECK:
+    pub farm_program: UncheckedAccount<'info>,
+    #[account(mut)] pub user: Signer<'info>,
+    #[account(mut)] /// CHECK:
+    pub user_ledger: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub farm_state: UncheckedAccount<'info>,
+    /// CHECK:
+    pub farm_authority: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub staking_vault: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub user_staking_ata: UncheckedAccount<'info>,
+    // Followed in remaining_accounts by (reward_vault_i, user_reward_ata_i) pairs
+    // for each live reward stream on the farm.
+    pub token_program: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+pub fn proxy_deposit<'info>(
+    ctx: Context<'_, '_, '_, 'info, ProxyFarmDeposit<'info>>,
+    amount: u64,
+) -> Result<()> {
+    let cpi_ctx = CpiContext::new(
+        ctx.accounts.farm_program.to_account_info(),
+        RaydiumDeposit {
+            user:             ctx.accounts.user.to_account_info(),
+            user_ledger:      ctx.accounts.user_ledger.to_account_info(),
+            farm_state:       ctx.accounts.farm_state.to_account_info(),
+            farm_authority:   ctx.accounts.farm_authority.to_account_info(),
+            staking_vault:    ctx.accounts.staking_vault.to_account_info(),
+            user_staking_ata: ctx.accounts.user_staking_ata.to_account_info(),
+            token_program:    ctx.accounts.token_program.to_account_info(),
+            system_program:   ctx.accounts.system_program.to_account_info(),
+        },
+    ).with_remaining_accounts(ctx.remaining_accounts.to_vec());
+
+    raydium_farm_v6::cpi::deposit(cpi_ctx, amount)
+}
+```
+
+`remaining_accounts` 슬라이스는 farm의 활성 보상 슬롯과 1:1로 일치해야 합니다(인덱스 순서에 따라 `reward_vault_i`, `user_reward_ata_i` 쌍). 이를 누락하거나 순서를 잘못 지정하면 잘못된 금액이 전송되는 오류가 발생합니다 — 프로그램이 잘못된 금액을 전송할 수 있습니다.
+
+## 주의사항
+
+- **출금 전 수확을 잊는 경우.** 무해합니다 — `Withdraw`는 먼저 미지급 보상을 정산합니다. 그러나 UI에서 "수확"과 "출금"을 별도로 표시하는 경우, 사용자는 `Withdraw` 후에도 청구할 것이 남아있다고 생각할 수 있습니다. 그렇지 않습니다; 해당 시점까지 누적된 모든 것이 지급됩니다.
+- **방출 중 `total_staked = 0`.** 아무것도 스테이킹되지 않은 동안 누적된 방출은 소멸됩니다(`reward_per_share` 업데이트 공식이 0으로 나누고 프로그램이 업데이트를 건너뜁니다). 예약된 `open_time`이 있는 프로그램의 경우 이를 방지하기 위해 open_time에 "시드 스테이크"를 실행하세요.
+- **Token-2022 전송 수수료.** Token-2022 보상 mint가 있는 v6 farm에서는 방출 시(vault → 사용자) 전송 수수료가 적용됩니다. APR 계산 시 이를 반영하세요.
+- **v5에서 작은 `per_second`.** v5의 `u64` 비율은 초당 1 토큰 단위 미만의 `per_second`(9 소수점 이상의 mint에서는 종종 원하는 비율)를 표현할 수 없습니다 — 스트림 비율이 0으로 반올림되어 farm이 아무것도 방출하지 않습니다. v6을 사용하세요.
+
+## 다음 단계
+
+- [`products/farm-staking/instructions`](/ko/products/farm-staking/instructions) — 기본 명령어 레퍼런스.
+- [`products/clmm/fees`](/ko/products/clmm/fees) — CLMM의 네이티브 보상 스트림과 비교.
+- [`user-flows/migrate-amm-v4-to-cpmm`](/ko/user-flows/migrate-amm-v4-to-cpmm) — 새로운 CPMM farm 설정과 함께 자주 사용됩니다.
+
+출처:
+
+- [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2)
+- [`raydium-io/raydium-sdk-V2`](https://github.com/raydium-io/raydium-sdk-V2)의 `src/raydium/farm/` 하위에 번들된 Farm v6 IDL.

@@ -1,0 +1,120 @@
+---
+title: "LaunchLab 平台"
+description: "第三方如何在 LaunchLab 上注册平台 PDA，以提供自有品牌的代币发行体验、设置平台费用并配置迁移后参数。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/launchlab/platforms)
+</Info>
+
+<Info>
+  LaunchLab 中的**平台**是构建在 Raydium LaunchLab 程序之上的第三方发行环境。平台可以打造自有品牌、收取自定义费用，并为在其下发行的每个代币配置绑定曲线后的迁移参数——无需运行独立的链上程序。Raydium 自己的发行 UI 只是众多平台之一。
+</Info>
+
+## 平台存在的原因
+
+Raydium 希望 LaunchLab 成为一个**共享基础设施**，而非单一品牌产品。平台 PDA 系统使生态系统、工具提供商、社区和 meme 团队能够提供定制或品牌化的发行体验，这些体验最终都结算到同一底层 LaunchLab 绑定曲线程序，以及相同的 CPMM（或 AMM v4）迁移后流动池。
+
+你可能在实际中见到的平台示例：
+
+- **Raydium 自己的 LaunchLab UI**，位于 raydium.io/launchlab — 参考实现。
+- **合作伙伴发行平台** — 已注册自己平台 PDA 以打造品牌发行体验的第三方。
+- **垂直领域平台** — 例如，仅发行与特定 meme / DAO 相关的 memecoin 的社区专属平台，并通过自定义费用分成为其国库提供资金。
+
+所有这些代币仍然存在于同一个 LaunchLab 程序中，毕业后进入同一个 CPMM 程序，并可被同一批聚合路由器路由。
+
+## 平台 PDA
+
+每个平台由存储在 LaunchLab 程序中的平台 PDA 表示。字段包括：
+
+| 字段 | 说明 |
+|---|---|
+| `platform_key` | 平台的种子 / 标识符，用于派生平台 PDA。 |
+| `platform_fee_destination` | 接收平台在迁移前后交易费分成的账户。 |
+| `platform_fee_bps` | 平台在迁移前 swap 中的费用分成（因平台而异）。 |
+| `creator_fee_enabled` | 该平台是否通过 Burn & Earn 启用迁移后创作者费用分成。 |
+| `creator_fee_share_bps` | 若启用，流向创作者 Fee Key NFT 的 LP 费用占比。 |
+| `cp_config_id` | 若迁移目标为 CPMM，则使用哪个 `AmmConfig`——用于选择费率档位。 |
+| `name`, `description`, `image_url` | 供支持平台品牌的钱包和 UI 使用的展示元数据。 |
+| `tokens_launched` | 在该平台下创建的代币计数或链上索引。 |
+
+确切字段名称见 LaunchLab IDL（[`sdk-api/anchor-idl`](/zh/sdk-api/anchor-idl)）。上表为描述性概览。
+
+## 平台可控制的内容
+
+**费用获取：**
+
+- 每笔迁移前买/卖的**平台费用分成**。
+- **迁移后分成** — 代币毕业时，LP 代币按平台配置的多方分配方案铸造：一部分用于销毁（Burn & Earn — 一种流动性锁定模式，锁定的 LP 可持续获取其在池子费用中的份额，详见 [`user-flows/burn-and-earn`](/zh/user-flows/burn-and-earn)），一部分归创作者（Fee Key NFT），一部分归平台本身。
+
+**迁移后目标：**
+
+- **CPMM（启用创作者费用时默认）**，通过 `cp_config_id` 选择 `AmmConfig`。不同的 `AmmConfig` 对应不同的费率档位；如果平台的发行项目是高成交量的投机资产，可以选择较高费率档位。
+- **AMM v4（禁用创作者费用时）** — 与原始 LaunchLab 流程向后兼容。
+
+**用户体验：**
+
+- **品牌元数据**，供 Raydium 应用及任何展示 LaunchLab 代币的钱包 / 浏览器使用。
+- **发行页面定制** — 拥有自有前端的平台可过滤代币，仅展示本平台的发行项目。
+
+## 平台无法控制的内容
+
+- **绑定曲线数学模型。** 曲线形状（逻辑函数、指数等）是 LaunchLab 程序本身的一部分。平台从支持的曲线中选择；无法添加任意自定义曲线。
+- **迁移阈值逻辑。** 触发毕业至 CPMM / AMM v4 的条件（达到目标市值）由程序强制执行。
+- **核心安全 / 审计立场。** 每个平台继承 LaunchLab 的审计历史；恶意平台无法通过修改程序来绕过它。
+
+## 注册平台
+
+LaunchLab 程序暴露了一个 `create_platform` 指令（IDL 中的确切名称）。调用者需传入：
+
+- 用于派生平台 PDA 的种子。
+- 费用目标账户。
+- 期望的费率（受程序级上限约束）。
+- 迁移后配置（如适用，CPMM `AmmConfig` ID）。
+- 品牌元数据。
+
+平台 PDA 的租金由创建者支付。平台权威方在创建后可更新品牌信息和部分费用参数；结构性参数（迁移目标程序）通常不允许修改。
+
+有关当前 LaunchLab IDL 中确切的指令签名，请参阅 [`products/launchlab/instructions`](/zh/products/launchlab/instructions)。
+
+## 经济交互
+
+LaunchLab 绑定曲线上的单笔 swap 大致按如下方式分配价值（确切比例由平台设定）：
+
+```
+Buyer pays:                  100 SOL
+Protocol fee (LaunchLab):    – small %
+Platform fee:                – platform_fee_bps%
+Creator fee (pre-migration): – creator_fee_bps% (if enabled)
+Remainder (to curve):        ~ rest
+```
+
+迁移后，LP 代币按平台配置拆分：
+
+```
+LP tokens minted at graduation:  100%
+  → Burn & Earn (burned):          X%  (default on Raydium: 90)
+  → Creator Fee Key NFT:           Y%  (default on Raydium: 10)
+  → Platform:                      Z%  (platform-configured; may be 0)
+```
+
+**Burn & Earn 份额**转化为分配给 Fee Key 持有者的共享费用收入——在 Raydium 的默认设置下，这是代表广泛市场费用支撑代币信任的销毁"金库"。
+
+## 集成者注意事项
+
+- **按平台列出代币。** 使用带有 `platform` 过滤器的 API pool-info / mint 端点（如支持），仅列出在特定平台 PDA 下发行的代币。
+- **品牌展示。** 如果你构建了展示 LaunchLab 代币的钱包或浏览器，从平台 PDA 读取平台名称 / 图片 URL 的用户体验远优于为每个代币显示"LaunchLab"。
+- **费用计算。** 每笔绑定曲线报价必须在协议费和创作者费之外，额外计算平台费。当提供平台 PDA 时，SDK 的报价辅助函数会自动处理此项。
+
+## 下一步
+
+- [`products/launchlab/overview`](/zh/products/launchlab/overview) — LaunchLab 程序模型。
+- [`products/launchlab/creator-fees`](/zh/products/launchlab/creator-fees) — 迁移后创作者费用与平台费用的交互方式。
+- [`user-flows/burn-and-earn`](/zh/user-flows/burn-and-earn) — 迁移后 LP 使用的锁定机制。
+
+资料来源：
+
+- Raydium SDK v2 中捆绑的 LaunchLab 程序 IDL：[`raydium-io/raydium-sdk-V2`](https://github.com/raydium-io/raydium-sdk-V2)，位于 `src/raydium/launchpad/` 目录下。
+- `api-v3.raydium.io/launchlab/platforms` 端点（如可用）。

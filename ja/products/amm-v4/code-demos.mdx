@@ -1,0 +1,283 @@
+---
+title: "AMM v4 コードデモ"
+description: "既存の AMM v4 プールに対するスワップおよび流動性提供の TypeScript サンプル。新規プール作成はスコープ外です — 代わりに CPMM をご利用ください。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/amm-v4/code-demos)
+</Info>
+
+<Info>
+  **バージョン情報。** すべてのデモは `@raydium-io/raydium-sdk-v2@0.2.41-alpha` を対象とし、Solana mainnet-beta で 2026-04 に検証済みです。プログラム ID: `675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8` （[`reference/program-addresses`](/ja/reference/program-addresses) を参照）。
+</Info>
+
+<Info>
+  **新規プールの作成はここでは扱いません。** Raydium の UI はもはや AMM v4 のプール作成を提供していません — 新しいペアはデフォルトで [CPMM](/ja/products/cpmm/code-demos) に移行しています。AMM v4 プログラム自体はオンチェーンで `Initialize2` を受け付けますが、推奨されるパスではありません。以下のデモでは、すべてのインテグレーターが引き続き必要とするライブプールの操作（swap、deposit、withdraw）を扱います。
+</Info>
+
+## セットアップ
+
+```ts
+import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import fs from "node:fs";
+
+const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-beta"));
+const owner = Keypair.fromSecretKey(
+  new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
+);
+const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+```
+
+## ID でプールを取得する
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+
+const poolId = new PublicKey("<AMM_V4_POOL_ID>");
+
+// Pull the SDK-normalized pool object. For AMM v4 this includes the OpenBook
+// accounts the instruction builders will need.
+const data = await raydium.liquidity.getPoolInfoFromRpc({ poolId });
+const { poolInfo, poolKeys, poolRpcData } = data;
+
+console.log("Pair:", poolInfo.mintA.symbol, "/", poolInfo.mintB.symbol);
+console.log("Version:", poolInfo.version);       // 4 for AMM v4
+console.log("Market:", poolKeys.marketId.toBase58());
+```
+
+`poolKeys` はインストラクションビルダーが消費する構造体です。プログラムが期待する順序で AMM v4 および OpenBook のすべてのアカウントを保持します。
+
+## スワップ（base-in）
+
+```ts
+import BN from "bn.js";
+
+const amountIn = new BN(1_000_000);            // 1 USDC (6-decimal quote)
+const inputMint = new PublicKey(poolInfo.mintB.address);  // USDC
+const slippage  = 0.005;
+
+const computed = raydium.liquidity.computeAmountOut({
+  poolInfo,
+  amountIn,
+  mintIn: inputMint,
+  mintOut: new PublicKey(poolInfo.mintA.address),
+  slippage,
+});
+
+const { execute } = await raydium.liquidity.swap({
+  poolInfo,
+  poolKeys,
+  amountIn,
+  amountOut: computed.minAmountOut,
+  fixedSide: "in",
+  inputMint,
+  txVersion: TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Swap tx:", txId);
+```
+
+SDK はすべての OpenBook アカウントを自動的に追加します。手動で置き換えようとしないでください — プログラムはすべてのスロットを検証します。
+
+## スワップ（base-out）
+
+```ts
+const amountOut = new BN(1_000_000_000);       // 1 SOL (9-decimal base)
+const slippage  = 0.005;
+
+const computed = raydium.liquidity.computeAmountIn({
+  poolInfo,
+  amountOut,
+  mintOut: new PublicKey(poolInfo.mintA.address),
+  mintIn: new PublicKey(poolInfo.mintB.address),
+  slippage,
+});
+
+const { execute } = await raydium.liquidity.swap({
+  poolInfo,
+  poolKeys,
+  amountIn: computed.maxAmountIn,
+  amountOut,
+  fixedSide: "out",
+  inputMint: new PublicKey(poolInfo.mintB.address),
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+## 流動性の追加
+
+```ts
+const amountA = new BN(100_000_000);           // 0.1 SOL
+
+const { anotherAmount, maxAnotherAmount } = raydium.liquidity.computePairAmount({
+  poolInfo,
+  amount: amountA,
+  baseIn: true,
+  slippage: 0.01,
+});
+
+const { execute } = await raydium.liquidity.addLiquidity({
+  poolInfo,
+  poolKeys,
+  amountInA: amountA,
+  amountInB: maxAnotherAmount,
+  fixedSide: "a",
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+`fixedSide: "a"` は、正確な `amountInA` を指定し、`amountInB` が `maxAnotherAmount` 以下であるべきことを SDK に伝えます。プールのオンブック流動性はプロラタ計算の前に決済されるため、デポジット比率が最新のリザーブと一致します。
+
+## 流動性の削除
+
+```ts
+const lpAmount = new BN(50_000);               // LP to burn
+
+const { execute } = await raydium.liquidity.removeLiquidity({
+  poolInfo,
+  poolKeys,
+  lpAmount,
+  baseAmountMin: new BN(0),
+  quoteAmountMin: new BN(0),
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+slippage の最小値は、事前クォートとランディング時間の間にプールの状態が変化することを防ぎます。
+
+## コンピュートユニット / 優先手数料の調整
+
+AMM v4 のスワップは、すべてのインストラクションで完全な OpenBook の状態を検証するため、コンピュートが重くなります。典型的なスワップは、途中でどれだけのオープンオーダーを決済する必要があるかに応じて 180k〜250k CU を使用します。必ずコンピュートユニットの上限を指定してください:
+
+```ts
+import { ComputeBudgetProgram } from "@solana/web3.js";
+
+const { execute, innerTransactions } = await raydium.liquidity.swap({
+  /* ...params... */
+  computeBudgetConfig: {
+    units: 400_000,
+    microLamports: 50_000,       // priority fee
+  },
+});
+```
+
+`computeBudgetConfig` を省略した場合、SDK が独自のデフォルト値を使用することがあります。`innerTransactions` を検査して確認してください。[`integration-guides/priority-fee-tuning`](/ja/integration-guides/priority-fee-tuning) を参照。
+
+## Rust CPI の直接利用
+
+自身の Anchor プログラムから AMM v4 に CPI する必要がある場合、`SwapBaseIn` のアカウントリストを忠実に再現する必要があります。最小限のスケッチ:
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_lang::solana_program::program::invoke_signed;
+use anchor_lang::solana_program::instruction::Instruction;
+
+const AMM_V4_PROGRAM_ID: Pubkey = pubkey!("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8");
+
+#[derive(Accounts)]
+pub struct ProxyAmmV4Swap<'info> {
+    /// CHECK:
+    pub token_program: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub amm:          UncheckedAccount<'info>,
+    /// CHECK:
+    pub amm_authority: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub amm_open_orders: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub amm_target_orders: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub pool_coin_token_account: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub pool_pc_token_account: UncheckedAccount<'info>,
+    /// CHECK:
+    pub market_program: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub market: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub market_bids: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub market_asks: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub market_event_queue: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub market_coin_vault: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub market_pc_vault: UncheckedAccount<'info>,
+    /// CHECK:
+    pub market_vault_signer: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub user_source: UncheckedAccount<'info>,
+    #[account(mut)] /// CHECK:
+    pub user_dest: UncheckedAccount<'info>,
+    pub user_owner: Signer<'info>,
+}
+
+pub fn proxy_swap(
+    ctx: Context<ProxyAmmV4Swap>,
+    amount_in: u64,
+    minimum_amount_out: u64,
+) -> Result<()> {
+    // Instruction discriminator for SwapBaseIn is 9 on AMM v4.
+    let mut data = vec![9u8];
+    data.extend_from_slice(&amount_in.to_le_bytes());
+    data.extend_from_slice(&minimum_amount_out.to_le_bytes());
+
+    let ix = Instruction {
+        program_id: AMM_V4_PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new_readonly(ctx.accounts.token_program.key(), false),
+            AccountMeta::new(ctx.accounts.amm.key(), false),
+            AccountMeta::new_readonly(ctx.accounts.amm_authority.key(), false),
+            AccountMeta::new(ctx.accounts.amm_open_orders.key(), false),
+            AccountMeta::new(ctx.accounts.amm_target_orders.key(), false),
+            AccountMeta::new(ctx.accounts.pool_coin_token_account.key(), false),
+            AccountMeta::new(ctx.accounts.pool_pc_token_account.key(), false),
+            AccountMeta::new_readonly(ctx.accounts.market_program.key(), false),
+            AccountMeta::new(ctx.accounts.market.key(), false),
+            AccountMeta::new(ctx.accounts.market_bids.key(), false),
+            AccountMeta::new(ctx.accounts.market_asks.key(), false),
+            AccountMeta::new(ctx.accounts.market_event_queue.key(), false),
+            AccountMeta::new(ctx.accounts.market_coin_vault.key(), false),
+            AccountMeta::new(ctx.accounts.market_pc_vault.key(), false),
+            AccountMeta::new_readonly(ctx.accounts.market_vault_signer.key(), false),
+            AccountMeta::new(ctx.accounts.user_source.key(), false),
+            AccountMeta::new(ctx.accounts.user_dest.key(), false),
+            AccountMeta::new_readonly(ctx.accounts.user_owner.key(), true),
+        ],
+        data,
+    };
+    invoke_signed(&ix, &ctx.accounts.to_account_infos(), &[])?;
+    Ok(())
+}
+```
+
+AMM v4 は CPI 用の Anchor クレートを提供していません。上記のスケッチは手動で構築した `Instruction` を使用しています。
+
+## 注意点
+
+- **OpenBook アカウントの欠落。** 8 つすべての OpenBook 側のアカウントが、すべての swap、deposit、withdraw で必要です。SDK はこれを処理しますが、手動で構築したインストラクションは対応していないことが多いです。
+- **raw vault 残高の読み取り。** オンブックでエスクローされた金額や発生した PnL を反映しません。SDK のクォートまたは `api-v3.raydium.io/pools/info/ids` を使用してください。
+- **OpenBook イベントキューが満杯。** マーケットのイベントキューをクランキングする必要がある場合、プールは `SerumOrderError` でスワップを差し戻すことがあります。クランキングはパーミッションレスです（マーケットの OpenBook アカウントに対する `MonitorStep`）。
+- **Token-2022 ミント。** サポートされていません。AMM v4 プールは Token-2022 ミントに対して作成できません。Token-2022 ペアは CPMM または CLMM を使用してください。
+
+## 次のステップ
+
+- [`products/amm-v4/instructions`](/ja/products/amm-v4/instructions) — これらのデモの背後にあるインストラクションレベルの詳細。
+- [`user-flows/migrate-amm-v4-to-cpmm`](/ja/user-flows/migrate-amm-v4-to-cpmm) — 移行を検討している LP 向け。
+- [`integration-guides/priority-fee-tuning`](/ja/integration-guides/priority-fee-tuning) — 重い AMM v4 スワップの優先手数料サイジング。
+
+参考資料:
+
+- [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2)
+- [Raydium AMM プログラム](https://github.com/raydium-io/raydium-amm)

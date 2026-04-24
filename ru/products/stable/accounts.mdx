@@ -1,0 +1,215 @@
+---
+title: "Аккаунты Stable AMM"
+description: "AmmInfo, ModelDataInfo, DataElement, Fees, структура vault и аккаунты OpenBook. Полный перечень аккаунтов пула Stable AMM."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/products/stable/accounts)
+</Info>
+
+<Info>
+  Stable AMM использует ту же структуру аккаунтов на стороне пула, что и AMM v4 (AmmInfo, vaults, authority), и дополнительно требует аккаунт `ModelDataInfo`, хранящий таблицу поиска. Эта страница описывает оба типа.
+</Info>
+
+## Инвентарь
+
+Пул Stable AMM привязан ровно к одному рынку OpenBook. Полный перечень аккаунтов практически идентичен AMM v4:
+
+| Категория | Аккаунт | Владелец | Роль |
+|----------|---------|-------|------|
+| Пул | `AmmInfo` | Stable program | Состояние пула, ссылки на vaults, OpenBook и аккаунт model-data. |
+| Пул | `amm_authority` | Stable program | PDA, принадлежащий программе, подписывает операции с vault. Общий для всех пулов Stable AMM. |
+| Пул | `amm_open_orders` | OpenBook | Аккаунт `OpenOrders` пула в OpenBook. |
+| Пул | `amm_target_orders` | Stable program | Сетка лимитных ордеров на стороне пула. |
+| Пул | `pool_coin_token_account` | SPL Token | Vault coin-стороны пула. |
+| Пул | `pool_pc_token_account` | SPL Token | Vault pc-стороны пула. |
+| Пул | `lp_mint` | SPL Token | Fungible LP mint. |
+| Модель | **`model_data_account`** | Stable program | **Таблица поиска: 50 000 × DataElement.** |
+| Рынок | `serum_market` | OpenBook | Рынок OpenBook. |
+| Рынок | `serum_bids`, `serum_asks` | OpenBook | Очереди bid/ask. |
+| Рынок | `serum_event_queue` | OpenBook | Очередь событий. |
+| Рынок | `serum_coin_vault`, `serum_pc_vault` | SPL Token | Vault на уровне рынка OpenBook. |
+| Рынок | `serum_vault_signer` | OpenBook | Подписант vault на уровне рынка. |
+
+## `AmmInfo`
+
+Корневой аккаунт состояния. Структура практически идентична AMM v4 — параметры пула, десятичные знаки, комиссии, ссылки на vault/mint — с одним дополнением: поле `model_data_key`, указывающее на таблицу поиска.
+
+```rust
+// raydium-stable/program/src/state.rs (abridged)
+pub struct AmmInfo {
+    pub account_type: u64,              // = 0 (AmmAccount)
+    pub status: u64,                    // bitmask: swap/deposit/withdraw/crank enabled
+    pub nonce: u64,                     // bump for amm_authority
+    pub order_num: u64,
+    pub depth: u64,
+    pub coin_decimals: u64,
+    pub pc_decimals: u64,
+    pub state: u64,                     // state machine (IdleState, etc.)
+    pub reset_flag: u64,
+    pub min_size: u64,
+    pub vol_max_cut_ratio: u64,
+    pub amount_wave: u64,
+    pub coin_lot_size: u64,             // mirrors OpenBook
+    pub pc_lot_size: u64,
+    pub min_price_multiplier: u64,
+    pub max_price_multiplier: u64,
+    pub sys_decimal_value: u64,
+    pub abort_trade_factor: u64,
+    pub price_tick_multiplier: u64,
+    pub price_tick: u64,
+    
+    pub fees: Fees,                     // see below
+    pub out_put: OutPutData,            // PnL, swaps, punish amounts
+    
+    pub coin_vault: Pubkey,
+    pub pc_vault: Pubkey,
+    pub coin_mint: Pubkey,
+    pub pc_mint: Pubkey,
+    pub lp_mint: Pubkey,
+    pub model_data_key: Pubkey,         // ← THE LOOKUP TABLE
+    pub open_orders: Pubkey,            // OpenBook OpenOrders
+    pub serum_market: Pubkey,
+    pub serum_program: Pubkey,
+    pub target_orders: Pubkey,
+    pub amm_admin: Pubkey,              // admin key
+    pub client_order_id: u64,
+    pub lp_amount: u64,                 // LP supply
+    pub lp_net: u64,                    // LP value metric
+    pub padding: [u64; 61],
+}
+
+pub struct Fees {
+    pub min_separate_numerator: u64,
+    pub min_separate_denominator: u64,
+    pub trade_fee_numerator: u64,       // 25
+    pub trade_fee_denominator: u64,     // 10_000 → 0.25%
+    pub pnl_numerator: u64,             // 12
+    pub pnl_denominator: u64,           // 100 → 12% of fee = 0.03% of volume
+    pub swap_fee_numerator: u64,        // 25
+    pub swap_fee_denominator: u64,      // 10_000
+}
+
+pub struct OutPutData {
+    pub need_take_pnl_coin: u64,        // accrued protocol fee (coin)
+    pub need_take_pnl_pc: u64,          // accrued protocol fee (pc)
+    pub total_pnl_pc: u64,
+    pub total_pnl_coin: u64,
+    pub pool_open_time: u64,
+    pub punish_pc_amount: u64,
+    pub punish_coin_amount: u64,
+    pub orderbook_to_init_time: u64,
+    pub swap_coin_in_amount: u128,
+    pub swap_pc_out_amount: u128,
+    pub swap_pc_in_amount: u128,
+    pub swap_coin_out_amount: u128,
+    pub swap_pc_fee: u64,
+    pub swap_coin_fee: u64,
+}
+```
+
+Ключевые поля для интеграторов:
+
+- **`model_data_key`** — адрес таблицы поиска. Должен передаваться в каждую инструкцию.
+- **`fees`** — идентичная структура AMM v4. По умолчанию: торговая комиссия 0.25%, разделение 0.22% LP / 0.03% протокол.
+- **`coin_vault`**, **`pc_vault`** — vault пула.
+- **`status`** — битовая маска, управляющая доступностью swap/deposit/withdraw/crank.
+- **`out_put.need_take_pnl_*`** — выводится через `WithdrawPnl`.
+
+## `ModelDataInfo`
+
+Таблица поиска. Большой разреженный массив точек цена/количество.
+
+```rust
+// raydium-stable/program/src/state.rs
+pub const ELEMENT_SIZE: usize = 50000;
+
+pub struct DataElement {
+    pub x: u64,         // table X (e.g., coin amount)
+    pub y: u64,         // table Y (e.g., pc amount)
+    pub price: u64,     // price at (x, y)
+}
+
+pub struct ModelDataInfo {
+    pub account_type: u64,              // = 2 (ModleDataAccount)
+    pub status: u64,                    // Initialized or Uninitialized
+    pub multiplier: u64,                // scale factor for x, y (e.g., 10^6)
+    pub valid_data_count: u64,          // how many elements are populated
+    pub elements: [DataElement; 50000], // the table itself
+}
+```
+
+**Жизненный цикл:**
+
+1. **`InitModelData`** создаёт аккаунт и устанавливает `status = Initialized`, `multiplier = <admin-provided>`, `valid_data_count = 0`.
+2. **`UpdateModelData`** (вызывается до 5 раз за транзакцию) заполняет элементы через:
+   - Входные данные: массив пар `(index: u64, DataElement)`.
+   - Записывает каждый в `elements[index]`.
+   - Увеличивает `valid_data_count`, если `index >= valid_data_count`.
+3. **Swap/deposit/withdraw** вызывают функции поиска, выполняющие бинарный поиск и интерполяцию в пределах `elements[0..valid_data_count]`.
+
+## `DataElement`
+
+Атомарная запись в таблице. Должна быть отсортирована (x по возрастанию, y по убыванию, price по возрастанию) для корректной работы бинарного поиска.
+
+```rust
+pub struct DataElement {
+    pub x: u64,         // X coordinate (e.g., token_a balance, scaled by multiplier)
+    pub y: u64,         // Y coordinate (e.g., token_b balance, scaled by multiplier)
+    pub price: u64,     // price (x/y in scaled form, scaled by multiplier)
+}
+```
+
+При заполнении таблицы администратор указывает уже масштабированные значения. Программа не проверяет порядок сортировки на чейне (из соображений производительности), поэтому неправильная сортировка приведёт к некорректным котировкам.
+
+## Authority и vaults
+
+Аналогично AMM v4:
+
+- **`amm_authority`** — единый общепрограммный PDA, выведенный с seed `["amm authority"]`. Владеет всеми vault пулов и подписывает операции с ними.
+- **Vaults** — SPL Token аккаунты, владельцем которых является `amm_authority`, а не ATA.
+
+Token-2022 **не** поддерживается.
+
+## Битовая маска status
+
+Идентична AMM v4. Управляет тем, доступны ли операции swap/deposit/withdraw/crank.
+
+## Отслеживание комиссий и PnL
+
+Аналогично AMM v4. Структура `out_put` отслеживает:
+
+- **`need_take_pnl_coin`**, **`need_take_pnl_pc`** — накопленные протокольные комиссии, ещё не выведенные. `WithdrawPnl` их извлекает.
+- **`swap_coin_in_amount`**, `swap_pc_in_amount` и др. — счётчики аналитики.
+
+## Размер аккаунта
+
+**`ModelDataInfo` занимает большой объём** (~1.2 МБ, так как 50 000 элементов × 24 байта на элемент). Именно поэтому создание пула Stable требует явного указания ренты и предварительного выделения аккаунта. SDK и инструменты Raydium обрабатывают это прозрачно; интеграторам редко нужно выделять память вручную.
+
+## Вывод аккаунтов с нуля
+
+Как и AMM v4, Stable AMM использует **ключи на основе seed** (а не чистые PDA). Основной идентификатор пула выводится через:
+
+```
+ammId = createWithSeed(
+  owner: ammAuthority,
+  seed: marketPubkey.toBase58().slice(0, 32),
+  programId: STABLE_PROGRAM_ID,
+)
+```
+
+Аналогично для vault, LP mint, target orders и т.д. На практике используйте SDK или API для получения предвычисленных адресов.
+
+## Что где читать
+
+- **Списки аккаунтов инструкций**: [`products/stable/instructions`](/ru/products/stable/instructions).
+- **Как интерполяция использует таблицу**: [`products/stable/math`](/ru/products/stable/math).
+- **Структура комиссий и WithdrawPnl**: [`products/stable/fees`](/ru/products/stable/fees).
+- **Вывод аккаунтов OpenBook**: документация программы OpenBook.
+
+Источники:
+
+- [Raydium Stable program — `raydium-io/raydium-stable`](https://github.com/raydium-io/raydium-stable) (`program/src/state.rs`)
+- [`reference/program-addresses`](/ru/reference/program-addresses)

@@ -1,0 +1,234 @@
+---
+title: "Matemáticas del CPMM"
+description: "El invariante de producto constante, SwapBaseInput vs SwapBaseOutput, manejo de transfer-fee de Token-2022 y cómo se actualiza la cuenta de observación."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/cpmm/math)
+</Info>
+
+## El invariante
+
+El CPMM mantiene el invariante clásico de producto constante sobre sus dos vaults:
+
+$$
+x \cdot y = k
+$$
+
+donde `x` es el saldo de vault0 **después** de cualquier transfer fee de Token-2022 al recibir, y de forma similar para `y`. Cada swap debe dejar `k' ≥ k` después de contabilizar las comisiones de operación acreditadas al LP (las participaciones de protocolo/fondo/creador *no* se añaden de vuelta a los vaults — ver [Comisiones en la curva](#fees-on-the-curve) más abajo). Por lo tanto, `k` crece de forma monótona con el tiempo a medida que los LPs acumulan comisiones.
+
+Las participaciones de LP se valoran según las reservas del pool, no según `k`:
+
+$$
+\text{LP price in token0} = \frac{x}{\text{lpSupply}}, \qquad \text{LP price in token1} = \frac{y}{\text{lpSupply}}
+$$
+
+Quemar `ΔLP` tokens LP devuelve exactamente `ΔLP × x / lpSupply` de token0 y `ΔLP × y / lpSupply` de token1. Ni la curva ni `k` se mueven al depositar o retirar — solo los swaps cambian el precio.
+
+## Modelo de comisiones en la ruta del swap
+
+El CPMM aplica **una comisión de operación por swap**. La comisión se toma del monto de entrada del usuario; el monto *posterior a la comisión* es el que entra en la curva. La comisión de operación se divide luego en participaciones de protocolo, fondo y (opcionalmente) creador — esas participaciones se **extraen de la contabilidad del vault** y no contribuyen a `k`. Solo la participación del LP permanece en el vault y hace crecer `k`.
+
+Sea:
+
+- `FEE_RATE_DENOMINATOR = 1_000_000`
+- `trade_fee_rate` — de `AmmConfig`, p. ej., `2500` = 0.25%
+- `protocol_fee_rate`, `fund_fee_rate`, `creator_fee_rate` — todos denominados en unidades de `1/FEE_RATE_DENOMINATOR` **de la comisión de operación**, no del volumen
+
+Las divisiones por swap son por lo tanto:
+
+```
+trade_fee      = ceil(gross_amount * trade_fee_rate / FEE_RATE_DENOMINATOR)
+protocol_fee   = floor(trade_fee * protocol_fee_rate / FEE_RATE_DENOMINATOR)
+fund_fee       = floor(trade_fee * fund_fee_rate     / FEE_RATE_DENOMINATOR)
+creator_fee    = floor(trade_fee * creator_fee_rate  / FEE_RATE_DENOMINATOR)   // 0 if disabled
+lp_fee         = trade_fee - protocol_fee - fund_fee - creator_fee
+```
+
+La porción `protocol_fee + fund_fee + creator_fee` se añade al vault pero se rastrea por separado en el estado del pool (`protocol_fees_token*`, `fund_fees_token*` y el contador de creator-fee). Cuando el invariante de producto constante verifica `k' ≥ k`, utiliza los saldos del vault **menos** esas comisiones acumuladas pero no recolectadas — así los LPs capturan solo `lp_fee`.
+
+Ver [`products/cpmm/fees`](/es/products/cpmm/fees) para las instrucciones de recolección.
+
+## SwapBaseInput (entrada exacta)
+
+"El usuario nos entrega exactamente `amount_in` del mint de entrada y recibe al menos `minimum_amount_out` del mint de salida."
+
+Ignorando Token-2022 por un momento:
+
+```
+amount_in_after_trade_fee = amount_in - trade_fee
+amount_out                = y − (x * y) / (x + amount_in_after_trade_fee)
+```
+
+Algebraicamente:
+
+$$
+\text{amount\_out} = \frac{y \cdot \Delta x_{\text{net}}}{x + \Delta x_{\text{net}}}
+$$
+
+donde `Δx_net = amount_in_after_trade_fee`.
+
+El programa luego actualiza la contabilidad del vault de modo que la porción de `trade_fee` debida al protocolo/fondo/creador quede en cubos "acumulados" (no incluida en la próxima `x` de la curva), mientras que la participación del LP sí se une a `x` para el siguiente swap.
+
+### Token-2022 en el lado de entrada
+
+Si el mint de entrada tiene una extensión de transfer-fee, el **mint** deduce su comisión en la transferencia de usuario → vault. Entonces el vault realmente recibe `amount_in − transfer_fee_in`. El programa CPMM calcula por lo tanto:
+
+```
+amount_actually_received = amount_in − transfer_fee_in(amount_in)
+trade_fee                = ceil(amount_actually_received * trade_fee_rate / FEE_RATE_DENOMINATOR)
+amount_in_after_trade_fee = amount_actually_received − trade_fee
+```
+
+y ejecuta la curva contra `amount_in_after_trade_fee`. Esto importa porque **el precio de la curva se calcula sobre el monto neto que llegó al vault**, no sobre el monto bruto del usuario.
+
+### Token-2022 en el lado de salida
+
+Si el mint de salida tiene una transfer fee, el pool envía `amount_out` desde su vault al usuario. El **mint** descontará entonces su comisión en el camino de salida, por lo que el usuario recibe `amount_out − transfer_fee_out(amount_out)`. El programa calcula `amount_out` de la curva como de costumbre, pero es responsabilidad del integrador convertir el número "envío desde vault" del pool en un número "recibe el usuario" al mostrar cotizaciones.
+
+### Verificación de slippage
+
+Después de calcular `amount_out`:
+
+```
+require(amount_out >= minimum_amount_out, "AmountSpecifiedLessThanMinimum")
+```
+
+Si el mint de salida cobra una transfer fee, el SDK aplica la transfer fee *antes* de establecer `minimum_amount_out`, de modo que la constante de slippage esté denominada en lo que el usuario realmente recibirá, no en lo que el vault envía.
+
+## SwapBaseOutput (salida exacta)
+
+"El usuario recibirá exactamente `amount_out` del mint de salida y está dispuesto a pagar hasta `maximum_amount_in` del mint de entrada."
+
+Invirtiendo la curva para `Δx_net`:
+
+$$
+\Delta x_{\text{net}} = \left\lceil \frac{x \cdot \text{amount\_out}}{y - \text{amount\_out}} \right\rceil
+$$
+
+El techo es importante — garantiza `k' ≥ k` después del truncamiento entero. Luego:
+
+```
+// Work backwards from the net in to the gross in.
+// fee is applied on the gross, so:
+//   net = gross − ceil(gross * rate / D)
+//       ≈ gross * (D − rate) / D
+// inverting with ceiling in the right places:
+gross_needed = ceil(Δx_net * D / (D − trade_fee_rate))
+```
+
+Con Token-2022 en la entrada, envolver con:
+
+```
+gross_needed_before_mint_fee
+  = inflate_for_transfer_fee(gross_needed, input_mint)
+```
+
+para que el usuario pague suficiente de modo que, después de la deducción de transfer-fee del mint, el pool aún reciba `gross_needed`.
+
+### Verificación de slippage
+
+```
+require(gross_needed_before_mint_fee <= maximum_amount_in, "AmountSpecifiedExceedsMaximum")
+```
+
+## Ejemplo práctico
+
+Estado del pool, ignorando Token-2022:
+
+- `x = 1_000_000_000_000` (1,000,000.000000 de token0, 6 decimales)
+- `y = 2_000_000_000_000` (2,000,000.000000 de token1, 6 decimales)
+- `AmmConfig`: `trade_fee_rate = 2500`, `protocol_fee_rate = 120_000`, `fund_fee_rate = 40_000`, `creator_fee_rate = 0`
+
+Usuario: `SwapBaseInput` con `amount_in = 1_000_000_000` (1,000.000000 de token0).
+
+```
+trade_fee                = ceil(1_000_000_000 * 2500 / 1_000_000)       = 2_500_000
+  protocol_fee           = floor(2_500_000 * 120_000 / 1_000_000)       = 300_000
+  fund_fee               = floor(2_500_000 *  40_000 / 1_000_000)       = 100_000
+  lp_fee                 = 2_500_000 − 300_000 − 100_000 − 0            = 2_100_000
+
+amount_in_after_trade_fee = 1_000_000_000 − 2_500_000                    = 997_500_000
+
+amount_out = y − (x * y) / (x + Δx_net)
+           = 2_000_000_000_000
+             − (1_000_000_000_000 * 2_000_000_000_000)
+               / (1_000_000_000_000 + 997_500_000)
+           ≈ 1_995_015_009
+
+new_vault0_raw   = x + amount_in                                        = 1_001_000_000_000
+new_vault1       = y − amount_out                                       ≈ 1_998_004_984_991
+
+// Of the 1_000_000_000 received in vault0, 400_000 is "accrued fee"
+// (protocol + fund) that the curve should exclude:
+curve_x          = new_vault0_raw − (protocol_fees_token0 + fund_fees_token0)
+                 = 1_001_000_000_000 − 400_000
+                 = 1_000_999_600_000
+
+k' = curve_x * new_vault1 ≈ 2.000_002_501_E24  ≥  k = 2.0E24   ✓
+```
+
+Si el mint de entrada tiene una transfer fee de Token-2022 del 1%, el vault recibe `990_000_000` tokens en lugar de `1_000_000_000`, y todos los cálculos subsiguientes usan ese monto neto.
+
+## Regla de actualización de observaciones
+
+En cada swap, el programa evalúa si debe insertar una nueva observación en el buffer circular:
+
+```
+let since_last = now − observations[head].block_timestamp;
+if since_last >= MIN_OBSERVATION_INTERVAL {
+    let price0 = (vault1 << 32) / vault0;            // Q32.32-ish
+    let price1 = (vault0 << 32) / vault1;
+    let head' = (head + 1) % OBSERVATION_NUM;
+    observations[head'] = Observation {
+        block_timestamp: now,
+        cumulative_token0_price_x32:
+            observations[head].cumulative_token0_price_x32 + price0 * since_last,
+        cumulative_token1_price_x32:
+            observations[head].cumulative_token1_price_x32 + price1 * since_last,
+    };
+    head = head';
+}
+```
+
+Dos propiedades:
+
+- **Precio acumulado, no precio spot.** Una sola observación no es un precio. Para obtener un TWAP desde el tiempo `t0` hasta `t1`, lea las observaciones más cercanas a cada extremo y calcule `(cumulative(t1) − cumulative(t0)) / (t1 − t0)`.
+- **Las muestras tienen límite de frecuencia.** Swaps consecutivos en el mismo slot pueden compartir una observación. Leer una observación inmediatamente después de un swap puede por lo tanto parecer obsoleta en un slot — esto es normal.
+
+Más información en [`products/clmm/accounts`](/es/products/clmm/accounts).
+
+## Comisiones en la curva
+
+Esta es la parte sutil y vale la pena destacarla. La aritmética de la curva trabaja contra los saldos **netos** del vault — es decir, el saldo bruto de SPL menos las comisiones de protocolo/fondo/creador acumuladas. Un cuadro concreto:
+
+```
+raw_vault_balance   = what an RPC getTokenAccountBalance returns
+accrued_fees        = protocol_fees_token{0,1} + fund_fees_token{0,1} + creator_fees
+curve_balance       = raw_vault_balance − accrued_fees
+invariant           = curve_balance0 * curve_balance1
+```
+
+Consecuencias para los integradores:
+
+- **No cotizar desde saldos brutos.** Reste primero los campos de comisiones acumuladas, o llame a `SwapBaseInput` como simulación y tome su retorno.
+- **`CollectProtocolFee` mueve tokens fuera del vault.** Después de la recolección, `raw_vault_balance` baja pero `curve_balance` no cambia; el precio del pool no se mueve. Esto es deliberado.
+
+## Precisión y desbordamiento
+
+- Toda la aritmética de la curva usa intermedios `u128` para evitar desbordamiento en `x * y`.
+- La división redondea hacia cero excepto para `Δx_net` de `SwapBaseOutput`, que redondea hacia arriba, y el cálculo de comisiones, que redondea hacia arriba en `trade_fee` y hacia abajo en las sub-divisiones. Estas direcciones de redondeo se eligen para que el invariante nunca disminuya por truncamiento entero.
+- Los pools con ratios de vault extremos (miles de millones : 1) pueden alcanzar límites de precisión en operaciones pequeñas; el programa devuelve `ZeroTradingTokens` en ese caso. Ver [`reference/error-codes`](/es/reference/error-codes).
+
+## Por dónde continuar
+
+- [`products/cpmm/fees`](/es/products/cpmm/fees) — el nivel completo de comisiones y la semántica de recolección.
+- [`products/cpmm/instructions`](/es/products/cpmm/instructions) — las instrucciones que invocan estas matemáticas.
+- [`algorithms/constant-product`](/es/algorithms/constant-product) — la derivación y casos extremos de `x · y = k` compartidos entre AMM v4 y CPMM.
+
+Fuentes:
+
+- [`raydium-io/raydium-cp-swap` — matemáticas del swap en `states/curve.rs`](https://github.com/raydium-io/raydium-cp-swap)
+- Informes de auditoría de Raydium vinculados en [`security/audits`](/es/security/audits)

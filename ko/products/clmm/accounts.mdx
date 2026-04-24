@@ -1,0 +1,371 @@
+---
+title: "CLMM 계정"
+description: "CLMM 풀이 사용하는 모든 계정: PoolState, AmmConfig, TickArrayState, TickArrayBitmapExtension, PersonalPositionState, ProtocolPositionState, Observation."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/products/clmm/accounts)
+</Info>
+
+<Info>
+  이 페이지는 각 계정의 **레이아웃과 역할**을 설명합니다. 시드(seed)는 표준적이며 [`reference/program-addresses`](/ko/reference/program-addresses)에 나열되어 있습니다. CLMM 풀은 CPMM 풀보다 계정이 많은데, 유동성이 틱 범위 전체에 걸쳐 희소하게 저장되기 때문입니다. 이 희소성을 이해하는 것이 이 페이지의 핵심입니다.
+</Info>
+
+## 계정 목록
+
+활성 CLMM 풀은 다음 계정 패밀리들로 구성됩니다. 두 개의 mint와 해당 vault를 제외한 모든 계정은 CLMM 프로그램이 소유합니다.
+
+| 계정 | 목적 | 풀당 개수 |
+|---------|---------|----------------|
+| `AmmConfig` | 수수료 티어: 거래 수수료율, 프로토콜 분배율, 펀드 분배율, 기본 틱 간격. 이 티어의 모든 풀에서 공유됨. | 1 (공유) |
+| `PoolState` | 현재 `sqrt_price_x64`, 현재 틱, 총 유동성, 수수료 성장 전역값, 보상 정보, 관측 포인터. | 1 |
+| `TickArrayState` | `TICK_ARRAY_SIZE`개의 인접 틱 블록. 필요할 때만 초기화됨. | 0 ≤ N ≤ range |
+| `TickArrayBitmapExtension` | `PoolState`의 인라인 비트맵 범위를 초과하는 틱 배열의 존재를 추적하는 오버플로우 비트맵. | 0 또는 1 |
+| `PersonalPositionState` | LP 포지션당 하나. 범위, 유동성, 마지막으로 확인된 수수료/보상 성장값을 저장. Authority = NFT 소유자. | 포지션당 1 |
+| `ProtocolPositionState` | `(pool, tick_lower, tick_upper)` 조합당 하나. 동일한 범위를 가진 모든 개인 포지션을 집계. | 고유 범위당 1 |
+| Position NFT mint | 공급량 1의 Mint, `PersonalPositionState`와 연결됨. 전송하면 포지션이 이전됨. | 포지션당 1 |
+| `ObservationState` | TWAP용 가격 관측 링 버퍼. | 1 |
+| `token_0_vault`, `token_1_vault` | 풀의 잔액을 보유하는 토큰 계정. 풀 authority가 소유. | 2 |
+
+## `PoolState`
+
+풀의 실시간 상태로, 모든 swap과 포지션 변경 시마다 읽힙니다.
+
+```rust
+// programs/amm/src/states/pool.rs
+pub struct PoolState {
+    pub bump:           [u8; 1],
+    pub amm_config:     Pubkey,            // fee tier binding
+    pub owner:          Pubkey,            // admin (multisig)
+    pub token_mint_0:   Pubkey,
+    pub token_mint_1:   Pubkey,
+    pub token_vault_0:  Pubkey,
+    pub token_vault_1:  Pubkey,
+    pub observation_key: Pubkey,
+
+    pub mint_decimals_0: u8,
+    pub mint_decimals_1: u8,
+    pub tick_spacing:   u16,               // inherited from amm_config at init
+
+    pub liquidity:      u128,              // total active (in-range) liquidity
+    pub sqrt_price_x64: u128,              // Q64.64 of sqrt(price)
+    pub tick_current:   i32,               // current tick index
+
+    pub padding3:       u16,
+    pub padding4:       u16,
+
+    // Global fee growth per unit of liquidity, Q64.64.
+    pub fee_growth_global_0_x64: u128,
+    pub fee_growth_global_1_x64: u128,
+
+    // Accrued-but-not-swept protocol fees (per mint).
+    pub protocol_fees_token_0: u64,
+    pub protocol_fees_token_1: u64,
+
+    // Cumulative directional swap volume — informational, not used in math.
+    pub swap_in_amount_token_0:  u128,
+    pub swap_out_amount_token_1: u128,
+    pub swap_in_amount_token_1:  u128,
+    pub swap_out_amount_token_0: u128,
+
+    // Status bitmask: bit0 disables open-position / increase-liquidity,
+    // bit1 disables decrease-liquidity, bit2 disables collect-fee,
+    // bit3 disables collect-reward, bit4 disables swap.
+    pub status:  u8,
+    pub padding: [u8; 7],
+
+    // Live reward streams (up to REWARD_NUM = 3).
+    pub reward_infos: [RewardInfo; 3],
+
+    // Inline bitmap tracking initialized tick-arrays in the primary range.
+    pub tick_array_bitmap: [u64; 16],
+
+    pub total_fees_token_0: u64,           // lifetime counters (informational)
+    pub total_fees_claimed_token_0: u64,
+    pub total_fees_token_1: u64,
+    pub total_fees_claimed_token_1: u64,
+
+    pub fund_fees_token_0: u64,
+    pub fund_fees_token_1: u64,
+
+    pub open_time:    u64,                 // currently disabled by the program
+    pub recent_epoch: u64,
+
+    // Reserved for future upgrades.
+    pub padding1: [u64; 24],
+    pub padding2: [u64; 32],
+}
+```
+
+실제로 다루게 될 필드들:
+
+- **`sqrt_price_x64`**와 **`tick_current`**는 풀의 가격 상태입니다. 모든 swap 시마다 함께 업데이트됩니다. `tick_current`는 `log_{1.0001}(price)`의 floor 값입니다.
+- **`liquidity`**는 **활성** 유동성으로, `tick_current`를 포함하는 범위를 가진 모든 포지션의 `L` 값의 합계입니다. swap이 틱을 통과할 때마다, 그리고 포지션이 열리거나 닫히거나 크기가 조정될 때마다 변경됩니다.
+- **`fee_growth_global_{0,1}_x64`**는 풀 전체 히스토리에 걸쳐 유동성 단위당 누적된 수수료입니다. 포지션은 이 값을 읽어 자신에게 지급될 금액을 계산합니다.
+- **`tick_spacing`**은 초기화 시 `AmmConfig`에 잠기며 절대 변경되지 않습니다. 포지션 끝점으로 허용되는 틱 인덱스를 결정합니다.
+- **`tick_array_bitmap`**은 현물 가격 주변의 일반적으로 사용되는 틱 범위를 커버하는 **인라인** 비트맵입니다. 포지션이 멀리까지 도달하는 풀의 경우 오버플로우 추적은 별도의 `TickArrayBitmapExtension`에 저장됩니다.
+
+## `AmmConfig`
+
+```rust
+pub struct AmmConfig {
+    pub bump: u8,
+    pub index: u16,                       // uses "amm_config"+u16 seed
+
+    pub owner:             Pubkey,        // admin
+    pub protocol_fee_rate: u32,           // fraction of trade fee to protocol, denom 1e6
+    pub trade_fee_rate:    u32,           // trade fee in 1e6ths of volume
+    pub tick_spacing:      u16,           // default spacing for pools using this config
+    pub fund_fee_rate:     u32,           // fraction of trade fee to fund, denom 1e6
+    pub padding_u32: u32,
+
+    pub fund_owner: Pubkey,
+    pub padding: [u64; 3],
+}
+```
+
+공개된 CLMM 수수료 티어의 일반적인 집합 (실제 값은 `GET https://api-v3.raydium.io/main/clmm-config`로 확인):
+
+| Index | `trade_fee_rate` | 틱 간격 | 주요 사용처 |
+|-------|------------------|--------------|-------------|
+| 0 | `100` (0.01%) | 1 | 스테이블 페어, USDC/USDT |
+| 1 | `500` (0.05%) | 10 | 상관관계 높은 블루칩 |
+| 2 | `2_500` (0.25%) | 60 | 일반 페어 |
+| 3 | `10_000` (1.00%) | 200 | 변동성 높은 롱테일 토큰 |
+
+`protocol_fee_rate`와 `fund_fee_rate`는 거래 수수료의 일부입니다. CPMM과 동일한 방식입니다. [`products/clmm/fees`](/ko/products/clmm/fees)를 참고하세요.
+
+## `TickArrayState`
+
+CLMM은 틱당 단일 레코드를 저장하지 않습니다. 그렇게 하면 수십억 개의 계정이 필요합니다. 대신 **`TICK_ARRAY_SIZE`개의 인접 초기화되거나 초기화되지 않은 틱** (프로그램 버전에 따라 보통 60 또는 88개)을 하나의 `TickArrayState`로 묶어 처음 사용될 때 지연 생성합니다.
+
+```rust
+pub const TICK_ARRAY_SIZE: usize = 60;
+pub const TICK_ARRAY_SIZE_USIZE: usize = 60;
+
+pub struct TickArrayState {
+    pub pool_id:                Pubkey,
+    pub start_tick_index:       i32,                            // lowest tick in this array
+    pub ticks:                  [TickState; TICK_ARRAY_SIZE],   // 60 entries
+    pub initialized_tick_count: u8,
+    pub recent_epoch:           u64,
+    pub padding:                [u8; 107],
+}
+
+pub struct TickState {
+    pub tick:                       i32,
+    pub liquidity_net:              i128,                       // ΔL when crossing this tick upward
+    pub liquidity_gross:            u128,                       // total L referencing this tick
+    pub fee_growth_outside_0_x64:   u128,                       // see math.mdx
+    pub fee_growth_outside_1_x64:   u128,
+    pub reward_growths_outside_x64: [u128; 3],
+    pub padding:                    [u32; 13],
+}
+```
+
+규칙:
+
+- 포지션 끝점 틱 *t*는 `t % tick_spacing == 0`을 만족해야 합니다. 프로그램은 간격에 맞지 않는 포지션을 거부합니다.
+- 틱의 **배열**은 `floor(t / (TICK_ARRAY_SIZE * tick_spacing)) * (TICK_ARRAY_SIZE * tick_spacing)`에 위치합니다.
+- 틱 배열은 지연 초기화됩니다: 초기화되지 않은 배열에 처음 닿는 포지션 또는 swap이 rent를 지불하며 해당 배열을 생성합니다.
+- 틱 배열은 `initialized_tick_count == 0`일 때만, 즉 배열 내에서 참조되는 틱이 없을 때만 **닫을 수 있습니다**. SDK는 이를 cleanup 헬퍼를 통해 간접적으로 `ClosePosition`으로 처리합니다.
+
+### `TickArrayBitmapExtension`
+
+`PoolState.tick_array_bitmap` (인라인)은 "현물 가격에 가까운" 범위인 ±1,024개의 틱 배열을 커버합니다. 그 범위를 벗어나는 극단적인 틱 값에 대해 프로그램은 별도의 extension 계정을 유지합니다:
+
+```rust
+pub struct TickArrayBitmapExtension {
+    pub pool_id: Pubkey,
+    pub positive_tick_array_bitmap: [[u64; 8]; 14],
+    pub negative_tick_array_bitmap: [[u64; 8]; 14],
+}
+```
+
+포지션 범위가 "일반적"이라면 extension 계정을 신경 쓸 필요가 없습니다. 전범위 포지션 (예: `(MIN_TICK, MAX_TICK)`)의 경우 필요하며, SDK가 이를 자동으로 처리합니다.
+
+## 포지션
+
+CLMM 포지션은 mint를 포함한 **세 개의 계정 묶음**입니다:
+
+### Position NFT Mint
+
+공급량 1의 SPL Token mint입니다. mint 주소는 결정론적 PDA이며, 소유자 지갑의 포지션 NFT는 해당 단일 토큰을 보유하는 ATA입니다. NFT를 전송하는 것이 포지션을 이전하는 방법입니다 — 프로그램은 state에 저장된 Pubkey가 아닌 **NFT ATA 잔액의 현재 보유자**에게 권한을 부여합니다.
+
+### `PersonalPositionState`
+
+열린 포지션당 하나. NFT mint를 키로 사용합니다.
+
+```rust
+pub struct PersonalPositionState {
+    pub bump: [u8; 1],
+    pub nft_mint: Pubkey,                 // this position's NFT mint
+    pub pool_id:  Pubkey,
+
+    pub tick_lower_index: i32,
+    pub tick_upper_index: i32,
+
+    pub liquidity: u128,                  // this position's L
+
+    // Fee-growth snapshots at last time the position was touched.
+    pub fee_growth_inside_0_last_x64: u128,
+    pub fee_growth_inside_1_last_x64: u128,
+    pub token_fees_owed_0: u64,           // accrued since last collect
+    pub token_fees_owed_1: u64,
+
+    pub reward_infos: [PositionRewardInfo; 3],
+    pub recent_epoch: u64,
+    pub padding: [u64; 7],
+}
+
+pub struct PositionRewardInfo {
+    pub growth_inside_last_x64: u128,
+    pub reward_amount_owed: u64,
+}
+```
+
+### `ProtocolPositionState`
+
+`(pool, tick_lower, tick_upper)` 조합당 하나. 동일한 범위를 가진 여러 개인 포지션이 이를 공유하며, 틱 맵이 집계 유동성 기록을 위해 실제로 참조하는 것도 바로 이 계정입니다.
+
+```rust
+pub struct ProtocolPositionState {
+    pub bump: u8,
+    pub pool_id: Pubkey,
+    pub tick_lower_index: i32,
+    pub tick_upper_index: i32,
+    pub liquidity: u128,                  // sum of all personal position Ls in this range
+
+    pub fee_growth_inside_0_last_x64: u128,
+    pub fee_growth_inside_1_last_x64: u128,
+    pub token_fees_owed_0: u64,
+    pub token_fees_owed_1: u64,
+
+    pub reward_growth_inside: [u128; 3],
+    pub padding: [u64; 7],
+}
+```
+
+왜 두 레이어가 필요한가? 풀 수준의 수학은 개별 포지션이 아닌 **범위**를 기반으로 동작합니다. 틱이 참조하는 것은 프로토콜 포지션입니다. 각 개인 포지션은 collect 시점에 정산되는 프로토콜 포지션에 대한 부분 청구권입니다.
+
+## Observation
+
+```rust
+pub const OBSERVATION_NUM: usize = 100;
+
+pub struct Observation {
+    pub block_timestamp: u32,
+    pub tick_cumulative: i64,                            // Σ tick_current × Δt
+    pub padding:         [u64; 4],
+}
+
+pub struct ObservationState {
+    pub initialized:       bool,
+    pub recent_epoch:      u64,
+    pub observation_index: u16,
+    pub pool_id:           Pubkey,
+    pub observations:      [Observation; OBSERVATION_NUM], // 100 entries
+    pub padding:           [u64; 4],
+}
+```
+
+CLMM의 observation 버퍼는 누적 가격이 아닌 **누적 틱**을 저장합니다. 외부 소비자는 `(tick_cumulative[t1] − tick_cumulative[t0]) / (t1 − t0)`에서 구간의 기하평균 가격을 계산한 후 `price = 1.0001 ** tick`으로 변환합니다. [`algorithms/clmm-math`](/ko/algorithms/clmm-math)를 참고하세요.
+
+## 주요 계정 도출
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+
+const CLMM_PROGRAM_ID = new PublicKey(
+  "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
+); // see reference/program-addresses
+
+function i32ToBytes(n: number): Buffer {
+  const b = Buffer.alloc(4);
+  b.writeInt32BE(n);
+  return b;
+}
+
+export function deriveClmmAccounts(
+  ammConfig: PublicKey,
+  token0Mint: PublicKey,           // must already be sorted
+  token1Mint: PublicKey,
+) {
+  const [poolState] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool"), ammConfig.toBuffer(),
+     token0Mint.toBuffer(), token1Mint.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  const [observation] = PublicKey.findProgramAddressSync(
+    [Buffer.from("observation"), poolState.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  const [tickArrayBitmapExtension] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_tick_array_bitmap_extension"), poolState.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  return { poolState, observation, tickArrayBitmapExtension };
+}
+
+export function deriveTickArray(
+  pool: PublicKey,
+  startTickIndex: number,
+) {
+  const [tickArray] = PublicKey.findProgramAddressSync(
+    [Buffer.from("tick_array"), pool.toBuffer(), i32ToBytes(startTickIndex)],
+    CLMM_PROGRAM_ID,
+  );
+  return tickArray;
+}
+
+export function derivePositionAccounts(
+  nftMint: PublicKey,
+  pool: PublicKey,
+  tickLower: number,
+  tickUpper: number,
+) {
+  const [personalPosition] = PublicKey.findProgramAddressSync(
+    [Buffer.from("position"), nftMint.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  const [protocolPosition] = PublicKey.findProgramAddressSync(
+    [Buffer.from("position"),
+     pool.toBuffer(),
+     i32ToBytes(tickLower),
+     i32ToBytes(tickUpper)],
+    CLMM_PROGRAM_ID,
+  );
+  return { personalPosition, protocolPosition };
+}
+```
+
+시드 문자열은 항상 온체인 IDL과 [`reference/program-addresses`](/ko/reference/program-addresses)를 통해 다시 확인하세요.
+
+## 생명주기 빠른 참조
+
+| 이벤트 | 생성되는 계정 | 소멸되는 계정 |
+|-------|------------------|---------------------|
+| `CreatePool` | `poolState`, `observation`, `token_0_vault`, `token_1_vault` | — |
+| `OpenPosition[WithToken22Nft]` | NFT mint + ATA, `personalPosition`, (보통) `protocolPosition`, 필요 시 새 `tickArrayState`(들), 아직 없는 경우 `tickArrayBitmapExtension` | — |
+| `IncreaseLiquidity` | 필요 시 새 `tickArrayState`(들) | — |
+| `DecreaseLiquidity` | — | 틱 항목을 닫을 수 있음 (배열 자체는 아님) |
+| `ClosePosition` | — | NFT mint, `personalPosition` |
+| `SwapV2` | 필요 시 새 `tickArrayState` | — |
+| `CollectRewards` | — | — |
+| `UpdateRewardInfos` | — | — |
+
+틱 배열과 비트맵 extension은 배열 내 어떤 틱도 참조되지 않을 때까지 유지됩니다. SDK와 UI는 참조되지 않는 계정을 닫고 rent를 환불하는 "cleanup" 헬퍼를 제공합니다.
+
+## 어디서 무엇을 읽어야 할까
+
+- **틱 수학 및 범위 메커니즘**: [`products/clmm/ticks-and-positions`](/ko/products/clmm/ticks-and-positions).
+- **Swap 과정 및 수수료 성장 수학**: [`products/clmm/math`](/ko/products/clmm/math).
+- **인스트럭션 계정 목록**: [`products/clmm/instructions`](/ko/products/clmm/instructions).
+- **수수료 및 보상 누적**: [`products/clmm/fees`](/ko/products/clmm/fees).
+- **표준 프로그램 ID 및 시드**: [`reference/program-addresses`](/ko/reference/program-addresses).
+
+출처:
+
+- [`raydium-io/raydium-clmm` — `programs/amm/src/states`](https://github.com/raydium-io/raydium-clmm)

@@ -1,0 +1,334 @@
+---
+title: "Instrucciones CLMM"
+description: "Referencia completa de instrucciones CLMM: ciclo de vida del pool, gestión de posiciones, swap y flujos de recompensas."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/clmm/instructions)
+</Info>
+
+<Info>
+  Esta página se complementa con [`products/clmm/accounts`](/es/products/clmm/accounts) (qué son las cuentas) y [`products/clmm/math`](/es/products/clmm/math) (qué es la matemática). Es la referencia autoritativa para argumentos y orden de cuentas; los layouts de bytes específicos provienen del IDL.
+</Info>
+
+## Inventario de instrucciones
+
+| Grupo | Instrucción | Notas |
+|-------|-------------|-------|
+| Admin | `CreateAmmConfig` | Define un nuevo nivel de comisión. |
+| Admin | `UpdateAmmConfig` | Cambia las tasas en un nivel existente. |
+| Admin | `UpdatePoolStatus` | Pausa/reanuda operaciones en un pool. |
+| Admin | `CreateSupportMintAssociated` | Permite la configuración de extensión de mint Token-2022 para su uso en pools CLMM. |
+| Admin | `CreateOperationAccount` | Inicializa la cuenta de operación a nivel de programa (única vez). |
+| Admin | `UpdateOperationAccount` | Modifica la lista blanca de la cuenta de operación. |
+| Pool | `CreatePool` | Inicializa un pool CLMM vinculado a un `AmmConfig`. |
+| Posición | `OpenPosition` / `OpenPositionV2` / `OpenPositionWithToken22Nft` | Acuña un NFT de posición. `OpenPositionV2` reemplaza a V1 (nuevo layout de cuentas con el slot de extensión de bitmap); `OpenPositionWithToken22Nft` emite el NFT de posición como Token-2022 en lugar de SPL Token. El código nuevo debe usar V2 o la variante Token-2022. |
+| Posición | `IncreaseLiquidity` / `IncreaseLiquidityV2` | Agrega liquidez a una posición existente. |
+| Posición | `DecreaseLiquidity` / `DecreaseLiquidityV2` | Elimina liquidez; recauda comisiones adeudadas. |
+| Posición | `ClosePosition` | Quema el NFT y cierra el `PersonalPositionState`. |
+| Posición | `CloseProtocolPosition` | Admin: retira un PDA `ProtocolPositionState` después de que todos los registros `PersonalPosition` que lo referenciaban han sido cerrados. |
+| Swap | `Swap` / `SwapV2` | Swap de liquidez constante; V2 agrega soporte de vault Token-2022. |
+| Swap | `SwapRouterBaseIn` | Multi-hop, usado por el router. |
+| Comisiones | `CollectProtocolFee` | Barrido admin de comisiones de protocolo. |
+| Comisiones | `CollectFundFee` | Barrido admin de comisiones de fondo. |
+| Recompensas | `InitializeReward` | Adjunta un nuevo flujo de recompensas a un pool. |
+| Recompensas | `SetRewardParams` | Cambia la tasa de emisión/fin de una recompensa existente. |
+| Recompensas | `UpdateRewardInfos` | Liquida el crecimiento de recompensas al momento actual (llamado por cualquier swap / cambio de posición). |
+| Recompensas | `TransferRewardOwner` | Transfiere la autoridad que puede configurar o recargar un flujo de recompensas. |
+| Recompensas | `CollectRemainingRewards` | Después del `end_time` de un flujo de recompensas, barre cualquier token no asignado de vuelta al financiador. |
+| Utilidad | `InitTickArray` | Inicializa una cuenta de tick-array (frecuentemente incluida junto con `OpenPosition`). |
+
+La mayoría de las instrucciones solo para admin (`CreateAmmConfig`, `UpdateAmmConfig`, `UpdatePoolStatus`, `CreateSupportMintAssociated`, `CreateOperationAccount`, `UpdateOperationAccount`, `CloseProtocolPosition`) están protegidas por la clave pública `admin` codificada en el programa. Las instrucciones admin de flujo de recompensas (`TransferRewardOwner`, `CollectRemainingRewards`) están protegidas por el financiador de la recompensa, no por el admin del programa.
+
+El sufijo V2 significa "soporta Token-2022 en vaults / NFT, requiere slot de extensión de bitmap". El SDK elige V2 por defecto para nuevos pools.
+
+## `CreatePool`
+
+**Argumentos**
+
+```
+sqrt_price_x64: u128           // precio inicial
+open_time:      u64            // swaps rechazados antes de este tiempo
+```
+
+**Cuentas (resumen)**
+
+| # | Nombre | W | S | Notas |
+|---|--------|---|---|-------|
+| 1 | `pool_creator` | W | S | |
+| 2 | `amm_config` |   |   | Nivel de comisión elegido. |
+| 3 | `pool_state` | W |   | `init` aquí. |
+| 4 | `token_mint_0` |   |   | Ordenado. |
+| 5 | `token_mint_1` |   |   | |
+| 6 | `token_vault_0` | W |   | `init` aquí, propiedad del PDA de autoridad del pool. |
+| 7 | `token_vault_1` | W |   | |
+| 8 | `observation_state` | W |   | `init` aquí. |
+| 9 | `tick_array_bitmap_extension` | W |   | `init` aquí (V2). |
+| 10 | `token_program` |   |   | |
+| 11 | `token_program_2022` |   |   | |
+| 12 | `system_program`, `rent` |   |   | |
+
+**Precondiciones**
+
+- `token_mint_0 < token_mint_1` por orden de bytes.
+- `amm_config.disable_create_pool == false`.
+- Los mints no son rechazados por la lista de permitidos de extensión Token-2022.
+
+**Postcondiciones**
+
+- `pool_state.sqrt_price_x64 = sqrt_price_x64`, `tick_current = floor(log_{1.0001}(price))`.
+- `pool_state.liquidity = 0` (aún no hay posiciones).
+
+## `OpenPositionV2` / `OpenPositionWithToken22Nft`
+
+Crea una nueva posición dentro de un pool existente.
+
+**Argumentos**
+
+```
+tick_lower_index: i32
+tick_upper_index: i32
+tick_array_lower_start_index: i32
+tick_array_upper_start_index: i32
+liquidity:  u128              // L deseado (o 0 para usar los montos a continuación)
+amount_0_max: u64
+amount_1_max: u64
+with_metadata: bool           // escribir metadatos NFT (Metaplex)
+base_flag: Option<bool>       // true = ajustar a amount0; false = ajustar a amount1
+```
+
+**Cuentas (resumen)**
+
+| # | Nombre | W | S |
+|---|--------|---|---|
+| 1 | `payer` | W | S |
+| 2 | `position_nft_owner` |   |   |
+| 3 | `position_nft_mint` | W | S (keypair) |
+| 4 | `position_nft_account` | W |   | ATA del propietario para el NFT. |
+| 5 | `metadata_account` | W |   | Metaplex (opcional, si `with_metadata`). |
+| 6 | `pool_state` | W |   |
+| 7 | `protocol_position` | W |   | Creado si es la primera posición en este rango. |
+| 8 | `tick_array_lower` | W |   | Creado si no está inicializado. |
+| 9 | `tick_array_upper` | W |   | Igual. |
+| 10 | `personal_position` | W |   | Creado aquí. |
+| 11 | `token_account_0`, `token_account_1` | W |   | ATAs de origen del usuario. |
+| 12 | `token_vault_0`, `token_vault_1` | W |   | |
+| 13 | `rent`, `system_program`, `token_program` |   |   | |
+| 14 | `associated_token_program` |   |   | |
+| 15 | `metadata_program` |   |   | Opcional. |
+| 16 | `token_program_2022` |   |   | V2. |
+| 17 | `vault_0_mint`, `vault_1_mint` |   |   | V2. |
+| 18 | `tick_array_bitmap_extension` | W |   | V2 (si se toca). |
+
+**Matemática** — ver [`products/clmm/math`](/es/products/clmm/math). Dado `base_flag`, el programa resuelve `liquidity` o `(amount_0_max, amount_1_max)` en el `L` real y los montos de tokens realmente consumidos.
+
+**Precondiciones**
+
+- `tick_lower < tick_upper`, ambos múltiplos de `pool.tick_spacing`, dentro de `[MIN_TICK, MAX_TICK]`.
+- Los tick arrays requeridos se pasan e inicializan (o se crean aquí mediante CPI `InitTickArray` en la transacción).
+- El usuario tiene al menos `amount_0_max` y `amount_1_max` en los ATAs de origen.
+
+**Postcondiciones**
+
+- `personal_position` existe, `liquidity` configurado, `fee_growth_inside_last` tomado como instantánea.
+- `protocol_position.liquidity += L` y actualizadas las instantáneas de crecimiento de comisiones.
+- Entradas del tick-array en `tick_lower` y `tick_upper` actualizadas (`liquidity_gross += L`, `liquidity_net ± L`).
+- `pool_state.liquidity += L` si la posición está en rango (`tick_lower ≤ tick_current < tick_upper`).
+
+**Errores comunes** — `InvalidTickIndex`, `NotApproved`, `ZeroAmountSpecified`, `TransactionTooLarge` (si hay demasiados tick arrays).
+
+## `IncreaseLiquidityV2`
+
+Agrega liquidez a una posición ya abierta.
+
+**Argumentos**
+
+```
+liquidity: u128
+amount_0_max: u64
+amount_1_max: u64
+base_flag: Option<bool>
+```
+
+**Cuentas** — como `OpenPosition` sin el mint del NFT (la posición ya existe; el NFT se pasa como el ATA del propietario que tiene 1 token).
+
+**Efecto**
+
+- Transfiere `amount_0_actual` / `amount_1_actual` del usuario → vaults.
+- Incrementa `personal_position.liquidity`, `protocol_position.liquidity`, `pool_state.liquidity` (si está en rango).
+- **Recauda las comisiones y recompensas adeudadas desde el último toque** y las acredita en `tokens_fees_owed_{0,1}` / `reward_amount_owed`. Esas se pagan únicamente en `DecreaseLiquidity` o `CollectReward`, no al aumentar.
+
+## `DecreaseLiquidityV2`
+
+Elimina liquidez de una posición.
+
+**Argumentos**
+
+```
+liquidity: u128
+amount_0_min: u64
+amount_1_min: u64
+```
+
+**Cuentas** — misma estructura que `IncreaseLiquidity`.
+
+**Efecto**
+
+- Calcula `(amount_0, amount_1)` para el `L` eliminado dado el `sqrt_price_x64` actual.
+- Liquida las comisiones/recompensas acumuladas desde el último toque, igual que `IncreaseLiquidity`.
+- Transfiere `amount_0 + fees_owed_0` y `amount_1 + fees_owed_1` fuera de los vaults al usuario.
+- Decrementa los contadores de liquidez; si el nuevo `personal_position.liquidity == 0`, la posición es elegible para `ClosePosition`.
+
+**Slippage** — `amount_0_min` y `amount_1_min` son los mínimos que el usuario acepta neto de las comisiones de transferencia Token-2022 en el lado de salida.
+
+## `ClosePosition`
+
+Quema el NFT de posición y cierra `PersonalPositionState`.
+
+**Precondiciones**
+
+- `personal_position.liquidity == 0`.
+- `tokens_fees_owed_{0,1} == 0`.
+- Todos los contadores de recompensa `reward_amount_owed == 0`.
+
+(Es decir, primero recaudar todo y reducir a cero.)
+
+**Efecto**
+
+- Quema el NFT.
+- Cierra la cuenta del mint del NFT y la cuenta `personal_position`, reembolsando la renta al `payer`.
+
+## `SwapV2`
+
+Recorre la curva de liquidez; entrada exacta *o* salida exacta según `is_base_input`.
+
+**Argumentos**
+
+```
+amount: u64                  // entrada si is_base_input=true, salida de lo contrario
+other_amount_threshold: u64  // mínimo de salida o máximo de entrada
+sqrt_price_limit_x64: u128   // límite duro; 0 ⇒ sin límite
+is_base_input: bool
+```
+
+**Cuentas (resumen)**
+
+| # | Nombre | W | S | Notas |
+|---|--------|---|---|-------|
+| 1 | `payer` |   | S | |
+| 2 | `amm_config` |   |   | |
+| 3 | `pool_state` | W |   | |
+| 4 | `input_token_account` | W |   | |
+| 5 | `output_token_account` | W |   | |
+| 6 | `input_vault` | W |   | |
+| 7 | `output_vault` | W |   | |
+| 8 | `observation_state` | W |   | |
+| 9 | `token_program` |   |   | |
+| 10 | `token_program_2022` |   |   | V2. |
+| 11 | `memo_program` |   |   | V2 (requerido para algunas rutas Token-2022). |
+| 12 | `input_vault_mint`, `output_vault_mint` |   |   | V2. |
+| 13 | `tick_array_bitmap_extension` (opcional) | W |   | Si el swap avanza hacia la extensión. |
+| 14+ | `tick_array` (restantes) | W |   | Suficientes arrays para abarcar el rango esperado del recorrido. |
+
+Los llamadores pasan una lista ordenada de tick arrays que cubren el recorrido esperado del swap; el programa usa tantos como necesite. El SDK calcula esta lista mediante `PoolUtils.computeAmountOutFormat` o el endpoint de cotización de la API.
+
+**Precondiciones**
+
+- `pool_state.status` permite swap.
+- `now >= open_time`.
+- `sqrt_price_limit_x64` está en el lado correcto de `sqrt_price_x64` para la dirección.
+
+**Errores comunes** — `ExceededSlippage`, `SqrtPriceLimitOverflow`, `TickArrayNotFound`, `LiquidityInsufficient`.
+
+## `CollectProtocolFee` / `CollectFundFee`
+
+Forma idéntica al `CollectProtocolFee` / `CollectFundFee` de CPMM. El firmante debe coincidir con `AmmConfig.owner` / `AmmConfig.fund_owner`. Barre las comisiones de protocolo/fondo acumuladas de los vaults del pool hacia un destinatario, poniendo a cero los campos correspondientes `PoolState.protocol_fees_*` / `fund_fees_*`.
+
+## `InitializeReward`
+
+Agrega un nuevo flujo de recompensas a un pool. Se pueden tener hasta 3 flujos activos al mismo tiempo.
+
+**Argumentos**
+
+```
+open_time:     u64
+end_time:      u64
+emissions_per_second_x64: u128   // Q64.64
+```
+
+**Cuentas**
+
+| # | Nombre | W | S |
+|---|--------|---|---|
+| 1 | `reward_funder` | W | S |
+| 2 | `funder_token_account` | W |   |
+| 3 | `amm_config` |   |   |
+| 4 | `pool_state` | W |   |
+| 5 | `operation_state` |   |   | PDA de estado de operación CLMM que controla la creación de recompensas. |
+| 6 | `reward_token_mint` |   |   |
+| 7 | `reward_token_vault` | W |   | `init` aquí. |
+| 8 | `reward_token_program` |   |   |
+| 9 | `system_program`, `rent` |   |   |
+
+**Precondiciones**
+
+- Menos de 3 flujos actualmente activos en el pool.
+- El financiador deposita `total_emission = emissions_per_second × (end_time − open_time)` en tokens de recompensa en el vault como parte de esta instrucción.
+- Mint de recompensa en la lista blanca según `operation_state`.
+
+## `SetRewardParams`
+
+Extiende, recarga o cambia la tasa de emisión en un flujo de recompensas existente. Típicamente llamado por el creador del pool o el multisig de Raydium. Las restricciones viven en la cadena: generalmente puedes extender `end_time` o aumentar las emisiones, pero no reducirlas retroactivamente. Revisa la lista de propietarios de `operation_state`.
+
+## `UpdateRewardInfos`
+
+Contabilidad pura — liquida `reward_growth_global_x64` al tiempo actual multiplicando `emissions_per_second × Δt / liquidity`. Llamado internamente por cada instrucción que toca la liquidez. Se expone como instrucción independiente porque actores externos (UIs, cranks) a veces quieren activarla.
+
+## `CollectReward`
+
+El propietario de la posición reclama los tokens de recompensa adeudados.
+
+**Cuentas**
+
+| # | Nombre | W | S |
+|---|--------|---|---|
+| 1 | `nft_owner` |   | S |
+| 2 | `nft_account` |   |   | ATA del propietario que contiene el NFT de posición. |
+| 3 | `personal_position` | W |   |
+| 4 | `pool_state` | W |   |
+| 5 | `protocol_position` | W |   |
+| 6 | `reward_token_vault` | W |   |
+| 7 | `recipient_token_account` | W |   |
+| 8 | `token_program` |   |   |
+| 9 | `token_program_2022` |   |   |
+
+**Efecto**
+
+- Liquida el crecimiento de recompensas (mismo patrón que las comisiones).
+- Transfiere el monto adeudado al ATA destinatario, pone a cero `reward_amount_owed[i]`.
+
+## Matriz de cambios de estado
+
+| Instrucción | `pool.liquidity` | `pool.fee_growth_global` | `pool.reward_growth_global` | `personal_position.liquidity` | Tick array |
+|-------------|------------------|---------------------------|------------------------------|--------------------------------|------------|
+| `CreatePool` | 0 | 0 | — | — | — |
+| `OpenPosition` | + si en rango | — | — | nuevo | agregar liquidity_gross/net |
+| `IncreaseLiquidity` | + si en rango | liquidar adeudado | liquidar adeudado | + | ajustar |
+| `DecreaseLiquidity` | − si en rango | liquidar adeudado | liquidar adeudado | − | ajustar |
+| `ClosePosition` | — | — | — | destruido | — |
+| `SwapV2` | ± en cruces | + | — | — | cruzar y voltear exterior |
+| `UpdateRewardInfos` | — | — | + | — | — |
+| `CollectReward` | — | — | liquidar adeudado | — | — |
+
+## Dónde continuar
+
+- [`products/clmm/code-demos`](/es/products/clmm/code-demos) — ejemplos ejecutables en TypeScript.
+- [`products/clmm/fees`](/es/products/clmm/fees) — detalles sobre la acumulación de comisiones y recompensas.
+- [`reference/error-codes`](/es/reference/error-codes) — tabla completa de errores Anchor de CLMM.
+
+Fuentes:
+
+- [`raydium-io/raydium-clmm` — `programs/amm/src/instructions`](https://github.com/raydium-io/raydium-clmm)
+- Raydium SDK v2 — `@raydium-io/raydium-sdk-v2`

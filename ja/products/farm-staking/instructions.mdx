@@ -1,0 +1,267 @@
+---
+title: "Farm / Staking 命令"
+description: "CreateFarm、Deposit、Withdraw、Harvest、AddReward / SetRewards / RestartRewards、WithdrawReward — farm v3、v5、v6 全体の命令インターフェース。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/farm-staking/instructions)
+</Info>
+
+<Info>
+  Farm 命令はバージョン固有です。v6 の `Deposit` は v5 のファームでは呼び出せず、その逆も同様です。SDK はファームのプログラムオーナーを読み取ってディスパッチします。オンチェーン CPI の場合は、事前に正しいプログラム ID を選択する必要があります。
+</Info>
+
+## 命令一覧
+
+| 目的 | v3 | v5 | v6 |
+|---------|----|----|----|
+| ファームを作成する | `CreateFarm` | `CreateFarm` | `CreateFarm` |
+| ユーザー台帳を追加する（暗黙的な場合あり） | `CreateUserLedger` | `CreateAssociatedLedger` | `Deposit` に統合 |
+| ステーク | `Deposit` | `Deposit` | `Deposit` |
+| アンステーク | `Withdraw` | `Withdraw` | `Withdraw` |
+| 報酬のみを請求する | 非対応（`Deposit 0` を使用） | 非対応（`Deposit 0` を使用） | `Harvest` |
+| 作成後に報酬ストリームを追加する | 非対応 | `AddReward` | `AddReward` |
+| 既存の報酬ストリームを編集する | 非対応 | `SetRewards` | `SetRewards` |
+| end_time 後に報酬を再開する | 非対応 | `RestartRewards` | `RestartRewards` |
+| 未請求の報酬予算を引き出す（管理者） | 非対応 | `WithdrawReward` | `WithdrawReward` |
+
+v3 と v5 では、ステーク量を変えずに報酬を請求する標準的な方法は `amount = 0` で `Deposit` を呼び出すことです。プログラムはこれを純粋な清算として扱います。v6 では明確さのために明示的な `Harvest` が導入されました。
+
+SDK はこれらすべてを `raydium.farm.deposit({ ... })` などの形で抽象化しています。以下のセクションでは、命令を手動で構築する必要がある開発者（アグリゲーター、モニタリングツール、SDK 拡張機能）向けに、基礎となるアカウントリストを説明します。
+
+## `CreateFarm`（v6）
+
+新しい v6 ファームを作成します。
+
+**引数**
+
+```
+reward_info_count: u8               // 作成時の報酬ストリーム数（1..=5）
+reward_infos: [
+  {
+    open_time:            u64,
+    end_time:             u64,
+    emission_per_second_x64: u128,   // Q64.64
+    mint:                 Pubkey,    // 報酬 mint
+    token_program:        Pubkey,    // SPL または Token-2022
+  }
+]
+```
+
+**アカウント**（`reward_info_count = 1` の場合、簡略版）
+
+| # | 名前 | W | S | 備考 |
+|---|------|---|---|-------|
+| 1 | `creator` | W | S | レントを支払い、ファームを所有する。 |
+| 2 | `farm_state` | W |   | 新しい `FarmState` アカウント。 |
+| 3 | `farm_authority` |   |   | PDA `[farm_id]`。 |
+| 4 | `staking_mint` |   |   | |
+| 5 | `staking_vault` | W |   | オーソリティの ATA または PDA ボールトとして作成される。 |
+| 6 | `staking_token_program` |   |   | |
+| 7 | `reward_mint` |   |   | |
+| 8 | `reward_vault` | W |   | 初期予算を受け取る。 |
+| 9 | `reward_token_program` |   |   | |
+| 10 | `reward_sender_ata` | W |   | 報酬 mint に対するクリエイターの ATA。この命令によってドレインされる。 |
+| 11 | `system_program` |   |   | |
+| 12 | `token_program` |   |   | |
+| 13 | `associated_token_program` |   |   | |
+| 14 | `rent` |   |   | |
+
+**事前条件**
+
+- `open_time > now`、`end_time > open_time`。
+- `creator` の ATA が報酬 mint に対して少なくとも `emission_per_second_x64 × (end_time − open_time) / 2^64` を保有している。
+- `staking_mint` にフリーズオーソリティがないか、フリーズオーソリティが無効になっている。
+
+**事後条件**
+
+- `FarmState` が初期化され、`total_staked = 0`。
+- 報酬ボールトに全ストリーム予算が入金される。
+- クリエイターの報酬 ATA がその金額分ドレインされる。
+
+## `Deposit`（v6）
+
+ステーキング mint の `amount` をステークします。
+
+**引数**
+
+```
+amount: u64
+```
+
+**アカウント**
+
+| # | 名前 | W | S |
+|---|------|---|---|
+| 1 | `user` | W | S |
+| 2 | `user_ledger` | W |   |
+| 3 | `farm_state` | W |   |
+| 4 | `farm_authority` |   |   |
+| 5 | `staking_vault` | W |   |
+| 6 | `user_staking_ata` | W |   |
+| 7..(7+n) | `reward_vault_{i}` | W |   |
+| ... | `user_reward_ata_{i}` | W |   |
+| last−2 | `system_program` |   |   |
+| last−1 | `token_program` |   |   |
+| last | `associated_token_program` |   |   |
+
+`user_ledger` が存在しない場合、SDK は `CreateAccount` 形式の命令を先頭に追加します。v6 プログラムはシステムプログラムアカウントが提供されれば遅延作成も可能です。残余アカウントのパターン: ライブな報酬ごとに `(reward_vault, user_reward_ata)` を追加し、清算が支払いを実行できるようにします。
+
+**効果**
+
+1. 遅延更新式を使って各ライブ報酬ストリームの `reward_per_share_x64[i]` を更新する。
+2. `pending_i = user_ledger.deposited × reward_per_share_x64[i] / 2^64 − user_ledger.reward_debts[i]` を計算する。
+3. `reward_vault_{i}` から `user_reward_ata_{i}` へ `pending_i` を転送する。
+4. `user_staking_ata` から `staking_vault` へステーキング mint の `amount` を転送する。
+5. `user_ledger.deposited += amount` を更新し、`reward_debts[i]` を再スナップショットする。
+6. `farm_state.total_staked += amount` を更新する。
+
+**事前条件**
+
+- 真のステークには `amount > 0`（v6 では `amount = 0` を禁止 — 請求のみには `Harvest` を使用）。
+- `user_staking_ata` が少なくとも `amount` を保有している。
+- 各ライブ報酬ボールトがこのユーザーに対して保留中の金額を少なくとも保有している。
+
+## `Withdraw`（v6）
+
+`amount` をアンステークします。
+
+**引数**
+
+```
+amount: u64
+```
+
+**アカウント** — `Deposit` と同一。
+
+**効果** — `Deposit` と同じ清算を行い、その後ステーキング mint をユーザーに返す: `staking_vault → user_staking_ata`。`total_staked` と `user_ledger.deposited` の両方が減少する。
+
+**事前条件**
+
+- `amount ≤ user_ledger.deposited`。
+- ファームが一時停止されていない。
+
+## `Harvest`（v6）
+
+ステーク量を変えずに保留中の報酬を請求します。
+
+**引数** — なし。
+
+**アカウント** — `Deposit` と同じ。ステーキング側の移動なし。
+
+**効果** — `reward_per_share_x64[i]` を更新し、`pending_i` を支払い、`reward_debts[i]` を再スナップショットする。`total_staked` や `deposited` への変更なし。
+
+## `AddReward`（v5/v6）
+
+未使用スロットがある既存のファームに新しい報酬ストリームを追加します。
+
+**引数**
+
+```
+reward_info: {
+  open_time:            u64,
+  end_time:             u64,
+  emission_per_second_x64: u128,
+  mint:                 Pubkey,
+  token_program:        Pubkey,
+}
+```
+
+**事前条件**
+
+- 空きスロットが存在する（v6 では `reward_info_count < 5`、v5 では `< 2`）。
+- `open_time ≥ now`（将来でも可）または `open_time < now` はプログラムバージョンが許可する場合のみ有効 — v6 は許可、v5 は不可。
+
+**事後条件**
+
+- 新しいストリームがインデックス `reward_info_count` に初期化され、`reward_info_count++`。
+- 報酬ボールトに呼び出し元の ATA からの全ストリーム予算が入金される。
+
+**よくあるエラー** — mint が既存のスロットと重複する場合は `RewardAlreadyExists`。
+
+## `SetRewards`（v5/v6）
+
+既存の報酬ストリームを延長またはトップアップします。mint は変更できません。`end_time` を短縮することはできません。実行中に `emission_per_second_x64` を下げることはできません。
+
+**引数**
+
+```
+reward_index:         u8
+new_open_time:        u64,
+new_end_time:         u64,
+new_emission_per_second_x64: u128,
+```
+
+**事前条件**
+
+- ストリームがまだ実行中（`reward_state == 1`）。
+- `new_end_time ≥ current end_time`。
+- 必要な追加予算 `(new_emission × new_duration − already_emissioned)` が送信者の ATA に存在し、命令によって報酬ボールトに転送される。
+
+v5 では、同等の呼び出しは引数セットが小さい `SetRewards`（ライブストリームでの秒間変更なし）です。
+
+## `RestartRewards`（v5/v6）
+
+`end_time` 経過後にストリームを再開します。概念的には、既にスロットを持つ mint に対する `AddReward` と同じです。
+
+**引数** — そのインデックスの `AddReward` と同一の形式。
+
+**事前条件**
+
+- `reward_state == 2`（終了済み）。
+- 呼び出し元がスロットの `reward_sender`（v6）またはファームの `owner`（v5）であること。
+
+## `WithdrawReward`（v5/v6）
+
+ストリームが終了し、すべてのステーカーがハーベストする機会を得た後、未請求の報酬ボールト残高を管理者が引き出します。
+
+**引数**
+
+```
+reward_index: u8
+```
+
+**事前条件**
+
+- ストリームが終了している（`reward_state == 2`）。
+- `reward_total_emissioned == reward_claimed + vault_balance`（現在未払いのものがない）。
+
+**効果** — 残額を `reward_sender_ata` に移動する。プログラムはステーカーにまだ保留中の請求がある状態での引き出しを防ぎません。管理者は遅延しているステーカーの代わりにハーベストするか、ステーカー自身がハーベストするのを待つことが想定されています。早期に引き出した場合、ユーザーは未請求の報酬にアクセスできなくなります。**早期に呼び出さないでください。**
+
+## v5 の相違点
+
+- `Deposit` / `Withdraw` は v6 と同じ形式ですが、最大 2 つの報酬スロットを使用し、`reward_per_share` は `u128`（異なる基数の固定小数点）です。
+- `CreateAssociatedLedger` は最初の `Deposit` の前に必要な別個の呼び出しです。v6 ではこれが統合されました。
+- `AddReward` は利用可能ですが、`Harvest` はありません（`Deposit 0` を使用）。
+
+## v3 の相違点
+
+- 単一の報酬ストリーム。`AddReward` なし、第 2 スロットなし。
+- `Deposit 0` が唯一の請求方法です。
+- 最初の `Deposit` の前に `CreateUserLedger` を呼び出す必要があります。
+
+## 状態変化マトリックス
+
+| 命令 | `total_staked` | `user.deposited` | `reward_per_share` | 報酬ボールト |
+|-------------|----------------|------------------|---------------------|----------------|
+| `CreateFarm` | 0 | — | 0 | クリエイターが入金 |
+| `Deposit(n)` | +n | +n | 更新 | −保留中（支払済み） |
+| `Withdraw(n)` | −n | −n | 更新 | −保留中 |
+| `Harvest` | — | — | 更新 | −保留中 |
+| `AddReward` | — | — | — | +新しい予算 |
+| `SetRewards` | — | — | — | +差分予算 |
+| `RestartRewards` | — | — | — | +予算 |
+| `WithdrawReward` | — | — | — | −残額 |
+
+## 次のステップ
+
+- [`products/farm-staking/code-demos`](/ja/products/farm-staking/code-demos) — TypeScript サンプル。
+- [`products/farm-staking/accounts`](/ja/products/farm-staking/accounts) — `FarmState` / `UserLedger` / `UserStake` レイアウト。
+- [`reference/error-codes`](/ja/reference/error-codes) — farm エラー列挙型。
+
+出典:
+
+- [Raydium SDK v2 `Farm` モジュール](https://github.com/raydium-io/raydium-sdk-V2)
+- Raydium farm プログラムソース（v3 / v5 / v6）

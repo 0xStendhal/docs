@@ -1,0 +1,307 @@
+---
+title: "AMM v4 指令"
+description: "每個 AMM v4 指令的參數、所需的池子帳戶與 OpenBook 帳戶，以及各指令的前置/後置條件。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/amm-v4/instructions)
+</Info>
+
+<Info>
+  AMM v4 指令統一需要**池子端**（AMM v4 程式帳戶）與**市場端**（綁定市場的 OpenBook 帳戶）。缺少或不匹配其中任一組帳戶都會導致交易回滾。以下帳戶清單為清晰起見使用 Raydium SDK 的欄位名稱；底層 IDL 有時使用 `serum_*` 前綴。
+</Info>
+
+## 指令總覽
+
+| 類別 | 指令 | 備註 |
+|-------|-------------|-------|
+| 池子生命週期 | `Initialize` | 舊版，已由 `Initialize2` 取代。 |
+| 池子生命週期 | `Initialize2` | 目前的建池指令（仍可使用；UI 預設對新池使用 CPMM）。 |
+| 池子生命週期 | `PreInitialize` | 在 `Initialize2` 之前預先分配 OpenBook open-orders / target-orders 帳戶。 |
+| 流動性 | `Deposit` | 增加流動性，獲得 LP。 |
+| 流動性 | `Withdraw` | 燒毀 LP，按比例取回兩側代幣。 |
+| 兌換 | `SwapBaseIn` | 精確輸入兌換（完整路徑：vaults + OpenBook）。 |
+| 兌換 | `SwapBaseOut` | 精確輸出兌換（完整路徑）。 |
+| 兌換 | `SwapBaseInV2` | 精確輸入兌換，繞過 OpenBook，僅使用 vaults，帳戶更少。 |
+| 兌換 | `SwapBaseOutV2` | 精確輸出兌換，繞過 OpenBook。 |
+| 維護 | `MonitorStep` | Crank：刷新 OpenBook，重新發布網格。 |
+| 維護 | `SetParams` | 管理員：修改池子參數。 |
+| 維護 | `WithdrawPnl` | 將累積的協議 PnL 轉入 PnL 擁有者帳戶。 |
+| 維護 | `WithdrawSrm` | 舊版：提取部分早期市場累積的 SRM 返傭。 |
+| 維護 | `AdminCancelOrders` | 管理員：取消池子在 OpenBook 上的所有訂單。 |
+| 維護 | `MigrateToOpenBook` | 將 Serum-v3 池子重新綁定至 OpenBook。歷史性指令。 |
+| 維護 | `CreateConfigAccount` | 管理員：初始化程式層級的 `AmmConfig` PDA。 |
+| 維護 | `UpdateConfigAccount` | 管理員：修改程式層級的設定參數。 |
+| 診斷 | `SimulateInfo` | SDK / 客戶端使用的唯讀報價輔助工具。 |
+
+SDK 僅為面向使用者的指令提供建構器。維護指令通常由 Raydium keeper 呼叫。
+
+## `Initialize2`
+
+啟動一個綁定至現有 OpenBook 市場的新 AMM v4 池子。
+
+**參數**
+
+```
+nonce:        u8
+open_time:    u64
+init_pc_amount:   u64
+init_coin_amount: u64
+```
+
+**帳戶**（可寫 `W`，簽名 `S`）
+
+| # | 名稱 | W | S | 備註 |
+|---|------|---|---|-------|
+| 1 | `token_program` |   |   | SPL Token。 |
+| 2 | `system_program` |   |   | |
+| 3 | `rent` |   |   | |
+| 4 | `amm` | W |   | `AmmInfo` 帳戶（seeded key）。 |
+| 5 | `amm_authority` |   |   | 程式 PDA。 |
+| 6 | `amm_open_orders` | W |   | OpenBook `OpenOrders`（seeded）。 |
+| 7 | `lp_mint` | W |   | |
+| 8 | `coin_mint` |   |   | |
+| 9 | `pc_mint` |   |   | |
+| 10 | `pool_coin_token_account` | W |   | |
+| 11 | `pool_pc_token_account` | W |   | |
+| 12 | `pool_withdraw_queue` | W |   | |
+| 13 | `pool_target_orders_account` | W |   | |
+| 14 | `pool_lp_token_account` | W |   | 建立者的 LP ATA。 |
+| 15 | `pool_temp_lp_token_account` | W |   | 暫存帳戶。 |
+| 16 | `market_program` |   |   | OpenBook 程式。 |
+| 17 | `market` |   |   | OpenBook 市場。 |
+| 18 | `user_wallet` | W | S | 建立者。支付租金並提供初始存款。 |
+| 19 | `user_token_coin` | W |   | |
+| 20 | `user_token_pc` | W |   | |
+
+**後置條件**
+
+- `lp_supply = sqrt(init_coin_amount × init_pc_amount) − INIT_BURN`，其中 `INIT_BURN` ≈ 100 個 LP 單位不會進入流通。
+- OpenBook 訂單**尚未**發布；第一次 `MonitorStep` 才會發布初始網格。
+
+**常見錯誤** — `InvalidInput`（精度不匹配、未排序）、`NotApproved`、OpenBook 端 `InvalidMarketState`。
+
+## `Deposit`
+
+增加流動性。
+
+**參數**
+
+```
+max_coin_amount: u64
+max_pc_amount:   u64
+base_side:       u64    // 0 = 以 coin 為基準，1 = 以 pc 為基準
+// （某些 SDK 變體也接受 other_amount_min）
+```
+
+**帳戶**（簡略）
+
+| # | 名稱 | W | S |
+|---|------|---|---|
+| 1 | `token_program` |   |   |
+| 2 | `amm` | W |   |
+| 3 | `amm_authority` |   |   |
+| 4 | `amm_open_orders` |   |   |
+| 5 | `amm_target_orders` | W |   |
+| 6 | `lp_mint` | W |   |
+| 7 | `pool_coin_token_account` | W |   |
+| 8 | `pool_pc_token_account` | W |   |
+| 9 | `market` |   |   |
+| 10 | `user_coin_token_account` | W |   |
+| 11 | `user_pc_token_account` | W |   |
+| 12 | `user_lp_token_account` | W |   |
+| 13 | `user_owner` |   | S |
+
+**數學原理** — 標準按比例計算。SDK 使用池子的*有效*準備金（vaults + 在書上的），計算出對應給定 LP 金額的 coin/pc 配對，並與 `max_*` 比較。若任一側超過上限，則以 `ExceededSlippage` 回滾。
+
+## `Withdraw`
+
+燒毀 LP，取回兩側代幣。
+
+**參數**
+
+```
+amount: u64    // 要燒毀的 LP 數量
+```
+
+**帳戶** — 與 `Deposit` 類似，方向相反；`lp_mint` 可寫以進行燒毀，使用者 ATA 為接收方。在執行按比例計算之前，內部會先執行類似 `MonitorStep` 的從 OpenBook 結算步驟，以確保使用最新的準備金進行贖回。
+
+## `SwapBaseIn`
+
+精確輸入兌換。始終為 **AMM 路徑**兌換（不經由 OpenBook 撮合路由）。
+
+<Note>
+  **新程式碼請使用 V2 變體。** 由於 AMM v4 不再向 OpenBook 共享流動性，V1 進入點（`SwapBaseIn`、`SwapBaseOut`）——仍需完整的 OpenBook 帳戶集進行驗證——在功能上已屬多餘。新的整合應使用 [`SwapBaseInV2` / `SwapBaseOutV2`](#swapbaseinv2-swapbaseoutv2)，帳戶清單更精簡，是目前的標準執行路徑。V1 形式在此記錄僅供參考，以及用於解讀現有的鏈上交易。
+</Note>
+
+**參數**
+
+```
+amount_in:            u64
+minimum_amount_out:   u64
+```
+
+**帳戶**（簡略）
+
+| # | 名稱 | W | S |
+|---|------|---|---|
+| 1 | `token_program` |   |   |
+| 2 | `amm` | W |   |
+| 3 | `amm_authority` |   |   |
+| 4 | `amm_open_orders` | W |   |
+| 5 | `amm_target_orders` | W |   |
+| 6 | `pool_coin_token_account` | W |   |
+| 7 | `pool_pc_token_account` | W |   |
+| 8 | `market_program` |   |   |
+| 9 | `market` | W |   |
+| 10 | `market_bids` | W |   |
+| 11 | `market_asks` | W |   |
+| 12 | `market_event_queue` | W |   |
+| 13 | `market_coin_vault` | W |   |
+| 14 | `market_pc_vault` | W |   |
+| 15 | `market_vault_signer` |   |   |
+| 16 | `user_source_token_account` | W |   |
+| 17 | `user_dest_token_account` | W |   |
+| 18 | `user_owner` |   | S |
+
+**數學原理** — 參見 [`products/amm-v4/math`](/zh-Hant/products/amm-v4/math)。
+
+**前置條件**
+
+- `amm.status` 允許兌換（狀態位元遮罩的第 0 位未設定）。
+- `amm.state_data.pool_open_time <= now`。
+- `amount_in > 0`。
+- `user_source_token_account` 持有至少 `amount_in`。
+
+**後置條件**
+
+- 使用者減少 `amount_in` 的來源代幣，獲得 `amount_out ≥ minimum_amount_out` 的目標代幣。
+- `state_data.swap_*_in_amount` 與 `swap_*_out_amount` 累加（用於分析）。
+- `need_take_pnl_*` 按協議費用份額累加。
+
+**常見錯誤** — `ExceededSlippage`、`InvalidInput`、`InvalidStatus`、`InvalidMarket`。
+
+## `SwapBaseOut`
+
+精確輸出，`SwapBaseIn` 的反向操作。帳戶相同。
+
+**參數**
+
+```
+max_amount_in: u64
+amount_out:    u64
+```
+
+## `SwapBaseInV2` / `SwapBaseOutV2`
+
+**完全跳過 OpenBook 帳戶**的兌換變體進入點。數學計算與 V1 路徑完全相同，但帳戶清單縮減為僅 AMM 端：
+
+| # | 名稱 | W | S |
+|---|------|---|---|
+| 1 | `token_program` |   |   |
+| 2 | `amm` | W |   |
+| 3 | `amm_authority` |   |   |
+| 4 | `amm_open_orders` |   |   |
+| 5 | `pool_coin_token_account` | W |   |
+| 6 | `pool_pc_token_account` | W |   |
+| 7 | `user_source_token_account` | W |   |
+| 8 | `user_dest_token_account` | W |   |
+| 9 | `user_owner` |   | S |
+
+池子的有效準備金仍會計入發布在 OpenBook 上的代幣，因此報價數學不變。當您不需要在同一交易中執行 OpenBook crank 時，使用 V2 可節省計算資源並避免傳遞市場帳戶。Raydium 路由器在透過 AMM v4 路由時始終使用 V2 形式。
+
+參數與 V1 形式相同（`SwapBaseInV2` 為 `amount_in / minimum_amount_out`；`SwapBaseOutV2` 為 `max_amount_in / amount_out`）。
+
+## `MonitorStep`（舊版 / 無效）
+
+<Note>
+  **已不再執行 crank。** AMM v4 不再向 OpenBook 共享流動性，因此 `MonitorStep` 已無事可做——池子沒有任何已發布的訂單需要結算、取消或替換。該指令保留在鏈上程式中以維持向後相容性，但 Raydium keeper 已不再呼叫它。手動呼叫它實際上是無操作（除了刷新歸零狀態之外），整合者不需要使用它。
+</Note>
+
+此指令最初用於執行池子與 OpenBook 的互動 crank。
+
+**參數**
+
+```
+plan_order_limit:   u16
+place_order_limit:  u16
+cancel_order_limit: u16
+```
+
+**帳戶** — 兌換所需的所有帳戶，加上管理性的 OpenBook 帳戶。
+
+**原始效果**（實際上已不再適用）：
+
+- 結算任何已成交的訂單（其收益透過 OpenBook CPI 從 `market_coin_vault`/`market_pc_vault` 移入池子的 vaults）。
+- 取消價格或數量不再符合 `target_orders` 的過期訂單。
+- 發布新訂單以縮小 `target_orders` 與 `amm_open_orders` 之間的差距。
+
+無需許可。任何帳戶都可以呼叫；歷史上 Raydium keeper 會定期執行此操作。
+
+## `WithdrawPnl` / `TakePnl`
+
+管理員提取累積的協議費用。
+
+**參數**
+
+- `WithdrawPnl` 不接受參數；它讀取 `need_take_pnl_*` 並移動對應的精確金額。
+
+**帳戶**（簡略）
+
+| # | 名稱 | W | S |
+|---|------|---|---|
+| 1 | `token_program` |   |   |
+| 2 | `amm` | W |   |
+| 3 | `amm_authority` |   |   |
+| 4 | `amm_config` |   |   |
+| 5 | `amm_open_orders` | W |   |
+| 6 | `pool_coin_token_account` | W |   |
+| 7 | `pool_pc_token_account` | W |   |
+| 8 | `pnl_coin_token_account` | W |   | 接收方，儲存於 `AmmConfig`。 |
+| 9 | `pnl_pc_token_account` | W |   |
+| 10 | `pnl_owner` |   | S | 管理員多簽。 |
+| 11 | `market_program` |   |   |
+| 12 | `market` | W |   |
+| 13 | `market_event_queue` | W |   |
+| 14 | `market_coin_vault` | W |   |
+| 15 | `market_pc_vault` | W |   |
+| 16 | `market_vault_signer` |   |   |
+
+**效果**
+
+- 將 `need_take_pnl_coin` 從 `pool_coin_token_account` 轉入 `pnl_coin_token_account`。
+- pc 端同理。
+- 將 `need_take_pnl_coin` 與 `need_take_pnl_pc` 歸零。
+
+由於累積的 PnL 已從不變量中排除，因此準備金不會改變。
+
+## `SetParams`
+
+管理員參數變更：狀態位元遮罩、訂單網格深度、數量波動、費率（罕見）等。由 Raydium 多簽呼叫。參數為 `param: u8` 標籤加上 payload，類似 CPMM 的 `UpdateAmmConfig`。
+
+## 狀態變更矩陣
+
+| 指令 | `lp_mint` 供應量 | Vaults | PnL 計數器 | OpenBook |
+|-------------|------------------|--------|--------------|----------|
+| `Initialize2` | 初始供應量鑄造給建立者 | `+ init_coin_amount`，`+ init_pc_amount` | 0 | OpenOrders 建立 |
+| `Deposit` | + | + 兩側 | — | 結算成交 |
+| `Withdraw` | − | − 兩側 | — | 結算成交 |
+| `SwapBaseIn` | — | + 輸入，− 輸出 | + pnl 份額 | 可能重新發布網格 |
+| `SwapBaseOut` | — | + 輸入，− 輸出 | + pnl 份額 | 可能重新發布網格 |
+| `MonitorStep` | — | 結算成交 | — | 取消 / 發布 |
+| `WithdrawPnl` | — | − （pnl 已提取） | 0 | — |
+| `SetParams` | — | — | — | — |
+
+## 下一步
+
+- [`products/amm-v4/code-demos`](/zh-Hant/products/amm-v4/code-demos) — 兌換與 LP 流程的 TypeScript 範例。
+- [`products/amm-v4/fees`](/zh-Hant/products/amm-v4/fees) — `WithdrawPnl` 詳情與費用分配。
+- [`reference/error-codes`](/zh-Hant/reference/error-codes) — 前向參考表（AMM v4 錯誤列於該頁面）。
+
+來源：
+
+- [Raydium AMM 程式 — `raydium-io/raydium-amm`](https://github.com/raydium-io/raydium-amm)
+- Raydium SDK v2 `Liquidity` 模組
+- OpenBook 程式 — 市場端的帳戶驗證

@@ -1,0 +1,288 @@
+---
+title: "Cuentas CPMM"
+description: "Todas las PDAs y cuentas compartidas que toca un pool CPMM: PoolState, AmmConfig, authority, LP mint, token vaults y el ring buffer de observaciones."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/cpmm/accounts)
+</Info>
+
+<Info>
+  El Program ID y las seeds de PDA para CPMM se listan canónicamente en [`reference/program-addresses`](/es/reference/program-addresses). Esta página se centra en **para qué sirve cada cuenta y los invariantes que mantiene**, no en las direcciones fijas.
+</Info>
+
+## Las seis cuentas de un pool CPMM
+
+Cada pool CPMM está descrito por completo mediante seis direcciones derivadas del programa (PDAs) bajo el programa CPMM, más una cuenta `AmmConfig` compartida a la que hace referencia. Una vez que tienes los dos mints, puedes derivar todo de forma determinista sin tocar la red.
+
+| Cuenta | Seed(s) | Owner | Propósito |
+|--------|---------|-------|-----------|
+| `authority` | `"vault_and_lp_mint_auth_seed"` | CPMM | El firmante de cada movimiento de vault y de cada mint/burn de LP. Compartida entre **todos** los pools CPMM. |
+| `poolState` | `"pool"`, `ammConfig`, `token0Mint`, `token1Mint` | CPMM | El struct de estado del pool: par de mints, balances de vault, supply de LP, acumulación de fees, puntero de observación. |
+| `lpMint` | `"pool_lp_mint"`, `poolState` | SPL Token | El token LP del pool. Supply = total de LP en circulación. Mint authority = la PDA de authority del CPMM. |
+| `vault0` | `"pool_vault"`, `poolState`, `token0Mint` | SPL Token / Token-2022 | Guarda el balance de token0 del pool. Propiedad de la PDA de authority. |
+| `vault1` | `"pool_vault"`, `poolState`, `token1Mint` | SPL Token / Token-2022 | Guarda el balance de token1 del pool. Propiedad de la PDA de authority. |
+| `observation` | `"observation"`, `poolState` | CPMM | Ring buffer de muestras de precio usado para el TWAP. Se escribe en cada swap. |
+
+Y la config compartida:
+
+| Cuenta | Seed(s) | Owner | Propósito |
+|--------|---------|-------|-----------|
+| `ammConfig` | `"amm_config"`, `index: u16` | CPMM | Almacena las tasas de fee de trade/protocolo/fondo/creador y las claves de administración. Una por "fee tier". El PoolState se vincula a una en el momento de creación y no puede cambiarla después. |
+
+## Derivar un pool a partir solo de dos mints
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const CPMM_PROGRAM_ID = new PublicKey(
+  "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
+); // mainnet — see reference/program-addresses
+
+function u16ToBytes(n: number): Buffer {
+  const b = Buffer.alloc(2);
+  b.writeUInt16BE(n);
+  return b;
+}
+
+// token0 < token1 by byte order. Getting this wrong yields a valid PDA
+// that points at a nonexistent pool.
+function sortMints(a: PublicKey, b: PublicKey): [PublicKey, PublicKey] {
+  return Buffer.compare(a.toBuffer(), b.toBuffer()) < 0 ? [a, b] : [b, a];
+}
+
+export function deriveCpmmAccounts(
+  mintA: PublicKey,
+  mintB: PublicKey,
+  ammConfigIndex = 0,
+) {
+  const [token0Mint, token1Mint] = sortMints(mintA, mintB);
+
+  const [ammConfig] = PublicKey.findProgramAddressSync(
+    [Buffer.from("amm_config"), u16ToBytes(ammConfigIndex)],
+    CPMM_PROGRAM_ID,
+  );
+  const [authority] = PublicKey.findProgramAddressSync(
+    [Buffer.from("vault_and_lp_mint_auth_seed")],
+    CPMM_PROGRAM_ID,
+  );
+  const [poolState] = PublicKey.findProgramAddressSync(
+    [
+      Buffer.from("pool"),
+      ammConfig.toBuffer(),
+      token0Mint.toBuffer(),
+      token1Mint.toBuffer(),
+    ],
+    CPMM_PROGRAM_ID,
+  );
+  const [lpMint] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_lp_mint"), poolState.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+  const [vault0] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_vault"), poolState.toBuffer(), token0Mint.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+  const [vault1] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_vault"), poolState.toBuffer(), token1Mint.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+  const [observation] = PublicKey.findProgramAddressSync(
+    [Buffer.from("observation"), poolState.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+
+  return {
+    ammConfig,
+    authority,
+    poolState,
+    lpMint,
+    token0Mint,
+    token1Mint,
+    vault0,
+    vault1,
+    observation,
+  };
+}
+```
+
+<Tip>
+  **Siempre ordena los mints antes de derivar la PDA del pool.** La seed hashea los dos mints en orden de bytes, no en el orden del usuario. Dos pools con `(A, B)` y `(B, A)` colisionarían on-chain — el ordenamiento es la forma en que el programa hace el mapeo canónico.
+</Tip>
+
+## Layouts de cuentas
+
+Las definiciones completas en Rust se encuentran en el código fuente de [`raydium-cp-swap`](https://github.com/raydium-io/raydium-cp-swap). Los campos que se muestran a continuación son los que leerás desde una integración.
+
+### `PoolState`
+
+```rust
+// programs/cp-swap/src/states/pool.rs
+pub struct PoolState {
+    pub amm_config: Pubkey,               // binds this pool to an AmmConfig
+    pub pool_creator: Pubkey,             // who ran initialize
+    pub token_0_vault: Pubkey,            // == vault0 PDA
+    pub token_1_vault: Pubkey,            // == vault1 PDA
+
+    pub lp_mint: Pubkey,
+    pub token_0_mint: Pubkey,
+    pub token_1_mint: Pubkey,
+
+    pub token_0_program: Pubkey,          // SPL Token or Token-2022 program
+    pub token_1_program: Pubkey,
+
+    pub observation_key: Pubkey,          // == observation PDA
+    pub auth_bump: u8,
+    pub status: u8,                       // bitmask: deposit | withdraw | swap
+    pub lp_mint_decimals: u8,
+    pub mint_0_decimals: u8,
+    pub mint_1_decimals: u8,
+
+    pub lp_supply: u64,                   // mirrors lp_mint supply
+    pub protocol_fees_token_0: u64,
+    pub protocol_fees_token_1: u64,
+    pub fund_fees_token_0: u64,
+    pub fund_fees_token_1: u64,
+
+    pub open_time: u64,                   // unix; swaps rejected before this
+    pub recent_epoch: u64,
+
+    // Creator-fee state (added after the original layout):
+    pub creator_fee_on: u8,               // 0=BothToken, 1=OnlyToken0, 2=OnlyToken1
+    pub enable_creator_fee: bool,
+    pub padding1: [u8; 6],
+    pub creator_fees_token_0: u64,
+    pub creator_fees_token_1: u64,
+
+    pub padding: [u64; 28],
+}
+```
+
+Qué leer realmente:
+
+- **`lp_supply`** — el mirror interno del pool del supply total del LP mint. Úsalo para el cálculo de participaciones LP; el valor debería coincidir con el supply on-chain del mint, pero leerlo desde `PoolState` evita un fetch de cuenta adicional.
+- **`protocol_fees_token{0,1}`**, **`fund_fees_token{0,1}`** — fees *acumulados* aún no transferidos. No afectan al precio del swap; permanecen en los vaults hasta que se llama a `CollectProtocolFee` / `CollectFundFee`.
+- **`status`** — un bitmask que controla si `Swap`, `Deposit`, `Withdraw` están permitidos. Lo actualiza el admin mediante `UpdatePoolStatus`. El SDK lo comprueba antes de construir una transacción; si realizas CPI directamente, compruébalo tú mismo.
+- **`token0_program` / `token1_program`** — el token program al que hacer CPI para cada vault. Uno puede ser el SPL Token clásico y el otro Token-2022; son independientes.
+- **`open_time`** — un timestamp Unix. Los swaps anteriores a este tiempo fallan. Los depósitos están permitidos antes de `open_time` para que el pool pueda ser sembrado.
+- **`creator_fee_on` / `enable_creator_fee`** — juntos controlan si el fee opcional de creador está activo para este pool y de qué lado del swap se recauda. `enable_creator_fee == false` elimina completamente la ruta de fee de creador. Cuando está habilitado, `creator_fee_on` selecciona: `0` = cobrar fee del token que sea el input del swap (`BothToken`); `1` = cobrar fee solo de `token_0` (omitir en swaps `token_1 → token_0`); `2` = cobrar fee solo de `token_1`. Se establece al crear el pool mediante `InitializeWithPermission`; no puede cambiarse después.
+- **`creator_fees_token_{0,1}`** — fees de creador acumulados, recogidos mediante `CollectCreatorFee`.
+
+### `AmmConfig`
+
+```rust
+pub struct AmmConfig {
+    pub bump: u8,
+    pub disable_create_pool: bool,
+    pub index: u16,                       // matches the seed
+    pub trade_fee_rate: u64,              // e.g., 2500 = 0.25%
+    pub protocol_fee_rate: u64,           // fraction of trade fee to protocol
+    pub fund_fee_rate: u64,               // fraction of trade fee to fund
+    pub create_pool_fee: u64,             // paid once at init (in SOL or token)
+    pub protocol_owner: Pubkey,           // can call CollectProtocolFee
+    pub fund_owner: Pubkey,               // can call CollectFundFee
+    pub creator_fee_rate: u64,            // optional pool-creator fee rate (1/1_000_000 of volume)
+    pub padding: [u64; 15],
+}
+```
+
+Tres cosas a tener en cuenta:
+
+1. **`trade_fee_rate` está denominado en unidades de `1/1_000_000`**, así que `2500` significa 0.25%. Cada otra tasa está denominada en unidades de `1/1_000_000` del **trade fee** (no del volumen). La aritmética completa está en [`products/cpmm/fees`](/es/products/cpmm/fees).
+2. **`index` es un `u16`**, por lo que el hash de seed usa 2 bytes big-endian. Un error de un byte en el orden de bytes es un bug habitual de integración.
+3. **`AmmConfig` es inmutable a nivel de pool.** Un pool apunta a un `AmmConfig` en el momento de creación y nunca cambia. Los cambios de fee se propagan porque el pool lee la config en cada swap — pero el pool no puede moverse entre fee tiers.
+
+Una nota sobre los fees de creador: CPMM también admite un fee opcional por pool almacenado en el `PoolState` (no en `AmmConfig`). Lo habilita el creador al inicializar el pool y se le paga a través de `CollectCreatorFee`. Consulta [`products/cpmm/fees`](/es/products/cpmm/fees) para conocer la mecánica de distribución.
+
+### `Permission`
+
+Una pequeña cuenta de control de acceso usada por `InitializeWithPermission`. El programa CPMM admite una ruta de creación de pool con permisos para que otros programas (por ejemplo, LaunchLab al graduar un token a CPMM) puedan demostrar que tienen derecho a crear un pool contra un `AmmConfig` determinado.
+
+```rust
+pub struct Permission {
+    pub authority: Pubkey,    // who is allowed to call InitializeWithPermission
+    pub padding: [u64; 8],
+}
+```
+
+La PDA de Permission es creada por el admin del CPMM mediante `CreatePermissionPda` y revocada mediante `ClosePermissionPda`. Los usuarios finales no interactúan con esta cuenta directamente — es fontanería para flujos entre programas.
+
+### Vaults y Token-2022
+
+`vault0` y `vault1` son propiedad de la PDA de authority del CPMM, y su token-program owner (`token_program`) es SPL Token o Token-2022, determinado en la creación del pool según el programa del mint. El pool maneja ambos casos de forma transparente — pasas el token-program ID correcto para cada lado en las cuentas de la instrucción `Swap` / `Deposit` / `Withdraw`.
+
+Extensiones de Token-2022 relevantes para CPMM:
+
+- **Transfer fee.** Aplicado por el mint en cada transferencia. El pool está en el lado receptor para depósitos de `SwapBaseInput` y en el lado emisor para retiros. El programa calcula el monto **neto** que llega al vault y ajusta la curva en consecuencia. Consulta [`algorithms/token-2022-transfer-fees`](/es/algorithms/token-2022-transfer-fees).
+- **Permanent delegate.** El delegado puede transferir tokens fuera de los vaults del pool. Esta es una suposición de confianza sobre la authority del mint, no sobre el pool. Documéntalo para los LPs.
+- **Transfer hook.** Soportado; las cuentas extra del hook deben incluirse en la lista de cuentas de la instrucción. El SDK las resuelve desde el mint.
+- **Default account state = Frozen.** La creación de LP falla a menos que la ATA del usuario haya sido descongelada explícitamente.
+
+Extensiones que el programa CPMM rechaza al crear el pool (para mantener la seguridad del cálculo de la curva):
+
+- **Non-transferable.**
+- **Confidential-transfer.**
+- **Group/Group-member.**
+
+La lista completa de extensiones validadas se encuentra en el código fuente de CP-Swap en `utils/token.rs` y puede restringirse con el tiempo.
+
+### Observation
+
+La cuenta de observación es un ring buffer de entradas `ObservationState`, cada una almacenando un `block_timestamp` y un **precio acumulado**. En cada swap el programa agrega una nueva observación si ha transcurrido suficiente tiempo desde la última. Los TWAPs se calculan leyendo dos observaciones y dividiendo `Δacumulado / Δtiempo`.
+
+```rust
+// OBSERVATION_NUM is hardcoded in the program to 100.
+pub const OBSERVATION_NUM: usize = 100;
+
+pub struct Observation {
+    pub block_timestamp:              u64,
+    pub cumulative_token_0_price_x32: u128,   // Q32.32, top 64 bits left for overflow
+    pub cumulative_token_1_price_x32: u128,
+}
+
+pub struct ObservationState {
+    pub initialized:           bool,
+    pub observation_index:     u16,                            // circular index
+    pub pool_id:               Pubkey,
+    pub observations:          [Observation; OBSERVATION_NUM], // 100 entries
+    pub last_update_timestamp: u64,                            // timestamp of the most recent append
+    pub padding:               [u64; 3],
+}
+```
+
+El ring buffer tiene capacidad para **100 observaciones**. Cada observación ocupa 40 bytes, por lo que el array solo supone 4,000 bytes; la PDA `ObservationState` completa tiene alrededor de 4,100 bytes incluyendo los campos circundantes y el discriminador.
+
+Dos reglas para los consumidores:
+
+- **No uses una sola observación como precio.** Es un valor *acumulado*, no un precio spot. Usa dos de ellas para calcular un TWAP.
+- **Elige observaciones con al menos un bloque de separación.** Los swaps dentro del mismo bloque pueden no producir una nueva observación; leer registros consecutivos puede devolver el mismo.
+
+Más matemáticas en [`products/clmm/accounts`](/es/products/clmm/accounts).
+
+## Ciclo de vida de las cuentas
+
+| Evento | Cuentas creadas | Cuentas destruidas |
+|--------|-----------------|--------------------|
+| `Initialize` | `poolState`, `lpMint`, `vault0`, `vault1`, `observation` | — |
+| `Deposit` | — (puede crear la ATA de LP del usuario) | — |
+| `Withdraw` | — | — |
+| `Swap` | — (puede crear la ATA de destino del usuario) | — |
+| `CollectProtocolFee` | — | — |
+| `CollectFundFee` | — | — |
+| `UpdatePoolStatus` | — | — |
+
+Los pools CPMM y sus PDAs **nunca se cierran**. Incluso con liquidez cero, el `poolState` permanece. Esto es deliberado: volver a sembrar el mismo pool más adelante preserva su buffer histórico de observaciones y su derivación de PDA permanece estable.
+
+## Dónde leer qué
+
+- **Listas de cuentas de instrucciones** (cuáles de las anteriores son writable/signer para cada instrucción): [`products/cpmm/instructions`](/es/products/cpmm/instructions).
+- **Semántica de acumulación de fees**: [`products/cpmm/fees`](/es/products/cpmm/fees).
+- **Matemáticas de swap / regla de actualización de observaciones**: [`products/cpmm/math`](/es/products/cpmm/math).
+- **Seeds canónicas / program IDs**: [`reference/program-addresses`](/es/reference/program-addresses).
+
+Fuentes:
+
+- [`raydium-io/raydium-cp-swap` — PoolState, AmmConfig, ObservationState](https://github.com/raydium-io/raydium-cp-swap)

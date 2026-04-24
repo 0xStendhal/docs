@@ -1,0 +1,258 @@
+---
+title: "Создание фарма"
+description: "Развёртывание фарма на Raydium для поощрения держателей LP: выбор версии, расписание наград, пополнение хранилищ и мониторинг."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/user-flows/create-farm)
+</Info>
+
+<Info>
+  Фарм распределяет reward mint среди пользователей, которые стейкают определённый staking mint (обычно LP-токен). На этой странице описан полный процесс развёртывания фарма: выбор подходящей версии, проектирование расписания наград, пополнение хранилищ и мониторинг фарма после запуска. Farm v6 — актуальное поколение и единственная версия, принимающая создание новых фармов.
+</Info>
+
+## Когда создавать фарм
+
+Фармы — инструмент стимулирования. Вы разворачиваете фарм, когда:
+
+- Нужно привлечь ликвидность в конкретный пул (например, вы запустили токен с CPMM-пулом и хотите нарастить TVL).
+- Вы хотите вознаграждать LP сверх нативных комиссий за своп.
+- Вы DAO, распределяющее токены казначейства среди пользователей, поддерживающих протокол.
+
+Фарм избыточен, если комиссии за своп в пуле уже обеспечивают привлекательный APR сам по себе. В таком случае пусть пул работает независимо — дополнительные стимулы лишь перекачивают стоимость из вашего казначейства в «наёмную» ликвидность.
+
+## Что вам потребуется
+
+- **Staking mint**: LP-токен существующего CPMM/AMM v4-пула, NFT программы позиций CLMM или любой другой SPL-минт, который вы хотите разрешить стейкать пользователям.
+- **Reward mint(ы)**: от 1 до 5 минтов для распределения. Как правило, токен вашего проекта; могут также включать токены партнёрских проектов или стейблкоины.
+- **Бюджет наград**: количество × продолжительность. Фарм на 30 дней, раздающий 100 000 токенов (~3 333 в день), требует наличия этих токенов в кошельке заранее.
+- **Кошелёк**: ~0.1 SOL на ренту создания фарма + создание ATA + приоритетные комиссии.
+
+Farm v6 поддерживает Token-2022 минты (как staking, так и reward). Farm v3/v5 — нет.
+
+## Выбор версии фарма
+
+| Версия | Статус | Применение |
+|--------|--------|------------|
+| v3 | Устаревшая | Новые фармы не создаются; существующие продолжают работать для harvest/withdraw |
+| v5 | Устаревшая | Новые фармы не создаются; существующие продолжают работать |
+| v6 | Актуальная | Все новые фармы |
+
+**Всегда используйте v6.** UI создаёт только v6; хелперы SDK для создания по умолчанию используют v6.
+
+## Проектирование расписания наград
+
+Для каждого reward mint:
+
+- **Emission rate** (наград в секунду). Рассчитывайте исходя из ожидаемого суммарного стейка и целевого APR.
+- **Start time**: Unix-секунды; может быть «сейчас» или запланировано на будущее.
+- **End time**: start + продолжительность. Типично: 30–90 дней. Короткие периоды (1 неделя) воспринимаются как незначительные; длинные (1 год) замораживают капитал.
+- **Reward amount**: `emission rate × duration`.
+
+### Расчёт APR
+
+Целевой APR = `годовое значение наград / ожидаемый TVL`. Рассуждая в обратном направлении:
+
+```
+Expected TVL:        $1,000,000
+Target APR:          20%
+Annual reward value: $200,000
+Farm duration:       60 days
+60-day reward value: $200,000 × 60/365 = $32,877
+At reward mint price $0.50, that's 65,753 tokens over 60 days.
+Emission rate:       65,753 / (60 × 86400) ≈ 0.0127 tokens/sec
+```
+
+Если фактический TVL окажется иным (выше или ниже ожидаемого), реальный APR будет отличаться. Большинство запусков фармов переоценивают TVL и получают более высокий APR, чем планировалось — не всегда плохо, но затратно для бюджета.
+
+### Несколько потоков наград
+
+Farm v6 поддерживает до 5 одновременных потоков наград на один фарм. Полезно для:
+
+- **Двойных стимулов** (ваш токен + токен партнёра): у каждого своя emission rate, start/end и минт.
+- **Поэтапных стимулов**: поток, стартующий позже, чтобы продлить фарм без повышения текущего APR.
+
+Каждый поток независим — времена start/end не обязаны совпадать.
+
+## Пошаговое руководство через UI
+
+На [raydium.io/farms/create](https://raydium.io/farms/create/):
+
+1. **Выберите staking mint.** Вставьте адрес LP-минта; UI автоматически найдёт соответствующий пул.
+2. **Reward mint(ы).** Добавьте от 1 до 5. Для каждого укажите адрес, общее количество наград, время начала и окончания.
+3. **Проверьте.** UI показывает расчётный APR исходя из текущего TVL, суммарный бюджет, разбивку по каждой награде.
+4. **Подтвердите.** Подписываются две транзакции: первая создаёт фарм и reward-хранилища; вторая пополняет хранилища из вашего кошелька.
+5. **Индексация.** Фарм появляется на странице фармов Raydium в течение 5 минут.
+
+## Программное руководство
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({ connection, owner, cluster: "mainnet" });
+
+// 1. The staking mint — an LP token, for example.
+const stakingMint = new PublicKey("FbJpd8yhrGGayv73jg2JcfnfE6fVwhZ2g4PQEjVUXdxF");
+
+// 2. Reward configurations.
+const rewardMint1 = await raydium.token.getTokenInfo("4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R"); // RAY
+const rewardMint2 = await raydium.token.getTokenInfo("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"); // USDC
+
+const now     = Math.floor(Date.now() / 1000);
+const oneDay  = 86400;
+
+const rewardInfos = [
+  {
+    mint:          rewardMint1,
+    openTime:      new BN(now + 60),                  // start in 1 min
+    endTime:       new BN(now + 30 * oneDay),         // 30 days
+    perSecond:     new BN("10000"),                   // 0.00001 RAY/sec (assuming 9 decimals)
+  },
+  {
+    mint:          rewardMint2,
+    openTime:      new BN(now + 60),
+    endTime:       new BN(now + 60 * oneDay),         // 60 days
+    perSecond:     new BN("100"),                     // 0.0001 USDC/sec (6 decimals)
+  },
+];
+
+// 3. Create farm.
+const { execute, extInfo } = await raydium.farm.create({
+  poolInfo:       { lpMint: { address: stakingMint.toBase58(), decimals: 6 } } as any,
+  rewardInfos,
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 600_000, microLamports: 50_000 },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Farm ID:", extInfo.farmId.toBase58());
+```
+
+SDK берёт на себя:
+
+- Создание FarmState PDA
+- Выведение reward vault PDA
+- Создание хранилищ и перевод reward-токенов в них (финансируется из вашего кошелька)
+- Установку состояния reward_per_share в ноль
+
+## Мониторинг фарма
+
+### Прогресс стейкинга
+
+```ts
+const farm = await raydium.farm.fetchFarmInfo({ farmId });
+console.log("Total staked:",     farm.totalStaked.toString());
+console.log("Live rewards:");
+for (const r of farm.rewardInfos) {
+  if (r.rewardState !== 1) continue;
+  const remainingSec = Number(r.endTime) - Math.floor(Date.now() / 1000);
+  console.log("  ", r.rewardMint.toBase58(), "ends in", remainingSec, "s");
+}
+```
+
+### Фактический APR
+
+```ts
+const stakeTvl = Number(farm.totalStaked) * lpPriceUsd / 1e<decimals>;
+let apr = 0;
+for (const r of farm.rewardInfos) {
+  if (r.rewardState !== 1) continue;
+  const annualRewardTokens = Number(r.perSecond) * 365 * 86400 / 1e<decimals>;
+  const annualRewardUsd    = annualRewardTokens * rewardPriceUsd(r.rewardMint);
+  apr += annualRewardUsd / stakeTvl;
+}
+console.log("Current APR:", (apr * 100).toFixed(2), "%");
+```
+
+### Остаток наград в хранилище
+
+```ts
+const rewardVault = farm.rewardInfos[0].rewardVault;
+const balance     = await connection.getTokenAccountBalance(rewardVault);
+console.log("Rewards remaining:", balance.value.uiAmountString);
+```
+
+## Пополнение и продление
+
+Если вы хотите продлить работающий фарм:
+
+```ts
+await raydium.farm.addReward({
+  farmId,
+  rewardMint: mint1,
+  extraAmount: new BN(1_000_000_000),   // 1 reward token
+  newEndTime: new BN(currentEndTime + 30 * oneDay),  // extend 30 days
+  txVersion: TxVersion.V0,
+});
+```
+
+Это увеличивает баланс хранилища и продлевает время окончания. Emission rate остаётся прежним, если вы явно не измените его через `setRewards`.
+
+Если фарм **завершился** (все потоки наград прошли своё end time), используйте `restartRewards`:
+
+```ts
+await raydium.farm.restartRewards({
+  farmId,
+  newRewardInfos: [
+    { mint: mint1, openTime: ..., endTime: ..., perSecond: ... },
+    // ...
+  ],
+  txVersion: TxVersion.V0,
+});
+```
+
+## Возврат неиспользованных наград
+
+Если вы пополнили хранилище на сумму больше, чем было фактически эмитировано (например, фарм завершился досрочно, потому что весь стейк был выведен), вы можете вернуть остаток:
+
+```ts
+await raydium.farm.withdrawReward({
+  farmId,
+  rewardMint: mint1,
+  txVersion:  TxVersion.V0,
+});
+```
+
+Доступно только администратору фарма (кошельку, создавшему его). Выполняется только после наступления `endTime` потока наград.
+
+## Подводные камни
+
+### 1. Недостаточно пополненное хранилище
+
+Если `perSecond × duration > баланс хранилища`, фарм иссякнет раньше end time. Учёт на цепочке продолжится (показывая теоретические ожидающие награды), но harvest пользователей будет завершаться ошибкой, потому что хранилище пусто. Всегда пополняйте хранилище до полного бюджета заранее.
+
+### 2. Неверный staking mint
+
+Создание фарма против неправильного LP-минта необратимо без закрытия фарма. Проверьте дважды: staking mint должен быть LP-токеном пула, который вы хотите стимулировать.
+
+### 3. Фарм — это не пул
+
+Новые создатели фармов иногда думают, что фарм также предоставляет ликвидность. Это не так — фарм только распределяет награды пользователям, которые *уже* стейкают. Staking mint должен ссылаться на внешний пул.
+
+### 4. Расчёт в секундах, а не в блоках
+
+Farm v6 использует учёт на основе временных меток. Эмиссия задаётся в `токенах/секунду`; логика на основе слотов неприменима. Сутки — это ровно 86400 секунд эмиссии.
+
+### 5. Токены с комиссией за перевод
+
+Если ваш reward mint имеет комиссию за перевод, каждый harvest оплачивает эту комиссию. Фактический APR для пользователей составит `apr × (1 - transferFee)`. Раскройте эту информацию в описании фарма — пользователи нередко бывают удивлены.
+
+### 6. Позиции CLMM не используют фармы
+
+CLMM имеет собственный встроенный механизм наград (см. [`products/clmm/fees`](/ru/products/clmm/fees)). Не создавайте v6-фарм против NFT-минта позиции CLMM — это не будет работать должным образом. Для стимулов CLMM используйте `raydium.clmm.initRewards`.
+
+## Ссылки
+
+- [`products/farm-staking/overview`](/ru/products/farm-staking/overview) — концепция фарма.
+- [`products/farm-staking/instructions`](/ru/products/farm-staking/instructions) — справочник на уровне инструкций.
+- [`user-flows/claim-rewards`](/ru/user-flows/claim-rewards) — процесс harvest со стороны пользователя.
+- [`algorithms/constant-product`](/ru/algorithms/constant-product) — экономика LP-доли (для расчёта APR).
+
+Источники:
+
+- Raydium SDK v2 `farm.create`.
+- Листинг фармов через эндпоинты `api-v3.raydium.io`.

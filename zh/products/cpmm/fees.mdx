@@ -1,0 +1,208 @@
+---
+title: "CPMM 费用"
+description: "CPMM 如何将交易费用在 LP、协议国库、基金多签和（可选的）流动性池创建者之间进行分配——谁在什么时候收取什么。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/cpmm/fees)
+</Info>
+
+## 四种费用等级
+
+CPMM 交易费用从用户的输入金额中扣除，并分配到最多四个目的地：
+
+1. **LP 费用** — 留在金库中并增长 `k`。通过销毁 LP 代币隐式认领。
+2. **协议费用** — 累计到 `PoolState.protocol_fees_token*` 计数器；由 `protocol_owner` 签名者通过 `CollectProtocolFee` 提取。
+3. **基金费用** — 累计到 `PoolState.fund_fees_token*`；由 `fund_owner` 签名者通过 `CollectFundFee` 提取。
+4. **创建者费用**（可选）— 按池累计；由流动性池创建者通过 `CollectCreatorFee` 提取。仅当流动性池初始化时设置了非零创建者费率时才生效。
+
+四项中的三项（LP、协议、基金）由池的 `AmmConfig` 管理。创建者费率存储在 `PoolState` 本身上，并在流动性池创建时固定。
+
+## 费率与单位
+
+所有四种费率均为 `u64` 类型，单位为 `1 / FEE_RATE_DENOMINATOR`，其中 `FEE_RATE_DENOMINATOR = 1_000_000`。
+
+- **`trade_fee_rate`** 是**交易量**的分数。`2500` ⇒ 用户输入金额的 0.25%。
+- **`protocol_fee_rate`**、**`fund_fee_rate`**、**`creator_fee_rate`** 是**交易费用**的分数，而非交易量的分数。`120_000` ⇒ 交易费用的 12%。
+
+主网上 `AmmConfig[index=0]`（"标准" 0.25% 池）的默认参数供参考：
+
+| 字段 | 值 | 实际百分比 |
+|-------|-------|-------------------|
+| `trade_fee_rate` | `2500` | 交易量的 0.25% |
+| `protocol_fee_rate` | `120000` | 交易费用的 12% ≈ **交易量的 0.030%** |
+| `fund_fee_rate` | `40000` | 交易费用的 4% ≈ **交易量的 0.010%** |
+| `creator_fee_rate` | `0`（默认） | 0% |
+| → LP 费用实际 | | **交易量的 0.210%** |
+
+因此，在针对 `AmmConfig[0]` 进行 \$1,000 的 swap 时：总交易费用 \$2.50，其中 \$2.10 归 LP，\$0.30 归协议，\$0.10 归基金，\$0 归创建者。
+
+请通过 `GET https://api-v3.raydium.io/main/cpmm-config` 确认当前主网值——费率由管理员可变更，应实时读取而非硬编码。
+
+## 分配逻辑（代码层面）
+
+```rust
+// From raydium-cp-swap/programs/cp-swap/src/states/curve.rs, paraphrased:
+
+const FEE_RATE_DENOMINATOR_VALUE: u64 = 1_000_000;
+
+pub struct FeeBreakdown {
+    pub amount_in_after_fee: u64,
+    pub trade_fee:     u64,
+    pub protocol_fee:  u64,
+    pub fund_fee:      u64,
+    pub creator_fee:   u64,
+}
+
+fn take_fee(
+    amount: u64,
+    trade_rate: u64,
+    protocol_rate: u64,
+    fund_rate: u64,
+    creator_rate: u64,
+) -> FeeBreakdown {
+    let trade_fee =
+        ((amount as u128) * (trade_rate as u128))
+            .div_ceil(FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+
+    let protocol_fee = (trade_fee as u128 * protocol_rate as u128
+                        / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+    let fund_fee     = (trade_fee as u128 * fund_rate as u128
+                        / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+    let creator_fee  = (trade_fee as u128 * creator_rate as u128
+                        / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+
+    FeeBreakdown {
+        amount_in_after_fee: amount - trade_fee,
+        trade_fee,
+        protocol_fee,
+        fund_fee,
+        creator_fee,
+    }
+}
+```
+
+注意：
+
+- `trade_fee` 向**上**取整，以确保池不会少收费用。
+- 子分配向**下**取整，使其总和永远不超过交易费用（余额归 LP 份额）。
+- `lp_fee = trade_fee − protocol_fee − fund_fee − creator_fee` 是隐式的——它是留在曲线中的交易费用部分。
+
+## "已累计"费用与曲线的交互
+
+一个重要的细节：**协议、基金和创建者部分的交易费用在物理上留在金库中**，直到调用各自的 `Collect*` 指令。但它们被排除在曲线对金库余额的视图之外。
+
+一次 swap 后的具体情况：
+
+```
+raw_vault_0_balance = getTokenAccountBalance(vault_0).amount
+                    = lp_entitled + protocol_fees_token0
+                      + fund_fees_token0 + creator_fees_token0
+
+curve_x = raw_vault_0_balance − (protocol_fees_token0
+                                  + fund_fees_token0
+                                  + creator_fees_token0)
+```
+
+程序在执行 `k' ≥ k` 时使用 `curve_x`（以及类似的 `curve_y`）。这就是非 LP 费用在**不**膨胀 LP 份额的情况下到达其目的地的方式。
+
+你在设计时应考虑以下影响：
+
+- **基于原始余额进行报价是错误的。** 如果你基于 `getTokenAccountBalance` 构建报价器，你会持续高估池将兑现的价格。请始终减去已累计的费用，或通过 `SwapBaseInput` / API 进行模拟。
+- **`CollectProtocolFee` 不会改变价格。** 它将代币移出金库*并*将 `protocol_fees_token*` 计数器归零，因此 `curve_x` 和 `curve_y` 保持不变。
+- **LP 费用不会累计到计数器。** 它们隐式包含在金库余额中。LP 对已累计 LP 费用的权益通过销毁 LP 代币行使（即通过 `Withdraw`）——不存在 `CollectLpFee`。
+
+## 与 Token-2022 转账费用的交互
+
+Token-2022 转账费用由**铸币账户（mint）**而非 CPMM 执行。它们作用于每次代币转账——swap、存款、提款以及 `Collect*` 提取。CPMM 的交易费用计算基于**实际到达金库的金额**，即扣除输入铸币的转账费用（如有）后的净额。
+
+因此，在最坏情况下，用户在一次精确输入的 swap 中需支付三种不同的税：
+
+1. 输入铸币的转账费用（`amount_in` 的部分，归铸币的费用权威）。
+2. 池的 `trade_fee`（按上述方式分配）。
+3. 输出铸币的转账费用（`amount_out` 的部分，归铸币的费用权威）。
+
+SDK 的报价器会将三者都考虑在内，因此 `minimum_amount_out` 以用户实际收到的金额为单位。如果你自行编写报价器，请模拟该行为，否则你的滑点检查将系统性地过于宽松。
+
+详细推导请参见 [`algorithms/token-2022-transfer-fees`](/zh/algorithms/token-2022-transfer-fees)。
+
+## 创建者费用
+
+创建者费用是可选的，且按池设置，而非按费用等级设置：
+
+- **在 `Initialize` 时启用**，通过指令数据中的标志。费率直接设置在 `PoolState` 上。
+- **受上限限制**，由 CPMM 程序中管理员管理的上限约束（截至撰写本文时，上限为交易费用的 10%，即 `creator_fee_rate ≤ 100_000`；设置前请对照程序源码验证）。
+- **通过 `CollectCreatorFee` 提取**，由 `PoolState.pool_creator` 签名。
+- **创建后不支持禁用。** 如果创建者想取消费用，必须将其永久设为零；更换签名者需要管理员迁移。
+
+创建者费用是 Raydium "Burn & Earn" 模式背后的机制：LP 代币被锁定在 [LP Lock](/zh/reference/program-addresses) 程序下，使创建者无法提取流动性，但仍可无限期认领 `CollectCreatorFee`。
+
+## 费用收取操作流程
+
+| 签名者 | 指令 | 归零的源计数器 | 典型频率 |
+|--------|-------------|------------------------|-----------------|
+| `amm_config.protocol_owner` | `CollectProtocolFee` | `protocol_fees_token{0,1}` | 每周或程序化 |
+| `amm_config.fund_owner` | `CollectFundFee` | `fund_fees_token{0,1}` | 每周或程序化 |
+| `pool_state.pool_creator` | `CollectCreatorFee` | 创建者计数器 | 任意时间 |
+
+协议和基金所有者在主网上是 Raydium 多签；参见 [`security/admin-and-multisig`](/zh/security/admin-and-multisig)。创建者签名者是运行 `Initialize` 的账户。
+
+## 更改费用等级
+
+管理员可以通过 `UpdateAmmConfig` 更改费率（参见 [`products/cpmm/instructions`](/zh/products/cpmm/instructions)）。更改对绑定到该 `AmmConfig` 的每个池的**下一次 swap** 生效——不需要迁移，因为池在每次 swap 时加载配置。
+
+管理员无法做到的事：
+
+- 将池从一个 `AmmConfig` 迁移到另一个。
+- 追溯重新定价已累计的费用。
+- 在没有 `protocol_owner` / `fund_owner` 签名者的情况下收取费用。
+
+## 从运行中的池读取费用
+
+```ts
+// Off-chain: current accrued fees
+const pool = await connection.getAccountInfo(poolStatePda);
+const decoded = PoolState.decode(pool.data);
+console.log(
+  "Protocol accrued:",
+  decoded.protocolFeesToken0.toString(),
+  decoded.protocolFeesToken1.toString(),
+);
+console.log(
+  "Fund accrued:",
+  decoded.fundFeesToken0.toString(),
+  decoded.fundFeesToken1.toString(),
+);
+
+// Off-chain: effective rates today
+const config = await fetch("https://api-v3.raydium.io/main/cpmm-config")
+  .then((r) => r.json());
+const tier = config.data.find((t) => t.index === decoded.ammConfigIndex);
+console.log(
+  "LP effective:",
+  (tier.tradeFeeRate - tier.protocolFeeRate - tier.fundFeeRate) /
+    1_000_000 *
+    100,
+  "%",
+);
+```
+
+## 与 CLMM 和 AMM v4 的比较
+
+请参见 [`reference/fee-comparison`](/zh/reference/fee-comparison) 查看并排对比矩阵。摘要：
+
+- **AMM v4** 使用固定的 0.25% 交易费用，采用不同的 LP/协议分配方式，且没有基金费用。
+- **CLMM** 费用按 tick 间距等级设置，按仓位累计（而非按池），通过 `DecreaseLiquidity` 或 `CollectFees` 认领。
+
+## 下一步
+
+- [`products/cpmm/math`](/zh/products/cpmm/math) — 交易费用扣除如何插入曲线。
+- [`products/cpmm/instructions`](/zh/products/cpmm/instructions) — `Collect*` 指令的账户列表。
+- [`algorithms/token-2022-transfer-fees`](/zh/algorithms/token-2022-transfer-fees) — 如何正确将池交易费用与铸币转账费用结合。
+
+来源：
+
+- [`raydium-io/raydium-cp-swap` — `states/config.rs`, `states/pool.rs`, `states/curve.rs`](https://github.com/raydium-io/raydium-cp-swap)
+- [Raydium API — `GET /main/cpmm-config`](https://api-v3.raydium.io/main/cpmm-config)

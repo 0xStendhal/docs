@@ -1,0 +1,224 @@
+---
+title: "Farm / Staking アカウント"
+description: "FarmState、UserStake / Ledger、reward vault、authority PDA — farm v3、v5、v6 のレイアウトと PDA シード。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/farm-staking/accounts)
+</Info>
+
+<Info>
+  **3 つのプログラム、3 つのスキーマ。** Farm v3、v5、v6 はそれぞれ独立したプログラムで、状態レイアウトも異なります。このページでは各バージョンを並べて説明します。実際には新しいインテグレーションの大部分は v6 をターゲットにしています。v3 と v5 はほとんどのインテグレーターにとって読み取り専用です（ステーキングはずっと前に行われており、プールはウィンドダウン中です）。
+</Info>
+
+## アカウント一覧（ファームごと、任意のバージョン）
+
+| アカウント | オーナー | 目的 |
+|---------|-------|---------|
+| `FarmState` | Farm プログラム (v3/v5/v6) | ルート状態：ステーキング mint、総ステーク量、報酬ストリーム。 |
+| `farm_authority` | Farm プログラム | ステーキング vault と報酬 vault を所有する PDA。 |
+| `staking_vault` | SPL Token | ステークされた LP（またはステーキング mint に相当するもの）を保持。 |
+| `reward_vault_{i}` | SPL Token | 報酬ストリーム `i` の未配布予算を保持。ストリームごとに 1 つ。 |
+| `UserStake` (v3/v5) / `UserLedger` (v6) | Farm プログラム | `(farm, user)` ごとの台帳：ステーク量 + ストリームごとの reward-per-share スナップショット。 |
+
+SDK は `raydium.farm.getFarmById` でフルセットを返します。任意のサードパーティファームについては、API エンドポイント `GET https://api-v3.raydium.io/main/farms/info?ids=<FARM_ID>` でも取得できます。
+
+## `FarmState` レイアウト — v6
+
+v6 は現行バージョンです。アカウント構造が最も汎用的です。
+
+```rust
+// programs/farm_v6/src/state/farm.rs (abridged)
+pub struct FarmState {
+    pub state: u64,                // bitfield: 0 = live, 1 = paused, ...
+    pub nonce: u64,                 // bump for farm_authority
+    pub creator: Pubkey,            // original creator (can add rewards / transfer admin)
+    pub staking_mint: Pubkey,
+    pub staking_vault: Pubkey,
+    pub staking_token_program: Pubkey, // SPL Token or Token-2022
+    pub lp_mint_decimals: u8,
+    pub reward_period_len: u64,     // minimum duration between SetRewards edits
+    pub reward_period_min: u64,
+    pub total_staked: u64,
+    pub reward_info_count: u8,
+    pub _reserved: [u8; ...],
+    pub reward_infos: [RewardInfo; 5], // up to 5 reward streams
+}
+
+pub struct RewardInfo {
+    pub reward_state: u8,           // 0 = unused, 1 = running, 2 = ended
+    pub open_time: u64,             // start_time
+    pub end_time: u64,
+    pub last_update_time: u64,
+    pub emission_per_second_x64: u128, // Q64.64 fixed-point rate
+    pub reward_total_emissioned: u64,   // sum of emissions so far
+    pub reward_claimed: u64,            // sum paid out to stakers
+    pub reward_vault: Pubkey,
+    pub reward_mint: Pubkey,
+    pub reward_sender: Pubkey,          // who deposited the budget; can top up
+    pub reward_token_program: Pubkey,   // SPL or Token-2022
+    pub reward_per_share_x64: u128,     // Q64.64 counter
+}
+```
+
+インテグレーター向けのフィールド：
+
+- **`staking_mint`, `staking_vault`** — 何がステークされ、どこに保管されるか。
+- **`total_staked`** — 現在の合計。APR の計算に必要：`reward_per_second × 86400 / total_staked`。
+- **`reward_infos[i].emission_per_second_x64`** — Q64.64 レート。実際の 1 秒あたりのトークン数を得るには `2^64` で割る。
+- **`reward_infos[i].open_time` / `end_time`** — UI の「残り X 日」表示に使用。
+- **`reward_infos[i].reward_per_share_x64`** — `UserLedger` がデットとして使用するカウンター。
+
+## `FarmState` レイアウト — v5
+
+```rust
+pub struct FarmStateV5 {
+    pub state: u64,
+    pub nonce: u64,
+    pub lp_vault: Pubkey,            // aka staking_vault
+    pub reward_vaults: [Pubkey; 2],
+    pub owner: Pubkey,
+    pub reward_mints: [Pubkey; 2],
+    pub reward_total_emissioned: [u64; 2],
+    pub reward_claimed: [u64; 2],
+    pub reward_per_second: [u64; 2],  // integer, not fixed-point
+    pub reward_open_time: [u64; 2],
+    pub reward_end_time: [u64; 2],
+    pub reward_per_share: [u128; 2],  // Q56.8 or similar; check program source
+    pub total_staked: u64,
+    pub last_slot: u64,               // v5 updates per-slot on mainnet
+    pub _reserved: [u8; 256],
+}
+```
+
+v6 との違い：
+
+- **スロットベース（秒ではない）。** v5 の更新ループはウォールクロックではなくスロット単位で動作します。SDK は UI 用に「秒あたり」に正規化しますが、オンチェーンの単位はスロットです。
+- **整数エミッションレート。** `reward_per_second` は `u64` です。これにより表現できる最小レートが 1 ユニット/秒に制限され、9 桁デシマルの mint での低エミッションストリームには粒度が粗すぎます。v6 では Q64.64 レートでこれを修正しました。
+- **`reward_sender` なし。** v5 ではオーナーが暗黙的な送信者であり、`owner` のみがトップアップできます。
+
+## `FarmState` レイアウト — v3
+
+```rust
+pub struct FarmStateV3 {
+    pub state: u64,
+    pub nonce: u64,
+    pub lp_vault: Pubkey,
+    pub reward_vault: Pubkey,          // single reward
+    pub owner: Pubkey,
+    pub reward_mint: Pubkey,
+    pub reward_total_emissioned: u64,
+    pub reward_claimed: u64,
+    pub reward_per_slot: u64,
+    pub reward_per_share: u128,
+    pub total_staked: u64,
+    pub last_slot: u64,
+    pub _reserved: [u8; 256],
+}
+```
+
+単一報酬。スロットベース。最も古いプログラム世代で、v5 以前の RAY-USDC および SOL-USDC ファームのために維持されています。
+
+## `UserLedger` (v6) / `UserStake` (v5/v3)
+
+ユーザーごとの状態で、`(farm, user)` ペアごとに 1 アカウント。シード付き PDA：
+
+```ts
+// v6
+const [ledgerPda] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer(), user.toBuffer(), Buffer.from("user_stake_info_v2")],
+  FARM_V6_PROGRAM_ID,
+);
+
+// v5
+const [stakePda] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer(), user.toBuffer(), Buffer.from("user_stake_info")],
+  FARM_V5_PROGRAM_ID,
+);
+
+// v3
+const [stakePda] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer(), user.toBuffer(), Buffer.from("staker_info")],
+  FARM_V3_PROGRAM_ID,
+);
+```
+
+（シード文字列は SDK が実際に使用する値です。プログラムバージョンによって歴史的に異なる場合があります。セキュリティに関わる用途では v6 ソースで必ず確認してください。）
+
+```rust
+// v6
+pub struct UserLedger {
+    pub version: u64,
+    pub farm_id: Pubkey,
+    pub owner: Pubkey,
+    pub deposited: u64,                          // current stake
+    pub reward_debts: [u128; 5],                 // snapshot of reward_per_share_x64 × deposited
+}
+```
+
+ストリームごとのデットは、概要で説明した会計オフセットです：
+
+```
+pending_for_stream_i = deposited × reward_per_share_x64[i] / 2^64  − reward_debts[i]
+```
+
+`Deposit`、`Withdraw`、または `Harvest` のたびに、デットは現在の `deposited × reward_per_share_x64[i] / 2^64` にリセットされます。
+
+## Authority PDA
+
+```ts
+// v6
+const [farmAuthorityV6] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer()],
+  FARM_V6_PROGRAM_ID,
+);
+
+// v5
+const [farmAuthorityV5] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer()],
+  FARM_V5_PROGRAM_ID,
+);
+
+// v3
+const [farmAuthorityV3] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer()],
+  FARM_V3_PROGRAM_ID,
+);
+```
+
+3 つのバージョンすべてで、ファームごとに単一のシードで farm authority を導出します。この PDA はステーキング vault および各報酬 vault の authority です。ファームが行うすべての転送に署名します。
+
+## Vault
+
+ステーキングおよび報酬 vault は、`owner` が farm authority PDA である標準 SPL Token アカウントです。アドレスは `FarmState` に保存されています — 再導出はせず、状態から読み取ってください。v5/v6 のステーキング mint では freeze authority を無効化する必要があります（プログラムがチェックします）。
+
+Token-2022 に関する注意：
+
+- **v3**: SPL Token のみ。
+- **v5**: SPL Token のみ。
+- **v6**: ステーキングおよび報酬 mint の両方で Token-2022 をサポートし、`staking_token_program` / `reward_token_program` フィールドで制御されます。Token-2022 報酬 mint の転送手数料はエミット時（vault → ユーザー）に課金されます。
+
+## 観測と APR
+
+ファームはオンチェーンに APR を保存しません。計算するには：
+
+```
+annualized_rewards_value_usd = reward_per_second × 86400 × 365 × reward_usd_price
+tvl_usd                     = total_staked / 10^decimals × staking_mint_usd_price
+apr                         = annualized_rewards_value_usd / tvl_usd
+```
+
+消費者は通常、`staking_mint_usd_price` を LP が属するプール（`api-v3.raydium.io/pools/info/ids` 経由）から取得し、`reward_usd_price` は任意の価格オラクルから取得します。
+
+## 次のステップ
+
+- [`products/farm-staking/instructions`](/ja/products/farm-staking/instructions) — バージョン別インストラクションリファレンス。
+- [`products/farm-staking/code-demos`](/ja/products/farm-staking/code-demos) — SDK を使用したステーキング、ハーベスト、ファーム作成。
+- [`reference/program-addresses`](/ja/reference/program-addresses) — 3 つすべてのプログラム ID。
+
+参考資料：
+
+- [Raydium SDK v2 `Farm` モジュール](https://github.com/raydium-io/raydium-sdk-V2)
+- Farm v6 プログラムソースは現在スタンドアロンリポジトリとして公開されていません。IDL は SDK の [`raydium-io/raydium-sdk-V2`](https://github.com/raydium-io/raydium-sdk-V2) 内、`src/raydium/farm/` にバンドルされています。

@@ -1,0 +1,224 @@
+---
+title: "Cuentas de Farm / Staking"
+description: "FarmState, UserStake / Ledger, reward vaults y PDAs de autoridad — estructuras y seeds de PDA para farm v3, v5 y v6."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/farm-staking/accounts)
+</Info>
+
+<Info>
+  **Tres programas, tres esquemas.** Farm v3, v5 y v6 son programas separados con estructuras de estado distintas. Esta página documenta cada uno en paralelo. En la práctica, la mayoría de las integraciones nuevas apuntan a v6; v3 y v5 son de solo lectura para la mayoría de los integradores (el staking ya ocurrió allí hace mucho tiempo y los pools están en proceso de cierre).
+</Info>
+
+## Inventario de cuentas (por farm, cualquier versión)
+
+| Cuenta | Propietario | Propósito |
+|---------|-------------|-----------|
+| `FarmState` | Programa Farm (v3/v5/v6) | Estado raíz: mint de staking, total apostado, flujos de recompensa. |
+| `farm_authority` | Programa Farm | PDA que posee el staking vault y los reward vaults. |
+| `staking_vault` | SPL Token | Almacena los LP en staking (o cualquier mint de staking). |
+| `reward_vault_{i}` | SPL Token | Almacena el presupuesto no distribuido para el flujo de recompensa `i`. Uno por flujo. |
+| `UserStake` (v3/v5) / `UserLedger` (v6) | Programa Farm | Libro contable por `(farm, usuario)`: cantidad en staking + snapshot de reward-per-share por flujo. |
+
+El SDK devuelve el conjunto completo en `raydium.farm.getFarmById`. Para farms de terceros arbitrarios, el endpoint de la API `GET https://api-v3.raydium.io/main/farms/info?ids=<FARM_ID>` también los devuelve.
+
+## Estructura de `FarmState` — v6
+
+v6 es la versión actual. Su estructura de cuenta es la más general.
+
+```rust
+// programs/farm_v6/src/state/farm.rs (abridged)
+pub struct FarmState {
+    pub state: u64,                // bitfield: 0 = live, 1 = paused, ...
+    pub nonce: u64,                 // bump for farm_authority
+    pub creator: Pubkey,            // original creator (can add rewards / transfer admin)
+    pub staking_mint: Pubkey,
+    pub staking_vault: Pubkey,
+    pub staking_token_program: Pubkey, // SPL Token or Token-2022
+    pub lp_mint_decimals: u8,
+    pub reward_period_len: u64,     // minimum duration between SetRewards edits
+    pub reward_period_min: u64,
+    pub total_staked: u64,
+    pub reward_info_count: u8,
+    pub _reserved: [u8; ...],
+    pub reward_infos: [RewardInfo; 5], // up to 5 reward streams
+}
+
+pub struct RewardInfo {
+    pub reward_state: u8,           // 0 = unused, 1 = running, 2 = ended
+    pub open_time: u64,             // start_time
+    pub end_time: u64,
+    pub last_update_time: u64,
+    pub emission_per_second_x64: u128, // Q64.64 fixed-point rate
+    pub reward_total_emissioned: u64,   // sum of emissions so far
+    pub reward_claimed: u64,            // sum paid out to stakers
+    pub reward_vault: Pubkey,
+    pub reward_mint: Pubkey,
+    pub reward_sender: Pubkey,          // who deposited the budget; can top up
+    pub reward_token_program: Pubkey,   // SPL or Token-2022
+    pub reward_per_share_x64: u128,     // Q64.64 counter
+}
+```
+
+Campos relevantes para el integrador:
+
+- **`staking_mint`, `staking_vault`** — qué se apuesta y dónde se almacena.
+- **`total_staked`** — total actual. Necesario para calcular el APR: `reward_per_second × 86400 / total_staked`.
+- **`reward_infos[i].emission_per_second_x64`** — la tasa en formato Q64.64. Divide entre `2^64` para obtener la cantidad real de tokens por segundo.
+- **`reward_infos[i].open_time` / `end_time`** — para mostrar en la UI "X días restantes".
+- **`reward_infos[i].reward_per_share_x64`** — el contador del que el `UserLedger` descuenta su deuda.
+
+## Estructura de `FarmState` — v5
+
+```rust
+pub struct FarmStateV5 {
+    pub state: u64,
+    pub nonce: u64,
+    pub lp_vault: Pubkey,            // aka staking_vault
+    pub reward_vaults: [Pubkey; 2],
+    pub owner: Pubkey,
+    pub reward_mints: [Pubkey; 2],
+    pub reward_total_emissioned: [u64; 2],
+    pub reward_claimed: [u64; 2],
+    pub reward_per_second: [u64; 2],  // integer, not fixed-point
+    pub reward_open_time: [u64; 2],
+    pub reward_end_time: [u64; 2],
+    pub reward_per_share: [u128; 2],  // Q56.8 or similar; check program source
+    pub total_staked: u64,
+    pub last_slot: u64,               // v5 updates per-slot on mainnet
+    pub _reserved: [u8; 256],
+}
+```
+
+Diferencias respecto a v6:
+
+- **Por slot, no por segundo.** El bucle de actualización de v5 opera por slots en lugar del reloj de pared. El SDK normaliza esto en "por segundo" para la UI, pero la unidad on-chain son slots.
+- **Tasa de emisión entera.** `reward_per_second` es `u64`. Esto limita la tasa mínima expresable a 1 unidad por segundo, lo cual es demasiado impreciso para flujos de baja emisión en mints con 9 decimales. v6 corrigió esto con la tasa Q64.64.
+- **Sin `reward_sender`**. En v5 el propietario es el emisor implícito; solo `owner` puede recargar el presupuesto.
+
+## Estructura de `FarmState` — v3
+
+```rust
+pub struct FarmStateV3 {
+    pub state: u64,
+    pub nonce: u64,
+    pub lp_vault: Pubkey,
+    pub reward_vault: Pubkey,          // single reward
+    pub owner: Pubkey,
+    pub reward_mint: Pubkey,
+    pub reward_total_emissioned: u64,
+    pub reward_claimed: u64,
+    pub reward_per_slot: u64,
+    pub reward_per_share: u128,
+    pub total_staked: u64,
+    pub last_slot: u64,
+    pub _reserved: [u8; 256],
+}
+```
+
+Recompensa única. Basado en slots. La generación de programa más antigua, mantenida activa para los farms RAY-USDC y SOL-USDC que son anteriores a v5.
+
+## `UserLedger` (v6) / `UserStake` (v5/v3)
+
+Estado por usuario, una cuenta por par `(farm, usuario)`. PDA con seed:
+
+```ts
+// v6
+const [ledgerPda] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer(), user.toBuffer(), Buffer.from("user_stake_info_v2")],
+  FARM_V6_PROGRAM_ID,
+);
+
+// v5
+const [stakePda] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer(), user.toBuffer(), Buffer.from("user_stake_info")],
+  FARM_V5_PROGRAM_ID,
+);
+
+// v3
+const [stakePda] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer(), user.toBuffer(), Buffer.from("staker_info")],
+  FARM_V3_PROGRAM_ID,
+);
+```
+
+(Las cadenas de seed son los valores que realmente usa el SDK; las versiones del programa las han variado históricamente. Verifica contra el código fuente de v6 para cualquier cosa crítica en materia de seguridad.)
+
+```rust
+// v6
+pub struct UserLedger {
+    pub version: u64,
+    pub farm_id: Pubkey,
+    pub owner: Pubkey,
+    pub deposited: u64,                          // current stake
+    pub reward_debts: [u128; 5],                 // snapshot of reward_per_share_x64 × deposited
+}
+```
+
+La deuda por flujo es el offset contable descrito en el resumen:
+
+```
+pending_for_stream_i = deposited × reward_per_share_x64[i] / 2^64  − reward_debts[i]
+```
+
+Después de cada `Deposit`, `Withdraw` o `Harvest`, la deuda se restablece al valor actual de `deposited × reward_per_share_x64[i] / 2^64`.
+
+## PDAs de autoridad
+
+```ts
+// v6
+const [farmAuthorityV6] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer()],
+  FARM_V6_PROGRAM_ID,
+);
+
+// v5
+const [farmAuthorityV5] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer()],
+  FARM_V5_PROGRAM_ID,
+);
+
+// v3
+const [farmAuthorityV3] = PublicKey.findProgramAddressSync(
+  [farmId.toBuffer()],
+  FARM_V3_PROGRAM_ID,
+);
+```
+
+Las tres versiones derivan la autoridad del farm por farm con un único seed. Esta PDA es la autoridad sobre el staking vault y cada reward vault. Firma cada transferencia que realiza el farm.
+
+## Vaults
+
+Los staking y reward vaults son cuentas estándar de SPL Token cuyo `owner` es la PDA de autoridad del farm. Las direcciones se almacenan en `FarmState` — no las derives de nuevo; léelas desde el estado. Las autoridades de congelación deben estar desactivadas en el staking mint para v5/v6 (el programa lo verifica).
+
+Notas sobre Token-2022:
+
+- **v3**: Solo SPL Token.
+- **v5**: Solo SPL Token.
+- **v6**: Admite Token-2022 tanto en staking como en reward mints, controlado por los campos `staking_token_program` / `reward_token_program`. Las comisiones de transferencia en reward mints de Token-2022 se cobran en la emisión (vault → usuario).
+
+## Observación y APR
+
+Los farms no almacenan el APR on-chain. Para calcularlo:
+
+```
+annualized_rewards_value_usd = reward_per_second × 86400 × 365 × reward_usd_price
+tvl_usd                     = total_staked / 10^decimals × staking_mint_usd_price
+apr                         = annualized_rewards_value_usd / tvl_usd
+```
+
+Los consumidores generalmente obtienen `staking_mint_usd_price` del pool al que pertenece el LP (vía `api-v3.raydium.io/pools/info/ids`) y `reward_usd_price` de cualquier oráculo de precios.
+
+## Qué ver a continuación
+
+- [`products/farm-staking/instructions`](/es/products/farm-staking/instructions) — referencia de instrucciones por versión.
+- [`products/farm-staking/code-demos`](/es/products/farm-staking/code-demos) — staking, harvesting y creación de farms mediante el SDK.
+- [`reference/program-addresses`](/es/reference/program-addresses) — los tres IDs de programa.
+
+Fuentes:
+
+- [Módulo `Farm` del SDK v2 de Raydium](https://github.com/raydium-io/raydium-sdk-V2)
+- El código fuente del programa farm v6 no está publicado actualmente como repositorio independiente; el IDL está incluido en el SDK en [`raydium-io/raydium-sdk-V2`](https://github.com/raydium-io/raydium-sdk-V2) bajo `src/raydium/farm/`.

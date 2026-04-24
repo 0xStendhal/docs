@@ -1,0 +1,212 @@
+---
+title: "AMM de producto constante"
+description: "El invariante x·y=k, precios basados en reservas, derivación del slippage y las variantes de manejo de comisiones usadas por Raydium CPMM y AMM v4. Esta es la página de referencia matemática a la que enlaza todo producto x·y=k en Raydium."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/algorithms/constant-product)
+</Info>
+
+## El invariante
+
+Un creador de mercado de producto constante (CPMM) mantiene dos reservas `x` e `y` y aplica:
+
+```
+x · y ≥ k       (después de cada operación)
+```
+
+donde `k` es el producto de las reservas antes de la operación. En un mercado sin comisiones, `x · y = k` exactamente. Con comisiones, `k` crece estrictamente (la parte del LP de la comisión se retiene en las reservas).
+
+El invariante es deliberadamente geométrico: garantiza que no importa cuán pequeña se vuelva una reserva, la otra crece sin límite para compensar — es decir, el pool nunca puede vaciarse por completo en ninguno de los lados.
+
+## Precios
+
+### Precio spot
+
+El precio marginal de `y` denominado en `x` en cualquier instante es la tangente de la curva:
+
+```
+p = y / x
+```
+
+(derivación: la diferenciación implícita de `x · y = k` da `dy/dx = −y/x`; ignorando el signo, `|dy/dx| = y/x`).
+
+Este es el precio que el pool cotiza para una operación infinitesimalmente pequeña. Para cualquier operación finita, el precio realizado es peor debido al slippage a lo largo de la curva.
+
+### Swap de entrada exacta (dar `Δx`, recibir `Δy`)
+
+Con comisiones, sea `f` la tasa de comisión (p. ej. `f = 0.0025` para 25 bps). Aplica la comisión a la entrada, luego usa el invariante para resolver la salida:
+
+```
+Δx_after_fee = Δx · (1 − f)
+Δy           = y · Δx_after_fee / (x + Δx_after_fee)
+```
+
+Reservas después de la operación:
+
+```
+x' = x + Δx
+y' = y − Δy
+```
+
+El `Δx` completo entra en las reservas. La porción de comisión del LP permanece en `x'`; la porción del protocolo se excluye de la curva mediante un paso de contabilidad separado (véase [Variantes de contabilidad de comisiones](#fee-accounting-variants) más abajo).
+
+### Swap de salida exacta (recibir `Δy`, pagar el mínimo `Δx`)
+
+```
+Δx_after_fee = x · Δy / (y − Δy)
+Δx           = Δx_after_fee / (1 − f)
+```
+
+`Δx` se redondea hacia arriba para garantizar que el pool no cobre de menos.
+
+## Slippage e impacto en el precio
+
+El **impacto en el precio** mide cuánto se mueve el precio spot del pool como resultado de la operación:
+
+```
+p_before = y / x
+p_after  = y' / x' = (y − Δy) / (x + Δx)
+impact   = (p_before − p_after) / p_before
+```
+
+Para `Δx / x` pequeño, una expansión de primer orden da:
+
+```
+impact ≈ 2 · Δx / x      (ignorando comisiones)
+```
+
+Intuición: un swap del 1% causa un impacto en el precio de ~2%. Este factor de 2 es la razón por la que los pools CPMM cotizados para operaciones de tamaño medio parecen "delgados" comparados con los mercados de libro de órdenes — no solo estás comprando contra la mejor oferta actual, sino que estás subiendo tu propio precio marginal.
+
+**Precio efectivo** pagado por el swapper:
+
+```
+effective = Δx / Δy
+```
+
+La diferencia entre `p_before` y `effective` es el **slippage**. En la interfaz on-chain, el `slippage` suele expresarse como `(effective − p_before) / p_before`; el `computeAmountOut` del SDK devuelve tanto `amountOut` como `priceImpact` por esta razón.
+
+## Verificación del invariante en el código
+
+Después de un swap, los protocolos reverifican:
+
+```
+k' = x' · y'  ≥  k  =  x · y
+```
+
+Cualquier violación es un error de programa o un desbordamiento aritmético. Las instrucciones de swap de Raydium hacen esta verificación explícita como postcondición:
+
+```rust
+let k_before = coin_reserve_before as u128 * pc_reserve_before as u128;
+let k_after  = coin_reserve_after  as u128 * pc_reserve_after  as u128;
+require!(k_after >= k_before, ErrorCode::InvariantViolation);
+```
+
+## Variantes de contabilidad de comisiones
+
+La verificación del invariante asume que la comisión del LP permanece en las reservas. Los distintos productos de Raydium manejan de forma diferente los componentes de protocolo / fondo / creador:
+
+### Convención CPMM
+
+Las comisiones son tasas similares a puntos base en `u64` sobre un denominador de `1_000_000`. La comisión de operación se divide en `trade_fee_rate` (total) y luego se subdivide mediante `protocol_fee_rate`, `fund_fee_rate`, `creator_fee_rate`. En cada swap:
+
+```
+trade_fee     = ceil(Δx · trade_fee_rate / 1_000_000)
+protocol_fee  = trade_fee · protocol_fee_rate / 1_000_000
+fund_fee      = trade_fee · fund_fee_rate     / 1_000_000
+creator_fee   = trade_fee · creator_fee_rate  / 1_000_000
+lp_fee        = trade_fee − protocol_fee − fund_fee − creator_fee
+```
+
+Las tres porciones que no son del LP se acumulan en contadores separados (`protocol_fees_*`, `fund_fees_*`, `creator_fees_*`) que están **excluidos** de las reservas utilizadas en el invariante. Así es como las comisiones pueden retirarse sin mover la curva. Véase [`products/cpmm/fees`](/es/products/cpmm/fees).
+
+### Convención AMM v4
+
+Las comisiones son ratios `numerator / denominator` sobre un denominador de `10_000`. La división se fija en la creación del pool y se almacena en `AmmInfo.fees`:
+
+```
+swap_fee  = ceil(Δx · swap_fee_numerator / swap_fee_denominator)    // e.g. 0.25%
+pnl_share = swap_fee · pnl_numerator / swap_fee_numerator            // e.g. 0.03 / 0.25 = 12%
+lp_share  = swap_fee − pnl_share                                     // 0.22% of volume
+```
+
+`pnl_share` se acumula en `state_data.need_take_pnl_*` y se excluye de las reservas; `lp_share` permanece en el vault. Véase [`products/amm-v4/fees`](/es/products/amm-v4/fees).
+
+Ambas convenciones preservan el invariante de la misma manera — la diferencia es cosmética (denominador + número de subcategorías).
+
+## Reglas de redondeo
+
+- **El cálculo de comisiones redondea hacia arriba.** Garantiza que el pool nunca cobre de menos en la comisión.
+- **El monto de salida redondea hacia abajo.** Garantiza que el invariante se cumpla estrictamente (`k' > k` incluso antes de añadir la comisión).
+- **El monto de entrada en salida exacta redondea hacia arriba.** Garantiza que el usuario no pague de menos.
+
+Toda la aritmética usa `u128` para los productos intermedios `x · Δx` a fin de evitar desbordamiento en reservas grandes. Los resultados finales se convierten de vuelta a `u64` con una comprobación de saturación.
+
+## Casos límite
+
+### Pool vacío
+
+Antes del primer `Deposit`, `x = y = 0`. Las instrucciones de swap rechazan operaciones previas al depósito.
+
+### Salida cero
+
+Si `Δx` es lo suficientemente pequeño como para que el `Δy` redondeado hacia abajo sea 0, la instrucción revierte con `ZeroTradingTokens`. Esto evita la extracción de valor sin pago; también significa que los swaps de polvo en pools muy desequilibrados fallan.
+
+### LP residual
+
+El primer `Deposit` tiene un manejo especial: calcula el suministro inicial de LP como `sqrt(x · y)` y quema una pequeña cantidad de "quema inicial" (usualmente 100 unidades de LP) para prevenir el "ataque de inflación del primer depositante" (donde un atacante dona al vault e infla el valor del token LP). Los depósitos posteriores usan matemáticas proporcionales.
+
+## Relación con el arbitraje
+
+El precio de un pool CPMM solo cambia mediante:
+
+1. Operaciones a través del propio pool (usuarios recorriendo la curva).
+2. Donaciones (enviar tokens al vault sin un swap).
+
+Dado que las operaciones mueven el precio de manera determinista con la curva, cualquier pool cuyo precio diverja del mercado más amplio crea una oportunidad de arbitraje. Los arbitrajistas vuelven a acercar el precio del pool al precio de mercado en expectativa. Por eso se dice que los pools CPMM "cotizan un precio sin un oráculo": el mercado encuentra el precio a través del arbitraje en lugar de que el pool lo lea externamente.
+
+El lado negativo: el propio pool es la contraparte del arbitrajista, por lo que cualquier ganancia de arbitraje es una pérdida impermanente del LP (menos la comisión capturada por los LPs).
+
+## Ejemplos trabajados
+
+### Ejemplo 1 — operación pequeña, slippage despreciable
+
+Pool: `x = 1_000_000, y = 2_000_000, k = 2·10^12`. Comisión `f = 0.0025`.
+
+Operación `Δx = 1_000`:
+
+```
+Δx_after_fee = 1000 · 0.9975  = 997.5
+Δy           = 2_000_000 · 997.5 / (1_000_000 + 997.5)
+             = 1_995_000_000 / 1_000_997.5
+             ≈ 1_993.01
+```
+
+Precio efectivo: `1000 / 1993.01 ≈ 0.5018`. Spot antes: `0.5`. Impacto: ~0.36%.
+
+### Ejemplo 2 — operación de tamaño medio, slippage visible
+
+Mismo pool, `Δx = 100_000` (10% de `x`):
+
+```
+Δx_after_fee = 100_000 · 0.9975 = 99_750
+Δy           = 2_000_000 · 99_750 / (1_000_000 + 99_750)
+             = 199_500_000_000 / 1_099_750
+             ≈ 181_405
+```
+
+Precio efectivo: `100_000 / 181_405 ≈ 0.5513`. Impacto: ~10.3% — aproximadamente la mitad de la regla de oro `2 · 10% = 20%` (la regla es un techo del peor caso para una curva de producto constante sin comisiones; la comisión de operación más la inversión en la fórmula lo reduce).
+
+## Referencias
+
+- [`products/cpmm/math`](/es/products/cpmm/math) — las opciones específicas de redondeo y denominador de comisiones del CPMM.
+- [`products/amm-v4/math`](/es/products/amm-v4/math) — cómo las reservas integradas con OpenBook del AMM v4 extienden este modelo.
+- [`algorithms/slippage-and-price-impact`](/es/algorithms/slippage-and-price-impact) — página dedicada al dimensionamiento de la tolerancia al slippage para interfaces de usuario.
+
+Fuentes:
+
+- Whitepaper de Uniswap v2 — la declaración canónica de `x · y = k`.
+- Código fuente del programa CPMM de Raydium.
+- Código fuente del programa AMM v4 de Raydium.

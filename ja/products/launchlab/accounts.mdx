@@ -1,0 +1,219 @@
+---
+title: "LaunchLab アカウント"
+description: "PoolState（ローンチごとのルート）、base/quote ボールト、authority PDA、およびローンチごとのアカウントグラフ。プロトコルレベルの GlobalConfig とプラットフォームレベルの PlatformConfig はそれぞれ独自のページに掲載されています。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/launchlab/accounts)
+</Info>
+
+<Info>
+  このページでは**ローンチごと**のアカウントグラフを説明します：`PoolState`（1つのローンチのルート状態アカウント）、2つのボールト、authority PDA、およびローンチが確定したときに追加されるポスト・グラデュエーションの参照。
+
+  すべてのローンチを制約するプロトコルレベルの設定については [`products/launchlab/global-config`](/ja/products/launchlab/global-config) を参照してください。プラットフォームごとのオーバーレイについては [`products/launchlab/platform-config`](/ja/products/launchlab/platform-config) を参照してください。ベスティングアカウント（`PoolState` 上の `VestingSchedule`、受益者ごとの `VestingRecord`）については [`products/launchlab/vesting`](/ja/products/launchlab/vesting) を参照してください。
+</Info>
+
+## アカウント一覧
+
+| アカウント | オーナー | 目的 |
+|---------|-------|---------|
+| [`GlobalConfig`](/ja/products/launchlab/global-config) | LaunchLab プログラム | プロトコルレベルのルール：手数料、供給量フロア、マイグレーションウォレット。`(curve_type, index)` ごとに1つ。 |
+| [`PlatformConfig`](/ja/products/launchlab/platform-config) | LaunchLab プログラム | プラットフォームごとのオーバーレイ：ブランディング、プラットフォーム手数料、グラデュエーション時の NFT スプリット、カーブ形状のホワイトリスト。 |
+| `PoolState` | LaunchLab プログラム | ローンチごとのルート状態：ミント、ボールト、カーブパラメータ、販売済みカウンター、手数料カウンター、ベスティングスケジュール、グラデュエーションステータス。 |
+| `authority` | LaunchLab プログラム | シード `[b"vault_auth_seed"]` で導出された単一の PDA。すべてのローンチにわたってボールトを所有し、ポスト・グラデュエーションの CPI に署名する。 |
+| `base_vault` | SPL Token / Token-2022 | 未販売の base トークンを保持するローンチごとのボールト。 |
+| `quote_vault` | SPL Token | 累積された quote トークンを保持するローンチごとのボールト。 |
+| [`VestingRecord`](/ja/products/launchlab/vesting) | LaunchLab プログラム | 受益者ごとのクリフ + 線形アンロック記録。オプション。 |
+| `creator_fee_vault` | SPL Token | クリエイターごと + quote ミントごとのボールト。`ClaimCreatorFee` によって回収される発生済みクリエイター手数料を保持。 |
+| `platform_fee_vault` | SPL Token | プラットフォームごと + quote ミントごとのボールト。`ClaimPlatformFeeFromVault` によって回収される発生済みプラットフォーム手数料を保持。 |
+| （ポスト・グラデュエーション）`cpmm_pool_state` *または* `amm_pool_state` | CPMM / AMM v4 プログラム | `MigrateToCpswap` / `MigrateToAmm` によって作成されたプール。 |
+| （ポスト・グラデュエーション）Fee Key NFT | LP-Lock プログラム | CPMM グラデュエーション時にクリエイターの LP のスライスをラップする。保有者は CPMM プールで `ClaimCreatorFee` を実行できる。 |
+
+SDK の `raydium.launchpad.getLaunchById` は `PoolState` と、ローンチがグラデュエーションしたかどうかを示すフラグを返します。グラデュエーション済みの場合、マイグレーション後のプール ID も含まれます。
+
+## `PoolState`
+
+ローンチごとのルート状態。以下のフィールド名はオンチェーンの Rust 構造体（`states/pool.rs`）と一致しています。一部の値は読みやすさのために簡略化されています — 正確なメモリレイアウトはソースを参照してください。
+
+```rust
+// states/pool.rs (abridged)
+pub struct PoolState {
+    pub epoch:                     u64,        // recent_epoch tracker
+    pub auth_bump:                 u8,
+    pub status:                    u8,         // PoolStatus enum
+    pub base_decimals:             u8,
+    pub quote_decimals:            u8,
+    pub migrate_type:              u8,         // 0 = AMM v4, 1 = CPMM
+    pub supply:                    u64,        // total base tokens (no decimals)
+    pub total_base_sell:           u64,        // base supply allocated to the curve
+    pub virtual_base:              u64,        // virtual-reserve seed
+    pub virtual_quote:             u64,        // virtual-reserve seed
+    pub real_base:                 u64,        // base sold so far
+    pub real_quote:                u64,        // quote raised so far (excl. fees)
+    pub total_quote_fund_raising:  u64,        // graduation threshold in quote
+
+    pub quote_protocol_fee:        u64,        // accrued, pending CollectFee
+    pub platform_fee:              u64,        // accrued, pending ClaimPlatformFee
+    pub migrate_fee:               u64,        // accrued, pending CollectMigrateFee
+    pub vesting_schedule:          VestingSchedule,
+
+    pub global_config:             Pubkey,
+    pub platform_config:           Pubkey,
+    pub creator:                   Pubkey,
+    pub base_mint:                 Pubkey,
+    pub quote_mint:                Pubkey,
+    pub base_vault:                Pubkey,
+    pub quote_vault:               Pubkey,
+
+    pub amm_creator_fee_on:        u8,         // 0 = QuoteToken, 1 = BothToken (CPMM-only)
+    pub token_program_flag:        u8,         // bit flags for SPL Token vs Token-2022
+    pub padding:                   [u8; 54],
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct VestingSchedule {
+    pub total_locked_amount:    u64,
+    pub cliff_period:           u64,
+    pub unlock_period:          u64,
+    pub start_time:             u64,           // set at graduation
+    pub allocated_share_amount: u64,           // running sum across VestingRecords
+}
+```
+
+`PoolStatus` の値（Anchor IDL より）：
+
+```
+0 = Funding         — buys / sells を受け付け中；quote_reserve_target 未満
+1 = Migrate         — quote_reserve_target 到達；MigrateTo* 待ち
+2 = Migrated        — MigrateTo* 実行済み；ベスティングクロック動作中
+```
+
+インテグレーター向けフィールド：
+
+- **`status`** — 3つの値、単調増加（Funding → Migrate → Migrated）。読み取りは常に安全；書き込みはゲートされている。
+- **`real_base`**、**`real_quote`** — 現在のカーブ状態。`virtual_base` / `virtual_quote` と組み合わせることで、ボールトに触れることなくスポット価格を計算するのに十分。[`bonding-curve`](/ja/products/launchlab/bonding-curve) を参照。
+- **`total_base_sell`** vs `real_base` — UI 向けの「グラデュエーションへの進捗」比率。
+- **`migrate_type`** — `MigrateToAmm` と `MigrateToCpswap` のどちらが有効なグラデュエーションパスかを選択。Token-2022 ローンチは CPMM を使用する必要がある。
+- **`amm_creator_fee_on`** — CPMM へのグラデュエーション時のみ意味を持つ。ポスト・グラデュエーション CPMM プールで `creator_fee_on = OnlyQuoteToken`（`0`）または `BothToken`（`1`）を選択。*名称にもかかわらず、この enum は実質的にマイグレーションターゲットも決定する — `BothToken` は現在の運用では `MigrateToAmm` と対応し、`QuoteToken` は `MigrateToCpswap` と対応する。* [`creator-fees`](/ja/products/launchlab/creator-fees) を参照。
+- **`quote_protocol_fee` / `platform_fee` / `migrate_fee`** — 3つの独立した手数料カウンター。それぞれ独自のクレーム命令を持つ。[`instructions`](/ja/products/launchlab/instructions) を参照。
+- **`vesting_schedule`** — すべての `PoolState` に存在するが、`total_locked_amount == 0` の場合は非アクティブ。完全なライフサイクルについては [`vesting`](/ja/products/launchlab/vesting) を参照。
+
+## authority PDA
+
+LaunchLab は、すべてのローンチにわたって**単一**の authority PDA を使用する。ローンチごとのシードなしで導出される：
+
+```ts
+const LAUNCHLAB_PROGRAM_ID = new PublicKey("<LAUNCHLAB_ID>"); // see reference/program-addresses
+
+const [authority, bump] = PublicKey.findProgramAddressSync(
+  [Buffer.from("vault_auth_seed")],
+  LAUNCHLAB_PROGRAM_ID,
+);
+```
+
+この単一の PDA は：
+
+- すべてのローンチの `base_vault` と `quote_vault` の authority。
+- 各ローンチの `base_mint` の `mint_authority`（グラデュエーション前）。
+- AMM v4 / CPMM へのポスト・グラデュエーション CPI（`MigrateTo*`）の署名者。
+- `ClaimVestedToken` による base ボールトからの転送の署名者。
+
+`mint_authority` は `MigrateToAmm` / `MigrateToCpswap` の直後に失効され、供給量は永久に固定される。
+
+2つの追加 PDA が手数料ボールトを管理する：
+
+```ts
+const [creatorFeeVaultAuthority] = PublicKey.findProgramAddressSync(
+  [Buffer.from("creator_fee_vault_auth_seed")],
+  LAUNCHLAB_PROGRAM_ID,
+);
+
+const [platformFeeVaultAuthority] = PublicKey.findProgramAddressSync(
+  [Buffer.from("platform_fee_vault_auth_seed")],
+  LAUNCHLAB_PROGRAM_ID,
+);
+```
+
+これらは `ClaimCreatorFee` と `ClaimPlatformFeeFromVault` の際に対応する手数料ボールトからの転送に署名する。
+
+## Base ミント
+
+`Initialize` によってインラインで作成される：
+
+- `mint_authority = authority`（グラデュエーション時に失効）。
+- `freeze_authority = None`。
+- `supply = supply`、すべて `base_vault` にミントされる。
+- `decimals` はクリエイターが `Initialize` 時に選択（一般的に 6）。
+
+全供給量が事前にミントされるため、`base_mint.supply` はローンチの期間中一定。カーブの買いは `base_vault` からバイヤーにトークンを移動するが、`mint_to` を呼び出さない。
+
+`Initialize` / `InitializeV2` は SPL Token ローンチを作成する。専用の `InitializeWithToken2022` 命令により、base ミントを Token-2022 ミント（オプションの `TransferFeeConfig` 付き）にできる；quote ミントは引き続き SPL Token。Token-2022 ローンチは CPMM プールへのグラデュエーションが必要（AMM v4 は SPL Token ボールトのみをサポートするため）。
+
+## ボールト
+
+`base_vault` と `quote_vault` はいずれも LaunchLab の `authority` PDA が所有する標準的な SPL Token アカウント。アドレスは `PoolState` に保存されており、以下のように導出することもできる：
+
+```ts
+const [baseVault] = PublicKey.findProgramAddressSync(
+  [Buffer.from("pool_vault"), poolState.toBuffer(), baseMint.toBuffer()],
+  LAUNCHLAB_PROGRAM_ID,
+);
+const [quoteVault] = PublicKey.findProgramAddressSync(
+  [Buffer.from("pool_vault"), poolState.toBuffer(), quoteMint.toBuffer()],
+  LAUNCHLAB_PROGRAM_ID,
+);
+```
+
+（本番環境で導出を利用する前に、ソースの `Initialize` アカウント構造体から正確なシードプレフィックスを確認すること。）
+
+## 手数料ボールト
+
+2つの PDA がローンチをまたいで手数料を集約する：
+
+- **クリエイター手数料ボールト** — シード `[creator, quote_mint]` の PDA。同じ quote ミントで同じクリエイター手数料を獲得するすべてのローンチが同じボールトに流れ込む。クリエイターは `ClaimCreatorFee` で回収する。
+- **プラットフォーム手数料ボールト** — シード `[platform_config, quote_mint]` の PDA。同じ quote ミントを使用する同じプラットフォーム経由のすべてのローンチが同じボールトに流れ込む。プラットフォームの `platform_fee_wallet` が `ClaimPlatformFeeFromVault` で回収する。集約ボールトを経由せず直接ローンチの `quote_vault` から引き出すローンチごとの回収バリアント（`ClaimPlatformFee`）も存在する。
+
+集約ボールトパターンにより、高ボリュームのクリエイターやプラットフォームが多くのローンチにわたって手数料蓄積のレンドコストを分散できる。
+
+## Quote ボールト ↔ `real_quote`
+
+`quote_vault.balance` と `PoolState.real_quote` は同期を保つ必要がある。ボールトに存在するが手数料カウンターに属しカーブリザーブではない3つの保留手数料カウンター（`quote_protocol_fee`、`platform_fee`、`migrate_fee`）の合計を超えてずれることはない。カーブの計算は常に `real_quote` を使用し、生のボールト残高は使用しない。
+
+グラデュエーション前の不変条件：
+
+```
+quote_vault.balance ==
+   real_quote
+ + quote_protocol_fee
+ + platform_fee
+ + migrate_fee
+```
+
+## ライフサイクルのアカウント遷移
+
+| イベント | ステータス | `real_base` | `real_quote` | ポスト・グラデュエーションプール |
+|-------|--------|-------------|--------------|----------------------|
+| `Initialize` | Funding | 0 | 0 | — |
+| `BuyExactIn` / `BuyExactOut` | Funding | `+base_out` | `+quote_in_after_fee` | — |
+| `SellExactIn` / `SellExactOut` | Funding | `−base_in` | `−quote_out_before_fee` | — |
+| `MigrateToAmm` / `MigrateToCpswap` | Funding → Migrate → Migrated | （凍結） | （凍結） | 作成済み、`PlatformConfig` に従って LP を分割 |
+| `ClaimCreatorFee` / `ClaimPlatformFee*` | 任意 | — | — | 手数料ボールトを引き出す |
+| `CreateVestingAccount` | Funding | — | — | `vesting_schedule.allocated_share_amount` を増加 |
+| `ClaimVestedToken` | Migrated のみ | — | — | `base_vault` を引き出す |
+
+## 次のステップ
+
+- [`products/launchlab/bonding-curve`](/ja/products/launchlab/bonding-curve) — `real_base` ↔ `real_quote` の背後にある数学。
+- [`products/launchlab/instructions`](/ja/products/launchlab/instructions) — 命令ごとのアカウントリスト。
+- [`products/launchlab/global-config`](/ja/products/launchlab/global-config) — プロトコルレベルのバインディング。
+- [`products/launchlab/platform-config`](/ja/products/launchlab/platform-config) — プラットフォームオーバーレイ。
+- [`products/launchlab/vesting`](/ja/products/launchlab/vesting) — ロックされた供給量のメカニクス。
+- [`products/cpmm/accounts`](/ja/products/cpmm/accounts) — ポスト・グラデュエーションの `cpmm_pool_state` の詳細。
+
+ソース：
+
+- `raydium-launch/programs/launchpad/src/states/pool.rs` — `PoolState`、`PoolStatus`、`VestingSchedule`、`AmmCreatorFeeOn`。
+- `raydium-launch/programs/launchpad/src/lib.rs` — PDA シード定数（`AUTH_SEED`、`CREATOR_FEE_VAULT_AUTH_SEED`、`PLATFORM_FEE_VAULT_AUTH_SEED`）。
+- [Raydium SDK v2 `launchpad` モジュール](https://github.com/raydium-io/raydium-sdk-V2)。

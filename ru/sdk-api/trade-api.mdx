@@ -1,0 +1,238 @@
+---
+title: "Trade API"
+description: "Endpoint сервера Raydium для swap-транзакций: получить котировку, сформировать, подписать, отправить. Паттерн интеграции для приложений, которым нужна маршрутизация Raydium без поставки SDK — что возвращает, чем отличается от SDK и как его используют агрегаторы."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/sdk-api/trade-api)
+</Info>
+
+<Info>
+  **Trade API** — это небольшой набор endpoints на `transaction-v1.raydium.io` (а также некоторые зеркальные пути на `api-v3.raydium.io`), который получает котировку swap, формирует готовую к подписанию versioned-транзакцию Solana и возвращает её за один запрос. Именно этот интерфейс использует UI Raydium. Применяйте его, когда вам нужна маршрутизация Raydium без подключения TS SDK — в бэкендах, Blinks-обработчиках, Telegram-ботах, сторонних приложениях.
+</Info>
+
+## Когда использовать Trade API, а когда SDK
+
+| Вы хотите… | Используйте |
+|---|---|
+| Встроить swap в бэкенд, который не может подключать npm-пакеты (например, Python-бот, Go-сервис, Rust-сервис) | **Trade API** |
+| Отобразить swap Blink в публикации в социальной сети | **Trade API** |
+| Собрать браузерное приложение, где важен минимальный размер бандла | **Trade API** |
+| Встроить логику маршрутизации в другую программу Solana (CPI) | Ни то, ни другое — используйте [`sdk-api/rust-cpi`](/ru/sdk-api/rust-cpi) |
+| Создать полноценный DEX-клиент с кастомным предпросмотром маршрутов, графиками, собственными эвристиками priority fee | **TS SDK** |
+| Нужно детерминированное офлайн-котирование без сетевого запроса | **TS SDK** (с локальным состоянием пулов) |
+
+SDK богаче возможностями; Trade API проще. Оба оборачивают одни и те же программы CPMM/CLMM/AMM v4, поэтому итоговый on-chain swap идентичен.
+
+## Три endpoint'а
+
+### 1. `GET /compute/swap-base-in`
+
+По указанному объёму входа выбирает маршрут и возвращает котировку.
+
+```
+GET https://transaction-v1.raydium.io/compute/swap-base-in
+  ?inputMint=So11111111111111111111111111111111111111112
+  &outputMint=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v
+  &amount=1000000000
+  &slippageBps=50
+  &txVersion=V0
+```
+
+Ответ:
+
+```json
+{
+  "id": "b2e4...",
+  "success": true,
+  "version": "V1",
+  "data": {
+    "swapType": "BaseIn",
+    "inputMint":  "So11111111111111111111111111111111111111112",
+    "inputAmount":  "1000000000",
+    "outputMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "outputAmount": "165234567",
+    "otherAmountThreshold": "164408394",
+    "slippageBps": 50,
+    "priceImpactPct": 0.0012,
+    "referrerAmount": "0",
+    "routePlan": [
+      { "poolId": "58oQ...", "inputMint": "So11...", "outputMint": "USDC...", "feeAmount": "2500000", "feeMint": "So11..." }
+    ]
+  }
+}
+```
+
+Поле `id` — непрозрачный дескриптор котировки, который передаётся следующему endpoint'у. Котировка актуальна ~30 секунд; по истечении этого времени запросите новую.
+
+### 2. `GET /compute/swap-base-out`
+
+Инвертированная форма: «Хочу получить ровно N единиц выходного токена; рассчитайте требуемый объём входа».
+
+```
+GET /compute/swap-base-out
+  ?inputMint=<MINT_IN>
+  &outputMint=<MINT_OUT>
+  &amount=<DESIRED_OUTPUT_AMOUNT>
+  &slippageBps=50
+  &txVersion=V0
+```
+
+Структура ответа симметрична `swap-base-in`; семантика поля `amount` инвертируется.
+
+### 3. `POST /transaction/swap-base-in` и `/transaction/swap-base-out`
+
+Принимает котировку из шага 1 и возвращает готовую к подписанию versioned-транзакцию:
+
+```
+POST https://transaction-v1.raydium.io/transaction/swap-base-in
+Content-Type: application/json
+
+{
+  "computeUnitPriceMicroLamports": "50000",
+  "swapResponse": { ... вставьте объект data из swap-base-in ... },
+  "txVersion": "V0",
+  "wallet": "<user_pubkey>",
+  "wrapSol": true,
+  "unwrapSol": false,
+  "inputAccount": "<optional_token_account>",
+  "outputAccount": "<optional_token_account>"
+}
+```
+
+Ответ:
+
+```json
+{
+  "id": "9f1c...",
+  "success": true,
+  "version": "V1",
+  "data": [
+    { "transaction": "<base64-encoded-versioned-transaction>" }
+  ]
+}
+```
+
+Может быть возвращено несколько транзакций, если swap требует предварительной подготовки (например, создания ATA, wrap SOL). Подпишите и отправьте их по порядку.
+
+## Минимальный сквозной пример (Python)
+
+```python
+import base64, requests
+from solders.transaction import VersionedTransaction
+from solders.keypair import Keypair
+from solana.rpc.api import Client
+
+rpc = Client("https://api.mainnet-beta.solana.com")
+kp = Keypair.from_bytes(bytes([...]))    # your signer
+
+SOL  = "So11111111111111111111111111111111111111112"
+USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+
+quote = requests.get(
+    "https://transaction-v1.raydium.io/compute/swap-base-in",
+    params={
+        "inputMint": SOL, "outputMint": USDC,
+        "amount": 1_000_000_000, "slippageBps": 50, "txVersion": "V0",
+    },
+).json()
+
+built = requests.post(
+    "https://transaction-v1.raydium.io/transaction/swap-base-in",
+    json={
+        "computeUnitPriceMicroLamports": "50000",
+        "swapResponse": quote,
+        "txVersion": "V0",
+        "wallet": str(kp.pubkey()),
+        "wrapSol": True,
+        "unwrapSol": False,
+    },
+).json()
+
+for entry in built["data"]:
+    raw = base64.b64decode(entry["transaction"])
+    tx = VersionedTransaction.from_bytes(raw)
+    tx.sign([kp])
+    sig = rpc.send_raw_transaction(bytes(tx)).value
+    print(f"Sent: {sig}")
+```
+
+Это ~20 строк. Эквивалент на TS SDK занимает ~30 строк, но даёт более широкий контроль (кастомный выбор маршрута, бюджетирование Compute Unit для каждого пула, детальные метаданные ошибок).
+
+## Маршрутизация и выбор пула
+
+Trade API маршрутизирует через **все** программы Raydium (CPMM, CLMM, AMM v4) и выбирает наилучшее исполнение для указанного объёма. Особенности:
+
+- **Поддерживаются multi-hop маршруты.** Swap SOL→USDC может пройти через wSOL→JUP→USDC, если это выгоднее.
+- **Разделение объёма внутри одной программы по нескольким пулам не поддерживается.** Одна котировка проходит ровно по одному пути; если нужно разделить объём по пулам, делайте это на стороне клиента (две котировки, две транзакции).
+- **Stable vs concentrated.** Маршрутизатор предпочитает CLMM, когда in-range ликвидности достаточно, и откатывается на CPMM для long-tail пар.
+- **Включение AMM v4.** Пулы AMM v4 участвуют в маршрутизации, но выбираются только если обеспечивают лучшую цену, чем альтернативы CPMM/CLMM.
+
+Чтобы принудительно использовать конкретный пул, используйте SDK — Trade API не предоставляет параметр закрепления пула.
+
+## Параметр реферера
+
+Добавьте `&referrer=<wallet_pubkey>` к compute endpoint, чтобы получать 1% реферального вознаграждения от swap. Подробнее см. [`user-flows/referrals-and-blinks`](/ru/user-flows/referrals-and-blinks). Когда параметр передан:
+
+- `referrerAmount` в ответе на котировку — абсолютная сумма (в токене входа), которая будет направлена рефереру.
+- Итоговая транзакция содержит дополнительный SPL token transfer на ATA реферера.
+
+## Priority fees
+
+`computeUnitPriceMicroLamports` в запросе на формирование транзакции задаёт priority fee для возвращаемой транзакции. Ориентир:
+
+- `50_000` (0.00005 lamports/CU × 200k CU ≈ 0.00001 SOL): минимальный, подходит для периодов без перегрузки сети.
+- `200_000`: умеренная перегрузка.
+- `1_000_000`: высокая перегрузка.
+
+Для адаптивной настройки сначала вызовите `getRecentPrioritizationFees` на своём RPC и передайте медианное значение. См. [`integration-guides/priority-fee-tuning`](/ru/integration-guides/priority-fee-tuning).
+
+## Версии транзакций
+
+- `"V0"` возвращает versioned-транзакцию (`MessageV0`) с lookup-таблицей для часто используемых аккаунтов. Компактнее и быстрее. **Рекомендуется.**
+- `"LEGACY"` возвращает legacy-транзакцию. Объёмнее; используйте только если ваш кошелёк/инфраструктура не поддерживает V0.
+
+## Формат ошибок
+
+API возвращает HTTP 200 с `success: false` для логических ошибок, HTTP 4xx/5xx — для транспортных/инфраструктурных ошибок.
+
+Распространённые логические ошибки:
+
+- `"No route found"` — нет пути между двумя токенами при данном объёме. Уменьшите `amount` или измените пару.
+- `"Insufficient liquidity"` — маршрут существует, но slippage превысит `slippageBps`. Увеличьте допустимый slippage.
+- `"Quote expired"` — `swapResponse` старше 30 секунд. Запросите котировку заново.
+- `"Unsupported mint"` — токен не входит во вселенную Raydium (не внесён в список или находится в устаревшей программе).
+
+## Лимиты запросов
+
+- **Endpoints котировок:** 120 запросов/мин на один IP.
+- **Endpoints формирования транзакций:** 60 запросов/мин на один IP (более высокая нагрузка на сервере).
+- При превышении лимитов возвращается HTTP 429 с заголовком `Retry-After`.
+
+Для более высокой пропускной способности обратитесь в службу по работе с разработчиками Raydium; ключи агрегаторного уровня доступны.
+
+## Архитектурный паттерн для интеграторов
+
+```
+┌─────────────┐   quote   ┌───────────────┐   build   ┌───────────────┐   sign/send   ┌──────────┐
+│ Your front  │──────────►│ Trade API     │──────────►│ Trade API     │──────────────►│ Solana   │
+│   end       │◄──────────│ /compute/...  │◄──────────│ /transaction/ │               │   RPC    │
+└─────────────┘           └───────────────┘           └───────────────┘               └──────────┘
+                              (stateless)                 (stateless)
+```
+
+Всё без состояния — единственное, что нужно передать между вызовом котировки и вызовом формирования транзакции, — это само тело ответа на котировку.
+
+## Что дальше
+
+- [`sdk-api/typescript-sdk`](/ru/sdk-api/typescript-sdk) — более богатый программный интерфейс с теми же базовыми программами.
+- [`sdk-api/rest-api`](/ru/sdk-api/rest-api) — read-side endpoints (информация о пулах и токенах) в дополнение к write-side Trade API.
+- [`user-flows/swap`](/ru/user-flows/swap) — сквозной UI-поток swap.
+- [`integration-guides/aggregator`](/ru/integration-guides/aggregator) — паттерн для агрегаторов, маршрутизирующих через множество DEX.
+
+Источники:
+
+- Live endpoints `transaction-v1.raydium.io`.
+- Инспекция network-вкладки UI Raydium (тот же интерфейс используется напрямую).

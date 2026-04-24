@@ -1,0 +1,208 @@
+---
+title: "Комиссии CPMM"
+description: "Как CPMM распределяет торговую комиссию между LP, казначейством протокола, мультисигом фонда и (опционально) создателем пула — кто и когда что получает."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/products/cpmm/fees)
+</Info>
+
+## Четыре уровня комиссий
+
+Торговая комиссия CPMM удерживается из входящей суммы пользователя и распределяется по четырём направлениям:
+
+1. **LP fee** — остаётся в хранилище и увеличивает `k`. Получается неявно при сжигании LP-токенов.
+2. **Protocol fee** — накапливается в счётчиках `PoolState.protocol_fees_token*`; выводится подписантом `protocol_owner` через `CollectProtocolFee`.
+3. **Fund fee** — накапливается в `PoolState.fund_fees_token*`; выводится подписантом `fund_owner` через `CollectFundFee`.
+4. **Creator fee** (опционально) — накапливается отдельно для каждого пула; выводится создателем пула через `CollectCreatorFee`. Активна только если пул был инициализирован с ненулевой ставкой creator fee.
+
+Три из четырёх (LP, protocol, fund) управляются `AmmConfig` пула. Ставка creator fee хранится непосредственно в `PoolState` и фиксируется при создании пула.
+
+## Ставки и единицы измерения
+
+Все четыре ставки — это значения `u64`, выраженные в единицах `1 / FEE_RATE_DENOMINATOR`, где `FEE_RATE_DENOMINATOR = 1_000_000`.
+
+- **`trade_fee_rate`** — доля от **объёма торгов**. `2500` ⇒ 0,25% от входящей суммы пользователя.
+- **`protocol_fee_rate`**, **`fund_fee_rate`**, **`creator_fee_rate`** — доли от **торговой комиссии**, а не от объёма. `120_000` ⇒ 12% от торговой комиссии.
+
+Параметры по умолчанию для `AmmConfig[index=0]` (стандартный пул 0,25%) в mainnet для справки:
+
+| Поле | Значение | Эффективный процент |
+|------|----------|---------------------|
+| `trade_fee_rate` | `2500` | 0,25% от объёма |
+| `protocol_fee_rate` | `120000` | 12% от торговой комиссии ≈ **0,030% от объёма** |
+| `fund_fee_rate` | `40000` | 4% от торговой комиссии ≈ **0,010% от объёма** |
+| `creator_fee_rate` | `0` (по умолчанию) | 0% |
+| → Эффективная LP fee | | **0,210% от объёма** |
+
+Таким образом, при свопе на \$1,000 через `AmmConfig[0]`: общая торговая комиссия \$2,50, из которых \$2,10 остаётся у LP, \$0,30 идёт в протокол, \$0,10 — в фонд, \$0 — создателю.
+
+Актуальные значения для mainnet проверяйте через `GET https://api-v3.raydium.io/main/cpmm-config` — ставки могут быть изменены администратором, поэтому их следует получать динамически, а не хардкодить.
+
+## Разбивка в коде
+
+```rust
+// From raydium-cp-swap/programs/cp-swap/src/states/curve.rs, paraphrased:
+
+const FEE_RATE_DENOMINATOR_VALUE: u64 = 1_000_000;
+
+pub struct FeeBreakdown {
+    pub amount_in_after_fee: u64,
+    pub trade_fee:     u64,
+    pub protocol_fee:  u64,
+    pub fund_fee:      u64,
+    pub creator_fee:   u64,
+}
+
+fn take_fee(
+    amount: u64,
+    trade_rate: u64,
+    protocol_rate: u64,
+    fund_rate: u64,
+    creator_rate: u64,
+) -> FeeBreakdown {
+    let trade_fee =
+        ((amount as u128) * (trade_rate as u128))
+            .div_ceil(FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+
+    let protocol_fee = (trade_fee as u128 * protocol_rate as u128
+                        / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+    let fund_fee     = (trade_fee as u128 * fund_rate as u128
+                        / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+    let creator_fee  = (trade_fee as u128 * creator_rate as u128
+                        / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+
+    FeeBreakdown {
+        amount_in_after_fee: amount - trade_fee,
+        trade_fee,
+        protocol_fee,
+        fund_fee,
+        creator_fee,
+    }
+}
+```
+
+Примечания:
+
+- `trade_fee` округляется **вверх**, чтобы пул никогда не брал меньше положенного.
+- Подкомиссии округляются **вниз**, чтобы их сумма никогда не превышала торговую комиссию (остаток идёт в долю LP).
+- `lp_fee = trade_fee − protocol_fee − fund_fee − creator_fee` является неявной величиной — это часть торговой комиссии, остающаяся в кривой.
+
+## Как начисленные комиссии взаимодействуют с кривой
+
+Важная особенность: **доли protocol, fund и creator от торговой комиссии физически остаются в хранилище** до тех пор, пока не будет вызвана соответствующая инструкция `Collect*`. Но они исключаются из того, что кривая «видит» как баланс хранилища.
+
+Наглядный пример после одного свопа:
+
+```
+raw_vault_0_balance = getTokenAccountBalance(vault_0).amount
+                    = lp_entitled + protocol_fees_token0
+                      + fund_fees_token0 + creator_fees_token0
+
+curve_x = raw_vault_0_balance − (protocol_fees_token0
+                                  + fund_fees_token0
+                                  + creator_fees_token0)
+```
+
+Программа использует `curve_x` (и аналогичный `curve_y`) при проверке условия `k' ≥ k`. Именно так комиссии не для LP достигают своих получателей **без** раздувания LP-доли пула.
+
+Следствия, которые нужно учитывать при разработке:
+
+- **Квотирование по сырым балансам — ошибка.** Если вы строите квотер на основе `getTokenAccountBalance`, вы будете систематически завышать цену, которую готов исполнить пул. Всегда вычитайте начисленные комиссии или симулируйте через `SwapBaseInput` / API.
+- **`CollectProtocolFee` не сдвигает цену.** Инструкция выводит токены из хранилища *и* обнуляет счётчики `protocol_fees_token*`, поэтому `curve_x` и `curve_y` остаются неизменными.
+- **LP fees не накапливаются в счётчике.** Они неявно учтены в балансе хранилища. Право LP на накопленные LP fees реализуется путём сжигания LP-токенов (через `Withdraw`) — инструкции `CollectLpFee` не существует.
+
+## Взаимодействие с Transfer Fee в Token-2022
+
+Transfer fee в Token-2022 применяются **минтом**, а не CPMM. Они действуют на каждый перевод токенов — своп, депозит, вывод и операции `Collect*`. Математика торговой комиссии CPMM вычисляется относительно суммы, **фактически поступившей в хранилище**, то есть за вычетом transfer fee входящего минта (если применимо).
+
+В худшем случае пользователь платит три отдельных сбора при свопе с фиксированной входящей суммой:
+
+1. Transfer fee входящего минта на `amount_in` (в пользу fee authority минта).
+2. `trade_fee` пула на остаток (распределяется описанным выше образом).
+3. Transfer fee исходящего минта на `amount_out` (в пользу fee authority минта).
+
+Квотер SDK учитывает все три, поэтому `minimum_amount_out` выражено в том, что пользователь реально получит. Если вы пишете собственный квотер, воспроизведите это поведение, иначе ваши проверки slippage будут систематически слишком лояльными.
+
+Подробный вывод формул см. в [`algorithms/token-2022-transfer-fees`](/ru/algorithms/token-2022-transfer-fees).
+
+## Creator fee
+
+Creator fee опциональна и задаётся на уровне пула, а не уровня fee-тира:
+
+- **Включается при `Initialize`** через флаг в данных инструкции. Ставка задаётся непосредственно в `PoolState`.
+- **Ограничена** сверху администраторским лимитом в программе CPMM (на момент написания максимум составляет 10% от торговой комиссии, то есть `creator_fee_rate ≤ 100_000`; проверьте по исходному коду программы перед установкой).
+- **Выводится через `CollectCreatorFee`**, подписывается `PoolState.pool_creator`.
+- **Отключение после создания не поддерживается.** Если создатель хочет убрать свою комиссию, ему нужно оставить её нулевой с самого начала; смена подписанта требует миграции администратором.
+
+Creator fee лежит в основе паттерна Raydium «Burn & Earn»: LP-токены блокируются в программе [LP Lock](/ru/reference/program-addresses), и создатель не может вывести ликвидность, однако по-прежнему может бессрочно получать `CollectCreatorFee`.
+
+## Операционная схема сбора комиссий
+
+| Подписант | Инструкция | Обнуляемые счётчики | Типичная периодичность |
+|-----------|------------|---------------------|------------------------|
+| `amm_config.protocol_owner` | `CollectProtocolFee` | `protocol_fees_token{0,1}` | Еженедельно или программно |
+| `amm_config.fund_owner` | `CollectFundFee` | `fund_fees_token{0,1}` | Еженедельно или программно |
+| `pool_state.pool_creator` | `CollectCreatorFee` | счётчики создателя | Когда угодно |
+
+Protocol и fund owner — это мультисиг Raydium в mainnet; см. [`security/admin-and-multisig`](/ru/security/admin-and-multisig). Подписант creator — это аккаунт, выполнивший `Initialize`.
+
+## Изменение уровня комиссии
+
+Ставки комиссий могут быть изменены администратором через `UpdateAmmConfig` (см. [`products/cpmm/instructions`](/ru/products/cpmm/instructions)). Изменения вступают в силу со **следующего свопа** для всех пулов, привязанных к данному `AmmConfig` — миграция не нужна, так как пулы загружают конфиг при каждом свопе.
+
+Что администратор не может сделать:
+
+- Переместить пул из одного `AmmConfig` в другой.
+- Ретроактивно пересчитать уже начисленные комиссии.
+- Собрать комиссии без подписи `protocol_owner` / `fund_owner`.
+
+## Чтение комиссий работающего пула
+
+```ts
+// Off-chain: current accrued fees
+const pool = await connection.getAccountInfo(poolStatePda);
+const decoded = PoolState.decode(pool.data);
+console.log(
+  "Protocol accrued:",
+  decoded.protocolFeesToken0.toString(),
+  decoded.protocolFeesToken1.toString(),
+);
+console.log(
+  "Fund accrued:",
+  decoded.fundFeesToken0.toString(),
+  decoded.fundFeesToken1.toString(),
+);
+
+// Off-chain: effective rates today
+const config = await fetch("https://api-v3.raydium.io/main/cpmm-config")
+  .then((r) => r.json());
+const tier = config.data.find((t) => t.index === decoded.ammConfigIndex);
+console.log(
+  "LP effective:",
+  (tier.tradeFeeRate - tier.protocolFeeRate - tier.fundFeeRate) /
+    1_000_000 *
+    100,
+  "%",
+);
+```
+
+## Сравнение с CLMM и AMM v4
+
+Сравнительную таблицу см. в [`reference/fee-comparison`](/ru/reference/fee-comparison). Краткое резюме:
+
+- **AMM v4** использует фиксированную торговую комиссию 0,25% с другим разделением LP/protocol и без fund fee.
+- **CLMM** комиссии привязаны к уровням tick-spacing, начисляются по-позиционно (не по-пулово) и получаются через `DecreaseLiquidity` или `CollectFees`.
+
+## Что изучить дальше
+
+- [`products/cpmm/math`](/ru/products/cpmm/math) — место применения вычета торговой комиссии в кривой.
+- [`products/cpmm/instructions`](/ru/products/cpmm/instructions) — списки аккаунтов для инструкций `Collect*`.
+- [`algorithms/token-2022-transfer-fees`](/ru/algorithms/token-2022-transfer-fees) — как правильно совмещать торговую комиссию пула с transfer fee минта.
+
+Источники:
+
+- [`raydium-io/raydium-cp-swap` — `states/config.rs`, `states/pool.rs`, `states/curve.rs`](https://github.com/raydium-io/raydium-cp-swap)
+- [Raydium API — `GET /main/cpmm-config`](https://api-v3.raydium.io/main/cpmm-config)

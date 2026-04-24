@@ -1,0 +1,181 @@
+---
+title: "Comisiones y recompensas de CLMM"
+description: "Cómo el CLMM divide la comisión de una operación entre LPs, protocolo y fondo; cómo el sistema de tres ranuras de recompensas emite a las posiciones dentro del rango; y cómo ambos se liquidan en saldos por posición."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/clmm/fees)
+</Info>
+
+## Niveles de comisión
+
+Los pools CLMM se vinculan a un `AmmConfig` en el momento de su creación; la configuración determina la tasa de comisión de operación, las participaciones del protocolo y del fondo, y el **tick spacing** (ver [`products/clmm/ticks-and-positions`](/es/products/clmm/ticks-and-positions)). Niveles publicados típicos (confirmar en tiempo real contra `GET https://api-v3.raydium.io/main/clmm-config`):
+
+| Índice `AmmConfig` | `trade_fee_rate` | Tick spacing | Uso típico |
+|---|---|---|---|
+| 0 | `100` (0.01%) | 1 | Pares estables |
+| 1 | `500` (0.05%) | 10 | Blue-chips correlacionados |
+| 2 | `2_500` (0.25%) | 60 | Pares estándar |
+| 3 | `10_000` (1.00%) | 200 | Activos volátiles o de larga cola |
+
+La tasa de comisión de operación está en unidades de `1/FEE_RATE_DENOMINATOR = 1/1_000_000` del volumen. Las tasas del protocolo y del fondo están en el mismo denominador pero se aplican sobre la **comisión de operación**, no sobre el volumen — la misma convención que en CPMM.
+
+## División de comisión por swap
+
+En cada paso de un swap (ver [`products/clmm/math`](/es/products/clmm/math)):
+
+```
+step_trade_fee   = ceil(step_input * trade_fee_rate / 1_000_000)
+step_protocol    = floor(step_trade_fee * protocol_fee_rate / 1_000_000)
+step_fund        = floor(step_trade_fee * fund_fee_rate     / 1_000_000)
+step_lp          = step_trade_fee - step_protocol - step_fund
+```
+
+- `step_lp` fluye hacia `fee_growth_global_{input_side}_x64` escalado por la liquidez activa actual: `fee_growth_global += step_lp × 2^64 / pool.liquidity`.
+- `step_protocol` se acumula en `PoolState.protocol_fees_token_{input_side}` — se recoge con `CollectProtocolFee`.
+- `step_fund` se acumula en `PoolState.fund_fees_token_{input_side}` — se recoge con `CollectFundFee`.
+
+Al igual que en CPMM, las porciones del protocolo y del fondo permanecen en los vaults pero están **excluidas de la vista de liquidez de la curva**: la matemática del swap lee `pool.liquidity`, que no se infla por las comisiones pendientes aún no recogidas.
+
+## Por qué las comisiones son por lado
+
+A diferencia de CPMM (donde la comisión de un swap siempre se cobra en el token de entrada y el otro lado del pool nunca ve la acumulación de protocolo/fondo para ese swap), en CLMM la misma regla se aplica en cada paso: **las comisiones se acumulan en cualquier token que sea la entrada para ese paso**. Dado que un swap multi-tick tiene una dirección consistente, todos los pasos cobran comisiones en el mismo token — por lo que en la práctica las comisiones de cualquier swap van a *un* lado.
+
+Si un usuario hace swap de token0 → token1, `fee_growth_global_0_x64` sube; `fee_growth_global_1_x64` no. Las posiciones ganan comisiones en token0 en ese swap. El siguiente swap puede ir en la otra dirección y acreditar `fee_growth_global_1_x64` en su lugar. Con el tiempo, un pool equilibrado acumula en ambos lados.
+
+## Contabilidad de comisiones por posición
+
+Cada posición almacena, en el momento de su último toque:
+
+- `fee_growth_inside_0_last_x64` y `fee_growth_inside_1_last_x64` — el crecimiento de comisión específico del rango en ese instante.
+
+En cada toque posterior (`IncreaseLiquidity`, `DecreaseLiquidity`, y de forma implícita cualquier transición de estado que actualice el crecimiento de comisión ligado al tick):
+
+1. El programa recalcula `fee_growth_inside_{0,1}_x64` a partir del crecimiento de comisión **global** y los `fee_growth_outside_*` de los dos ticks extremos.
+2. Δ se añade a `tokens_fees_owed_{0,1}` ponderado por la liquidez de la posición:
+
+   ```
+   Δ_fee_growth_inside_0 = fee_growth_inside_now_0 - fee_growth_inside_last_0
+   tokens_fees_owed_0  += Δ_fee_growth_inside_0 * position.liquidity / 2^64
+   ```
+
+3. `fee_growth_inside_{0,1}_last_x64` se actualiza.
+
+Los tokens se mueven físicamente solo en `DecreaseLiquidity` o en la ruta dedicada `CollectFees` (en el conjunto de instrucciones actual de Raydium, las comisiones se recogen como parte de `DecreaseLiquidity`). Establecer `liquidity = 0` en una llamada a `DecreaseLiquidity` es el idioma canónico de "solo recolectar".
+
+### Las posiciones fuera del rango no ganan nada
+
+Si el rango de una posición no contiene `tick_current`, el `fee_growth_inside` calculado para ella está **acotado superiormente** y no se mueve mientras el precio permanezca fuera. La posición deja de acumular comisiones hasta que el precio regrese a su rango. Esto es una característica, no un error — así es como la liquidez concentrada concentra el *rendimiento por comisiones* además del capital.
+
+## Flujos de recompensas
+
+Un pool CLMM puede tener hasta **tres** flujos de recompensas activos simultáneamente. Cada flujo es una tupla (mint de recompensa, tasa de emisión, hora de inicio, hora de fin) almacenada en `PoolState.reward_infos[i]`.
+
+```rust
+pub struct RewardInfo {
+    pub reward_state: u8,               // Uninitialized | Initialized | Open | Ended
+    pub open_time: u64,
+    pub end_time: u64,
+    pub last_update_time: u64,
+    pub emissions_per_second_x64: u128, // Q64.64 reward tokens per second
+    pub reward_total_emissioned: u64,
+    pub reward_claimed: u64,
+    pub token_mint:    Pubkey,
+    pub token_vault:   Pubkey,
+    pub authority:     Pubkey,           // who can SetRewardParams / fund
+    pub reward_growth_global_x64: u128,  // accumulator, Q64.64
+}
+```
+
+### Bucle de liquidación
+
+Cada instrucción que toca la liquidez (y `UpdateRewardInfos` como instrucción independiente) avanza todos los flujos activos hasta `now`:
+
+```
+for each reward_info with state in {Open, Ended within grace}:
+    elapsed         = min(now, end_time) − last_update_time
+    if elapsed > 0 && pool.liquidity > 0:
+        reward_growth_global_x64 += emissions_per_second_x64 × elapsed × 2^64 / pool.liquidity
+        reward_total_emissioned  += emissions_per_second × elapsed
+    last_update_time = min(now, end_time)
+```
+
+Si `pool.liquidity == 0` durante algún intervalo, las emisiones de ese intervalo **no** se distribuyen (no pueden hacerlo; no hay liquidez dentro del rango a la que pagar). El presupuesto restante permanece en el vault de recompensas. Los protocolos que crean y olvidan pueden recargar o terminar el flujo mediante `SetRewardParams`.
+
+### Acumulación de recompensas por posición
+
+Exactamente igual que las comisiones, con una dimensión adicional por flujo:
+
+```
+for each stream i:
+    reward_growth_inside_now_i   = compute_inside_i(pool, tick_lower, tick_upper)
+    Δ_i = reward_growth_inside_now_i - personal_position.reward_infos[i].growth_inside_last_x64
+    personal_position.reward_infos[i].reward_amount_owed += Δ_i * personal_position.liquidity / 2^64
+    personal_position.reward_infos[i].growth_inside_last_x64 = reward_growth_inside_now_i
+```
+
+Los usuarios reclaman mediante `CollectReward`, que transfiere `reward_amount_owed` desde el vault del flujo al usuario y pone el contador a cero.
+
+### Solo las posiciones dentro del rango ganan recompensas
+
+`reward_growth_inside` usa la misma fórmula que `fee_growth_inside` — a través de los acumuladores tick-outside — por lo que las posiciones fuera del rango de precio actual no acumulan recompensas. Esto refleja la elección de diseño de Uniswap v3 de "los incentivos van a la liquidez activa" y alinea el interés de los LPs con la cobertura del precio spot.
+
+### Financiamiento y finalización de flujos
+
+Un flujo se crea mediante `InitializeReward`, que deposita el presupuesto total (`emissions_per_second × (end_time − open_time)`) en el vault de recompensas del flujo por adelantado. El programa rechaza `InitializeReward` si el saldo del financiador es insuficiente. `SetRewardParams` puede extender `end_time` o aumentar la tasa de emisión; reducir cualquiera de los dos está bloqueado para evitar el rug-pull de emisiones ya prometidas a los LPs.
+
+Cuando `now > end_time`, el flujo pasa al estado `Ended` pero su `reward_growth_global_x64` sigue siendo leído — los LPs aún pueden hacer `CollectReward` por los importes ganados históricamente mucho después de que las emisiones se detengan.
+
+## Recolección administrativa
+
+| Firmante | Instrucción | Efecto |
+|--------|-------------|--------|
+| `amm_config.owner` | `CollectProtocolFee` | Recoge `protocol_fees_token_{0,1}` a un destinatario. |
+| `amm_config.fund_owner` | `CollectFundFee` | Recoge `fund_fees_token_{0,1}` a un destinatario. |
+
+Ninguna mueve la curva — los importes acumulados ya están fuera de `pool.liquidity`. Ver [`security/admin-and-multisig`](/es/security/admin-and-multisig) para saber quién tiene estos firmantes en mainnet.
+
+## Interacciones con Token-2022
+
+Las comisiones y recompensas están todas denominadas en uno de los tokens del pool o del flujo. Las extensiones Token-2022 se comportan de la misma manera que en CPMM:
+
+- **Comisión de transferencia en el mint de entrada de un swap.** El pool recibe `amount_in − mint_transfer_fee`. El input de paso del programa CLMM se calcula sobre el importe neto, por lo que los acumuladores de comisiones del pool reflejan los tokens reales en el vault.
+- **Comisión de transferencia en el mint de salida.** El pool envía `amount_out`; el usuario recibe `amount_out − mint_transfer_fee`. Los controles de slippage deben hacerse contra el importe que recibe el usuario.
+- **Comisión de transferencia en un mint de recompensa.** Las emisiones se denominan en unidades "hacia el vault" en el momento de `InitializeReward` (el financiador paga la comisión de transferencia del mint hacia el vault). Los retiros en `CollectReward` incurren entonces en otra comisión de transferencia del mint; los LPs deben esperar un ligero descuento en los tokens de recompensa con comisión de transferencia.
+- **Mints no transferibles / confidenciales / miembros de grupo.** Rechazados en `CreatePool` / `InitializeReward`.
+
+El efecto combinado en un swap multi-hop con comisión de transferencia puede ser sustancial. Los cotizadores que lo ignoren prometerán de más; ver [`algorithms/token-2022-transfer-fees`](/es/algorithms/token-2022-transfer-fees) para el cálculo de referencia.
+
+## Lectura de comisiones y recompensas fuera de la cadena
+
+```ts
+const pool = await raydium.clmm.getPoolInfoFromRpc(poolId);
+const position = await raydium.clmm.getOwnerPositionInfo({
+  wallet: owner.publicKey,
+});
+
+for (const p of position) {
+  console.log("Position", p.nftMint.toBase58(),
+              "range", p.tickLower, "→", p.tickUpper,
+              "L", p.liquidity.toString(),
+              "fees owed:", p.tokenFeesOwed0.toString(),
+              p.tokenFeesOwed1.toString(),
+              "rewards owed:", p.rewardInfos.map(r => r.rewardAmountOwed.toString()));
+}
+```
+
+`tokenFeesOwed*` y `rewardAmountOwed` son instantáneas del último momento en que se tocó la posición. Para ver los valores **actuales** (reflejando el crecimiento desde entonces), llama a `IncreaseLiquidity` con liquidez cero en una simulación, o simplemente recalcula usando el `fee_growth_*` global y las dos instantáneas tick-outside.
+
+## Dónde ir a continuación
+
+- [`products/clmm/math`](/es/products/clmm/math) — derivación completa de `fee_growth_inside`.
+- [`products/clmm/instructions`](/es/products/clmm/instructions) — listas de cuentas de `CollectReward`, `InitializeReward`, `SetRewardParams`.
+- [`algorithms/token-2022-transfer-fees`](/es/algorithms/token-2022-transfer-fees) — cotización con mints con comisión de transferencia.
+- [`reference/fee-comparison`](/es/reference/fee-comparison) — matriz de comisiones CLMM/CPMM/AMM-v4 lado a lado.
+
+Fuentes:
+
+- [`raydium-io/raydium-clmm` — `states/pool.rs`, `libraries/fixed_point_64.rs`](https://github.com/raydium-io/raydium-clmm)
+- Whitepaper "Uniswap v3 Core", §7 (crecimiento de comisiones)

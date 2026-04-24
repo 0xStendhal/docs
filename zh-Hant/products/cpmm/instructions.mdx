@@ -1,0 +1,387 @@
+---
+title: "CPMM 指令"
+description: "CPMM 程式的每條指令，包含其參數、帳戶列表、前置/後置條件，以及可能回傳的錯誤。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/cpmm/instructions)
+</Info>
+
+<Info>
+  本頁為權威指令參考。若需實際組合這些指令的程式碼，請參見 [`products/cpmm/code-demos`](/zh-Hant/products/cpmm/code-demos)。錯誤代碼說明請見 [`reference/error-codes`](/zh-Hant/reference/error-codes)。
+</Info>
+
+## 指令摘要
+
+| 識別名稱 | 簽名者 | 功能說明 |
+|-------|-----------|--------------|
+| `Initialize` | 流動池建立者 | 從兩個 mint 和一個 `AmmConfig` 建立新的 CPMM 流動池。 |
+| `InitializeWithPermission` | 流動池建立者 + 許可授權人 | 與 `Initialize` 相同，但需通過 `Permission` PDA 驗證。用於限制誰可以針對特定設定建立流動池的平台（例如 LaunchLab 畢業）。允許呼叫者固定 `creator_fee_on`（`BothToken`/`OnlyToken0`/`OnlyToken1`）。 |
+| `Deposit` | LP | 以兩種代幣增加流動性；獲得 LP 代幣。 |
+| `Withdraw` | LP | 銷毀 LP 代幣；按比例取回兩種底層代幣。 |
+| `SwapBaseInput` | 交換者 | 精確輸入交換（輸入 `amount_in`，輸出 ≥ `minimum_amount_out`）。 |
+| `SwapBaseOutput` | 交換者 | 精確輸出交換（輸入 ≤ `maximum_amount_in`，輸出 `amount_out`）。 |
+| `CollectProtocolFee` | `protocol_owner`（來自 `AmmConfig`） | 從金庫中提取累積的協議費用。 |
+| `CollectFundFee` | `fund_owner`（來自 `AmmConfig`） | 從金庫中提取累積的基金費用。 |
+| `CollectCreatorFee` | `pool_creator` | 提取累積的建立者費用（若建立者費用已啟用）。 |
+| `UpdatePoolStatus` | `admin` | 透過位元遮罩暫停/恢復流動池上的特定操作。 |
+| `UpdateAmmConfig` | `admin` | 變更 `AmmConfig` 上的費率或協議/基金擁有者。 |
+| `CreateAmmConfig` | `admin` | 建立新的費率層級（新的 `AmmConfig` 帳戶）。 |
+| `CreatePermissionPda` | `admin` | 鑄造一個 `Permission` PDA，允許特定授權人呼叫 `InitializeWithPermission`。 |
+| `ClosePermissionPda` | `admin` | 撤銷先前核發的 `Permission` PDA。 |
+
+狀態位元遮罩：每個流動池的 `status` 是一個 `u8`，其中第 0 位 = 存款停用、第 1 位 = 提款停用、第 2 位 = 交換停用（程式中為 `PoolStatusBitIndex { Deposit, Withdraw, Swap }`）。位元清除表示允許該操作；位元設置表示已暫停。`UpdatePoolStatus` 接收原始 `u8` 並覆寫現有值。
+
+以下章節逐一詳述每條指令。帳戶順序依循 CPMM IDL；SDK 和 `raydium-cp-swap/programs/cp-swap/src/instructions` 中的 Rust 客戶端與此順序一致。
+
+## `Initialize`
+
+建立新的 CPMM 流動池。
+
+**參數**
+
+```
+init_amount_0: u64
+init_amount_1: u64
+open_time:     u64   // Unix 時間戳；在此之前的交換將被拒絕
+```
+
+**帳戶**（W = 可寫入，S = 簽名者）
+
+| # | 名稱 | W | S | 說明 |
+|---|------|---|---|-------|
+| 1 | `creator` |   | S | 支付租金；若啟用則接收建立者費用。 |
+| 2 | `amm_config` |   |   | 選定的費率層級。 |
+| 3 | `authority` |   |   | CPMM 全域授權 PDA。 |
+| 4 | `pool_state` | W |   | 在此 `init`。 |
+| 5 | `token_0_mint` |   |   | 已排序：`token0Mint < token1Mint`。 |
+| 6 | `token_1_mint` |   |   | |
+| 7 | `lp_mint` | W |   | 在此 `init`。授權設為 `authority`。 |
+| 8 | `creator_token_0` | W |   | `init_amount_0` 的來源 ATA。 |
+| 9 | `creator_token_1` | W |   | `init_amount_1` 的來源 ATA。 |
+| 10 | `creator_lp_token` | W |   | LP 的目標（若不存在則建立）。 |
+| 11 | `token_0_vault` | W |   | 在此 `init`。由 `authority` 擁有。 |
+| 12 | `token_1_vault` | W |   | |
+| 13 | `create_pool_fee` | W |   | 建立者支付的 `create_pool_fee` 目標 ATA。 |
+| 14 | `observation_state` | W |   | 在此 `init`。 |
+| 15 | `token_program` |   |   | SPL Token（用於 LP mint）。 |
+| 16 | `token_0_program` |   |   | SPL Token 或 Token-2022。 |
+| 17 | `token_1_program` |   |   | SPL Token 或 Token-2022。 |
+| 18 | `associated_token_program` |   |   | |
+| 19 | `system_program` |   |   | |
+| 20 | `rent` |   |   | |
+
+**前置條件**
+
+- Mint 已排序（`token_0_mint < token_1_mint`，按位元組順序）。
+- 任何 mint 均不使用被封鎖的 Token-2022 擴充功能（不可轉讓、機密轉帳、群組）。
+- `creator` 在對應 ATA 中至少持有 `init_amount_0` 和 `init_amount_1`。
+- `amm_config.disable_create_pool == false`。
+
+**後置條件**
+
+- `pool_state` 存在，且 `lp_supply = sqrt(init_amount_0 * init_amount_1) − LOCKED_LP`。
+- `LOCKED_LP`（通常為 `100`）的 LP 起始量被鑄造至授權 PDA，實際上被銷毀，以防止流動池被完全提取時發生除以零的情況。
+- `observation_state` 以 `observation_index = 0` 初始化。
+- `create_pool_fee` 被轉移至協議目標。
+
+**常見錯誤**（完整列表見 [`reference/error-codes`](/zh-Hant/reference/error-codes)）
+
+- `InvalidInput` — mint 未排序，或 mint 相同。
+- `NotSupportMint` — 被封鎖的 Token-2022 擴充功能。
+- `ExceededSlippage` — 少見；若 `init_amount_0/1` 因小數點不匹配導致 LP 為零。
+
+## `Deposit`
+
+按比例在兩種代幣中增加流動性。
+
+**參數**
+
+```
+lp_token_amount:   u64   // 鑄造給 LP 的 LP 代幣數量
+maximum_token_0:   u64
+maximum_token_1:   u64
+```
+
+**帳戶**
+
+| # | 名稱 | W | S |
+|---|------|---|---|
+| 1 | `owner` |   | S |
+| 2 | `authority` |   |   |
+| 3 | `pool_state` | W |   |
+| 4 | `owner_lp_token` | W |   |
+| 5 | `token_0_account` | W |   |
+| 6 | `token_1_account` | W |   |
+| 7 | `token_0_vault` | W |   |
+| 8 | `token_1_vault` | W |   |
+| 9 | `token_program` |   |   |
+| 10 | `token_program_2022` |   |   |
+| 11 | `vault_0_mint` |   |   |
+| 12 | `vault_1_mint` |   |   |
+| 13 | `lp_mint` | W |   |
+
+**數學公式**
+
+```
+needed_token_0 = ceil(lp_token_amount * vault_0 / lp_supply)
+needed_token_1 = ceil(lp_token_amount * vault_1 / lp_supply)
+require(needed_token_0 <= maximum_token_0, "ExceededSlippage")
+require(needed_token_1 <= maximum_token_1, "ExceededSlippage")
+```
+
+`k` 的比例不變——兩個金庫和 `lp_supply` 以相同倍數縮放。
+
+**後置條件**
+
+- `lp_supply += lp_token_amount`。
+- `vault_0 += needed_token_0`（扣除輸入的任何 Token-2022 轉帳費用後的淨值）。
+- `vault_1 += needed_token_1`（扣除輸入的任何 Token-2022 轉帳費用後的淨值）。
+
+**常見錯誤** — `ExceededSlippage`、`ZeroTradingTokens`、若存款已暫停則 `InvalidStatus`。
+
+## `Withdraw`
+
+銷毀 LP 代幣並按比例取回兩種底層代幣。
+
+**參數**
+
+```
+lp_token_amount:   u64
+minimum_token_0:   u64
+minimum_token_1:   u64
+```
+
+**帳戶**
+
+| # | 名稱 | W | S |
+|---|------|---|---|
+| 1 | `owner` |   | S |
+| 2 | `authority` |   |   |
+| 3 | `pool_state` | W |   |
+| 4 | `owner_lp_token` | W |   |
+| 5 | `token_0_account` | W |   |
+| 6 | `token_1_account` | W |   |
+| 7 | `token_0_vault` | W |   |
+| 8 | `token_1_vault` | W |   |
+| 9 | `token_program` |   |   |
+| 10 | `token_program_2022` |   |   |
+| 11 | `vault_0_mint` |   |   |
+| 12 | `vault_1_mint` |   |   |
+| 13 | `lp_mint` | W |   |
+
+（與 `Deposit` 相同；`lp_mint` 可寫入是因為 LP 代幣將被銷毀。）
+
+**數學公式**
+
+```
+out_token_0 = floor(lp_token_amount * vault_0 / lp_supply)
+out_token_1 = floor(lp_token_amount * vault_1 / lp_supply)
+require(out_token_0 >= minimum_token_0, "ExceededSlippage")
+require(out_token_1 >= minimum_token_1, "ExceededSlippage")
+```
+
+**後置條件**
+
+- `lp_supply -= lp_token_amount`。
+- 金庫發送 `out_token_0` / `out_token_1`（總額；使用者實際收到的為扣除任何 Token-2022 轉帳費用後的淨值）。
+
+## `SwapBaseInput`
+
+精確輸入交換。
+
+**參數**
+
+```
+amount_in:            u64
+minimum_amount_out:   u64
+```
+
+**帳戶**
+
+| # | 名稱 | W | S |
+|---|------|---|---|
+| 1 | `payer` |   | S |
+| 2 | `authority` |   |   |
+| 3 | `amm_config` |   |   |
+| 4 | `pool_state` | W |   |
+| 5 | `input_token_account` | W |   |
+| 6 | `output_token_account` | W |   |
+| 7 | `input_vault` | W |   |
+| 8 | `output_vault` | W |   |
+| 9 | `input_token_program` |   |   |
+| 10 | `output_token_program` |   |   |
+| 11 | `input_token_mint` |   |   |
+| 12 | `output_token_mint` |   |   |
+| 13 | `observation_state` | W |   |
+
+**輸入 → 輸出**的順序取決於使用者的方向，而非流動池的標準 `token_0 / token_1`。程式透過匹配 mint 來判斷哪個金庫對應哪個。
+
+**數學公式** — 請見 [`products/cpmm/math`](/zh-Hant/products/cpmm/math)。
+
+**前置條件**
+
+- `open_time <= now`。
+- `pool_status` 允許交換。
+- 此授權人的 mint 未暫停或凍結。
+- `amount_in > 0`。
+
+**常見錯誤**
+
+- `ExceededSlippage` — `amount_out < minimum_amount_out`。
+- `ZeroTradingTokens` — 交易四捨五入為零。
+- `NotApproved` — 流動池透過 `UpdatePoolStatus` 暫停交換。
+- `InvalidInput` — mint 與流動池任一金庫 mint 不符。
+
+## `SwapBaseOutput`
+
+精確輸出交換。
+
+**參數**
+
+```
+max_amount_in:  u64
+amount_out:     u64
+```
+
+**帳戶** — 與 `SwapBaseInput` 相同。
+
+**數學公式** — 使用上限的反向曲線，請見 [`products/cpmm/math`](/zh-Hant/products/cpmm/math)。
+
+**常見錯誤** — `ExceededSlippage`（`gross_in > max_amount_in`）、`ZeroTradingTokens`、`InvalidInput`、`NotApproved`。
+
+## `CollectProtocolFee`
+
+從金庫中提取累積的協議費用至協議目標。
+
+**參數** — 無。
+
+**帳戶**
+
+| # | 名稱 | W | S |
+|---|------|---|---|
+| 1 | `owner` |   | S | 必須與 `amm_config.protocol_owner` 一致。 |
+| 2 | `authority` |   |   |
+| 3 | `pool_state` | W |   |
+| 4 | `amm_config` |   |   |
+| 5 | `token_0_vault` | W |   |
+| 6 | `token_1_vault` | W |   |
+| 7 | `vault_0_mint` |   |   |
+| 8 | `vault_1_mint` |   |   |
+| 9 | `recipient_token_0_account` | W |   |
+| 10 | `recipient_token_1_account` | W |   |
+| 11 | `token_program` |   |   |
+| 12 | `token_program_2022` |   |   |
+
+**效果**
+
+```
+transfer pool_state.protocol_fees_token0 from vault_0 to recipient_0
+transfer pool_state.protocol_fees_token1 from vault_1 to recipient_1
+pool_state.protocol_fees_token0 = 0
+pool_state.protocol_fees_token1 = 0
+```
+
+曲線的有效餘額不變（累積費用已排除在外）。
+
+**常見錯誤** — 若簽名者不是 `protocol_owner` 則回傳 `NotApproved`。
+
+## `CollectFundFee`
+
+與 `CollectProtocolFee` 結構相同，但由 `fund_owner` 簽名，並將 `fund_fees_*` 計數器歸零。
+
+## `CollectCreatorFee`
+
+結構相同，由 `pool_state.pool_creator` 簽名。只有在流動池以非零建立者費率初始化時才會執行轉帳。
+
+## `UpdatePoolStatus`
+
+暫停或恢復流動池上的個別操作。`status` 欄位為位元遮罩：
+
+| 位元 | 旗標 | 設置時的效果 |
+|-----|------|-----------------|
+| 0 | `DEPOSIT_DISABLED` | `Deposit` 以 `NotApproved` 拒絕。 |
+| 1 | `WITHDRAW_DISABLED` | `Withdraw` 拒絕。 |
+| 2 | `SWAP_DISABLED` | `SwapBaseInput` / `SwapBaseOutput` 拒絕。 |
+
+**參數**
+
+```
+status: u8      // 新的位元遮罩
+```
+
+**帳戶**
+
+| # | 名稱 | W | S |
+|---|------|---|---|
+| 1 | `authority` |   | S | 必須與 CPMM 程式的管理員金鑰一致。 |
+| 2 | `pool_state` | W |   |
+
+管理員金鑰是 CPMM 程式的升級授權人——實際上為 Raydium 多重簽名。請見 [`security/admin-and-multisig`](/zh-Hant/security/admin-and-multisig)。
+
+## `CreateAmmConfig`
+
+建立新的費率層級。
+
+**參數**
+
+```
+index:             u16
+trade_fee_rate:    u64
+protocol_fee_rate: u64
+fund_fee_rate:     u64
+create_pool_fee:   u64
+```
+
+**帳戶**
+
+| # | 名稱 | W | S |
+|---|------|---|---|
+| 1 | `owner` | W | S | 管理員。 |
+| 2 | `amm_config` | W |   | 在此 `init`。 |
+| 3 | `system_program` |   |   |
+
+**前置條件**
+
+- 不存在相同 `index` 的 `AmmConfig`。
+- `protocol_fee_rate + fund_fee_rate <= FEE_RATE_DENOMINATOR_VALUE`。
+
+## `UpdateAmmConfig`
+
+變更現有 `AmmConfig` 的費率或擁有者。接收 `param: u8`（用於識別要更新哪個欄位的識別碼）和 `value: u64`。每個 param 的值語義詳見原始碼；常見用法：
+
+- `param = 0` → `trade_fee_rate`
+- `param = 1` → `protocol_fee_rate`
+- `param = 2` → `fund_fee_rate`
+- `param = 3` → `new_protocol_owner`（以重新解讀方式傳入 `Pubkey` 位元組）
+- `param = 4` → `new_fund_owner`
+- `param = 5` → `create_pool_fee`
+- `param = 6` → `disable_create_pool`
+
+變更由管理員簽名，並在下次交換時影響**所有綁定至此 `AmmConfig` 的流動池**。無需遷移；流動池只需讀取新值即可。
+
+## 狀態變更矩陣
+
+| 指令 | `lp_supply` | 金庫餘額 | 累積費用欄位 | `observation` |
+|-------------|------------|---------------|-------------------|---------------|
+| `Initialize` | + 初始 LP | + `init_amount_{0,1}` | 0 | 初始化 |
+| `Deposit` | + | + 兩者 | — | — |
+| `Withdraw` | − | − 兩者 | — | — |
+| `SwapBaseInput` | — | + 輸入, − 輸出 | + （交易費用部分） | + （若間隔已過） |
+| `SwapBaseOutput` | — | + 輸入, − 輸出 | + （交易費用部分） | + （若間隔已過） |
+| `CollectProtocolFee` | — | − （由協議桶） | `protocol_*` → 0 | — |
+| `CollectFundFee` | — | − （由基金桶） | `fund_*` → 0 | — |
+| `UpdatePoolStatus` | — | — | — | — |
+
+## 下一步
+
+- [`products/cpmm/code-demos`](/zh-Hant/products/cpmm/code-demos) — 上述指令的可執行 TypeScript 範例。
+- [`reference/error-codes`](/zh-Hant/reference/error-codes) — 完整的 Anchor 錯誤表。
+- [`products/cpmm/fees`](/zh-Hant/products/cpmm/fees) — `CollectProtocolFee` / `CollectFundFee` / `CollectCreatorFee` 所依賴的費用累積模型。
+
+來源：
+
+- [`raydium-io/raydium-cp-swap` — 指令](https://github.com/raydium-io/raydium-cp-swap/tree/main/programs/cp-swap/src/instructions)
+- [Raydium SDK v2 — `@raydium-io/raydium-sdk-v2`](https://github.com/raydium-io/raydium-sdk-V2)

@@ -1,0 +1,179 @@
+---
+title: "Frais de transfert Token-2022 dans les swaps"
+description: "Comment l'extension transfer-fee de Token-2022 modifie la comptabilisation des montants avant/après swap, quels produits Raydium la prennent en charge, et les cas limites que les intégrateurs doivent gérer (frais asymétriques, mises à jour de frais, plafonds de frais maximum, extensions non-transférables)."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/algorithms/token-2022-transfer-fees)
+</Info>
+
+<Info>
+  Matrice de support : **CPMM** prend en charge Token-2022 entièrement, y compris les mints avec frais de transfert. **CLMM** prend en charge Token-2022 avec frais de transfert via les comptes explicites `SwapV2`. **AMM v4** ne prend pas en charge Token-2022 du tout. **LaunchLab** ne prend pas en charge Token-2022 pour le mint de base (il crée des mints SPL classiques). **Farm v6** prend en charge Token-2022 sur les mints de staking et de récompense.
+</Info>
+
+## Qu'est-ce qu'un frais de transfert
+
+Token-2022 est le second programme SPL Token (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` → `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`). Parmi ses extensions, l'extension **transfer-fee** fait en sorte que chaque `TransferChecked` sur un mint de token déduise des frais du montant transféré. Les frais sont acheminés vers un destinataire désigné par l'autorité du mint et peuvent être mis à jour par cette autorité (dans certaines limites).
+
+Un mint avec frais de transfert possède deux paramètres pertinents :
+
+- **`transfer_fee_basis_points`** — le taux (par ex. 100 = 1 %).
+- **`maximum_fee`** — un plafond absolu par transfert (afin que les baleines déplaçant des montants importants ne paient pas des frais illimités).
+
+Un mint peut avoir **deux** configurations de frais de transfert actives simultanément : la « plus récente » (en vigueur maintenant) et la « plus ancienne » (en cours de suppression). C'est la conception par « transition d'époque » — les modifications de frais de transfert prennent effet à la frontière d'une époque pour éviter de surprendre les transactions en cours.
+
+## Pourquoi cela est important pour les swaps
+
+Les coffres d'un pool contiennent des soldes réels. Lorsqu'un utilisateur appelle un swap Raydium :
+
+1. L'utilisateur envoie `amount_in` au coffre du pool. Si le **mint entrant** possède des frais de transfert, le coffre reçoit `amount_in − fee_in`, et non `amount_in`.
+2. Les calculs du swap opèrent sur le montant réellement reçu par le coffre.
+3. Le pool envoie `amount_out` vers l'ATA de l'utilisateur. Si le **mint sortant** possède des frais de transfert, l'utilisateur reçoit `amount_out − fee_out`, et non `amount_out`.
+
+Si le programme de swap est naïf et utilise l'argument brut `amount_in`, la vérification de l'invariant échoue car le coffre a reçu moins que ce que le programme pense. À l'inverse, s'il calcule `amount_out` sans soustraire les frais de transfert sortants, l'utilisateur constate un manque à gagner et impute la faute au programme.
+
+Raydium CPMM et CLMM (via `SwapV2`) gèrent cela de la façon suivante :
+
+- **Avant le swap** : calcul de `in_after_fee = amount_in − transfer_fee_on(amount_in, in_mint)`, et utilisation de `in_after_fee` dans les calculs de la courbe.
+- **Après le swap** : calcul de `out_gross = amount_out_from_curve`, envoi de `out_gross` à l'utilisateur via `TransferChecked`, que le programme Token-2022 réduira lui-même du frais de transfert.
+
+La borne de slippage `minAmountOut` de l'utilisateur est vérifiée par rapport à `out_gross` (ce que le pool envoie), **pas** par rapport à ce que l'utilisateur reçoit effectivement. C'est ainsi que tous les principaux DEX de Solana gèrent Token-2022, et cela importe parce que :
+
+- Si le pool vérifiait après frais, une mise à jour des frais entre le devis et l'exécution entraînerait l'annulation du trade.
+- Vérifier avant frais rattache l'échec à la qualité du devis lui-même, et non aux modifications de frais hors bande de l'utilisateur.
+
+Les interfaces utilisateur devraient soustraire le frais de transfert Token-2022 attendu lors de l'affichage de « Vous recevez » à l'utilisateur.
+
+## Calcul du frais Token-2022
+
+Le programme SPL Token-2022 expose un helper déterministe. En Rust :
+
+```rust
+use spl_token_2022::extension::transfer_fee::TransferFeeConfig;
+use spl_token_2022::extension::StateWithExtensions;
+
+let mint_data = ...;
+let state = StateWithExtensions::<Mint>::unpack(&mint_data)?;
+let config = state.get_extension::<TransferFeeConfig>()?;
+
+let epoch = Clock::get()?.epoch;
+let fee_bp = config.get_epoch_fee(epoch).transfer_fee_basis_points;
+let max_fee = u64::from(config.get_epoch_fee(epoch).maximum_fee);
+
+let fee = (amount as u128 * fee_bp as u128 / 10_000).min(max_fee as u128) as u64;
+```
+
+En TypeScript (via `@solana/spl-token`) :
+
+```ts
+import { getTransferFeeConfig, getTransferFeeAmount } from "@solana/spl-token";
+
+const config = getTransferFeeConfig(mintAccount);
+const currentEpochFee = config.olderTransferFee.epoch <= currentEpoch
+  ? config.newerTransferFee
+  : config.olderTransferFee;
+
+const rate   = currentEpochFee.transferFeeBasisPoints;
+const maxFee = currentEpochFee.maximumFee;
+const fee    = Math.min(Math.floor(amount * rate / 10_000), Number(maxFee));
+```
+
+## Formules de swap ajustées (CPMM, entrée exacte)
+
+Soit `f_pool` le taux de frais du pool, `f_in` le taux de frais de transfert du mint entrant, `max_in` son plafond maximum, `f_out` le taux de frais de transfert du mint sortant, `max_out` son plafond maximum.
+
+```
+transfer_fee_in  = min(amount_in · f_in / 10_000, max_in)
+vault_received   = amount_in − transfer_fee_in
+
+pool_fee         = ceil(vault_received · f_pool / 1_000_000)
+amount_after     = vault_received − pool_fee
+amount_out_gross = y · amount_after / (x + amount_after)
+
+transfer_fee_out = min(amount_out_gross · f_out / 10_000, max_out)
+user_receives    = amount_out_gross − transfer_fee_out
+```
+
+Vérification du slippage : `amount_out_gross ≥ min_amount_out` (pas `user_receives ≥ min_amount_out`). Le `minAmountOut` de l'utilisateur est défini par le SDK à `expected_gross · (1 − slippage)` — la borne reste du côté « envoyé », pas du côté « reçu ».
+
+## Formules ajustées (CPMM, sortie exacte)
+
+Le SDK itère pour trouver `amount_in` tel que `user_receives = amount_out_exact` :
+
+```
+# l'utilisateur veut recevoir amount_out_exact après frais de transfert
+amount_out_gross = amount_out_exact + transfer_fee_out_for(amount_out_exact)
+
+# résoudre ensuite CPMM sortie exacte pour amount_after :
+amount_after     = ceil(x · amount_out_gross / (y − amount_out_gross))
+
+# ajouter ensuite les frais du pool :
+vault_received   = ceil(amount_after · 1_000_000 / (1_000_000 − f_pool))
+
+# ajouter ensuite les frais de transfert entrants :
+amount_in = ceil(vault_received · 10_000 / (10_000 − f_in))
+# (ou itérer — voir le cas limite du plafond de frais ci-dessous)
+```
+
+Les plafonds `max_in` / `max_out` rendent le calcul non linéaire car une fois le plafond atteint, les frais cessent de croître. Les fonctions `computeAmountIn` / `computeAmountOut` du SDK gèrent cela en itérant si la formule naïve dépasserait le plafond.
+
+## Cas limites
+
+### Frais asymétriques (un seul côté a des frais)
+
+Cas courant en pratique. Les formules ci-dessus le gèrent déjà — si un côté a `f_in = 0`, les termes correspondants s'annulent. Il n'y a pas de cas particulier dans le programme.
+
+### Mise à jour des frais en cours de swap
+
+Si les frais de transfert du mint changent entre le moment du devis et l'exécution, le swap atterrira soit avec une économie légèrement défavorable (l'utilisateur absorbe la différence dans la tolérance de slippage), soit il sera annulé (la sortie brute passe sous `minAmountOut`). Les bornes de slippage absorbent cela ; aucune protection supplémentaire n'est nécessaire.
+
+### Plafond de frais maximum
+
+Une fois que le trade est suffisamment important pour atteindre `maximum_fee`, les frais saturent et toute croissance supplémentaire est nulle. Cela rend le taux effectif asymptotiquement nul pour les très grands trades, ce qui peut produire des courbes de prix inhabituelles sur les marchés peu liquides. La fonction `computeAmountOut` du SDK en tient compte.
+
+### Extension non-transférable
+
+Certains mints Token-2022 utilisent l'extension `NonTransferable`, qui rejette tous les appels `Transfer` sauf vers et depuis l'autorité du mint. Ces mints **ne peuvent pas** être utilisés dans un pool Raydium. `CreatePool` les rejette lors de l'initialisation.
+
+### Mints portant intérêt
+
+Token-2022 prend également en charge une extension `InterestBearingConfig` qui fait apparaître les soldes comme croissant dans le temps. Les pools de Raydium lisent les soldes bruts des coffres (qui ignorent l'accumulation d'intérêts), donc sur un pool avec un mint portant intérêt, les LPs capturent les intérêts accumulés comme un pur gain lors du rachat (le solde du coffre a augmenté plus vite que la représentation de l'offre LP). Les intégrateurs peuvent considérer cela comme sans incidence mais devraient le documenter du côté LP.
+
+### Transfer hooks
+
+L'extension `TransferHook` de Token-2022 permet un CPI arbitraire à chaque transfert. Raydium CPMM les prend en charge — l'instruction de swap transmet les comptes du hook — mais cela ajoute de la surcharge en CU et nécessite que le hook soit bien conçu. CLMM `SwapV2` prend également en charge les hooks. AMM v4 ne prend pas en charge Token-2022 du tout, donc la question ne se pose pas.
+
+## Exemple concret
+
+Pool CPMM, `x = 1_000_000 USDY, y = 1_000_000 USDC`, frais de pool 0,25 %.
+
+- USDY a un frais de transfert de 1 %, `max_fee = 10_000` (0,01 USDY avec 6 décimales).
+- USDC n'a pas de frais de transfert.
+
+L'utilisateur swap `amount_in = 1_000 USDY` contre USDC (entrée exacte).
+
+```
+transfer_fee_in = min(1_000 · 100 / 10_000, 10_000)  = 10     // 1%, bien en dessous du plafond
+vault_received  = 1_000 − 10 = 990
+
+pool_fee        = ceil(990 · 2_500 / 1_000_000)  = 3    // 0,25 %
+amount_after    = 990 − 3 = 987
+
+amount_out_gross = 1_000_000 · 987 / (1_000_000 + 987) = 986_027 / ...  ≈ 985.97
+```
+
+≈ 985,97 USDC. Pas de frais de transfert sortants, donc l'utilisateur reçoit 985,97 USDC.
+
+## Références
+
+- [`products/cpmm/overview`](/fr/products/cpmm/overview) — Support Token-2022 de CPMM.
+- [`products/clmm/instructions`](/fr/products/clmm/instructions) — `SwapV2` vs `Swap` pour le routage Token-2022.
+- [`solana-fundamentals/spl-token-and-token-2022`](/fr/solana-fundamentals/spl-token-and-token-2022) — Le modèle général des extensions Token-2022.
+
+Sources :
+
+- [Documentation de l'extension transfer-fee SPL Token-2022](https://spl.solana.com/token-2022/extensions#transfer-fees)
+- Code source du programme Raydium CPMM (gestion Token-2022 de `SwapBaseInput` / `SwapBaseOutput`).
+- Code source du programme Raydium CLMM (`SwapV2`).

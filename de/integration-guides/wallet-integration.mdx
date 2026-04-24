@@ -1,0 +1,213 @@
+---
+title: "Wallet-Integration"
+description: "Raydium-Positionen, Pool-Anteile, Farm-Stakes und ausstehende Belohnungen in einer Wallet-UI anzeigen – Erkennungsmuster, Simulation für die Transaktionsvorschau und Token-2022-Anzeigebesonderheiten."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/integration-guides/wallet-integration)
+</Info>
+
+<Info>
+  Wallets, die Raydium integrieren, müssen in der Regel vier Fragen pro Nutzer beantworten: In welchen Pools hat dieser Nutzer LP? Welche Positionen (CLMM-NFTs) hält er? In welchen Farms ist er gestaked? Wie viel ist das alles wert? Diese Seite dokumentiert jeden dieser Punkte.
+</Info>
+
+## Raydium-Positionen erkennen
+
+### Klassische LP-Token (CPMM, AMM v4)
+
+Diese sehen aus wie jeder andere SPL-Token: Die ATA des Nutzers hält ein Guthaben. Eine Wallet zeigt dies standardmäßig als einen weiteren Token an. Um es als Raydium-LP-Position zu kennzeichnen:
+
+1. Enumerate die Token-Konten des Nutzers: `connection.getParsedTokenAccountsByOwner(user, { programId: TOKEN_PROGRAM_ID })`.
+2. Für jeden Mint die Raydium-Mint-Liste prüfen: `GET https://api-v3.raydium.io/pools/info/lps?lps=<LP_MINT>,...` (Batch bis zu ~50 LP-Mints pro Aufruf).
+3. Bei übereinstimmenden Mints gibt die API die Pool-Referenz zurück. Diese verwenden, um den tokendenominierten Wert der Position zu berechnen:
+
+```
+token_a_owned = user_lp_balance * poolReserves.A / lpMint.supply
+token_b_owned = user_lp_balance * poolReserves.B / lpMint.supply
+usd_value     = token_a_owned * priceA_usd + token_b_owned * priceB_usd
+```
+
+Sowohl das LP-Guthaben als auch die entpackten Beträge anzeigen – Nutzer denken in zugrunde liegenden Token, nicht in LP-Einheiten.
+
+### CLMM-Positions-NFTs
+
+CLMM-Positionen sind NFTs. Die `PersonalPositionState`-PDA jeder Position wird vom NFT-Mint abgeleitet. Zur Erkennung:
+
+1. Die NFTs des Nutzers aufzählen. Für Legacy-Metaplex-NFTs: Token-Konten auf solche mit Supply 1 und Dezimalstellen 0 filtern.
+2. Für jeden NFT-Mint versuchen, die PersonalPositionState-PDA abzuleiten:
+
+```ts
+import { CLMM_PROGRAM_ID } from "@raydium-io/raydium-sdk-v2";
+
+const [positionPda] = PublicKey.findProgramAddressSync(
+  [Buffer.from("position"), nftMint.toBuffer()],
+  CLMM_PROGRAM_ID,
+);
+
+const accountInfo = await connection.getAccountInfo(positionPda);
+if (!accountInfo || !accountInfo.owner.equals(CLMM_PROGRAM_ID)) return null;
+// It's a Raydium CLMM position — decode.
+```
+
+3. Dekodieren über `raydium.clmm.getPositionInfo({ positionPda })`, um Folgendes zu erhalten:
+   - `poolId` → Pool abrufen, um Mints aufzulösen
+   - `tickLower`, `tickUpper` → Bereich anzeigen
+   - `liquidity`, `tokensOwedA/B` → Positionswert + ausstehende Gebühren berechnen
+   - `rewardInfos` → ausstehende Belohnungen pro Stream
+
+4. Bei Positions-NFTs, die unter Token-2022 ausgegeben wurden (`OpenPositionWithToken22Nft`), ist das Programm des NFT-Mints Token-2022 statt SPL Token. Beide beim Scannen aufzählen.
+
+### Farm-Stakes
+
+Farm v3 / v5 / v6 haben jeweils eine nutzerspezifische Ledger-PDA. Ableitungen:
+
+```ts
+// Try all three farm versions for each of the user's potential farm interactions.
+// Cheapest approach: ask the API first, which has indexed all user positions.
+
+const r = await fetch(
+  `https://api-v3.raydium.io/positions/staking?wallet=${user.toBase58()}`
+).then(r => r.json());
+
+for (const s of r.data.stakings) {
+  // s.farmId, s.stakedAmount, s.pendingRewards[], s.poolApr, ...
+}
+```
+
+Für Wallets, die eine vollständig on-chain-basierte Erkennung bevorzugen: mögliche `UserLedger`-PDAs durch Hashing des Nutzers mit einer kuratierten Liste von „wahrscheinlichen" Farm-IDs iterieren. Das erschöpfende Aufzählen aller Farm-IDs ist unpraktisch (es existieren Tausende); API verwenden.
+
+## Positionswert berechnen
+
+### CPMM / AMM v4 LP
+
+```ts
+const poolInfo = await raydium.<type>.getPoolInfoFromRpc({ poolId });
+const myShare  = userLpBalance / poolInfo.lpMint.supply;
+const tokensA  = BigInt(poolInfo.mintAmountA) * BigInt(userLpBalance)
+                / BigInt(poolInfo.lpMint.supply);
+const tokensB  = BigInt(poolInfo.mintAmountB) * BigInt(userLpBalance)
+                / BigInt(poolInfo.lpMint.supply);
+```
+
+Dann jeden Betrag mit dem USD-Preis des Mints multiplizieren (aus `raydium.token` oder einem Preis-Oracle).
+
+### CLMM-Position
+
+```ts
+const position = await raydium.clmm.getPositionInfo({ positionPda });
+const pool     = await raydium.clmm.getPoolInfoFromRpc({ poolId: position.poolId });
+
+const { amountA, amountB } = PoolUtils.getAmountsFromLiquidity({
+  sqrtPriceX64:  pool.sqrtPriceX64,
+  tickLower:     position.tickLower,
+  tickUpper:     position.tickUpper,
+  liquidity:     position.liquidity,
+  slippage:      0,  // for display, no slippage
+});
+
+// Pending fees — display separately as "uncollected"
+const fees = {
+  A: position.tokenFeesOwedA,
+  B: position.tokenFeesOwedB,
+};
+
+// Pending rewards — a CLMM pool has 0–3 reward streams.
+const rewards = position.rewardInfos.map(r => ({
+  mint:          r.rewardMint,
+  rewardAmount:  r.rewardAmountOwed,
+}));
+```
+
+Anzeigen als:
+
+- Liquiditätswert (aktueller Preis)
+- Nicht eingesammelte Gebühren
+- Ausstehende Belohnungen pro Stream
+- Bereich: `[tickLower_price, tickUpper_price]` mit einem visuellen Balken, der zeigt, ob der aktuelle Preis im Bereich liegt
+
+### Farm-Stake
+
+```ts
+// The API response already includes pending rewards; use it directly.
+const apr       = stakingFarm.apr;               // %, annualized
+const staked    = stakingFarm.stakedAmount;      // smallest units of staking mint
+const rewards   = stakingFarm.pendingRewards;    // array of { mint, amount }
+```
+
+Für die On-Chain-Berechnung die Farm-Buchhaltung nachbilden:
+
+```
+pending_reward_i = user.deposited
+                 * farm.reward_per_share_x64[i] / 2^64
+                 - user.reward_debts[i]
+```
+
+Sicherstellen, dass `reward_per_share_x64` mit der Lazy-Update-Formel aktualisiert wird, bevor die Berechnung erfolgt (verstrichene Zeit × Emissionsrate ÷ total_staked).
+
+## Transaktionssimulation für die Vorschau
+
+Bevor ein Nutzer unterschreibt, zeigen Wallets normalerweise die Saldenänderungen als Vorschau an. `simulateTransaction` verwenden:
+
+```ts
+const sim = await connection.simulateTransaction(tx, {
+  sigVerify: false,
+  commitment: "confirmed",
+  accounts: {
+    encoding: "base64",
+    addresses: [userTokenAtaA, userTokenAtaB, userLpAta].map(a => a.toBase58()),
+  },
+});
+
+// Decode each returned account's balance and diff against pre-tx balances.
+for (const [i, acctData] of sim.value.accounts!.entries()) {
+  const newBalance = decodeTokenAccount(acctData!.data[0]).amount;
+  // compare to pre-tx balance, show Δ
+}
+```
+
+Der Parameter `accounts` weist den Validator an, den Post-Simulations-Kontozustand für die aufgelisteten Adressen zurückzugeben. Dies ist wesentlich genauer als der Versuch, die Saldenänderung allein aus der Instruktionsform vorherzusagen.
+
+### Simulations-Fallstricke
+
+- **CLMM-Swaps benötigen gültige Tick-Arrays.** Wenn die Eingabegröße des Nutzers in ein nicht initialisiertes Tick-Array übergehen würde, schlägt die Simulation fehl (wie die Ausführung). Dies klar in der UI kennzeichnen.
+- **Prioritätsgebühr.** Die Simulation läuft ohne die angewendeten Compute-Budget-Instruktionen. Bei einer großen Transaktion, die das Standard-Limit von 200k CU überschreiten würde, schlägt die Simulation fehl, aber die tatsächliche Ausführung mit einem expliziten CU-Limit gelingt. Das CU-Limit immer auch auf der simulierten Transaktion setzen.
+- **Frischer Blockhash.** Die Simulation verwendet den aktuellen Blockhash; dauert die Unterschrift länger als 60 Sekunden, wird die Transaktion ungültig. Erneut simulieren, wenn der Nutzer zögert.
+
+## Token-2022-Anzeige
+
+Token unter dem Token-2022-Programm sollten in der Token-Liste der Wallet entsprechend gekennzeichnet sein, da sie andere Risikoprofile aufweisen:
+
+- **Transfer-Fee-Mints**: den aktuellen `transferFeeBasisPoints` als „Transfergebühr: X%" neben dem Saldo anzeigen. Beim Empfang warnen – Nutzer sind sich möglicherweise nicht bewusst, dass sie weniger erhalten als der Sender gesendet hat.
+- **Transfer-Hook-Mints**: die Hook-Programm-ID anzeigen. Ein bösartiger Hook kann ausgehende Transfers blockieren; Nutzer sollten verifizieren, dass der Hook der erwartete ist.
+- **Non-transferable-Mints**: „Nicht übertragbar" anzeigen und Swap/Senden deaktivieren. Dies sind typischerweise Soulbound-Token oder Zugangsnachweise.
+- **Interest-bearing-Mints**: der UI-Saldo, der aus `TokenAccount.amount` abgeleitet wird, spiegelt **nicht** die aufgelaufenen Zinsen wider. `amountToUiAmount` aus `@solana/spl-token` verwenden (welches den Skalierungsfaktor anwendet) für den angezeigten Wert.
+
+## Farm-APR-Anzeige
+
+Der den Nutzern angezeigte APR sollte alle aktiven Reward-Streams kombinieren, in USD umgerechnet und annualisiert sein:
+
+```ts
+let apr = 0;
+for (const r of farm.rewardInfos) {
+  if (r.rewardState !== 1) continue;   // skip not-running
+  const annualRewardTokens = Number(r.emissionPerSecond) * 86400 * 365 / 1e<decimals>;
+  const annualRewardValue  = annualRewardTokens * priceUsd(r.rewardMint);
+  const tvlValue           = Number(farm.totalStaked) * priceUsd(farm.stakingMint) / 1e<decimals>;
+  apr += annualRewardValue / tvlValue;
+}
+```
+
+Anzeigen als `APR: X.Y%`. Wenn der Staking-Mint ein LP-Token ist, auch den Basis-Gebühren-APR des zugrunde liegenden LP berechnen und die Summe als „Gesamt-APR" oder „APR + Gebühren" kennzeichnen.
+
+## Verweise
+
+- [`products/clmm/ticks-and-positions`](/de/products/clmm/ticks-and-positions) — Ableitung des Positionswerts.
+- [`products/farm-staking/accounts`](/de/products/farm-staking/accounts) — Farm-State-Felder.
+- [`algorithms/token-2022-transfer-fees`](/de/algorithms/token-2022-transfer-fees) — Anzeigesemantik für Transfer-Fee-Token.
+
+Quellen:
+
+- Raydium SDK v2 — Positions-/Farm-Helfer.
+- Nutzerpositions-Endpunkte auf `api-v3.raydium.io`.

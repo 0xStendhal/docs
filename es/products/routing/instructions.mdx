@@ -1,0 +1,269 @@
+---
+title: "Instrucciones de Routing"
+description: "Referencia de las instrucciones del AMM Routing habilitadas en mainnet — seis variantes que cubren swaps de entrada/salida exacta y las utilidades de wSOL."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/routing/instructions)
+</Info>
+
+<Info>
+  Esta página es la referencia autoritativa de instrucciones para el programa AMM Routing. Para ejemplos de código, consulta [`products/routing/code-demos`](/es/products/routing/code-demos). Para el significado de los errores, consulta [`reference/error-codes`](/es/reference/error-codes).
+</Info>
+
+## Resumen de instrucciones
+
+| Tag | Discriminador | Exacto | Variante |
+|-----|---------------|--------|----------|
+| 0 | `SwapBaseInWithUserAccount` | Entrada | Legacy |
+| 1 | `SwapBaseOutWithUserAccount` | Salida | Legacy |
+| 5 | `CreateSyncNative` | — | Utilidad |
+| 6 | `CloseTokenAccount` | — | Utilidad |
+| 8 | `SwapBaseIn` | Entrada | Actual |
+| 9 | `SwapBaseOut` | Salida | Actual |
+
+**Leyenda:**
+
+- **Exacto:** qué cantidad fija el caller (Entrada = `amount_in` exacto de entrada; Salida = `amount_out` exacto de salida).
+- **Variante:** las instrucciones Legacy requieren una deque `limit_prices` no vacía incluso si no hay ningún salto CLMM en la ruta. Las instrucciones actuales (8 / 9) tratan un `limit_prices` vacío como "sin verificaciones", que es la ruta recomendada para código nuevo.
+
+Todas las variantes de swap enrutan tokens intermedios a través de **ATAs controladas por el usuario** — el usuario posee la ATA de entrada, cada ATA intermedia y la ATA de salida. Para nuevas integraciones, usa **tag 8 (`SwapBaseIn`)** o **tag 9 (`SwapBaseOut`)** a menos que tengas una razón específica para llamar a una variante Legacy.
+
+## Instrucciones de swap actuales (recomendadas)
+
+Estos son los puntos de entrada que debe usar el código nuevo. La estructura de argumentos es la misma que las variantes Legacy, pero `limit_prices` puede estar vacío.
+
+### `SwapBaseIn` (tag 8)
+
+Swap multi-hop de entrada exacta. El caller fija `amount_in`; el router ejecuta salto por salto y verifica que la cantidad final llegue a o por encima de `minimum_amount_out`.
+
+**Argumentos**
+
+```
+amount_in:            u64
+minimum_amount_out:   u64
+limit_prices:         VecDeque<u128>  // optional; empty deque means no per-hop CLMM price check
+```
+
+**Cuentas**
+
+```
+[
+  <user_input_ata> W S,         // signer; balance >= amount_in
+  <user_intermediate_ata_1> W,  // one per intermediate hop
+  ... <user_intermediate_ata_N> W,
+  <user_output_ata> W,
+  <token_program>,
+
+  <pool_program_hop_1>,         // identifies which AMM family hop 1 is
+  <pool_state_hop_1> W,
+  ... <other accounts required by hop 1's program>,
+
+  <pool_program_hop_2>,
+  <pool_state_hop_2> W,
+  ... <hop 2 accounts>,
+
+  ... [repeat per hop]
+]
+```
+
+La lista exacta de cuentas por salto depende del programa AMM subyacente (AMM v4 / CPMM / CLMM / Stable). El router realiza CPI en cada uno en orden y valida que el ID de programa coincida con uno de los cuatro programas soportados.
+
+**Condiciones previas**
+
+- El caller firma con `user_input_ata`.
+- `user_input_ata.amount >= amount_in`.
+- Cada ATA de usuario intermedia existe y es propiedad del caller.
+- Si algún salto es CLMM y deseas aplicar límites de precio, proporciona una entrada `limit_prices` por salto CLMM.
+
+**Condiciones posteriores**
+
+- El saldo de `user_input_ata` disminuye en `amount_in`.
+- El saldo de `user_output_ata` aumenta en ≥ `minimum_amount_out`.
+- Cada ATA intermedia queda con cambio neto cero (la ruta consume lo que produjo un salto antes).
+
+**Errores comunes**
+
+- `ExceededSlippage` — la salida final < `minimum_amount_out`.
+- `InvalidInput` — ruta vacía, cuentas malformadas, o `pool_program` no soportado.
+- `SqrtPriceX64` — el precio de un salto CLMM se movió fuera del límite `limit_prices` suministrado (solo cuando `limit_prices` no está vacío).
+
+---
+
+### `SwapBaseOut` (tag 9)
+
+Swap multi-hop de salida exacta. El caller fija `amount_out`; el router verifica que la entrada real no exceda `maximum_amount_in`.
+
+**Argumentos**
+
+```
+maximum_amount_in:   u64
+amount_out:          u64
+limit_prices:        VecDeque<u128>  // optional; empty deque means no per-hop CLMM price check
+```
+
+**Cuentas** — misma estructura que el tag 8.
+
+**Condiciones previas**
+
+- El caller firma con `user_input_ata`; saldo `>= maximum_amount_in` (peor caso).
+- Cada ATA intermedia y la de salida existen.
+
+**Condiciones posteriores**
+
+- `user_input_ata` disminuye por la cantidad real necesaria (≤ `maximum_amount_in`).
+- `user_output_ata` aumenta exactamente en `amount_out`.
+
+**Errores comunes**
+
+- `ExceededSlippage` — la entrada requerida supera `maximum_amount_in`.
+- `InvalidInput`, `SqrtPriceX64` — igual que para el tag 8.
+
+---
+
+## Instrucciones de swap Legacy
+
+Estas variantes más antiguas aún son invocables en el programa activo y se documentan aquí para mayor completitud. Prefiere el tag 8 / tag 9 para código nuevo; ambas variantes Legacy a continuación requieren una deque `limit_prices` no vacía incluso cuando no hay ningún salto CLMM involucrado, lo que las hace incómodas de usar.
+
+### `SwapBaseInWithUserAccount` (tag 0)
+
+Swap multi-hop de entrada exacta, idéntico en forma al tag 8 pero con el requisito más estricto de `limit_prices`.
+
+**Argumentos**
+
+```
+amount_in:           u64
+minimum_amount_out:  u64
+limit_prices:        VecDeque<u128>  // required, non-empty
+```
+
+**Cuentas** — misma forma que `SwapBaseIn` (tag 8). Todos los slots intermedios deben ser ATAs propiedad del caller.
+
+**Condiciones previas**
+
+- El caller firma con `user_input_ata`.
+- `user_input_ata.amount >= amount_in`.
+- Todas las ATAs de usuario intermedias existen y son propiedad del caller.
+- `limit_prices` no está vacío (una entrada por salto CLMM; rellena con valores de marcador de posición si no hay ningún salto CLMM involucrado).
+
+**Condiciones posteriores**
+
+- El saldo de `user_input_ata` disminuye en `amount_in`.
+- El saldo de `user_output_ata` aumenta en ≥ `minimum_amount_out`.
+
+**Errores comunes**
+
+- `ExceededSlippage`.
+- `InvalidInput` — `limit_prices` vacío es rechazado en esta variante Legacy.
+- `SqrtPriceX64`.
+
+---
+
+### `SwapBaseOutWithUserAccount` (tag 1)
+
+Swap de salida exacta, la contraparte Legacy de `SwapBaseOut` (tag 9).
+
+**Argumentos**
+
+```
+maximum_amount_in:   u64
+amount_out:          u64
+limit_prices:        VecDeque<u128>  // required, non-empty
+```
+
+**Cuentas** — misma forma que el tag 0 / tag 9.
+
+**Condiciones previas**
+
+- El caller firma con `user_input_ata`.
+- `user_input_ata.amount >= maximum_amount_in`.
+- Todas las ATAs de usuario intermedias existen y son propiedad del caller.
+- `limit_prices` no está vacío.
+
+**Condiciones posteriores**
+
+- `user_input_ata` disminuye por la cantidad real necesaria (≤ `maximum_amount_in`).
+- `user_output_ata` aumenta exactamente en `amount_out`.
+
+**Errores comunes**
+
+- `ExceededSlippage`.
+- `InvalidInput`.
+- `SqrtPriceX64`.
+
+---
+
+## Instrucciones de utilidad
+
+### `CreateSyncNative` (tag 5)
+
+Crea (si no existe) y sincroniza una ATA de wSOL en un solo paso. Conveniente para envolver SOL de manera inline junto a un swap.
+
+**Argumentos**
+
+```
+amount: u64    // SOL to wrap (lamports)
+```
+
+**Cuentas**
+
+```
+[
+  <user_wsol_ata> W,            // ATA for wSOL; created if missing
+  <user_native_account> W S,    // signer; SOL is debited from here
+  <wsol_mint>,
+  <system_program>,
+  <token_program>,
+  <associated_token_program>,
+]
+```
+
+**Efecto**
+
+- Crea `user_wsol_ata` si aún no existe.
+- Transfiere `amount` lamports desde el saldo SOL nativo del firmante a la ATA.
+- Llama a `SyncNative` en la ATA para que su saldo de tokens refleje los nuevos lamports.
+
+**Errores comunes**
+
+- `InvalidOwner` — el propietario de `user_wsol_ata` no es el firmante.
+
+---
+
+### `CloseTokenAccount` (tag 6)
+
+Cierra una cuenta de tokens y devuelve su renta a la billetera de destino. Se combina con `CreateSyncNative`: después de un swap con segmento de wSOL, llama a `CloseTokenAccount` para recuperar la renta que respaldaba la ATA de wSOL.
+
+**Argumentos** — ninguno.
+
+**Cuentas**
+
+```
+[
+  <token_account_to_close> W,
+  <destination_for_rent> W,
+  <owner> S,
+  <token_program>,
+]
+```
+
+**Efecto**
+
+- Cierra `token_account_to_close`.
+- Transfiere el saldo de lamports exento de renta (~0.00203928 SOL en mainnet para una cuenta SPL Token estándar) a `destination_for_rent`.
+- La cuenta de tokens debe tener saldo de tokens cero.
+
+**Errores comunes**
+
+- `InvalidOwner` — el caller no es el propietario de la ATA.
+- El saldo de la cuenta de tokens es distinto de cero.
+
+---
+
+## A dónde ir a continuación
+
+- [`products/routing/code-demos`](/es/products/routing/code-demos) — construyendo cada una de estas instrucciones en TypeScript.
+- [`products/routing/accounts`](/es/products/routing/accounts) — claves de despacho por AMM y disposición de cuentas por salto.
+- [`reference/error-codes`](/es/reference/error-codes) — lista completa de `RouteError`.

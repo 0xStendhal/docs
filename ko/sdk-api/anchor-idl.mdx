@@ -1,0 +1,170 @@
+---
+title: "Anchor IDL"
+description: "각 Raydium 프로그램의 IDL을 찾는 방법, TS / Rust / Python 클라이언트를 재생성하는 방법, 그리고 프로토콜의 IDL 변경 정책."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/sdk-api/anchor-idl)
+</Info>
+
+## IDL이란
+
+Solana의 Anchor 프로그램은 명령어(instruction), 계정 레이아웃(account layout), 오류 열거형(error enum), 구조체 스키마(struct schema)를 설명하는 **IDL**(Interface Definition Language) 파일을 공개합니다. IDL은 클라이언트 코드 생성의 근거가 되는 파일로, TS SDK, Rust CPI 크레이트(crate), 서드파티 클라이언트 모두 IDL로부터 생성되거나 IDL을 참조하여 직접 작성됩니다.
+
+Raydium은 CPMM, CLMM, farm v6의 IDL을 공개합니다. AMM v4와 farm v3 / v5는 Anchor 이전에 만들어진 프로그램으로 공식 IDL이 없으며, 해당 계정 구조는 SDK에서 수동으로 관리됩니다.
+
+## IDL 위치
+
+IDL은 SDK 저장소에 있습니다:
+
+```
+https://github.com/raydium-io/raydium-sdk-V2/tree/master/src/raydium/*/idl/
+```
+
+구체적으로:
+
+| 프로그램 | IDL 파일 |
+|---------|----------|
+| CPMM | `src/raydium/cpmm/idl/cpmm.json` |
+| CLMM | `src/raydium/clmm/idl/clmm.json` |
+| Farm v6 | `src/raydium/farm/idl/farmV6.json` |
+| LaunchLab | `src/raydium/launchpad/idl/launchpad.json` |
+| AMM v4 | 공식 IDL 없음 — 수동 작성 레이아웃은 `src/raydium/liquidity/layout.ts` 참고 |
+
+IDL은 SDK 릴리즈와 함께 버전 관리됩니다. 의존성에서 특정 SDK 버전을 고정하면 IDL도 함께 고정됩니다.
+
+IDL은 Anchor의 **온체인 IDL** 기능을 통해 배포된 프로그램에서 직접 가져올 수도 있습니다(프로그램 배포자가 해당 기능을 활성화한 경우):
+
+```bash
+anchor idl fetch <PROGRAM_ID> --provider.cluster mainnet
+```
+
+CPMM, CLMM, farm v6, LaunchLab 모두 온체인 IDL을 보유하고 있습니다. AMM v4는 Anchor 이전 프로그램이므로 해당하지 않습니다.
+
+## TypeScript 클라이언트 재생성
+
+Anchor의 코드젠(codegen)은 IDL로부터 타입이 지정된 클라이언트를 생성합니다:
+
+```bash
+# anchor CLI 사용
+anchor build
+anchor idl parse \
+  --file target/idl/cpmm.json \
+  --out target/types/cpmm.ts
+
+# 또는 런타임에서 `@coral-xyz/anchor` TS 헬퍼 사용:
+```
+
+```ts
+import { Program, AnchorProvider } from "@coral-xyz/anchor";
+import cpmmIdl from "@raydium-io/raydium-sdk-v2/dist/raydium/cpmm/idl/cpmm.json";
+
+const provider = new AnchorProvider(connection, wallet, {});
+const program  = new Program(cpmmIdl as any, CPMM_PROGRAM_ID, provider);
+
+// 타입이 지정된 메서드 빌더가 자동으로 생성됩니다:
+await program.methods
+  .swapBaseInput(new BN(amountIn), new BN(minAmountOut))
+  .accounts({ ... })
+  .rpc();
+```
+
+대부분의 통합 개발자는 이 방식을 사용하지 **않습니다**. Anchor 메서드와 모든 부수 작업(ATA 생성, 전송 수수료 조정, 컴퓨트 버짓, Token-2022 프로그램 라우팅)을 내부적으로 처리하는 상위 레벨 헬퍼인 `raydium.cpmm.swap(...)`을 사용합니다. SDK 아래 레이어가 필요할 때만 재생성하세요.
+
+## Rust 클라이언트 재생성 (CPI 크레이트)
+
+Raydium은 IDL이 있는 프로그램에 대한 Anchor 크레이트를 공개합니다:
+
+```toml
+# Cargo.toml
+[dependencies]
+raydium_cp_swap = { git = "https://github.com/raydium-io/raydium-cp-swap", branch = "main", features = ["cpi"] }
+raydium_amm_v3 = { git = "https://github.com/raydium-io/raydium-clmm",    branch = "main", features = ["cpi"] }
+```
+
+`cpi` 피처는 `cpi::accounts::<Ix>` 계정 구조체와 `cpi::<ix>()` 호출자를 노출합니다 — 바로 사용 가능한 CPI 래퍼입니다. 사용 패턴은 [`sdk-api/rust-cpi`](/ko/sdk-api/rust-cpi)를 참고하세요.
+
+직접 새로운 바인딩을 생성하려면:
+
+```bash
+# IDL에서 anchor-client를 사용하여 생성
+anchor idl parse \
+  --file src/raydium/cpmm/idl/cpmm.json \
+  --out src/generated/cpmm_bindings.rs
+```
+
+## Python 클라이언트 재생성
+
+공식 Raydium Python SDK는 없습니다. 서드파티 생성기에는 다음이 포함됩니다:
+
+- **`anchorpy`** — `@coral-xyz/anchor`의 Python 포트. IDL로부터 타입이 지정된 메서드 빌더를 생성합니다.
+- **`solders`** — Rust 바인딩의 저수준 Solana 기본 요소(트랜잭션, 키페어, pubkey). `anchorpy` 내부에서 사용됩니다.
+
+```bash
+pip install anchorpy solders solana
+```
+
+```python
+from anchorpy import Program, Provider
+from solana.rpc.async_api import AsyncClient
+from pathlib import Path
+import json
+
+idl = json.loads(Path("cpmm.json").read_text())
+provider = Provider(AsyncClient("https://api.mainnet-beta.solana.com"), wallet)
+program  = Program(idl, CPMM_PROGRAM_ID, provider)
+
+await program.rpc["swap_base_input"](amount_in, min_amount_out, ctx=Context(accounts={...}))
+```
+
+더 자세한 안내는 [`sdk-api/python-integration`](/ko/sdk-api/python-integration)을 참고하세요.
+
+## IDL 변경 정책
+
+Raydium은 IDL 안정성을 위해 다음 규칙을 따릅니다:
+
+1. **명령어 디스크리미네이터(discriminator)는 절대 변경되지 않습니다.** 새 명령어는 열거형의 끝에 추가되며, 기존 디스크리미네이터는 그대로 유지됩니다.
+2. **계정 구조체 레이아웃은 추가적인 방식으로만 변경됩니다.** 새 필드는 끝에 추가되며, 온체인 스키마에서 크기 증가가 선행됩니다. 기존 필드의 오프셋은 유지됩니다.
+3. **오류 열거형 코드는 추가만 가능합니다.** 기존 오류 코드는 항상 동일한 의미를 가집니다.
+4. **호환성이 깨지는 변경은 새 프로그램으로 출시됩니다.** 재설계가 필요할 때, 팀은 새로운 프로그램 ID를 배포합니다(예: AMM v4를 업그레이드하는 대신 새 프로그램으로 CPMM 출시). 기존 풀은 이전 프로그램에서 계속 운영되고, 새 풀은 새 프로그램으로 이동합니다.
+
+이 정책 덕분에 재생성된 클라이언트는 하위 호환성을 유지합니다. 두 버전 이전의 IDL로 생성된 클라이언트도 현재 상태를 올바르게 디코딩할 수 있습니다(추가된 뒷부분의 바이트는 패딩으로 처리됩니다).
+
+## IDL이 변경될 때 해야 할 일
+
+1. **SDK를 업데이트하세요.** `npm update @raydium-io/raydium-sdk-v2`.
+2. Anchor 코드젠을 직접 사용하는 경우 **클라이언트 코드를 재생성하세요**.
+3. **계정 레이아웃을 비교하세요.** 새 레이아웃의 뒷부분 필드만 코드에서 아직 인식하지 못하는 부분입니다. 해당 필드가 필요한지 확인하세요.
+4. **기존 명령어 디스크리미네이터가 무효하다고 가정하지 마세요.** 규칙 1에 따라 계속 작동합니다.
+5. 메인넷 배포 전에 **devnet에서 통합 테스트를 다시 실행하세요**.
+
+## IDL 문제 해결
+
+### "Invalid discriminator" 오류
+
+일반적으로 IDL의 버전 N으로 빌드된 클라이언트가 프로그램의 배포 이전 버전에만 존재했던 명령어를 호출하려 할 때 발생합니다. 실제 배포된 프로그램에서 IDL을 다시 가져오세요:
+
+```bash
+anchor idl fetch <PROGRAM_ID>
+```
+
+### 계정 디코딩 실패
+
+`program.account.<Name>.fetch(pubkey)`가 "Invalid account discriminator"와 함께 오류를 발생시키는 경우, 해당 계정이 이전 프로그램 버전에서 생성된 것이며 Anchor가 8바이트 디스크리미네이터를 거부하는 것입니다. 해결책은 Anchor 디스크리미네이터를 강제하지 않는 SDK의 원시 레이아웃 파서(`PoolInfoLayout.decode(accountData)`)를 사용하는 것입니다.
+
+### 생성된 클라이언트에 명령어 누락
+
+Anchor의 TS 코드젠은 IDL 항목의 `name`이 유효한 식별자로 파싱될 때만 메서드를 생성합니다. Raydium의 명령어는 모두 이를 만족하지만, 불일치가 발생한다면 IDL 파일이 현재 SDK 릴리즈의 것인지 확인하세요.
+
+## 참고 자료
+
+- [`sdk-api/rust-cpi`](/ko/sdk-api/rust-cpi) — Rust CPI 크레이트 사용법.
+- [`sdk-api/python-integration`](/ko/sdk-api/python-integration) — `anchorpy`를 통한 Python 통합.
+- [`sdk-api/typescript-sdk`](/ko/sdk-api/typescript-sdk) — 상위 레벨 TS 클라이언트.
+
+출처:
+
+- [Raydium SDK v2 IDL 디렉토리](https://github.com/raydium-io/raydium-sdk-V2/tree/master/src/raydium)
+- [Anchor IDL 명세](https://www.anchor-lang.com/docs/idl)

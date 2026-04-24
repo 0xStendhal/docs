@@ -1,0 +1,161 @@
+---
+title: "路由数学"
+description: "路由器本身不执行任何定价计算；每个跳跃委托给其池程序的曲线。多跳滑点会复合累积；CLMM 跳跃使用 limit_prices。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/routing/math)
+</Info>
+
+## 路由器不进行任何计算
+
+路由程序**不实现任何定价逻辑**。它是一个纯粹的编排器：接受路由，将账户传递给子程序，并链接代币流。
+
+每个跳跃依据其自身池程序的曲线进行定价：
+
+- **AMM v4 跳跃：** 使用恒积公式（`x · y = k`）结合 OpenBook 混合定价。参见 [`products/amm-v4/math`](/zh/products/amm-v4/math)。
+- **CPMM 跳跃：** 使用具有可配置费率层级的恒积公式。参见 [`products/cpmm/math`](/zh/products/cpmm/math)。
+- **CLMM 跳跃：** 使用集中流动性的 tick 数学。参见 [`algorithms/clmm-math`](/zh/algorithms/clmm-math)。
+- **Stable 跳跃：** 对同类资产使用稳定兑换曲线。参见 [`products/stable/math`](/zh/products/stable/math)。
+
+路由器唯一的参与是：
+
+1. 通过 CPI 调用每个池的 swap 指令。
+2. 收集输出金额。
+3. 将其作为下一跳的输入金额传递。
+4. 根据调用方的滑点限制检查最终输出。
+
+## 滑点复合累积
+
+在多跳路由中，每个跳跃的滑点会复合累积。第 1 跳的少量滑点在第 2 跳会产生更大的滑点，因为进入第 2 跳的数量已经减少了。
+
+**示例：**
+
+```
+Route: USDC → SOL → STEP
+
+Pool 1 (USDC / SOL):
+  Input: 1000 USDC
+  Slippage: 1% (spot would give 0.5 SOL, but you get 0.495 SOL)
+  Output: 0.495 SOL
+
+Pool 2 (SOL / STEP):
+  Input: 0.495 SOL (already reduced)
+  Slippage: 1% (spot would give 495 STEP, but you get 490 STEP)
+  Output: 490 STEP
+
+Total effective slippage on USDC → STEP: 1.99%, not 1% + 1% = 2%.
+```
+
+当你提供 `minimum_amount_out` 时，路由器会根据这个全局限制检查你的最终输出。每个跳跃也会根据其本地费用结构检查自身的 swap，但路由器不会在路由中途重新报价——你必须预先计算路由并设置足够的滑点容忍度。
+
+## CLMM 跳跃与 limit_prices
+
+对于进入 CLMM 池的每个跳跃，路由器会检查池的当前 `sqrt_price_x64` 是否在指定范围内。边界以名为 `limit_prices` 的 `VecDeque<u128>` 形式传递：
+
+- 路由中每个 CLMM 跳跃对应一个 `sqrt_price_x64`。
+- `sqrt_price_x64` 是 CLMM 使用的基于 tick 的价格表示。定义参见 [`algorithms/clmm-math`](/zh/algorithms/clmm-math)。
+- 路由器强制执行：
+
+```
+  sqrt_price_lower <= pool.sqrt_price_x64 <= sqrt_price_upper
+```
+
+对每个 CLMM 跳跃，如果价格超出边界则拒绝 swap。
+
+### 指令变体与 limit_prices
+
+- **`SwapBaseInWithUserAccount`、`SwapBaseOutWithUserAccount`（旧版，标签 0 和 1）：** `limit_prices` VecDeque 是**必需的**。如果任何跳跃是 CLMM 池，空的 deque 会报错被拒绝。你必须按顺序为每个 CLMM 跳跃提供一个价格。
+
+- **`SwapBaseIn`、`SwapBaseOut`（当前版本，标签 8 和 9）：** `limit_prices` VecDeque 是**可选的**。空的 deque 会被静默忽略；不执行价格检查。新代码应使用这些指令。
+
+### 构建 limit_prices
+
+对于包含 M 个 CLMM 跳跃的路由，deque 应该恰好包含 M 个条目。按跳跃顺序排列：
+
+```
+limit_prices = [
+  sqrt_price_for_first_clmm_hop,
+  sqrt_price_for_second_clmm_hop,
+  ...
+]
+```
+
+### 何时检查 limit_prices
+
+`sqrt_price_x64` 是池当前价格的快照。随着 swap 的执行，它会持续变化。你应该：
+
+1. 从链上获取池的当前状态。
+2. 计算可接受的边界（例如，当前价格的 ±0.5%）。
+3. 将这些边界编码到 `limit_prices` 中。
+4. 将边界包含在你的路由器指令中。
+
+如果在交易上链之前池的价格漂移超出你的边界，路由器将拒绝该交易。
+
+## 费用处理
+
+每个池根据其配置收取自己的费用：
+
+- **AMM v4：** 0.25%（固定），在 LP、协议和基金之间分配。
+- **CPMM：** 每个 `AmmConfig` 可配置（默认 0.25%，分配比例因层级而异）。
+- **CLMM：** 每个池可配置，从输入金额中扣除。
+- **Stable：** 与 AMM v4 相同，0.25% 分配。
+
+路由器**不收取任何自身费用**。所有费用处理均委托给各子池。第 N 跳的输出已经扣除了该跳的费用。
+
+参见各池的费用文档：
+
+- [`products/amm-v4/fees`](/zh/products/amm-v4/fees)
+- [`products/cpmm/fees`](/zh/products/cpmm/fees)
+- [`products/clmm/fees`](/zh/products/clmm/fees)（如有）
+- [`products/stable/fees`](/zh/products/stable/fees)（如有）
+
+## 多跳记账示例
+
+假设你通过两个各收取 0.25% 费用的恒积池，将 USDC 路由至 SOL 再至 STEP：
+
+```
+Input: 1000 USDC
+Pool 1 (USDC/SOL):
+  Fee taken: ceil(1000 * 0.25%) = 2.5 USDC
+  Net input to curve: 997.5 USDC
+  Curve output (before slippage): 0.5 SOL
+  Slippage margin: assume 1%, so you get ~0.495 SOL
+
+Pool 2 (SOL/STEP):
+  Input: 0.495 SOL
+  Fee taken: ceil(0.495 * 0.25%) ≈ 0.001 SOL
+  Net input to curve: 0.494 SOL
+  Curve output: ~494 STEP
+  Slippage margin: 1%, so you get ~489 STEP
+
+Final output: ~489 STEP
+```
+
+路由器验证：
+
+```
+489 >= minimum_amount_out  // specified by caller
+```
+
+如果不满足，整个路由将原子性地失败。
+
+## 精度注意事项
+
+与所有 Solana 程序一样，路由器使用整数算术：
+
+- 所有金额均为 `u64`（lamport 或代币最小单位）。
+- 曲线计算在需要时使用 `u128` 中间值以避免溢出。
+- 舍入规则取决于子程序。路由器不重新舍入。
+
+如果由于极端价格比率（例如，在 1B:1 的池中 swap 1 lamport），某个跳跃产生零金额，路由器会将该零值传递给下一跳，下一跳可能因金额不足而拒绝它。参见各池的错误码。
+
+## 后续步骤
+
+- [`products/amm-v4/math`](/zh/products/amm-v4/math) — 恒积数学。
+- [`products/cpmm/math`](/zh/products/cpmm/math) — 支持 Token-2022 的 CPMM 恒积。
+- [`algorithms/clmm-math`](/zh/algorithms/clmm-math) — 集中流动性定价。
+- [`products/stable/math`](/zh/products/stable/math) — 稳定兑换曲线。
+- [`products/routing/code-demos`](/zh/products/routing/code-demos) — 路由前报价的示例。

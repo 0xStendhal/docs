@@ -1,0 +1,279 @@
+---
+title: "PDA и CPI"
+description: "Program-derived addresses и cross-program invocation — два примитива, которые Raydium использует для детерминированного управления состоянием и композиции с другими программами. Seeds, bumps, invoke vs invoke_signed и паттерны, которым следует код Raydium."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/solana-fundamentals/pdas-and-cpis)
+</Info>
+
+<Info>
+  **PDA** (program-derived addresses) и **CPI** (cross-program invocation) — два примитива, которые делают Raydium возможным. PDA позволяют программе «владеть» детерминированными адресами без приватных ключей — именно так работают pool authorities и vault'ы. CPI позволяют одной программе вызывать другую — именно так Raydium переводит токены через программу SPL Token и именно так интеграторы встраивают Raydium в собственные флоу. Оба примитива стоит понять перед чтением исходного кода Raydium.
+</Info>
+
+## PDA: адреса без ключей
+
+**Program-Derived Address** — это публичный ключ, который:
+
+- Не лежит на кривой ed25519 (приватного ключа для него не существует).
+- Детерминированно выводится из ID программы и набора seeds.
+- Может быть подписан *только* программой-деривацией через `invoke_signed`.
+
+Каждый pool authority Raydium, каждый аккаунт pool state, каждый vault, каждый farm state — всё это PDA.
+
+### Деривация
+
+PDA вычисляется путём хэширования ID программы с seeds, а затем поиска байта «bump», который переносит результат за пределы кривой. Побеждает первый bump (обычно начиная с 255 и убывая), дающий адрес вне кривой — это **канонический bump**.
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+
+const [poolAuthority, bump] = PublicKey.findProgramAddressSync(
+  [Buffer.from("authority"), poolId.toBuffer()],
+  CPMM_PROGRAM_ID,
+);
+```
+
+Seeds могут быть чем угодно — строками, другими pubkey, значениями `u64` в виде байт в little-endian порядке. Соглашение Raydium — читаемый человеком префикс, за которым следуют уникальные идентификаторы.
+
+### Паттерны PDA в Raydium
+
+Распространённые PDA в программах Raydium:
+
+| PDA | Seeds | Программа |
+|-----|-------|-----------|
+| AMM authority (AMM v4) | `[b"amm authority"]` + bump | AMM v4 |
+| Pool state (CPMM) | `[b"pool", amm_config, mint_a, mint_b]` | CPMM |
+| Pool vault (CPMM) | `[b"pool_vault", pool, mint]` | CPMM |
+| Authority (CPMM) | `[b"vault_and_lp_mint_auth_seed"]` | CPMM |
+| Pool state (CLMM) | `[b"pool", amm_config, mint_0, mint_1]` | CLMM |
+| Tick array (CLMM) | `[b"tick_array", pool, start_tick_index]` | CLMM |
+| Observation (CLMM) | `[b"observation", pool]` | CLMM |
+| Personal position (CLMM) | `[b"position", position_nft_mint]` | CLMM |
+| Farm state (Farm v6) | `[b"pool_farm_state", farm_id]` | Farm v6 |
+| User ledger (Farm v6) | `[b"user_ledger", farm, user]` | Farm v6 |
+
+Пользователи и интеграторы могут вычислить эти адреса без каких-либо запросов — при наличии публичных входных данных (pool ID, farm ID, ключ пользователя) PDA детерминирован.
+
+### Канонический bump
+
+Хотя в принципе может существовать несколько bump, дающих адреса вне кривой, программы Raydium всегда используют **канонический bump** (найденный убыванием от 255). Он хранится в данных аккаунта PDA, чтобы последующие транзакции могли передать его и пропустить (дорогостоящий) цикл деривации:
+
+```rust
+#[account]
+pub struct PoolState {
+    pub bump: [u8; 1],
+    // ... остальная часть pool state
+}
+```
+
+В последующих транзакциях bump читается из pool state, а не вычисляется заново.
+
+## CPI: вызов других программ
+
+**Cross-Program Invocation** позволяет программе вызывать инструкции другой программы inline в рамках одной транзакции. Raydium активно использует CPI:
+
+- Инструкции swap вызывают программу SPL Token для перемещения токенов.
+- CLMM вызывает Metaplex для минтинга NFT позиции.
+- Создание pool вызывает System Program для выделения аккаунтов.
+- Farm v6 вызывает SPL Token для перевода наград.
+
+Интеграторы также используют CPI для вызова *в* Raydium — именно так работают vault-стратегии, протоколы leveraged-LP и авто-компаундеры. См. [`integration-guides/cpi-integration`](/ru/integration-guides/cpi-integration).
+
+### invoke vs invoke_signed
+
+Среда выполнения Solana предлагает два CPI-примитива:
+
+- **`invoke`**: вызов другой программы; вызываемая программа наследует подписантов внешней транзакции.
+- **`invoke_signed`**: вызов другой программы *от имени PDA*; среда выполнения проверяет seeds PDA и авторизует подпись.
+
+`invoke_signed` — это магия, позволяющая программам владеть авторитетом над аккаунтами без управления приватными ключами.
+
+### Пример: перевод из pool vault в Raydium
+
+Pool vault — это Token Account, authority которого является PDA программы пула. Чтобы перевести токены во время swap, программа пула должна подписать как этот PDA:
+
+```rust
+// Seeds для pool authority
+let authority_seeds: &[&[u8]] = &[
+    b"vault_and_lp_mint_auth_seed",
+    &[authority_bump],
+];
+let signer_seeds: &[&[&[u8]]] = &[authority_seeds];
+
+// Строим CPI context
+let cpi_accounts = Transfer {
+    from:      input_vault.to_account_info(),
+    to:        user_ata.to_account_info(),
+    authority: pool_authority.to_account_info(),
+};
+let cpi_program = token_program.to_account_info();
+let cpi_ctx     = CpiContext::new_with_signer(cpi_program, cpi_accounts, signer_seeds);
+
+// Выполняем
+token::transfer(cpi_ctx, amount)?;
+```
+
+Среда выполнения видит, что `invoke_signed` вызывается программой CPMM, проверяет, что `vault_and_lp_mint_auth_seed + bump` при хэшировании с ID программы CPMM даёт адрес `pool_authority`, и разрешает подпись authority на переводе токенов. Никаких приватных ключей.
+
+### Пример: интегратор вызывает Raydium CPMM
+
+Программа-интегратор (например, escrow) может вызвать `swap_base_input` Raydium через CPI:
+
+```rust
+use raydium_cpmm::cpi::{self, accounts::Swap};
+
+let cpi_accounts = Swap {
+    payer:                order.to_account_info(),      // PDA, будет подписывать
+    authority:            pool_authority_info,
+    amm_config:           amm_config_info,
+    pool_state:           pool_info,
+    input_token_account:  order_input_ata,
+    output_token_account: order_output_ata,
+    input_vault:          input_vault_info,
+    output_vault:         output_vault_info,
+    input_token_program:  input_token_program_info,
+    output_token_program: output_token_program_info,
+    input_token_mint:     input_mint_info,
+    output_token_mint:    output_mint_info,
+    observation_state:    observation_info,
+};
+
+let seeds = &[b"order", user.key.as_ref(), &[order.bump]];
+let cpi_ctx = CpiContext::new_with_signer(
+    cpmm_program.to_account_info(),
+    cpi_accounts,
+    &[seeds],
+);
+
+cpi::swap_base_input(cpi_ctx, amount_in, min_out)?;
+```
+
+Это канонический паттерн интеграции — полный пример с escrow см. в [`integration-guides/cpi-integration`](/ru/integration-guides/cpi-integration).
+
+## Ограничение глубины CPI
+
+Solana ограничивает глубину CPI до **4 уровней**. Инструкция верхнего уровня транзакции считается глубиной 0; каждый вызов CPI увеличивает глубину на 1.
+
+Практическое следствие: собственный swap Raydium уже использует 1–2 уровня CPI (Raydium → SPL Token). Интегратор, вызывающий Raydium, использует 2. Если этот интегратор вызывается другим интегратором — это 3. 4-й уровень является пределом.
+
+Большинство композиций легко укладывается в этот лимит, но глубокое вложение (aggregator → router → Raydium → hook) может его достичь. Проектируйте плоскую, а не глубокую архитектуру.
+
+## Remaining accounts
+
+Когда инструкции Raydium нужно переменное количество аккаунтов (например, при swap в CLMM, пересекающем неизвестное количество tick array), дополнительные аккаунты передаются как **remaining accounts** — добавляются к списку фиксированных аккаунтов и интерпретируются по позиции.
+
+`SwapV2` в CPMM использует remaining accounts для дополнительных аккаунтов, необходимых программам transfer-hook. Клиенты получают нужные аккаунты и добавляют их:
+
+```ts
+const swapIx = await raydium.cpmm.swap({
+  /* ... */
+  // SDK обрабатывает remaining accounts автоматически
+});
+```
+
+На уровне CPI интеграторы должны пробрасывать remaining accounts через собственную инструкцию:
+
+```rust
+pub struct Swap<'info> {
+    // ... фиксированные аккаунты
+    // Плюс Remaining accounts, пробрасываемые через ctx.remaining_accounts
+}
+
+// Пробрасываем remaining_accounts в CPI
+cpi::swap_base_input(
+    cpi_ctx.with_remaining_accounts(ctx.remaining_accounts.to_vec()),
+    amount_in,
+    min_out,
+)?;
+```
+
+## Подводные камни PDA
+
+### Неправильные seeds → неправильный адрес
+
+Ошибка, при которой seeds расположены в неверном порядке, имеют неверную кодировку или включают/исключают лишний байт, незаметно даёт другой PDA. Транзакция завершается с неоднозначной ошибкой (программа пытается прочитать несуществующий аккаунт). Всегда покрывайте деривацию seeds юнит-тестами с известными эталонными значениями.
+
+### Отсутствие хранения bump
+
+Если вы переderivируете bump при каждой транзакции, вы платите compute за цикл деривации. Храните канонический bump в данных PDA и читайте его оттуда.
+
+### Путаница канонического и неканонического bump
+
+Неканонические bumps (если кто-то найдёт значение, дающее адрес вне кривой) разрешены `invoke_signed`, но отклоняются программами Raydium через `assert_eq!(bump, canonical_bump)`. Если кто-то попытается заявить PDA с неканоническим bump, транзакция завершится ошибкой.
+
+### Передача PDA как подписанта, когда вы не являетесь владеющей программой
+
+Только программа, чей ID участвует в деривации PDA, может вызвать `invoke_signed` с его seeds. Если вы попытаетесь это сделать, среда выполнения отклонит вызов.
+
+## Подводные камни CPI
+
+### Забытый проброс `remaining_accounts`
+
+Если ваша внешняя инструкция передаёт аккаунты transfer-hook в `remaining_accounts`, но CPI в Raydium их не пробрасывает, Raydium завершается ошибкой, потому что не может найти аккаунты hook. Всегда включайте `with_remaining_accounts` в CPI, которые в них нуждаются.
+
+### Несоответствие флагов writable
+
+Аккаунт, помеченный writable во внешней инструкции, должен также быть writable в вызове CPI, если вызываемая программа намерена в него писать. Несоответствие → отклонение средой выполнения.
+
+### Игнорирование rent
+
+CPI в программу, создающую аккаунт (например, создание ATA), требует, чтобы у плательщика было достаточно SOL для rent. Ошибки rent проявляются как малопонятные сообщения об ошибках.
+
+## Разобранный пример: вычисление PDA Raydium CPMM
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+
+const CPMM_PROGRAM_ID = new PublicKey("CPMMoo8L3F4NbTegBCKVNunggL7H1Zpdmwpwh8KMoZ0F");
+
+function computeCpmmPdas(ammConfig, mintA, mintB) {
+  const [poolState, poolBump] = PublicKey.findProgramAddressSync(
+    [
+      Buffer.from("pool"),
+      ammConfig.toBuffer(),
+      mintA.toBuffer(),
+      mintB.toBuffer(),
+    ],
+    CPMM_PROGRAM_ID,
+  );
+
+  const [authority] = PublicKey.findProgramAddressSync(
+    [Buffer.from("vault_and_lp_mint_auth_seed")],
+    CPMM_PROGRAM_ID,
+  );
+
+  const [vaultA] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_vault"), poolState.toBuffer(), mintA.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+
+  const [vaultB] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_vault"), poolState.toBuffer(), mintB.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+
+  const [observation] = PublicKey.findProgramAddressSync(
+    [Buffer.from("observation"), poolState.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+
+  return { poolState, authority, vaultA, vaultB, observation, poolBump };
+}
+```
+
+Именно это Raydium SDK делает под капотом при вызове `getPoolInfoFromRpc({ poolId })` — он выводит связанные PDA без лишнего round-trip.
+
+## Ссылки
+
+- [`solana-fundamentals/account-model`](/ru/solana-fundamentals/account-model) — как PDA вписываются в модель аккаунтов.
+- [`solana-fundamentals/programs-and-anchor`](/ru/solana-fundamentals/programs-and-anchor) — хелперы Anchor для объявления PDA.
+- [`integration-guides/cpi-integration`](/ru/integration-guides/cpi-integration) — создание интеграций, использующих CPI в Raydium.
+- [`sdk-api/rust-cpi`](/ru/sdk-api/rust-cpi) — Rust CPI типы Raydium.
+
+Источники:
+
+- [Документация Solana по PDA](https://docs.solana.com/developing/programming-model/calling-between-programs).
+- [Документация Anchor по PDA и CPI](https://www.anchor-lang.com/docs/pdas-and-cpis).

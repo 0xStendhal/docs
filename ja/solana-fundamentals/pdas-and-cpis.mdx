@@ -1,0 +1,279 @@
+---
+title: "PDA と CPI"
+description: "プログラム派生アドレス（PDA）とクロスプログラム呼び出し（CPI）— Raydium が状態を決定論的に管理し、他のプログラムと連携するための 2 つの基本プリミティブ。シード、バンプ、invoke と invoke_signed の違い、および Raydium のコードが従うパターンを解説します。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/solana-fundamentals/pdas-and-cpis)
+</Info>
+
+<Info>
+  **PDA**（プログラム派生アドレス）と **CPI**（クロスプログラム呼び出し）は、Raydium を成り立たせる 2 つの基本プリミティブです。PDA はプログラムが秘密鍵なしに決定論的なアドレスを「所有」できるようにします — プール authority やボールトがこの仕組みで動いています。CPI はあるプログラムから別のプログラムを呼び出せるようにします — Raydium が SPL Token プログラム経由でトークンをスワップする仕組みや、インテグレーターが Raydium を自分のフローに組み込む仕組みがこれです。どちらも Raydium のソースを読む前に理解しておく価値があります。
+</Info>
+
+## PDA：鍵を持たないアドレス
+
+**プログラム派生アドレス（Program-Derived Address）** とは、以下の特性を持つ公開鍵です：
+
+- ed25519 曲線上に存在しない（対応する秘密鍵が存在しない）。
+- プログラム ID とシードのセットから決定論的に導出される。
+- `invoke_signed` を通じて、*導出元のプログラムのみ*が署名できる。
+
+Raydium のすべてのプール authority、プール状態アカウント、ボールト、ファーム状態はすべて PDA です。
+
+### 導出方法
+
+PDA はプログラム ID とシードをハッシュし、結果を曲線外に押し出す「バンプ」バイトを見つけることで計算されます。曲線外のアドレスを生成する最初のバンプ（通常 255 から減算）が採用され、これが **カノニカルバンプ** です。
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+
+const [poolAuthority, bump] = PublicKey.findProgramAddressSync(
+  [Buffer.from("authority"), poolId.toBuffer()],
+  CPMM_PROGRAM_ID,
+);
+```
+
+シードには何でも使えます — 文字列、他の公開鍵、リトルエンディアンバイトとしての `u64` 値など。Raydium の慣例は、人間が読める接頭辞の後にユニークな識別子を続けることです。
+
+### Raydium の PDA パターン
+
+Raydium のプログラムで使われる主な PDA：
+
+| PDA | シード | プログラム |
+|-----|-------|---------|
+| AMM authority（AMM v4） | `[b"amm authority"]` + bump | AMM v4 |
+| プール状態（CPMM） | `[b"pool", amm_config, mint_a, mint_b]` | CPMM |
+| プールボールト（CPMM） | `[b"pool_vault", pool, mint]` | CPMM |
+| Authority（CPMM） | `[b"vault_and_lp_mint_auth_seed"]` | CPMM |
+| プール状態（CLMM） | `[b"pool", amm_config, mint_0, mint_1]` | CLMM |
+| ティック配列（CLMM） | `[b"tick_array", pool, start_tick_index]` | CLMM |
+| オブザベーション（CLMM） | `[b"observation", pool]` | CLMM |
+| 個人ポジション（CLMM） | `[b"position", position_nft_mint]` | CLMM |
+| ファーム状態（Farm v6） | `[b"pool_farm_state", farm_id]` | Farm v6 |
+| ユーザー台帳（Farm v6） | `[b"user_ledger", farm, user]` | Farm v6 |
+
+ユーザーやインテグレーターは、何もフェッチせずにこれらを計算できます — 公開情報（プール ID、ファーム ID、ユーザーキー）が揃えば、PDA は決定論的に導出されます。
+
+### カノニカルバンプ
+
+原理的には複数のバンプが曲線外アドレスを生成することがありますが、Raydium のプログラムは常に **カノニカルバンプ**（255 から減算して最初に見つかったもの）を使用します。これは PDA のアカウントデータに保存されるため、後続のトランザクションはそれを渡すだけで済み、（コストのかかる）導出ループをスキップできます：
+
+```rust
+#[account]
+pub struct PoolState {
+    pub bump: [u8; 1],
+    // ... rest of pool state
+}
+```
+
+後続のトランザクションでは、バンプはプール状態から読み取られ、再計算されません。
+
+## CPI：他のプログラムを呼び出す
+
+**クロスプログラム呼び出し（Cross-Program Invocation）** は、単一トランザクション内でプログラムが別のプログラムの命令をインラインで呼び出せるようにします。Raydium は CPI を幅広く活用しています：
+
+- スワップ命令はトークンを移動するために SPL Token プログラムを呼び出す。
+- CLMM はポジション NFT をミントするために Metaplex を呼び出す。
+- プール作成はアカウントを割り当てるために System Program を呼び出す。
+- Farm v6 は報酬を転送するために SPL Token を呼び出す。
+
+インテグレーターも CPI を使って Raydium *内部*を呼び出します — ボールト戦略、レバレッジ LP プロトコル、オートコンパウンダーがこの仕組みで動いています。詳細は [`integration-guides/cpi-integration`](/ja/integration-guides/cpi-integration) を参照してください。
+
+### invoke と invoke_signed
+
+Solana ランタイムは 2 つの CPI プリミティブを提供します：
+
+- **`invoke`**：別のプログラムを呼び出す。呼び出されたプログラムは外部トランザクションの署名者を引き継ぐ。
+- **`invoke_signed`**：*PDA の代わりに* 別のプログラムを呼び出す。ランタイムが PDA のシードを検証し、署名を承認する。
+
+`invoke_signed` は、プログラムが秘密鍵を管理せずにアカウントへの authority を保持できるようにする魔法です。
+
+### 例：Raydium がプールボールトから転送する
+
+プールボールトは、その authority がプールプログラムの PDA であるトークンアカウントです。スワップ中にトークンを転送するために、プールプログラムはその PDA として署名する必要があります：
+
+```rust
+// Seeds for the pool authority
+let authority_seeds: &[&[u8]] = &[
+    b"vault_and_lp_mint_auth_seed",
+    &[authority_bump],
+];
+let signer_seeds: &[&[&[u8]]] = &[authority_seeds];
+
+// Build CPI context
+let cpi_accounts = Transfer {
+    from:      input_vault.to_account_info(),
+    to:        user_ata.to_account_info(),
+    authority: pool_authority.to_account_info(),
+};
+let cpi_program = token_program.to_account_info();
+let cpi_ctx     = CpiContext::new_with_signer(cpi_program, cpi_accounts, signer_seeds);
+
+// Execute
+token::transfer(cpi_ctx, amount)?;
+```
+
+ランタイムは `invoke_signed` が CPMM プログラムによって呼び出されたことを確認し、`vault_and_lp_mint_auth_seed + bump` が CPMM プログラム ID でハッシュされると `pool_authority` のアドレスに導出されることを検証し、トークン転送の authority 署名を許可します。秘密鍵は一切不要です。
+
+### 例：インテグレーターが Raydium CPMM を呼び出す
+
+インテグレータープログラム（例：エスクロー）は CPI 経由で Raydium の `swap_base_input` を呼び出せます：
+
+```rust
+use raydium_cpmm::cpi::{self, accounts::Swap};
+
+let cpi_accounts = Swap {
+    payer:                order.to_account_info(),      // PDA, will sign
+    authority:            pool_authority_info,
+    amm_config:           amm_config_info,
+    pool_state:           pool_info,
+    input_token_account:  order_input_ata,
+    output_token_account: order_output_ata,
+    input_vault:          input_vault_info,
+    output_vault:         output_vault_info,
+    input_token_program:  input_token_program_info,
+    output_token_program: output_token_program_info,
+    input_token_mint:     input_mint_info,
+    output_token_mint:    output_mint_info,
+    observation_state:    observation_info,
+};
+
+let seeds = &[b"order", user.key.as_ref(), &[order.bump]];
+let cpi_ctx = CpiContext::new_with_signer(
+    cpmm_program.to_account_info(),
+    cpi_accounts,
+    &[seeds],
+);
+
+cpi::swap_base_input(cpi_ctx, amount_in, min_out)?;
+```
+
+これがカノニカルなインテグレーションパターンです — フルのエスクロー例は [`integration-guides/cpi-integration`](/ja/integration-guides/cpi-integration) を参照してください。
+
+## CPI の深度制限
+
+Solana は CPI の深度を **4 レベル** に制限しています。トランザクションのトップレベル命令が深度 0 で、CPI 呼び出しごとに 1 増加します。
+
+実際の影響：Raydium 自身のスワップはすでに 1〜2 レベルの CPI を使用しています（Raydium → SPL Token）。Raydium を呼び出すインテグレーターは 2 レベル。そのインテグレーターが別のインテグレーターから呼び出されると 3 レベル。4 レベルが上限です。
+
+ほとんどの構成はこの制限に容易に収まりますが、深いネスト（アグリゲーター → ルーター → Raydium → フック）はヒットする可能性があります。深くではなく、フラットに設計してください。
+
+## Remaining accounts
+
+Raydium の命令が可変数のアカウントを必要とする場合（例：未知数のティック配列を横断する CLMM スワップ）、追加アカウントは **remaining accounts** として渡されます — 固定アカウントリストに追加され、位置によって解釈されます。
+
+CPMM の `SwapV2` は、トランスファーフックプログラムが必要とする追加アカウントのために remaining accounts を使用します。クライアントは必要なアカウントをフェッチして追加します：
+
+```ts
+const swapIx = await raydium.cpmm.swap({
+  /* ... */
+  // SDK handles remaining accounts automatically
+});
+```
+
+CPI レベルでは、インテグレーターは自身の命令を通じて remaining accounts を転送する必要があります：
+
+```rust
+pub struct Swap<'info> {
+    // ... fixed accounts
+    // Plus Remaining accounts forwarded via ctx.remaining_accounts
+}
+
+// Forward remaining_accounts into the CPI
+cpi::swap_base_input(
+    cpi_ctx.with_remaining_accounts(ctx.remaining_accounts.to_vec()),
+    amount_in,
+    min_out,
+)?;
+```
+
+## PDA の落とし穴
+
+### シードが間違っている → アドレスが間違っている
+
+シードの順序が間違っている、エンコードが間違っている、または余分なバイトが含まれている/欠けているバグは、サイレントに別の PDA を生成します。トランザクションは曖昧に失敗します（プログラムが存在しないアカウントを読もうとする）。既知の正解値に対してシード導出を常にユニットテストしてください。
+
+### バンプを保存しない
+
+すべてのトランザクションでバンプを再導出すると、導出ループのためにコンピュートを消費します。カノニカルバンプを PDA のデータに保存し、そこから読み取ってください。
+
+### カノニカルバンプと非カノニカルバンプの混同
+
+非カノニカルバンプ（曲線外になるものを誰かが見つけた場合）は `invoke_signed` では許可されますが、Raydium のプログラムは `assert_eq!(bump, canonical_bump)` によって拒否します。誰かが非カノニカルバンプで PDA を主張しようとすると、トランザクションは失敗します。
+
+### 所有プログラムでないのに PDA を署名者として渡す
+
+PDA の導出に含まれるプログラム ID のプログラムのみが、そのシードで `invoke_signed` を実行できます。それ以外が試みると、ランタイムは拒否します。
+
+## CPI の落とし穴
+
+### `remaining_accounts` の転送を忘れる
+
+外部命令がトランスファーフックアカウントを `remaining_accounts` に渡しているのに、Raydium への CPI がそれを転送しない場合、Raydium はフックアカウントを見つけられずに失敗します。必要な CPI には常に `with_remaining_accounts` を含めてください。
+
+### writable フラグの不一致
+
+外部命令が writable とマークしたアカウントは、呼び出されたプログラムがそれに書き込む場合、CPI 呼び出しでも writable である必要があります。不一致 → ランタイム拒否。
+
+### レントの考慮漏れ
+
+アカウントを作成するプログラムへの CPI（例：ATA 作成）では、ペイヤーがレント分の十分な SOL を持っている必要があります。レントチェック失敗は難解なエラーとして現れます。
+
+## 実例：Raydium CPMM の PDA を計算する
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+
+const CPMM_PROGRAM_ID = new PublicKey("CPMMoo8L3F4NbTegBCKVNunggL7H1Zpdmwpwh8KMoZ0F");
+
+function computeCpmmPdas(ammConfig, mintA, mintB) {
+  const [poolState, poolBump] = PublicKey.findProgramAddressSync(
+    [
+      Buffer.from("pool"),
+      ammConfig.toBuffer(),
+      mintA.toBuffer(),
+      mintB.toBuffer(),
+    ],
+    CPMM_PROGRAM_ID,
+  );
+
+  const [authority] = PublicKey.findProgramAddressSync(
+    [Buffer.from("vault_and_lp_mint_auth_seed")],
+    CPMM_PROGRAM_ID,
+  );
+
+  const [vaultA] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_vault"), poolState.toBuffer(), mintA.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+
+  const [vaultB] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_vault"), poolState.toBuffer(), mintB.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+
+  const [observation] = PublicKey.findProgramAddressSync(
+    [Buffer.from("observation"), poolState.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+
+  return { poolState, authority, vaultA, vaultB, observation, poolBump };
+}
+```
+
+これは、`getPoolInfoFromRpc({ poolId })` を呼び出したときに Raydium SDK が内部で行っていることそのものです — ラウンドトリップなしに関連 PDA を導出します。
+
+## 参考リンク
+
+- [`solana-fundamentals/account-model`](/ja/solana-fundamentals/account-model) — アカウントモデルにおける PDA の位置づけ。
+- [`solana-fundamentals/programs-and-anchor`](/ja/solana-fundamentals/programs-and-anchor) — PDA を宣言するための Anchor のヘルパー。
+- [`integration-guides/cpi-integration`](/ja/integration-guides/cpi-integration) — Raydium に CPI するインテグレーションの構築。
+- [`sdk-api/rust-cpi`](/ja/sdk-api/rust-cpi) — Raydium の Rust CPI 型。
+
+参考資料：
+
+- [Solana PDA ドキュメント](https://docs.solana.com/developing/programming-model/calling-between-programs)。
+- [Anchor PDA & CPI ドキュメント](https://www.anchor-lang.com/docs/pdas-and-cpis)。

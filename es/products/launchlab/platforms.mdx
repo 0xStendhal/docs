@@ -1,0 +1,120 @@
+---
+title: "Plataformas de LaunchLab"
+description: "Cómo terceros registran un Platform PDA en LaunchLab para ofrecer su propia experiencia de lanzamiento de tokens con marca propia, establecer tarifas de plataforma y configurar parámetros post-migración."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/launchlab/platforms)
+</Info>
+
+<Info>
+  Una **Plataforma** en LaunchLab es un entorno de lanzamiento de terceros construido sobre el programa LaunchLab de Raydium. Las plataformas pueden tener su propia marca, cobrar sus propias tarifas y configurar los parámetros de migración post-bonding-curve para cada token lanzado bajo ellas — sin necesidad de ejecutar un programa on-chain separado. La propia UI de lanzamiento de Raydium es solo una plataforma más entre muchas.
+</Info>
+
+## Por qué existen las plataformas
+
+Raydium quería que LaunchLab fuera un **primitivo compartido**, no un producto de marca única. El sistema de Platform PDA permite que ecosistemas, proveedores de herramientas, comunidades y equipos de memes ofrezcan experiencias de lanzamiento curadas o con marca propia, que todas se liquidan en el mismo programa subyacente de bonding-curve de LaunchLab y en el mismo pool post-migración de CPMM (o AMM v4).
+
+Ejemplos de plataformas que podrías ver en la práctica:
+
+- **La propia UI de LaunchLab de Raydium** en raydium.io/launchlab — la implementación de referencia.
+- **Launchpads de socios** — terceros que han registrado su propio Platform PDA para dar marca a la experiencia de lanzamiento.
+- **Plataformas de nicho** — p. ej., una plataforma específica de una comunidad que solo lanza memecoins ligadas a un meme / DAO particular, con una distribución de tarifas personalizada que financia su tesorería.
+
+Todos estos tokens siguen viviendo en el mismo programa LaunchLab, se gradúan al mismo programa CPMM y pueden ser enrutados por los mismos agregadores.
+
+## El Platform PDA
+
+Cada plataforma está representada por un Platform PDA almacenado en el programa LaunchLab. Los campos incluyen:
+
+| Campo | Descripción |
+|---|---|
+| `platform_key` | Semilla / identificador de la plataforma, utilizado para derivar el Platform PDA. |
+| `platform_fee_destination` | Cuenta que recibe la parte de la plataforma de las tarifas de trading antes y después de la migración. |
+| `platform_fee_bps` | Participación en la tarifa de plataforma en swaps pre-migración (varía según la plataforma). |
+| `creator_fee_enabled` | Si esta plataforma habilita la distribución de tarifas al creador post-migración mediante Burn & Earn. |
+| `creator_fee_share_bps` | Si está habilitado, la participación de las tarifas de LP que fluyen al Fee Key NFT del creador. |
+| `cp_config_id` | Si el destino post-migración es CPMM, qué `AmmConfig` usar — elige el nivel de tarifa. |
+| `name`, `description`, `image_url` | Metadatos de visualización utilizados por wallets y UIs que soportan la marca de la plataforma. |
+| `tokens_launched` | Contador o índice on-chain de tokens creados bajo esta plataforma. |
+
+Los nombres exactos de los campos están en el IDL de LaunchLab ([`sdk-api/anchor-idl`](/es/sdk-api/anchor-idl)). La tabla anterior es un resumen descriptivo.
+
+## Qué puede controlar una plataforma
+
+**Captura de tarifas:**
+
+- **Participación en la tarifa de plataforma** en cada compra/venta pre-migración.
+- **Participación post-migración** — cuando el token se gradúa, los tokens LP se acuñan siguiendo una distribución entre múltiples partes definida por la plataforma: una porción para quemar (Burn & Earn — un patrón de bloqueo de liquidez que permite al LP bloqueado seguir reclamando su parte de las tarifas del pool, ver [`user-flows/burn-and-earn`](/es/user-flows/burn-and-earn)), una porción para el creador (Fee Key NFT) y una porción para la propia plataforma.
+
+**Destino post-migración:**
+
+- **CPMM (predeterminado si las tarifas del creador están habilitadas)** con un `AmmConfig` elegido mediante `cp_config_id`. Diferentes `AmmConfig`s tienen diferentes niveles de tarifa; una plataforma puede elegir un nivel de tarifa más alto si sus lanzamientos son activos especulativos de alto volumen.
+- **AMM v4 (si las tarifas del creador están deshabilitadas)** — para compatibilidad con el flujo original de LaunchLab.
+
+**Experiencia de usuario:**
+
+- **Metadatos de marca** utilizados por la app de Raydium y cualquier wallet / explorador que muestre tokens de LaunchLab.
+- **Personalización de la página de lanzamiento** — las plataformas que alojan su propio frontend pueden filtrar tokens para mostrar solo los lanzamientos de su propia plataforma.
+
+## Qué no puede controlar una plataforma
+
+- **Las matemáticas de la bonding-curve.** La forma de la curva (logística, exponencial, etc.) es parte del propio programa LaunchLab. Las plataformas eligen entre las curvas soportadas; no pueden añadir curvas personalizadas arbitrarias.
+- **La lógica del umbral de migración.** La condición que desencadena la graduación a CPMM / AMM v4 (capitalización de mercado objetivo alcanzada) es aplicada por el programa.
+- **La postura de seguridad / auditoría principal.** Cada plataforma hereda el historial de auditorías de LaunchLab; una plataforma maliciosa no puede saltárselo alterando el programa.
+
+## Registrar una plataforma
+
+El programa LaunchLab expone una instrucción `create_platform` (nombre exacto del IDL). Los llamadores pasan:
+
+- La semilla que derivará el Platform PDA.
+- La cuenta de destino de las tarifas.
+- Los bps de tarifa deseados (sujetos a límites a nivel de programa).
+- La configuración post-migración (ID de `AmmConfig` de CPMM si aplica).
+- Los metadatos de marca.
+
+El alquiler del Platform PDA es pagado por el creador. Las actualizaciones de la marca y algunos parámetros de tarifa están permitidos después de la creación por la autoridad de la plataforma; los parámetros estructurales (programa de destino de migración) normalmente no lo están.
+
+Consulta [`products/launchlab/instructions`](/es/products/launchlab/instructions) para conocer la firma exacta de la instrucción en el IDL actual de LaunchLab.
+
+## Interacción económica
+
+Un único swap en una bonding-curve de LaunchLab distribuye el valor aproximadamente así (las proporciones exactas las establece la plataforma):
+
+```
+Buyer pays:                  100 SOL
+Protocol fee (LaunchLab):    – small %
+Platform fee:                – platform_fee_bps%
+Creator fee (pre-migration): – creator_fee_bps% (if enabled)
+Remainder (to curve):        ~ rest
+```
+
+Post-migración, los tokens LP se dividen según la configuración de la plataforma:
+
+```
+LP tokens minted at graduation:  100%
+  → Burn & Earn (burned):          X%  (default on Raydium: 90)
+  → Creator Fee Key NFT:           Y%  (default on Raydium: 10)
+  → Platform:                      Z%  (platform-configured; may be 0)
+```
+
+La **participación de Burn & Earn** se convierte en ingresos por tarifas compartidas distribuidos al titular del Fee Key — que, bajo los valores predeterminados de Raydium, es el "vault" de quema que representa el respaldo de tarifas de mercado amplio para la confianza en el token.
+
+## Notas para integradores
+
+- **Listar tokens por plataforma.** Usa los endpoints de pool-info / mint de la API con un filtro `platform` (cuando esté soportado) para listar solo los tokens lanzados bajo un Platform PDA específico.
+- **Mostrar la marca.** Si construyes una wallet o explorador que muestre tokens de LaunchLab, leer el nombre / URL de imagen de la plataforma desde el Platform PDA ofrece una UX mucho mejor que mostrar "LaunchLab" para cada token.
+- **Cálculo de tarifas.** Cada cotización de bonding-curve debe tener en cuenta la tarifa de plataforma además de las tarifas de protocolo y del creador. Los helpers de cotización del SDK hacen esto automáticamente cuando se suministra el Platform PDA.
+
+## Qué ver a continuación
+
+- [`products/launchlab/overview`](/es/products/launchlab/overview) — modelo del programa LaunchLab.
+- [`products/launchlab/creator-fees`](/es/products/launchlab/creator-fees) — cómo interactúan las tarifas del creador y de la plataforma post-migración.
+- [`user-flows/burn-and-earn`](/es/user-flows/burn-and-earn) — el mecanismo de bloqueo que utiliza el LP post-migración.
+
+Fuentes:
+
+- IDL del programa LaunchLab incluido en el SDK v2 de Raydium: [`raydium-io/raydium-sdk-V2`](https://github.com/raydium-io/raydium-sdk-V2) en `src/raydium/launchpad/`.
+- Endpoints de `api-v3.raydium.io/launchlab/platforms` (cuando estén disponibles).

@@ -1,0 +1,215 @@
+---
+title: "Stable AMM 账户"
+description: "AmmInfo、ModelDataInfo、DataElement、Fees、vault 布局以及 OpenBook 账户。Stable AMM 池的完整账户清单。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/stable/accounts)
+</Info>
+
+<Info>
+  Stable AMM 与 AMM v4 共享池侧账户结构（AmmInfo、vaults、authority），并额外需要一个存储查找表的 `ModelDataInfo` 账户。本页涵盖两者。
+</Info>
+
+## 账户清单
+
+一个 Stable AMM 池恰好绑定到一个 OpenBook 市场。完整清单与 AMM v4 高度一致：
+
+| 类别 | 账户 | 所有者 | 作用 |
+|----------|---------|-------|------|
+| Pool | `AmmInfo` | Stable program | 池状态，包含对 vaults、OpenBook 和 model-data 账户的引用。 |
+| Pool | `amm_authority` | Stable program | 程序拥有的 PDA，用于签署 vault 操作。所有 Stable AMM 池共享。 |
+| Pool | `amm_open_orders` | OpenBook | 池的 OpenBook `OpenOrders` 账户。 |
+| Pool | `amm_target_orders` | Stable program | 限价订单的池侧网格。 |
+| Pool | `pool_coin_token_account` | SPL Token | 池的 coin 侧 vault。 |
+| Pool | `pool_pc_token_account` | SPL Token | 池的 pc 侧 vault。 |
+| Pool | `lp_mint` | SPL Token | 可替换 LP mint。 |
+| Model | **`model_data_account`** | Stable program | **查找表：50,000 × DataElement。** |
+| Market | `serum_market` | OpenBook | OpenBook 市场。 |
+| Market | `serum_bids`, `serum_asks` | OpenBook | 买/卖队列。 |
+| Market | `serum_event_queue` | OpenBook | 事件队列。 |
+| Market | `serum_coin_vault`, `serum_pc_vault` | SPL Token | OpenBook 市场级 vaults。 |
+| Market | `serum_vault_signer` | OpenBook | 市场级 vault 签名者。 |
+
+## `AmmInfo`
+
+根状态账户。布局与 AMM v4 几乎相同——池参数、精度、费用、vault/mint 引用——新增一个指向查找表的 `model_data_key` 字段。
+
+```rust
+// raydium-stable/program/src/state.rs (abridged)
+pub struct AmmInfo {
+    pub account_type: u64,              // = 0 (AmmAccount)
+    pub status: u64,                    // bitmask: swap/deposit/withdraw/crank enabled
+    pub nonce: u64,                     // bump for amm_authority
+    pub order_num: u64,
+    pub depth: u64,
+    pub coin_decimals: u64,
+    pub pc_decimals: u64,
+    pub state: u64,                     // state machine (IdleState, etc.)
+    pub reset_flag: u64,
+    pub min_size: u64,
+    pub vol_max_cut_ratio: u64,
+    pub amount_wave: u64,
+    pub coin_lot_size: u64,             // mirrors OpenBook
+    pub pc_lot_size: u64,
+    pub min_price_multiplier: u64,
+    pub max_price_multiplier: u64,
+    pub sys_decimal_value: u64,
+    pub abort_trade_factor: u64,
+    pub price_tick_multiplier: u64,
+    pub price_tick: u64,
+    
+    pub fees: Fees,                     // see below
+    pub out_put: OutPutData,            // PnL, swaps, punish amounts
+    
+    pub coin_vault: Pubkey,
+    pub pc_vault: Pubkey,
+    pub coin_mint: Pubkey,
+    pub pc_mint: Pubkey,
+    pub lp_mint: Pubkey,
+    pub model_data_key: Pubkey,         // ← THE LOOKUP TABLE
+    pub open_orders: Pubkey,            // OpenBook OpenOrders
+    pub serum_market: Pubkey,
+    pub serum_program: Pubkey,
+    pub target_orders: Pubkey,
+    pub amm_admin: Pubkey,              // admin key
+    pub client_order_id: u64,
+    pub lp_amount: u64,                 // LP supply
+    pub lp_net: u64,                    // LP value metric
+    pub padding: [u64; 61],
+}
+
+pub struct Fees {
+    pub min_separate_numerator: u64,
+    pub min_separate_denominator: u64,
+    pub trade_fee_numerator: u64,       // 25
+    pub trade_fee_denominator: u64,     // 10_000 → 0.25%
+    pub pnl_numerator: u64,             // 12
+    pub pnl_denominator: u64,           // 100 → 12% of fee = 0.03% of volume
+    pub swap_fee_numerator: u64,        // 25
+    pub swap_fee_denominator: u64,      // 10_000
+}
+
+pub struct OutPutData {
+    pub need_take_pnl_coin: u64,        // accrued protocol fee (coin)
+    pub need_take_pnl_pc: u64,          // accrued protocol fee (pc)
+    pub total_pnl_pc: u64,
+    pub total_pnl_coin: u64,
+    pub pool_open_time: u64,
+    pub punish_pc_amount: u64,
+    pub punish_coin_amount: u64,
+    pub orderbook_to_init_time: u64,
+    pub swap_coin_in_amount: u128,
+    pub swap_pc_out_amount: u128,
+    pub swap_pc_in_amount: u128,
+    pub swap_coin_out_amount: u128,
+    pub swap_pc_fee: u64,
+    pub swap_coin_fee: u64,
+}
+```
+
+集成者关注的关键字段：
+
+- **`model_data_key`** — 查找表的地址。每条指令都必须传入。
+- **`fees`** — 与 AMM v4 结构相同。默认为 0.25% 交易费，0.22% LP / 0.03% 协议分成。
+- **`coin_vault`**、**`pc_vault`** — 池的 vaults。
+- **`status`** — 控制 swap/deposit/withdraw/crank 是否启用的位掩码。
+- **`out_put.need_take_pnl_*`** — 由 `WithdrawPnl` 提取。
+
+## `ModelDataInfo`
+
+查找表。一个大型稀疏价格/数量点数组。
+
+```rust
+// raydium-stable/program/src/state.rs
+pub const ELEMENT_SIZE: usize = 50000;
+
+pub struct DataElement {
+    pub x: u64,         // table X (e.g., coin amount)
+    pub y: u64,         // table Y (e.g., pc amount)
+    pub price: u64,     // price at (x, y)
+}
+
+pub struct ModelDataInfo {
+    pub account_type: u64,              // = 2 (ModleDataAccount)
+    pub status: u64,                    // Initialized or Uninitialized
+    pub multiplier: u64,                // scale factor for x, y (e.g., 10^6)
+    pub valid_data_count: u64,          // how many elements are populated
+    pub elements: [DataElement; 50000], // the table itself
+}
+```
+
+**生命周期：**
+
+1. **`InitModelData`** 创建账户并设置 `status = Initialized`、`multiplier = <admin-provided>`、`valid_data_count = 0`。
+2. **`UpdateModelData`**（每笔交易最多调用 5 次）通过以下方式填充元素：
+   - 输入：`(index: u64, DataElement)` 对的数组。
+   - 将每个写入 `elements[index]`。
+   - 若 `index >= valid_data_count`，则递增 `valid_data_count`。
+3. **Swap/deposit/withdraw** 调用在 `elements[0..valid_data_count]` 内进行二分搜索和插值的查找函数。
+
+## `DataElement`
+
+表中的原子条目。必须有序（x 升序、y 降序、price 升序）才能使二分搜索正常工作。
+
+```rust
+pub struct DataElement {
+    pub x: u64,         // X coordinate (e.g., token_a balance, scaled by multiplier)
+    pub y: u64,         // Y coordinate (e.g., token_b balance, scaled by multiplier)
+    pub price: u64,     // price (x/y in scaled form, scaled by multiplier)
+}
+```
+
+填充表时，管理员预先指定这些经过缩放的值。程序在链上不验证排序顺序（出于速度考虑），因此排序错误会导致报价不正确。
+
+## Authority 和 vaults
+
+与 AMM v4 相同：
+
+- **`amm_authority`** 是一个全程序范围内使用种子 `["amm authority"]` 派生的单一 PDA。它拥有所有池 vaults 并签署其操作。
+- **Vaults** 是 SPL Token 账户，其所有者为 `amm_authority`，而非 ATA。
+
+**不**支持 Token-2022。
+
+## Status 位掩码
+
+与 AMM v4 相同。控制 swap/deposit/withdraw/crank 是否启用。
+
+## 费用与 PnL 跟踪
+
+与 AMM v4 相同。`out_put` 结构体跟踪：
+
+- **`need_take_pnl_coin`**、**`need_take_pnl_pc`** — 已累积但尚未提取的协议费用。`WithdrawPnl` 将其转出。
+- **`swap_coin_in_amount`**、`swap_pc_in_amount` 等 — 分析计数器。
+
+## 账户大小
+
+**`ModelDataInfo` 体积较大**（约 1.2 MB，因为 50,000 个元素 × 每个元素 24 字节）。这就是为什么创建 Stable 池需要显式的租金和账户预分配。Raydium SDK 和工具透明地处理这些；集成者很少需要手动分配。
+
+## 从头派生账户
+
+与 AMM v4 类似，Stable AMM 使用**种子密钥**（而非纯 PDA）。规范的池身份通过以下方式派生：
+
+```
+ammId = createWithSeed(
+  owner: ammAuthority,
+  seed: marketPubkey.toBase58().slice(0, 32),
+  programId: STABLE_PROGRAM_ID,
+)
+```
+
+vaults、LP mint、target orders 等也类似。实际使用中，请使用 SDK 或 API 获取预计算的地址。
+
+## 参考阅读
+
+- **指令账户列表**：[`products/stable/instructions`](/zh/products/stable/instructions)。
+- **插值如何使用查找表**：[`products/stable/math`](/zh/products/stable/math)。
+- **费用结构与 WithdrawPnl**：[`products/stable/fees`](/zh/products/stable/fees)。
+- **OpenBook 账户派生**：OpenBook 程序文档。
+
+来源：
+
+- [Raydium Stable program — `raydium-io/raydium-stable`](https://github.com/raydium-io/raydium-stable)（`program/src/state.rs`）
+- [`reference/program-addresses`](/zh/reference/program-addresses)

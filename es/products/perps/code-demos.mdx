@@ -1,0 +1,312 @@
+---
+title: "Demos de código de Perps"
+description: "Acceso programático a Raydium Perps mediante la API de Orderly Network: depositar USDC, registrar la cuenta de trading, colocar / cancelar / modificar órdenes, obtener posiciones, suscribirse a un WebSocket de mercado y retirar fondos."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/perps/code-demos)
+</Info>
+
+<Info>
+  **Raydium Perps es un despliegue white-label sobre Orderly Network.** El libro de órdenes, el motor de matching y el estado de las cuentas residen en Orderly. El SDK v2 de Raydium (`@raydium-io/raydium-sdk-v2`) **no** cubre perps — para acceso programático, usa directamente la API REST + WebSocket de Orderly. Los fragmentos a continuación muestran los flujos más comunes; la referencia canónica está en [orderly.network/docs](https://orderly.network/docs/build-on-omnichain/evm-api/introduction).
+</Info>
+
+<Info>
+  **Banner de versión.**
+
+  - Backend: API REST + WebSocket de Orderly Network
+  - Esquema de fragmentos verificado contra la API de Orderly a partir de 2026-04
+  - Clúster de Solana para depósitos on-chain: `mainnet-beta`
+  - Firma: Solana ed25519 sobre el payload al estilo EIP-712 de Orderly (Orderly utiliza un esquema EIP-712 incluso para cadenas no EVM; consulta los docs de Orderly para la lista de campos más reciente)
+
+  La superficie de la API de Orderly evoluciona; consulta [orderly.network/docs](https://orderly.network/docs/build-on-omnichain/evm-api/introduction) antes de copiar estos fragmentos en producción.
+</Info>
+
+## Qué hay en esta página
+
+Los flujos a continuación cubren el ciclo de vida relevante para el integrador:
+
+1. Configuración de cuenta — depositar USDC y registrar la cuenta con Orderly.
+2. Llamadas REST autenticadas — firma de solicitudes para colocar órdenes, cancelaciones y consultas de cuenta.
+3. Trading — colocar órdenes de mercado / límite, cancelar, obtener posiciones y fills.
+4. Datos de mercado — suscripción al WebSocket de libro de órdenes y trades.
+5. Retiro — iniciar un retiro de vuelta a la wallet.
+
+Estos fragmentos están orientados a Node.js + TypeScript con `@solana/web3.js` y `tweetnacl` para la firma Ed25519. Son **puntos de partida** — la superficie de la API de Orderly es amplia y cambia más rápido que esta página; consulta siempre los docs en vivo de Orderly antes de enviar código a producción.
+
+## Configuración
+
+```ts
+import { Connection, Keypair, PublicKey, clusterApiUrl } from "@solana/web3.js";
+import nacl from "tweetnacl";
+import bs58 from "bs58";
+import fs from "node:fs";
+
+// 1. Solana wallet — owns USDC, signs deposit/withdrawal transactions.
+const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-beta"));
+const owner = Keypair.fromSecretKey(
+  new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
+);
+
+// 2. Orderly trading key — separate Ed25519 keypair used to sign API requests.
+//    NOT the Solana wallet. Generate once, keep secret, reuse across sessions.
+const orderlyKey = nacl.sign.keyPair();   // ed25519
+const orderlyPubB58 = "ed25519:" + bs58.encode(orderlyKey.publicKey);
+
+// 3. Orderly base URL. Raydium uses Orderly's mainnet host.
+const ORDERLY_BASE = "https://api.orderly.org";
+const BROKER_ID    = "raydium";   // Raydium's broker namespace on Orderly
+const CHAIN_ID     = "solana";    // for cross-chain account registration
+```
+
+La clave de trading de Orderly **no** es el keypair de tu wallet. Es una clave de firma de solicitudes que registras contra tu wallet en el primer uso; puedes rotarla sin tocar los fondos. Trátala como una credencial de sesión.
+
+## Registro de cuenta
+
+Antes de colocar cualquier orden, registra la wallet con Orderly:
+
+```ts
+import { encodeUserSettlement } from "./eip712-helpers"; // see Orderly docs for the exact payload
+
+// 1. Request a registration nonce from Orderly.
+const nonceResp = await fetch(`${ORDERLY_BASE}/v1/registration_nonce`).then(r => r.json());
+const registrationNonce = nonceResp.data.registration_nonce;
+
+// 2. Sign a registration payload with the Solana wallet (EIP-712-style on Solana
+//    is implemented as a structured message; Orderly's SDK provides the encoder).
+const payload = encodeUserSettlement({
+  brokerId: BROKER_ID,
+  chainId: CHAIN_ID,
+  registrationNonce,
+  timestamp: Date.now(),
+});
+const walletSig = nacl.sign.detached(Buffer.from(payload), owner.secretKey);
+
+// 3. Register, including the Orderly Ed25519 trading key.
+const reg = await fetch(`${ORDERLY_BASE}/v1/register_account`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    message: payload,
+    signature: bs58.encode(walletSig),
+    userAddress: owner.publicKey.toBase58(),
+    orderlyKey: orderlyPubB58,
+  }),
+}).then(r => r.json());
+
+console.log("Account ID:", reg.data.account_id);
+```
+
+Los IDs de cuenta son deterministas por par `(broker_id, wallet_address)` — el registro es idempotente. Si una wallet ya se registró con el broker de Raydium, la llamada devuelve el mismo ID de cuenta sin crear uno nuevo.
+
+## Depositar USDC
+
+Los depósitos mueven USDC desde el ATA de la wallet al vault de liquidación de Orderly. Son transacciones on-chain de Solana:
+
+```ts
+// Build the deposit ix using Orderly's Solana program (vault program ID is
+// published in their docs; pull it dynamically rather than hard-coding).
+const vaultProgramId = new PublicKey("<orderly_solana_vault_program_id>");
+
+const depositIx = await buildOrderlyDepositIx({
+  vaultProgramId,
+  user: owner.publicKey,
+  brokerId: BROKER_ID,
+  amountUsdc: BigInt(100_000_000),    // 100 USDC (6 decimals)
+});
+
+const tx = new Transaction().add(depositIx);
+const sig = await connection.sendTransaction(tx, [owner]);
+await connection.confirmTransaction(sig, "confirmed");
+console.log("Deposit tx:", sig);
+```
+
+Después de ~30 segundos, el relayer de Orderly indexa el depósito y el saldo aparece bajo el margen libre de la cuenta. Consulta `/v1/client/holding` para confirmar:
+
+```ts
+const holdingResp = await orderlyAuthGet("/v1/client/holding");
+console.log("Balances:", holdingResp.data.holding);
+```
+
+(`orderlyAuthGet` se define a continuación — cada llamada autenticada pasa por ella.)
+
+## Helper de firma de solicitudes
+
+Cada llamada REST autenticada a Orderly lleva una firma Ed25519 sobre `(timestamp + method + path + body)`:
+
+```ts
+async function orderlyAuthRequest(
+  method: "GET" | "POST" | "PUT" | "DELETE",
+  path: string,
+  body?: unknown,
+): Promise<any> {
+  const ts   = Date.now().toString();
+  const json = body ? JSON.stringify(body) : "";
+  const msg  = `${ts}${method}${path}${json}`;
+  const sig  = nacl.sign.detached(Buffer.from(msg), orderlyKey.secretKey);
+
+  const resp = await fetch(ORDERLY_BASE + path, {
+    method,
+    headers: {
+      "Content-Type": "application/json",
+      "orderly-account-id":  /* the registered account_id */ "",
+      "orderly-key":         orderlyPubB58,
+      "orderly-signature":   bs58.encode(sig),
+      "orderly-timestamp":   ts,
+    },
+    body: json || undefined,
+  });
+  return resp.json();
+}
+
+const orderlyAuthGet  = (p: string)            => orderlyAuthRequest("GET",  p);
+const orderlyAuthPost = (p: string, b: object) => orderlyAuthRequest("POST", p, b);
+const orderlyAuthDel  = (p: string)            => orderlyAuthRequest("DELETE", p);
+```
+
+Protección contra replay: las solicitudes con un `timestamp` que difiera más de 5 segundos del reloj del servidor son rechazadas. Sincroniza tu reloj (NTP) y evita firmar solicitudes con anticipación.
+
+## Colocar una orden de mercado
+
+```ts
+const marketResp = await orderlyAuthPost("/v1/order", {
+  symbol:        "PERP_SOL_USDC",
+  order_type:    "MARKET",
+  side:          "BUY",
+  order_quantity: 1.0,        // 1 SOL of position
+  reduce_only:    false,
+});
+
+if (marketResp.success) {
+  console.log("Order ID:", marketResp.data.order_id);
+} else {
+  console.error("Reject:", marketResp.message);
+}
+```
+
+Las órdenes de mercado se ejecutan de inmediato. La respuesta devuelve el `order_id` resultante más un estado. Los fills llegan por el WebSocket (ver más abajo); la respuesta REST en sí no bloquea hasta que se complete por completo.
+
+## Colocar una orden límite con Post-Only
+
+```ts
+const limitResp = await orderlyAuthPost("/v1/order", {
+  symbol:         "PERP_SOL_USDC",
+  order_type:     "LIMIT",
+  side:           "SELL",
+  order_quantity: 0.5,
+  order_price:    140.50,
+  // flag combinations:
+  // post_only: true makes this a maker-only order — cancels if it would cross.
+  // reduce_only / time_in_force are independently settable.
+  post_only:      true,
+});
+console.log(limitResp);
+```
+
+Para `IOC` / `FOK`, establece `time_in_force: "IOC"` o `"FOK"`. Consulta [`products/perps/order-types`](/es/products/perps/order-types) para la semántica de cada flag.
+
+## Cancelar una orden
+
+```ts
+// By order ID
+await orderlyAuthDel(`/v1/order?order_id=${orderId}&symbol=PERP_SOL_USDC`);
+
+// Cancel ALL orders on a symbol
+await orderlyAuthDel(`/v1/orders?symbol=PERP_SOL_USDC`);
+```
+
+Una cancelación se confirma de forma síncrona, pero la cancelación real puede competir con un fill. Reconcilia siempre haciendo polling de `/v1/orders` o monitoreando el WebSocket — asumir que una cancelación tuvo éxito sin confirmación puede llevar a posiciones duplicadas o no deseadas.
+
+## Obtener posiciones abiertas
+
+```ts
+const posResp = await orderlyAuthGet("/v1/positions");
+for (const p of posResp.data.rows) {
+  console.log(
+    p.symbol,
+    "size:",  p.position_qty,
+    "entry:", p.average_open_price,
+    "unrealized:", p.unsettled_pnl,
+  );
+}
+```
+
+Un `position_qty` negativo es una posición corta, positivo es una posición larga. `position_qty == 0` significa que la posición está cerrada, pero la fila puede seguir apareciendo hasta la próxima limpieza.
+
+## Obtener historial de fills
+
+```ts
+const fills = await orderlyAuthGet(
+  "/v1/trades?symbol=PERP_SOL_USDC&start_t=" + (Date.now() - 86_400_000)
+);
+for (const t of fills.data.rows) {
+  console.log(t.executed_timestamp, t.side, t.executed_quantity, "@", t.executed_price);
+}
+```
+
+Los argumentos de tiempo son timestamps Unix en milisegundos. El tamaño de página predeterminado es 25 filas; usa los parámetros de consulta `page` y `size` para paginar.
+
+## WebSocket: datos de mercado
+
+```ts
+import WebSocket from "ws";
+
+const ws = new WebSocket(`wss://ws.orderly.org/ws/stream/${accountId}`);
+
+ws.on("open", () => {
+  // Public market data: orderbook deltas + trades for one symbol
+  ws.send(JSON.stringify({ id: "ob1", topic: "orderbook@PERP_SOL_USDC" }));
+  ws.send(JSON.stringify({ id: "tr1", topic: "trade@PERP_SOL_USDC" }));
+});
+
+ws.on("message", (raw) => {
+  const msg = JSON.parse(raw.toString());
+  if (msg.topic?.startsWith("orderbook@")) {
+    // depth diff: { bids: [[price, qty], ...], asks: [[price, qty], ...] }
+    applyOrderbookDelta(msg.data);
+  } else if (msg.topic?.startsWith("trade@")) {
+    console.log("trade:", msg.data);
+  }
+});
+```
+
+Para el stream **privado** (tus fills, actualizaciones de posiciones, cambios de saldo), el WebSocket debe estar autenticado. Envía un payload `subscribe` firmado de la misma manera que las solicitudes REST, con alcance a tu ID de cuenta. Los docs de Orderly tienen la forma exacta del payload; cambia ocasionalmente, así que no codifiques un esquema particular aquí.
+
+## Retirar USDC
+
+```ts
+// 1. Request a withdrawal.
+const wRes = await orderlyAuthPost("/v1/withdraw_request", {
+  token:  "USDC",
+  chain_id: CHAIN_ID,
+  amount: 50.0,                          // human units
+  receiver: owner.publicKey.toBase58(),
+});
+
+console.log("Withdrawal request id:", wRes.data.withdraw_id);
+```
+
+Orderly retransmite el retiro on-chain a la dirección receptora. Hay una tarifa de retiro fija de **1 USDC** (consulta [`products/perps/fees`](/es/products/perps/fees)). La transferencia on-chain ocurre en 1–2 minutos bajo condiciones normales; espera más tiempo durante congestión.
+
+## Errores comunes
+
+- **No reutilices la clave de trading entre entornos.** Una sola clave de trading de Orderly registrada contra tu wallet está asociada con una cuenta de Solana mainnet. Si también necesitas devnet o staging, genera una clave separada para cada uno.
+- **Sincronización de tiempo.** La tolerancia de desviación de reloj de Orderly es ajustada (±5s). En servicios de larga duración, la deriva de NTP eventualmente romperá la firma. Re-sincroniza periódicamente.
+- **Reconexiones de WebSocket.** El WS público ocasionalmente cae durante las actualizaciones de Orderly. Implementa backoff exponencial y vuelve a suscribirte al reabrirse.
+- **Límites de tasa.** Las llamadas REST tienen límite de tasa por niveles por cuenta. Cancela en masa con `cancel_all` en lugar de hacer un bucle de `cancel` por ID cuando tienes >5 órdenes que cancelar.
+- **La dirección de la posición es implícita.** Una orden `BUY` en `PERP_SOL_USDC` abre o extiende una posición larga; una `SELL` abre o extiende una posición corta — pero si ya tienes una posición larga, una `SELL` *reduce* (y puede invertir) la posición porque Raydium Perps es de modo unidireccional. Verifica siempre la posición actual antes de colocar una orden si la dirección importa.
+- **El financiamiento y las liquidaciones son independientes del flujo de órdenes.** Los pagos de funding y las liquidaciones aparecen como streams de eventos separados; no son "órdenes". Suscríbete a los tópicos de WS privados relevantes si necesitas observarlos.
+
+## A dónde ir a continuación
+
+- [`products/perps/trading-basics`](/es/products/perps/trading-basics) — el fundamento conceptual sobre la mecánica de los perpetuos.
+- [`products/perps/order-types`](/es/products/perps/order-types) — la semántica de cada tipo de orden y flag.
+- [`products/perps/collateral`](/es/products/perps/collateral) — activos de colateral admitidos y límites por cadena.
+- [`products/perps/fees`](/es/products/perps/fees) — calendarios maker/taker y la tarifa de retiro.
+
+Fuentes:
+
+- [Documentación para desarrolladores de Orderly Network](https://orderly.network/docs/build-on-omnichain/evm-api/introduction) — referencia canónica para la superficie de API utilizada anteriormente. Raydium Perps la consume directamente.
+- [SDK de TypeScript de Orderly](https://github.com/OrderlyNetwork/orderly-sdk-js) — envuelve la misma capa REST/WebSocket con helpers tipados; útil si quieres evitar escribir la capa de firma tú mismo.

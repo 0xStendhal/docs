@@ -1,0 +1,187 @@
+---
+title: "共享基础设施"
+description: "所有 Raydium 程序共享的基本原语——权限 PDA、AmmConfig 账户、协议/基金/创建者费用分配、观测账户以及公共 REST API——在此统一定义，供各产品章节引用。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/protocol-overview/shared-infrastructure)
+</Info>
+
+<Info>
+  Raydium 的四个产品程序（AMM v4、CPMM、CLMM、Farm + LaunchLab）是独立的代码库，但它们设计时遵循一套共同的约定。本页是这些约定的权威参考。各产品章节描述这些约定在其账户中的*具体实例化*方式；本页描述约定本身。
+</Info>
+
+## "共享"在这里的含义
+
+代码库中存在三种共享方式：
+
+- **约定共享。** 每个程序使用相同的 PDA 派生模式、相同的费用分配结构以及相同的观测账户理念——但每个程序在自己的程序中用各自的 seeds 独立实现。
+- **账户共享。** 少数账户在多个池之间*字面上*是同一条记录（CPMM 中的全局权限 PDA、AmmConfig 账户）。
+- **链下共享。** 一个 REST API 和一个 TypeScript SDK 为全部四个程序提供服务。无论最终调用哪个程序，集成者只需与一个 HTTP 主机和一个 NPM 包交互。
+
+下面的五个基本原语涵盖了所有跨程序边界的内容。
+
+## 1. 权限 PDA
+
+每个 Raydium 程序都有且只有一个 PDA 持有其代币金库的所有权。用户永远不会直接持有金库权限——权限 PDA 是唯一能够转移资金的签名者，且只有在有效的程序指令要求时才会签名。
+
+该模式在所有产品中完全一致；seeds 各有不同：
+
+| 程序 | 权限 PDA seeds | 备注 |
+|------|---------------|------|
+| **AMM v4** | `[poolId]` | 每池独立权限，与 v4 的每池设计一致。 |
+| **CPMM** | `[b"vault_and_lp_mint_auth_seed"]` | **所有 CPMM 池共享的单一 PDA。** 无池特定 seed。 |
+| **CLMM** | `[b"pool_vault_and_lp_mint_auth_seed"]` | 所有 CLMM 池共享的单一 PDA。 |
+| **Farm v3 / v5 / v6** | `[farmId]` | 每农场独立。PDA 持有该农场的质押 + 奖励金库。 |
+| **LaunchLab** | `[b"vault_auth", launchId]` | 每次发行独立。在毕业前持有基础代币 + 报价代币金库。 |
+
+由此可以得出几点结论：
+
+- 对于 CPMM 和 CLMM，权限 PDA 是**全局账户**——同类型的每个池都使用它。如果你通过 CPI 调用 CPMM，只需获取一次，无需按池获取。
+- 对于每池/每农场权限，你需要从池/农场 ID 派生 PDA。SDK 在 `getPoolKeys` / `getFarmKeys` 中完成此操作；如果直接集成，请使用 `findProgramAddressSync` 派生。
+- **金库所有权不可更改。** 一旦代币账户以权限 PDA 为所有者创建，只有该 PDA——由程序调用——才能转出资金。不存在管理员覆盖机制。
+
+每个程序的精确 seeds 和 ATA 布局，请参见 [`products/cpmm/accounts`](/zh/products/cpmm/accounts)、[`products/clmm/accounts`](/zh/products/clmm/accounts)、[`products/amm-v4/accounts`](/zh/products/amm-v4/accounts)、[`products/farm-staking/accounts`](/zh/products/farm-staking/accounts)、[`products/launchlab/accounts`](/zh/products/launchlab/accounts)。
+
+## 2. 管理员与配置账户
+
+CPMM 和 CLMM 共享一种称为 **`AmmConfig`** 的配置账户模式：一个由 `u16` 索引的小型全局账户，存储适用于整个*费率档位*的费率和管理员目的地地址。池在创建时绑定到某个配置，之后不再重新绑定。
+
+```rust
+// CPMM AmmConfig（简化版——CLMM 版本结构类似）
+pub struct AmmConfig {
+    pub bump: u8,
+    pub disable_create_pool: bool,        // 控制该档位是否允许创建新池
+    pub index: u16,                       // 档位索引
+    pub trade_fee_rate: u64,              // 交易中归入费用的比例
+    pub protocol_fee_rate: u64,           // 交易费用中归入协议的比例
+    pub fund_fee_rate: u64,               // 交易费用中归入基金的比例
+    pub create_pool_fee: u64,             // 每次创建池的一次性费用
+    pub protocol_owner: Pubkey,           // CollectProtocolFee 的签名者
+    pub fund_owner: Pubkey,               // CollectFundFee 的签名者
+    pub padding: [u64; 16],
+}
+```
+
+**使用规则：**
+
+- **费率档位是全局的。** 当一个池声明"这是一个 0.25% 的池"，意味着它在创建时绑定了 `trade_fee_rate` 为 0.25% 的 AmmConfig。不存在每池费率覆盖。
+- **配置可以修改，但池不会跟随历史值。** 如果治理机构修改了某个 AmmConfig——例如将 `protocol_fee_rate` 从 15% 降至 12%——所有绑定该配置的现有池将立即采用新费率。这是设计特性而非缺陷；这正是协议级经济变更无需逐池迁移即可传播的机制。
+- **`disable_create_pool` 是弃用开关。** 当某个费率档位被停用时，协议多签将此标志置位——现有池继续正常运行，但新池无法选择该档位。
+- **`protocol_owner` / `fund_owner`** 是费用收取调用的*签名者*。将其设置为多签是保护费用提取的方式。它们**不是**费用的目标地址；目标地址是同一账户上的 `protocol_fee_destination` / `fund_fee_destination`。
+
+AMM v4 没有 `AmmConfig`——其费用参数按池设定，在创建时硬编码。Farm 和 LaunchLab 有各自的等价账户（`FarmConfig`、`LaunchConfig`），在各自章节中介绍。
+
+关于谁能修改什么的完整表格，请参见 [`security/admin-and-multisig`](/zh/security/admin-and-multisig)。费率档位历史（费率变动情况）请参见 [`operations/fee-parameters`](/zh/operations/fee-parameters)。
+
+## 3. 协议 / 基金 / 创建者费用分配
+
+每一笔 CPMM 和 CLMM swap 费用在流出时最多分配至四个目的地：
+
+```
+                         总 swap 费用
+                              │
+              ┌───────────────┼───────────────┬──────────────┐
+              ▼               ▼               ▼              ▼
+        LP 池端          协议             基金         创建者
+        （提升 k）        国库             多签         （LaunchLab 池）
+```
+
+机制说明：
+
+1. **交易费用累积进入池中。** 费用从 swap 的输入侧扣除，*扣费后*的金额才进入恒积数学计算。这就是"LP 赚取费用"的含义——`k` 上升，每个 LP 代币的隐含价值随之上升。
+2. **协议/基金/创建者份额从 LP 端累积中扣除，计入每池计数器账户。** 它们存储在池状态中（`protocol_fees_token{0,1}`、`fund_fees_token{0,1}` 等），直到有人调用 `CollectProtocolFee` / `CollectFundFee` / `CollectCreatorFee`。在此之前不会离开池的金库；从 swap 的角度来看，它们仍然"在池中"。
+3. **收取操作将其转出。** 对应的签名者（AmmConfig 上的 `protocol_owner` / `fund_owner` 密钥，或 LaunchLab 池的发行创建者）调用收取指令，程序将资金从池金库转至目标 ATA。
+
+几点重要说明：
+
+- **分配比例基于交易费用，而非交易金额。** 0.25% 的交易费用加上 12% 的协议分成，意味着协议获得 `0.25% × 12% = 0.03%` 的交易金额——而非交易金额的 12%。
+- **创建者费用仅存在于 LaunchLab 毕业池中。** 标准 CPMM/CLMM 池采用三方分配（LP / 协议 / 基金）。LaunchLab 新增第四个槽位，路由给代币发行者，在 `Initialize` 时配置且不可更改。
+- **AMM v4 仅二分配**，每池硬编码：LP 和协议。无基金槽位，无创建者槽位。
+- **基金 vs 协议**——两者都是协议国库目的地，但签名者不同，预期用途也不同。`protocol` 历史上用于运营资金；`fund` 是长期国库。两者之间的分配比例本身也是可调参数。
+
+具体费率请参见 [`reference/fee-comparison`](/zh/reference/fee-comparison)，动态历史请参见 [`operations/fee-parameters`](/zh/operations/fee-parameters)。
+
+## 4. 观测账户（TWAP 环形缓冲区）
+
+CPMM 和 CLMM 都为每个池维护一个**观测账户**——一个固定大小的 `(timestamp, cumulative_price)` 样本环形缓冲区，其他合约可用其推导抗操纵的 TWAP。
+
+```rust
+// CPMM ObservationState（简化版）
+pub struct ObservationState {
+    pub initialized: bool,
+    pub observation_index: u16,            // 下一个待覆盖槽位
+    pub pool_id: Pubkey,
+    pub observations: [Observation; OBSERVATION_NUM],
+    pub padding: [u64; 4],
+}
+
+pub struct Observation {
+    pub block_timestamp: u64,
+    pub cumulative_token_0_price_x32: u128,  // 自初始化以来 (price × dt) 的累积值
+    pub cumulative_token_1_price_x32: u128,
+}
+```
+
+工作原理：
+
+- **每次 swap 都会调用 `update_observation`。** 程序读取当前价格，乘以距上次观测的经过秒数，并将结果累加到累积计数器中。新条目以环形缓冲方式覆盖最旧的槽位。
+- **某窗口内的 TWAP** = `(cumul[end] − cumul[start]) / (timestamp[end] − timestamp[start])`。消费者选取覆盖目标窗口的两个观测值并相除。
+- **Raydium 自身不使用 TWAP 定价。** AMM 数学直接读取现货储备。观测是一种外部性——Raydium 承担写入成本，以便其他合约读取。
+- **AMM v4 没有观测账户。** 它早于 ObservationState 设计；需要 v4 TWAP 的集成者必须从链下日志历史自行计算。
+
+布局细节和索引数学请参见 [`products/cpmm/accounts`](/zh/products/cpmm/accounts) 和 [`products/clmm/accounts`](/zh/products/clmm/accounts)。
+
+## 5. REST API + SDK + IDL
+
+链下接口是每个产品共用的三件套：
+
+- **REST API** — `https://api-v3.raydium.io`。对所有链上状态的只读索引视图，加上报价引擎。单一主机，单一 schema。
+- **TypeScript SDK** — NPM 上的 `@raydium-io/raydium-sdk-v2`。为每个程序构建并签署交易。通过 API 获取报价/元数据，通过 Solana RPC 在签名前刷新状态。
+- **IDL 注册表** — 所有已发布程序的 Anchor IDL，打包在 `raydium-sdk-V2` 的 `src/raydium/*/idl/` 下，另有独立的 `raydium-idl` 仓库作为可发现性索引。
+
+三者边界清晰：
+
+| 组件 | 读取来源 | 写入目标 | 可接受的过期容忍度 |
+|------|---------|---------|------------------|
+| REST API | 索引器（解析链上日志） | —（对集成者只读） | 数秒 |
+| SDK | API + RPC | 构建交易；不广播 | 无——签名前必须重新获取状态 |
+| IDL | 程序源码 | — | 按程序升级版本管理 |
+
+一个常见错误是将 REST API 输出直接用于构建交易。不要这样做——在你签名的 slot 时刻，应从 Solana RPC 重新获取相关池/仓位状态。SDK 在原生流程中会自动完成此操作；如果绕过 SDK，你需要自行处理。
+
+完整参考请参见 [`sdk-api/`](/zh/sdk-api)，IDL 接口具体内容请参见 [`sdk-api/anchor-idl`](/zh/sdk-api/anchor-idl)。
+
+## 6. 索引器与价格数据源
+
+REST API 由 Raydium 自有索引器提供支持，该索引器订阅来自多个 Solana RPC 节点的程序日志，并将反规范化记录写入 SQL 存储。对集成者的两点影响：
+
+- **索引器是唯一"了解"跨程序状态的组件。** 将 CPMM 池映射到其 CLMM 对应池、跨程序版本计算 24 小时交易量、查找与 LP mint 关联的农场——这些都是索引器的工作。程序本身不做这些事。
+- **索引器停机即 API 停机。** 如果 API 返回过期或空数据，索引器是可疑对象。链上状态不受影响；拥有自有 RPC 和 SDK 的集成者可以继续交易。这就是为什么 [`operations/emergency-procedures`](/zh/operations/emergency-procedures) 手册明确区分"API 停机"和"程序停机"。
+
+价格数据源是另一个独立问题。API 在大多数池响应中发布 `priceUsd` 字段；这是根据索引器对池储备的快照视图和参考价格报价（以 USDC 池作为通用基准）在链下计算得出的。适合 UI 显示；不适合作为链上预言机使用。链上预言机请使用观测 TWAP。
+
+## 不共享的内容
+
+值得明确列出，因为新读者通常会假设存在比实际更多的共享：
+
+- **程序之间不互相调用。** CPMM swap 永远不会通过 CPI 调用 CLMM 或 AMM v4。唯一组合多个 AMM 的程序是 AMM Routing 程序——而该程序本身很薄，只是依次向各 AMM 发出 CPI。
+- **各程序没有共享升级权限。** 每个链上程序有独立的程序升级密钥（3/4 多签加 24 小时时间锁）。它们之间没有关联。
+- **农场和 AMM 之间没有共享状态。** 农场不知道它所质押的 LP 来自 CPMM 池、CLMM 仓位 NFT mint，还是无关的 SPL 代币。农场程序将质押 mint 视为不透明对象。
+- **没有预言机依赖。** 定价基于链上储备。没有 Pyth/Switchboard 回退机制；AMM 在成交前不查询预言机。
+
+## 相关链接
+
+- [`protocol-overview/architecture`](/zh/protocol-overview/architecture) — 展示这些组件如何组合的权威架构图。
+- [`protocol-overview/versions-and-migration`](/zh/protocol-overview/versions-and-migration) — 约定如何随程序版本演进。
+- [`security/admin-and-multisig`](/zh/security/admin-and-multisig) — 谁控制 AmmConfig 背后的密钥。
+- [`reference/fee-comparison`](/zh/reference/fee-comparison) — 各产品费率矩阵。
+- [`reference/program-addresses`](/zh/reference/program-addresses) — 权威程序 ID。
+
+参考资料：
+
+- [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2) — PDA seeds、账户布局和 IDL 定义的事实来源。
+- [Raydium IDL 注册表](https://github.com/raydium-io/raydium-idl) — Anchor IDL。
+- 上文内联引用的各产品账户页面。

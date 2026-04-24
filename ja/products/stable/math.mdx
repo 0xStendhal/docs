@@ -1,0 +1,143 @@
+---
+title: "Stable AMM の数学"
+description: "ルックアップテーブルからの価格算出における二分探索と線形補間。手数料の適用は AMM v4 と同一。OpenBook 統合と MonitorStep。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/stable/math)
+</Info>
+
+## ルックアップテーブルカーブ
+
+Stable AMM は、x·y=k という式を **(x, y, price) タプルのスパースなルックアップテーブル**で置き換えます。スワップの価格算出時、プログラムは以下を行います:
+
+1. 準備金から現在のプールの比率を計算します。
+2. テーブルを**二分探索**し、その比率を挟む 2 つのエントリを見つけます。
+3. それらの間を**線形補間**して中間価格を取得します。
+4. 手数料を適用し、クォートを返します。
+
+このアプローチは、式の決定論的性質を**管理者による価格形状の柔軟性**と引き換えにするものであり、Solana のコンピュートバジェット内に収まるほど効率的です。
+
+## テーブルレイアウトと二分探索
+
+`ModelDataInfo` は最大 50,000 件の `DataElement` エントリを保持し、管理者によってインデックス付けされます。最初の `valid_data_count` のみが有効です。各エントリ:
+
+```
+DataElement {
+  x: u64,      // X座標（コイン側の量、スケール済み）
+  y: u64,      // Y座標（PC側の量、スケール済み）
+  price: u64,  // price = x/y、マルチプライヤーでスケール済み
+}
+```
+
+現在のプール準備金 (x_real, y_real) で価格を見つけるには:
+
+1. 比率を計算: `target_ratio = (x_real * multiplier) / y_real`。
+2. `(element.x * multiplier) / element.y` が `target_ratio` を挟むエントリを二分探索します。
+3. ブラケット `[min_idx, max_idx]` が見つかったら補間します。
+
+プログラムの二分探索コードは `state.rs::ModelDataInfo::get_mininum_range_by_xy_real` に約 150 行にわたります。主要な不変条件: 探索が機能するには**エントリがソートされている必要があります**（x 昇順、y 降順、price 昇順）。
+
+## 線形補間
+
+2 つのテーブルポイントが比率を挟んだら、補間によって中間価格と準備金のペアを計算します:
+
+```
+target = (x_real * multiplier) / y_real
+
+[x1, y1, p1] = table[min_idx]
+[x2, y2, p2] = table[max_idx]
+
+// 価格を補間
+p = p1 + (p2 - p1) * (target - ratio1) / (ratio2 - ratio1)
+
+// 準備金を補間
+x = x1 + (x2 - x1) * (target - ratio1) / (ratio2 - ratio1)
+y = y1 + (y2 - y1) * (target - ratio1) / (ratio2 - ratio1)
+```
+
+結果は、テーブルポイントをなめらかに繋ぐ区分線形カーブです。
+
+## スケーリング: マルチプライヤー
+
+プール準備金と価格は異なるスケールで保存されます。`ModelDataInfo` の `multiplier` フィールドがこれを調整します。一般的なパターン:
+
+- コインが 6 decimals、PC が 18 decimals。
+- Multiplier = 10^6（または類似）。
+- テーブルエントリは u64 の範囲に収めるため縮小スケールで保存されます。
+
+プログラムは読み書き時に以下でリスケールします:
+
+```
+real_value = table_value * ratio / multiplier
+table_value = real_value * multiplier / ratio
+```
+
+## スワップ価格算出: `SwapBaseIn` と `SwapBaseOut`
+
+### SwapBaseIn（入力量確定）
+
+入力量 `amount_in` が与えられた場合:
+
+1. `(coin_vault, pc_vault)` から現在の比率を取得します。
+2. ブラケットとなるテーブルエントリを見つけ、補間でテーブル空間の比率を取得します。
+3. 入力をテーブル空間に変換: `dx_table = amount_in * multiplier / ratio`。
+4. 新しい X 座標でテーブルを検索し、新しい Y を見つけます。
+5. `dy_table = y_old - y_new`。
+6. 変換して戻す: `dy_real = dy_table * ratio / multiplier`。
+7. トレード手数料を適用: `dy_output = dy_real - (dy_real * trade_fee_numerator / trade_fee_denominator)`。
+8. `dy_output` を返します。
+
+### SwapBaseOut（出力量確定）
+
+対称的: 希望の `amount_out` が与えられた場合、必要な `amount_in` を解きます。
+
+どちらのパスも、まず約定済みの OpenBook 注文を決済します（内部の `MonitorStep` 的なロジックを通じて）。そのため、有効な準備金は前のブロックからの約定を反映したものになります。
+
+## 手数料の適用
+
+AMM v4 と同一です: 完全な導出については [`products/amm-v4/math`](/ja/products/amm-v4/math) を参照してください。
+
+```
+gross_fee = amount_in * (swap_fee_numerator / swap_fee_denominator)    // 例: 0.25%
+lp_portion = gross_fee - (gross_fee * pnl_numerator / pnl_denominator) // 例: 0.22%
+pnl_portion = gross_fee * (pnl_numerator / pnl_denominator)            // 例: 0.03%
+```
+
+`pnl_portion` は `need_take_pnl_*` に送られ、管理者が `WithdrawPnl` を通じて回収します。`lp_portion` はボールト内に留まり、`k` を増加させて LP トークンホルダーに利益をもたらします。
+
+## MonitorStep と OpenBook
+
+AMM v4 と同様に、`MonitorStep` は**クランク命令**であり:
+
+1. 保留中の OpenBook 注文約定を決済します（ボールトからプールへトークンを移動）。
+2. 新しい指値注文スロットのグリッドで `AmmInfo.target_orders` を更新します。
+3. 新しいグリッドを OpenBook にポストします。
+
+グリッドはテーブルから計算されます: プログラムはルックアップテーブルを使って価格ポイントを見つけ、それらを OpenBook 注文に変換します。
+
+`MonitorStep` の**コンピュートコスト**: ~150k–180k CU（AMM v4 と同程度）。
+
+## まとめ: なぜこれが機能するのか
+
+ルックアップテーブル + 補間の設計は**効率的かつ柔軟**です:
+
+- **効率性:** 二分探索は O(log 50,000) ≈ 16 回のイテレーションで、各々 ~ 300–500 CU です。補間は数回の掛け算・割り算です。クォート総コストは ~5k–15k CU であり、スワップのたびに式を再計算するよりはるかに安価です。
+- **柔軟性:** 管理者は任意の区分線形カーブをエンコードできます。ステーブルコインペアは 1:1 周辺に高密度を持ち、担保付きペアはカスタムカーブを持ちます。
+- **OpenBook の組み合わせ可能性:** AMM v4 と同じ `MonitorStep` / `TargetOrders` ロジックが適用されます。テーブルを通じた価格発見が注文グリッドの生成に反映されます。
+
+補間ロジックの詳細については、`raydium-stable/program/src/state.rs` の `get_data_by_x`、`get_data_by_y`、`get_dy_by_dx_base_in` などのメソッドを参照してください。
+
+## 次のステップ
+
+- [アカウント](/ja/products/stable/accounts) — `ModelDataInfo` と `DataElement` フィールドリファレンス。
+- [インストラクション](/ja/products/stable/instructions) — テーブルを構築するための `InitModelData`、`UpdateModelData`。
+- [手数料](/ja/products/stable/fees) — 手数料の適用と `WithdrawPnl`。
+- [`products/amm-v4/math`](/ja/products/amm-v4/math) — OpenBook の手数料込み注文価格算出ロジック。
+
+ソース:
+
+- `raydium-stable/program/src/state.rs`（補間と二分探索の実装）
+- `raydium-stable/program/src/math.rs`（計算ユーティリティ）

@@ -1,0 +1,202 @@
+---
+title: "聚合器整合"
+description: "如何探索 Raydium 流動池、對 CPMM / CLMM / AMM v4 進行報價，以及透過正確的程式組合路由原子性 swap。為 DEX 聚合器與錢包 swap UI 撰寫。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/integration-guides/aggregator)
+</Info>
+
+<Info>
+  聚合器的工作是在眾多流動池中為使用者提供最佳價格，可能將單筆輸入拆分至多條流動池路由，並原子性地執行。本頁記錄了該工作中 Raydium 特有的部分：探索、報價與交易組裝。
+</Info>
+
+## 探索
+
+### 流動池清單
+
+您需要每個產品所有可用 Raydium 流動池的完整列表。三種選項：
+
+1. **REST API**（最簡單）：`GET https://api-v3.raydium.io/pools/info/list?poolType=all&pageSize=1000&page=1` 以每批 1000 筆回傳流動池。持續分頁直到取得全部資料。快取 1–5 分鐘。
+2. **鏈上掃描**：對 CPMM、CLMM 和 AMM v4 程式 ID 執行 `getProgramAccounts`，依狀態帳戶辨別碼篩選。約需 ~10 秒 RPC 時間即可取得所有可用流動池。在 API 無法使用或受到速率限制時十分有用。
+3. **混合方式**：以 API 作為主要來源；每日執行一次鏈上掃描作為完整性驗證。團隊承諾 API 的完整性，但透過直接 CPI（無前端）建立的流動池偶爾可能有所延遲。
+
+### Mint 配對查詢
+
+對於特定的 `(mintA, mintB)` 配對，使用 `GET /pools/info/mint?mint1=...&mint2=...&poolType=all&sort=liquidity`。回傳任何費率層級與產品類型的所有流動池。熱門 mint 每對最多約 ~10 筆結果很常見；依 TVL 排序並取前幾名用於路由。
+
+## 報價
+
+各產品的報價計算方式不同。使用 SDK 的純數學函數，避免重複實作：
+
+```ts
+// CPMM
+const cpmmQuote = raydium.cpmm.computeAmountOut({
+  poolInfo: cpmmPool,
+  amountIn,
+  mintIn,
+  mintOut,
+  slippage: 0,        // compute exact expected; layer slippage at route level
+});
+
+// CLMM — crosses ticks; deterministic but more expensive.
+// `computeAmountOutFormat` is the canonical helper exposed via `PoolUtils` in
+// raydium-sdk-v2: the `*Format` suffix signals that it returns the output
+// pre-shaped for transaction building (including `remainingAccounts` for tick arrays).
+const { output: clmmOut, remainingAccounts } = PoolUtils.computeAmountOutFormat({
+  poolInfo:  clmmPool,
+  poolState: clmmPoolState,
+  tickArrayCache,
+  amountIn,
+  tokenIn:   mintIn,
+  slippage:  0,
+});
+
+// AMM v4
+const ammV4Quote = raydium.liquidity.computeAmountOut({
+  poolInfo: ammV4Pool,
+  amountIn,
+  mintIn: mintIn,
+  mintOut: mintOut,
+  slippage: 0,
+});
+```
+
+三者均回傳：`{ amountOut, fee, priceImpact, minAmountOut }`。聚合器比較時，使用 `amountOut`（滑點前）。
+
+### 快取有效性
+
+流動池狀態很快就會過期。建議的有效性目標：
+
+| 流動池類型 | 重新抓取頻率 | 原因 |
+|-----------|---------------------|-----|
+| CPMM 且 TVL `<$100k` | `<10s` | 每筆交易都會移動儲備。 |
+| CPMM 且 TVL `>$10M` | 30–60s | 儲備佔主導地位；小額交易是雜訊。 |
+| CLMM | `<30s` | Tick 邊界；單筆大額交易可重新配置流動性。 |
+| AMM v4 | `<30s` | OpenBook 側的變動不反映在金庫中。 |
+
+對於以互動延遲取得報價的聚合器，訂閱每個相關流動池狀態的 WebSocket 帳戶更新（`accountSubscribe`）。這將模型從輪詢轉為推送。
+
+### Token-2022 調整
+
+若路由中任何 mint 具有 Token-2022 轉帳費用，報價計算必須依照 [`algorithms/token-2022-transfer-fees`](/zh-Hant/algorithms/token-2022-transfer-fees) 調整輸入與輸出。若 `poolInfo.mintA.extensions.transferFeeConfig` 已填入，SDK 會自動處理。信任報價前，請先確認 `.extensions` 欄位。
+
+## 路由
+
+### 單一流動池路由
+
+大多數路由為單一流動池。選擇 `amountOut` 最高的流動池。若多個相近，以費率層級（越低越好）作為決勝依據，再以 TVL（越多越安全）決勝。
+
+### 拆分路由
+
+對於單一流動池價格衝擊 >5% 的大額交易，可跨流動池拆分。一個簡單的貪婪演算法：
+
+```
+remaining = amountIn
+routes    = []
+while remaining > 0:
+    best_pool, best_size = argmax over pools of:
+        marginal_out_per_in(pool, current_size_toward_pool + epsilon)
+    size = min(remaining, best_pool.max_size_at_target_impact)
+    routes.append((best_pool, size))
+    remaining -= size
+```
+
+這會產生路由向量 `[(pool_A, 0.6), (pool_B, 0.3), (pool_C, 0.1)]`，以最小化整體衝擊。適當的凸最佳化解法（例如，均衡各流動池的邊際價格）在實際應用中與貪婪結果相差在 ~1% 以內。
+
+### 多跳路由
+
+當沒有直接 `USDC-SOL` 流動池能提供良好報價時（少見），透過兩個獨立流動池進行 `USDC → RAY → SOL` 是常見做法。套用每跳的滑點限制；每跳皆強制執行各自的 `minAmountOut`。請參閱 [`algorithms/slippage-and-price-impact`](/zh-Hant/algorithms/slippage-and-price-impact)。
+
+跨同一流動池的多跳（例如在 `SOL-USDC` 上進行兩次 CLMM 跳轉）永遠比單跳差——請勿產生此類路由。
+
+## 交易組裝
+
+### 單跳、單一流動池
+
+直接使用 SDK 的 `raydium.trade.swap`：
+
+```ts
+const { execute } = await raydium.trade.swap({
+  poolKeys:        poolInfo,
+  amountIn,
+  amountOut:       quote.minAmountOut,
+  fixedSide:       "in",
+  inputMint:       mintIn,
+  txVersion:       TxVersion.V0,
+  computeBudgetConfig: {
+    units:         250_000,
+    microLamports: priorityFee,
+  },
+});
+```
+
+### 拆分與多跳
+
+手動組合 ATA 與指令。模式：
+
+```
+[1] ComputeBudget set_compute_unit_limit
+[2] ComputeBudget set_compute_unit_price
+[3] createATA (if needed, once per mint the user doesn't hold)
+[4..N] SwapInstruction for each (pool, size) in routes
+[N+1] CloseAccount (if you wrap/unwrap SOL)
+```
+
+全部放在一筆交易中以確保原子性。使用地址查找表的 3 個流動池拆分 V0 交易，通常可放入 ~1100 bytes。4 個以上的流動池，交易大小限制會迫使使用多筆交易或在樞紐 mint 進行整合。
+
+### 原子性
+
+聚合器必須保證原子性：要麼完整路由全部成功，要麼全部失敗。Raydium 的 swap 指令在 `ExceededSlippage` 時會還原，因此多流動池路由中若一跳失敗，整筆交易都會還原。不需額外處理。
+
+唯一例外：若您的路由同時經過 Raydium + 第三方 DEX，請確保該 DEX 也具備滑點超出時還原的機制。部分程式會忽略滑點限制（少見）。
+
+## 常見陷阱
+
+### 1. 過期報價
+
+在使用者看到「您將收到 125.43 RAY」到交易上鏈之間，儲備可能已發生變化。在提交前立即重新抓取流動池狀態並重新報價；若新報價比原來差 >1%，暫停並重新向使用者確認。
+
+### 2. 流動池黑名單
+
+部分 Raydium 流動池為詐騙代幣，轉帳費用設為 99% 或具有不可轉帳擴充。REST API 會標記這些流動池（見 `tags` 欄位）；跳過任何標記為 `scam` 或 `honeypot` 的流動池。在 Raydium 標記之上執行您自己的安全檢查是謹慎的做法。
+
+### 3. CLMM 的 observation-state 要求
+
+CLMM 的 `SwapV2` 需要一個 `observation_state` 帳戶。SDK 會為您填入；手動建構的指令常常忘記，導致程式以 `AccountNotFound` 還原。請務必包含它。
+
+### 4. 地址查找表
+
+Raydium 為其最常用的帳戶（主要 mint、程式 ID、AmmConfig）維護公開查找表。聚合器應使用這些表——每筆交易可節省 ~100 bytes，並讓較大的路由能放入 V0。取得 LUT 地址：
+
+```ts
+const raydiumLUTs = await raydium.getRaydiumLutAddresses();
+```
+
+### 5. 處理網路壅塞
+
+在高流量時段，交易可能在記憶體池中等待多個區塊。建議在 TX 過期時積極重試（而非在還原時重試——還原是確定性的）。SDK 的 `sendAndConfirm` 選項提供基本重試；生產環境聚合器會在上面疊加自己的邏輯（Jito bundles、多 RPC 廣播）。
+
+## 檢查清單
+
+上線前，請確認：
+
+- [ ] 流動池探索完整涵蓋 CPMM + CLMM + AMM v4。
+- [ ] 幾筆測試交易的報價與 Raydium 官方 UI 報價相差在 1 個基點以內。
+- [ ] 任何單一流動池衝擊 >5% 的交易會啟動拆分路由。
+- [ ] 優先費用依據近期流動池程式費用調整大小（見 [`integration-guides/priority-fee-tuning`](/zh-Hant/integration-guides/priority-fee-tuning)）。
+- [ ] Token-2022 轉帳費用已計算並顯示給使用者。
+- [ ] 滑點超出時交易可正確還原。
+- [ ] 重試邏輯區分 tx 過期（重試）與還原（不重試）。
+
+## 相關連結
+
+- [`integration-guides/routing-and-mev`](/zh-Hant/integration-guides/routing-and-mev) — 防三明治攻擊、bundles。
+- [`integration-guides/priority-fee-tuning`](/zh-Hant/integration-guides/priority-fee-tuning) — 調整 compute-budget 指令大小。
+- [`sdk-api/rest-api`](/zh-Hant/sdk-api/rest-api) — 流動池列表端點。
+
+來源：
+
+- [Raydium SDK v2 `trade` 模組](https://github.com/raydium-io/raydium-sdk-V2)

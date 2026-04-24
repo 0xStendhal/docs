@@ -1,0 +1,365 @@
+---
+title: "Démos de code pour le routage"
+description: "Exemples TypeScript : swap multi-hop via le routeur basé sur le SDK, et construction manuelle des instructions."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/products/routing/code-demos)
+</Info>
+
+## Informations de version
+
+- **SDK :** `@raydium-io/raydium-sdk-v2@0.2.41-alpha`
+- **Réseau :** mainnet-beta
+- **ID du programme routeur :** `routeUGWgWzqBWFcrCfv8tritsqukccJPu3q5GPP3xS`
+- **Vérifié :** avril 2026
+
+## Exemple 1 : routage basé sur le SDK
+
+Le SDK Raydium abstrait la construction des routes. Utilisez les fonctions de trade du SDK pour composer une route multi-hop et l'exécuter automatiquement via le routeur.
+
+### Configuration
+
+```typescript
+import {
+  Raydium,
+  AmmV4,
+  CPMM,
+  CLMM,
+  StableSwap,
+} from "@raydium-io/raydium-sdk-v2";
+import {
+  Connection,
+  Keypair,
+  PublicKey,
+  VersionedTransaction,
+} from "@solana/web3.js";
+
+const connection = new Connection("https://api.mainnet-beta.solana.com", "confirmed");
+const wallet = Keypair.fromSecretKey(/* your key bytes */);
+
+const raydium = await Raydium.load({
+  connection,
+  owner: wallet.publicKey,
+});
+```
+
+### Construire un swap multi-hop
+
+Le SDK fournit une classe `Trade` (ou similaire) capable de calculer les routes et de générer les instructions. L'API exacte peut varier ; consultez la documentation la plus récente du SDK.
+
+```typescript
+// Example: swap USDC → SOL → mSOL using two hops
+const routes = await raydium.swap.getRoutes({
+  inputMint: USDC_MINT,
+  outputMint: MSOL_MINT,
+  inputAmount: new BN(1000_000_000), // 1000 USDC (6 decimals)
+  slippageTolerance: 0.01, // 1% slippage
+});
+
+// routes is an array of possible routes; pick the best
+const bestRoute = routes[0];
+
+// If the route is multi-hop and qualifies for the router,
+// the SDK will use the routing program:
+const instructions = await raydium.swap.makeSwapInstructions({
+  route: bestRoute,
+});
+
+// Build transaction
+const { blockhash } = await connection.getLatestBlockhash();
+const tx = new VersionedTransaction(
+  new TransactionMessage({
+    instructions: instructions,
+    payerKey: wallet.publicKey,
+    recentBlockhash: blockhash,
+  }).compileToV0Message()
+);
+
+// Sign and send
+tx.sign([wallet]);
+const sig = await connection.sendTransaction(tx);
+await connection.confirmTransaction(sig);
+```
+
+### Comportement attendu
+
+Le SDK gère :
+
+- La découverte des routes (quels pools utiliser).
+- La dérivation des comptes (états des pools, vaults, etc.).
+- Le regroupement des instructions (utilisation de `SwapBaseIn`, de comptes partagés, etc.).
+- L'application du slippage.
+
+La transaction résultante peut invoquer le programme de routage pour les routes multi-hop, ou assembler des instructions de pools séparées si la route est suffisamment simple.
+
+---
+
+## Exemple 2 : construction manuelle des instructions (pseudo-code façon Rust)
+
+Si vous avez besoin d'un contrôle plus fin ou si vous construisez un programme qui effectue des CPI vers le routeur, construisez les instructions manuellement. L'exemple ci-dessous utilise le **tag 8 (`SwapBaseIn`)** — la variante Current recommandée — et route à travers des ATAs appartenant à l'utilisateur de bout en bout.
+
+### Scénario : USDC → SOL (CPMM) → mSOL (CPMM)
+
+#### Étape 1 : Dériver les ATAs de l'utilisateur
+
+```typescript
+import { getAssociatedTokenAddressSync } from "@solana/spl-token";
+import { PublicKey } from "@solana/web3.js";
+
+const ROUTER_PROGRAM_ID = new PublicKey(
+  "routeUGWgWzqBWFcrCfv8tritsqukccJPu3q5GPP3xS"
+);
+
+const USDC_MINT = new PublicKey(
+  "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+);
+const SOL_MINT = new PublicKey(
+  "So11111111111111111111111111111111111111112"
+);
+const MSOL_MINT = new PublicKey(
+  "mSoL1MK4LCEDcTYVhPnD6DHK4PMGQ8WyXDEMXbnQAaW"
+);
+
+// User input / intermediate / output ATAs — all owned by the caller.
+const user_usdc_ata = getAssociatedTokenAddressSync(USDC_MINT, wallet.publicKey);
+const user_sol_ata  = getAssociatedTokenAddressSync(SOL_MINT,  wallet.publicKey, true); // wSOL: allowOwnerOffCurve
+const user_msol_ata = getAssociatedTokenAddressSync(MSOL_MINT, wallet.publicKey);
+
+// If the user's intermediate / output ATAs do not yet exist, create them up
+// front via the Associated Token Account program (or use CreateSyncNative for
+// the wSOL ATA on tag 5).
+```
+
+#### Étape 2 : Rassembler les comptes pour chaque hop
+
+Le hop 1 est USDC/SOL sur CPMM. Le hop 2 est SOL/mSOL sur CPMM.
+
+```typescript
+// Hop 1: USDC/SOL swap on CPMM
+const CPMM_PROGRAM_ID = new PublicKey(
+  "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
+);
+
+// Fetch pool state for USDC/SOL
+const usdc_sol_pool = await connection.getParsedAccountInfo(
+  USDC_SOL_POOL_STATE
+);
+
+// Pool state, authority, vaults, mints, token programs, etc.
+// (see products/cpmm/accounts for the full 11-account list)
+const hop1_accounts = [
+  CPMM_PROGRAM_ID,           // Identifies this as CPMM
+  USDC_SOL_POOL_STATE,
+  CPMM_AUTHORITY,
+  USDC_SOL_VAULT_TOKEN0,
+  USDC_SOL_VAULT_TOKEN1,
+  USDC_MINT,
+  SOL_MINT,
+  LP_MINT,
+  OBSERVATION_STATE,
+  TOKEN_PROGRAM,
+  ASSOCIATED_TOKEN_PROGRAM,
+  SYSTEM_PROGRAM,
+];
+
+// Hop 2: SOL/mSOL swap on CPMM
+const sol_msol_pool = await connection.getParsedAccountInfo(
+  SOL_MSOL_POOL_STATE
+);
+
+const hop2_accounts = [
+  CPMM_PROGRAM_ID,           // Identifies this as CPMM
+  SOL_MSOL_POOL_STATE,
+  CPMM_AUTHORITY,
+  SOL_MSOL_VAULT_TOKEN0,
+  SOL_MSOL_VAULT_TOKEN1,
+  SOL_MINT,
+  MSOL_MINT,
+  LP_MINT_2,
+  OBSERVATION_STATE_2,
+  TOKEN_PROGRAM,
+  ASSOCIATED_TOKEN_PROGRAM,
+  SYSTEM_PROGRAM,
+];
+```
+
+#### Étape 3 : Construire l'instruction
+
+```typescript
+import BN from "bn.js";
+
+// Arguments
+const amount_in = new BN(1_000_000_000); // 1000 USDC (6 decimals)
+const minimum_amount_out = new BN(500_000_000_000); // 500 mSOL (9 decimals)
+
+// No CLMM hops, so limit_prices is empty
+const limit_prices: BN[] = [];
+
+// Pack arguments
+let data = Buffer.alloc(1024);
+let offset = 0;
+
+// Tag 8: SwapBaseIn (Current variant; empty limit_prices is allowed)
+data[offset++] = 8;
+
+// amount_in (u64)
+data.writeBigUInt64LE(BigInt(amount_in.toString()), offset);
+offset += 8;
+
+// minimum_amount_out (u64)
+data.writeBigUInt64LE(BigInt(minimum_amount_out.toString()), offset);
+offset += 8;
+
+// limit_prices (VecDeque<u128>) — empty (no CLMM hops in this route).
+// Tag 8 accepts an empty deque without error. Write zero entries (no u128s).
+
+data = data.slice(0, offset);
+
+// Construct accounts list — every intermediate ATA is user-owned.
+const accounts = [
+  { pubkey: user_usdc_ata, isSigner: true,  isWritable: true },
+  { pubkey: user_sol_ata,  isSigner: false, isWritable: true },
+  { pubkey: user_msol_ata, isSigner: false, isWritable: true },
+  ...hop1_accounts.map((pk, i) => ({
+    pubkey: pk,
+    isSigner: false,
+    isWritable: i === 0 ? false : true, // program ID is not writable
+  })),
+  ...hop2_accounts.map((pk, i) => ({
+    pubkey: pk,
+    isSigner: false,
+    isWritable: i === 0 ? false : true,
+  })),
+];
+
+const instruction = new TransactionInstruction({
+  programId: ROUTER_PROGRAM_ID,
+  keys: accounts,
+  data,
+});
+```
+
+#### Étape 4 : Envoyer la transaction
+
+```typescript
+const { blockhash } = await connection.getLatestBlockhash();
+
+const tx = new VersionedTransaction(
+  new TransactionMessage({
+    instructions: [instruction],
+    payerKey: wallet.publicKey,
+    recentBlockhash: blockhash,
+  }).compileToV0Message()
+);
+
+tx.sign([wallet]);
+const sig = await connection.sendTransaction(tx);
+await connection.confirmTransaction(sig);
+```
+
+---
+
+## Exemple 3 : gestion des erreurs
+
+Erreurs courantes et comment les résoudre :
+
+### ExceededSlippage
+
+La sortie était inférieure à `minimum_amount_out`. Réessayez avec une tolérance au slippage plus élevée ou recalculez la route.
+
+```typescript
+try {
+  const sig = await connection.sendTransaction(tx);
+} catch (error) {
+  if (error.message.includes("ExceededSlippage")) {
+    console.log(
+      "Route price moved. Re-quote and rebuild transaction."
+    );
+  }
+}
+```
+
+### SqrtPriceX64 (CLMM)
+
+Le prix d'un hop CLMM a dérivé en dehors des limites de `limit_prices`. Mettez à jour les limites et réessayez.
+
+### InvalidOwner
+
+Un ATA intermédiaire ou de sortie n'est pas détenu par l'appelant. Le routeur valide la propriété à chaque slot ; assurez-vous que chaque ATA que vous transmettez a été dérivé depuis le portefeuille de l'utilisateur (et non depuis une autre autorité).
+
+---
+
+## Conseils et bonnes pratiques
+
+### Pré-créer les ATAs intermédiaires
+
+Avant de router via un nouveau token intermédiaire pour la première fois, créez l'ATA de l'utilisateur afin que la route ne échoue pas à la validation :
+
+```typescript
+import { createAssociatedTokenAccountInstruction } from "@solana/spl-token";
+
+const createAtaIx = createAssociatedTokenAccountInstruction(
+  wallet.publicKey,  // payer
+  user_sol_ata,      // ATA to create
+  wallet.publicKey,  // owner — always the user
+  SOL_MINT,
+);
+
+// Bundle createAtaIx into the same transaction as the first route, or send it
+// once up front; the rent (~0.002 SOL) is reclaimable later via tag 6
+// (CloseTokenAccount) once the ATA is empty.
+```
+
+Pour wSOL en particulier, préférez [`CreateSyncNative`](/fr/products/routing/instructions#createsyncnative-tag-5) (tag 5) — cela crée l'ATA, transfère le SOL et synchronise en une seule instruction.
+
+### Calculer le prix avant d'exécuter
+
+Interrogez toujours les pools et calculez la sortie attendue avant de construire l'instruction :
+
+```typescript
+// Pseudocode: get the current pool state and compute price
+const pool1State = await connection.getAccountInfo(USDC_SOL_POOL_STATE);
+const amount_out_hop1 = computeSwapOutput(
+  amount_in,
+  pool1State,
+  USDC_MINT,
+  SOL_MINT
+);
+
+const pool2State = await connection.getAccountInfo(SOL_MSOL_POOL_STATE);
+const amount_out_hop2 = computeSwapOutput(
+  amount_out_hop1,
+  pool2State,
+  SOL_MINT,
+  MSOL_MINT
+);
+
+const minimum_amount_out = amount_out_hop2 * 0.99; // 1% slippage
+```
+
+### Utiliser les variantes d'instructions plus récentes (8–9)
+
+Les tags 8 et 9 (`SwapBaseIn` et `SwapBaseOut`) sont plus tolérants avec `limit_prices`. Préférez-les aux variantes legacy si vous n'avez pas besoin de la validation de prix CLMM.
+
+```typescript
+// Tag 8: SwapBaseIn with optional limit_prices
+data[offset++] = 8;
+// ... rest of packing; limit_prices deque can be empty
+```
+
+---
+
+## Où aller ensuite
+
+- [`products/routing/instructions`](/fr/products/routing/instructions) — référence complète des instructions.
+- [`products/routing/accounts`](/fr/products/routing/accounts) — détails sur la dérivation des comptes.
+- [`products/cpmm/code-demos`](/fr/products/cpmm/code-demos) — exemples de swap CPMM pour comparaison.
+- [`reference/program-addresses`](/fr/reference/program-addresses) — IDs de programmes canoniques et adresses devnet.
+
+Sources :
+
+- Code source de `@raydium-io/raydium-sdk-v2` sur npm et GitHub
+- `raydium-io/raydium-programs/raydium-route` pour le code source du programme routeur

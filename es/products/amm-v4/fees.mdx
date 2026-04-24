@@ -1,0 +1,112 @@
+---
+title: "Tarifas de AMM v4"
+description: "La tarifa de trading del 0.25%, su distribución entre LP y protocolo, la generación de PnL a partir de órdenes de OpenBook, y cómo el administrador retira las tarifas de protocolo acumuladas."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/amm-v4/fees)
+</Info>
+
+## El único nivel publicado
+
+A diferencia de CPMM y CLMM, AMM v4 **no tiene cuenta `AmmConfig`**. Las tarifas se almacenan directamente en el struct `AmmInfo.fees` de cada pool y se fijan en el momento de su creación. Los valores predeterminados que cubren esencialmente todos los pools AMM v4 activos:
+
+| Campo on-chain | Valor por defecto | Significado |
+|----------------|---------|---------|
+| `swap_fee_numerator / swap_fee_denominator` | `25 / 10_000` | **Tarifa bruta de trading en swaps por la ruta AMM: 0.25% del volumen de entrada.** |
+| `trade_fee_numerator / trade_fee_denominator` | `25 / 10_000` | Utilizado por la integración con OpenBook para calcular precios de órdenes limitadas con tarifa incluida. Igual que `swap_fee` por defecto: `0.25%`. |
+| `pnl_numerator / pnl_denominator` | `12 / 100` | **Porción del protocolo sobre la tarifa de swap: 12%** — es decir, `0.25% × 12% = 0.03%` del volumen. Se acumula en los contadores `need_take_pnl_*`. |
+| `min_separate_numerator / min_separate_denominator` | `5 / 10_000` | Umbral mínimo de precisión interna utilizado por la lógica de redondeo del reparto de tarifas. |
+
+Nótese que `pnl_numerator / pnl_denominator` es una fracción **de la tarifa de swap**, no del volumen de trading — un error de lectura frecuente. La porción del LP es el complemento (`88%` de la tarifa = `0.22%` del volumen) y es implícita; no existe un numerador separado para la "porción del LP".
+
+Un pequeño número de pools creados tempranamente utilizaron numeradores distintos; lee siempre `AmmInfo.fees` antes de calcular cualquier cotización.
+
+**No existe una tarifa de fondo** ni una **tarifa de creador**: estos son conceptos de CPMM/CLMM que no existían en el modelo de tarifas original de AMM v4.
+
+## Cómo se calcula el reparto
+
+En cada swap, el pool cobra la tarifa bruta de trading sobre el monto de entrada y luego la distribuye:
+
+```
+gross_fee   = ceil(amount_in * swap_fee_numerator / swap_fee_denominator)        // 0.25% of amount_in
+pnl_portion = gross_fee * pnl_numerator / pnl_denominator                        // 12% of gross_fee
+lp_portion  = gross_fee − pnl_portion                                            // 88% of gross_fee
+```
+
+- `lp_portion` queda en el vault y contribuye al próximo `k`. Los LPs lo capturan al canjear tokens LP más adelante.
+- `pnl_portion` incrementa `AmmInfo.state_data.need_take_pnl_coin` o `need_take_pnl_pc` dependiendo de cuál lado sea la entrada del swap.
+
+Mismo truco de preservación del invariante que en CPMM: el monto de PnL reside físicamente en el vault pero se resta de las reservas utilizadas en la curva, por lo que `TakePnl` retira tokens sin desplazar el precio.
+
+## PnL de OpenBook (histórico)
+
+<Note>
+  **Ya no acumula.** La integración con OpenBook está desactivada, por lo que el *segundo* flujo de PnL descrito en esta sección ya no se genera. Los contadores `total_pnl_{coin,pc}` en los pools existentes pueden contener valores históricos, pero no se añaden nuevos montos. La ruta de tarifa de protocolo del 0.03% (descrita más arriba) no está afectada y sigue activa.
+</Note>
+
+Históricamente, AMM v4 contaba con un *segundo* flujo de ingresos similar a una tarifa: cuando sus órdenes limitadas en OpenBook se ejecutaban, el pool podía estar en el lado taker de la ejecución y ganar o pagar el spread de maker/taker del mercado. Estos eventos de PnL se liquidaban en los vaults del pool durante `MonitorStep` y el programa los registraba en `state_data.total_pnl_{coin,pc}` como contadores informativos.
+
+- Cuando la cuadrícula publicada del pool estaba correctamente calibrada alrededor del precio de la curva, las ejecuciones de OpenBook tendían a ser **positivas en PnL** para el pool — el AMM actuaba efectivamente como market-maker en OpenBook y ganaba rebates de maker.
+- Cuando OpenBook se pausaba o la cola de eventos se llenaba, el pool podía tener órdenes desactualizadas que se ejecutaban a precios desfavorables, generando PnL negativo. Este acoplamiento operativo fue una de las motivaciones para alejarse del diseño híbrido.
+
+Este PnL de OpenBook **no era** lo mismo que la tarifa de protocolo del 0.03%. El PnL de OpenBook inflaba directamente las reservas del pool (beneficiando a LPs y al protocolo proporcionalmente al reparto de tarifas), mientras que la tarifa de protocolo del 0.03% estaba etiquetada específicamente para el retiro por parte del administrador. Con el lado de OpenBook desactivado, la única acumulación de tarifas hoy en día es el 0.25% en swaps de AMM y su reparto 22/3.
+
+## Cobro
+
+El administrador (multisig de Raydium) llama a `WithdrawPnl` / `TakePnl` para transferir `need_take_pnl_*` a las cuentas de "propietario de PnL" configuradas en el `AmmConfig` del programa (una configuración diferente, de alcance de programa — no el AmmConfig estilo CPMM por pool). El proceso de retiro:
+
+1. Liquida primero cualquier ejecución pendiente de OpenBook. *(Sin efecto ahora que OpenBook está inactivo.)*
+2. Transfiere `need_take_pnl_coin` / `need_take_pnl_pc` desde los vaults del pool al destino de PnL.
+3. Pone los contadores a cero.
+
+La operación no desplaza la curva. Los LPs no deberían observar ningún cambio de precio tras una llamada a `TakePnl`.
+
+## Redención de tarifas de LP
+
+No existe una instrucción dedicada de "cobrar tarifas de LP". Las tarifas de LP se acumulan en los vaults e inflan `k` con el tiempo; los LPs las realizan quemando tokens LP mediante `Withdraw`. El valor de un token LP crece monotónicamente a medida que `(coin_reserve_effective, pc_reserve_effective)` aumentan.
+
+## Visualización: a dónde va 1,000 USDC de volumen
+
+En un swap de \$1,000 en USDC contra un pool con parámetros predeterminados:
+
+```
+Gross trade fee (0.25%):   $2.50
+  LP share   (0.22%):       $2.20   → stays in pool, raises k
+  PnL share  (0.03%):       $0.30   → need_take_pnl_pc, swept by TakePnl
+Remainder sent to user:   $997.50   (minus curve-driven price impact)
+```
+
+Comparado con `AmmConfig[0]` de CPMM (nivel 0.25%, sin tarifa de creador): el LP recibe \$2.10, el protocolo \$0.30 y el fondo \$0.10. CPMM introduce la línea de fondo extrayéndola de lo que habría sido la porción del LP en el nivel equivalente de AMM v4.
+
+## Tabla comparativa
+
+| | AMM v4 | CPMM `index=0` | CLMM `index=2` |
+|---|---|---|---|
+| Tarifa de trading | 0.25% | 0.25% | 0.25% |
+| LP | 0.22% | 0.21% | Varía según emisiones |
+| Protocolo | 0.03% | 0.03% | Por nivel |
+| Fondo | N/A | 0.01% | Por nivel |
+| Creador (opcional) | N/A | 0 por defecto | N/A |
+| Dónde residen las tarifas | Pool vault + need_take_pnl_* | Pool vault + protocol_fees_* + fund_fees_* | Global + por tick + por posición |
+
+Matriz completa en [`reference/fee-comparison`](/es/reference/fee-comparison).
+
+## Notas para integradores
+
+- **Cotización.** Obtén `AmmInfo` mediante el SDK o `api-v3.raydium.io/pools/info/ids`. **No** calcules tu propia cotización contra los saldos brutos del vault — los montos en custodia de OpenBook y la exclusión del PnL separan las reservas efectivas de lo que muestra `getTokenAccountBalance`.
+- **Parámetros de tarifa desactualizados.** En principio, `SetParams` podría cambiar `swap_fee_numerator`, pero en la práctica el multisig de Raydium no ha modificado los valores predeterminados de ningún pool activo. Aun así, lee siempre desde el estado on-chain en lugar de usar valores hardcodeados.
+- **Sin recompensas.** AMM v4 no admite emisiones de recompensas en el pool. Las farms del ecosistema legacy (Farm v3 / v5 / v6) son el equivalente en la capa de staking — consulta [`products/farm-staking`](/es/products/farm-staking).
+
+## Próximos pasos
+
+- [`products/amm-v4/math`](/es/products/amm-v4/math) — la derivación de la tarifa de trading dentro de la curva.
+- [`products/amm-v4/instructions`](/es/products/amm-v4/instructions) — listas de cuentas para `WithdrawPnl` / `SetParams`.
+- [`reference/fee-comparison`](/es/reference/fee-comparison) — matriz comparativa completa.
+
+Fuentes:
+
+- [Programa AMM de Raydium — `raydium-io/raydium-amm`](https://github.com/raydium-io/raydium-amm)
+- Campos de numerador/denominador de tarifas de AMM v4 on-chain (verificados contra cuentas `AmmInfo` de mainnet).

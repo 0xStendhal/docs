@@ -1,0 +1,349 @@
+---
+title: "Stable AMM インストラクション"
+description: "完全なインストラクションセット: Initialize、InitModelData、UpdateModelData、Deposit、Withdraw、SwapBaseIn、SwapBaseOut、MonitorStep、SetParams、WithdrawPnl、WithdrawSrm、PreInitialize、SimulateInfo。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/stable/instructions)
+</Info>
+
+<Info>
+  Stable AMM は AMM v4 とほぼ同じインストラクション体系を共有しています。固有のインストラクションは `InitModelData` と `UpdateModelData` であり、これらがルックアップテーブルの作成と更新を担います。その他のすべての操作（swap、deposit、withdraw、crank）は AMM v4 と同じパターンに従います。
+</Info>
+
+## インストラクション一覧
+
+| インストラクション | カテゴリ | 備考 |
+|-------------|----------|-------|
+| `Initialize` | ライフサイクル | プールを作成します（事前に割り当て済みの model-data アカウントが必要）。 |
+| `PreInitialize` | ライフサイクル | レガシーの事前割り当てヘルパー。 |
+| `InitModelData` | モデルセットアップ | ルックアップテーブルを作成・初期化します。 |
+| `UpdateModelData` | モデルセットアップ | 1 回の呼び出しで最大 5 件のテーブル要素を追加します。 |
+| `Deposit` | 流動性 | 流動性を追加し、LP を受け取ります。 |
+| `Withdraw` | 流動性 | LP をバーンし、両側のトークンを受け取ります。 |
+| `SwapBaseIn` | Swap | 入力量指定の swap。 |
+| `SwapBaseOut` | Swap | 出力量指定の swap。 |
+| `MonitorStep` | Crank | OpenBook を精算し、注文を更新します。 |
+| `SetParams` | 管理 | プールパラメータを変更します。 |
+| `WithdrawPnl` | 管理 | 累積したプロトコル手数料を回収します。 |
+| `WithdrawSrm` | レガシー | SRM リベートを回収します（**レガシー**）。 |
+| `SimulateInfo` | 診断 | 読み取り専用のクォートヘルパー。 |
+
+## `Initialize`
+
+既存の OpenBook マーケットと事前作成された `ModelDataInfo` アカウントにバインドされた新しい Stable AMM プールを起動します。
+
+**引数**
+
+```
+nonce: u8
+open_time: u64
+```
+
+**アカウント**（書き込み `W`、署名者 `S`）
+
+| # | 名前 | W | S | 備考 |
+|---|------|---|---|-------|
+| 1 | `token_program` |   |   | SPL Token。 |
+| 2 | `system_program` |   |   | |
+| 3 | `rent` |   |   | |
+| 4 | `amm` | W |   | プールの `AmmInfo` アカウント。 |
+| 5 | `amm_authority` |   |   | プログラム全体の PDA。 |
+| 6 | `amm_open_orders` | W |   | OpenBook の `OpenOrders`。 |
+| 7 | `lp_mint` | W |   | ファンジブル LP トークン mint。 |
+| 8 | `coin_mint` |   |   | |
+| 9 | `pc_mint` |   |   | |
+| 10 | `pool_coin_token_account` | W |   | プールの coin vault。 |
+| 11 | `pool_pc_token_account` | W |   | プールの pc vault。 |
+| 12 | `amm_target_orders` | W |   | OpenBook 注文用グリッド。 |
+| 13 | `model_data_account` |   |   | **ルックアップテーブルアカウント。** |
+| 14 | `serum_program` |   |   | OpenBook プログラム。 |
+| 15 | `serum_market` |   |   | OpenBook マーケット。 |
+| 16 | `user_dest_lp_token` | W |   | 作成者の LP ATA（初期 LP を受け取る）。 |
+| 17 | `user_wallet` | W | S | 作成者。rent を支払い、初期 deposit を行う。 |
+| (opt) | `srm_token` | W |   | 手数料割引用の SRM トークンアカウント（レガシー）。 |
+
+**前提条件**
+
+- `model_data_account` は事前に `InitModelData` によって作成・初期化されていなければなりません。
+- `lp_mint` は空（supply ゼロ）でなければなりません。
+- Vault は存在し、`amm_authority` が所有者である必要があります。
+
+**事後条件**
+
+- `AmmInfo` がすべての参照を持つ状態で初期化されます。
+- `TargetOrders` がゼロクリアされ、最初の `MonitorStep` に備えます。
+- 初期 LP トークンが mint され、`user_dest_lp_token` に送られます。
+- OpenBook 注文はまだ投稿されていません。最初の `MonitorStep` によって投稿されます。
+
+## `InitModelData`
+
+`ModelDataInfo` アカウントを作成・初期化します。`Initialize` より前に 1 度だけ呼び出す必要があります。
+
+**引数**
+
+```
+multiplier: u64       // スケールファクター（例: 10^6）
+```
+
+**アカウント**（書き込み `W`、署名者 `S`）
+
+| # | 名前 | W | S | 備考 |
+|---|------|---|---|-------|
+| 1 | `model_data_account` | W |   | 50k 要素のテーブルアカウント。 |
+| 2 | `amm_admin` |   | S | プール管理者（権限証明のために署名が必要）。 |
+
+**前提条件**
+
+- `model_data_account` は十分なサイズ（50k × 24 バイト ≈ 1.2 MB）でなければなりません。
+- `model_data_account` は Stable プログラムが所有者でなければなりません。
+
+**事後条件**
+
+- `status = Initialized`。
+- `multiplier` が設定されます。
+- `valid_data_count = 0`（要素はまだ未追加。`UpdateModelData` を呼び出して追加します）。
+- `elements` 配列がゼロクリアされます。
+
+## `UpdateModelData`
+
+1 回の呼び出しで最大 5 件のテーブル要素を追加します。`InitModelData` の後、swap がテーブルを使い始める前に呼び出す必要があります。
+
+**引数**
+
+```
+array_data: [UpdateModelData; 5]
+
+pub struct UpdateModelData {
+  pub index: u64,
+  pub data: DataElement,
+}
+```
+
+**アカウント**（書き込み `W`、署名者 `S`）
+
+| # | 名前 | W | S | 備考 |
+|---|------|---|---|-------|
+| 1 | `amm_admin` |   | S | 署名者（プール管理者でなければならない）。 |
+| 2 | `model_data_account` | W |   | テーブルアカウント。 |
+
+**前提条件**
+
+- `amm_admin` は `AmmInfo.amm_admin` と一致しなければなりません。
+- `array_data` の各インデックスは有効（50,000 以内）でなければなりません。
+- **エントリはソート済みでなければなりません**（速度のためオンチェーンでは検証されません）: x 昇順、y 降順、price 昇順。
+
+**事後条件**
+
+- 各入力について `model_data_account.elements[index]` に要素が書き込まれます。
+- `valid_data_count` が書き込まれた最大インデックス + 1 に更新されます。
+
+**ガバナンス上の注意:** ソート順や price の整合性についてオンチェーンでの強制はありません。悪意のある、または不注意な管理者はテーブルを破壊し、不正なクォートを引き起こす可能性があります。実際には、Raydium のマルチシグがこのアドレスを管理しています。
+
+## `Deposit`
+
+流動性を追加し、LP トークンを受け取ります。
+
+**引数**
+
+```
+max_coin_amount: u64
+max_pc_amount: u64
+base_side: u64          // 0 = coin ベース、1 = pc ベース
+```
+
+**アカウント** — AMM v4 と同様、約 13 アカウント。`model_data_account` を読み取り専用で含める必要があります。
+
+**計算** — ルックアップテーブルを使用して比率を計算する標準的なプロラタ。SDK は希望する LP 量に対する coin/pc ペアを計算し、上限キャップと照合します。
+
+## `Withdraw`
+
+LP をバーンし、両側をプロラタで受け取ります。
+
+**引数**
+
+```
+amount: u64            // バーンする LP トークン数
+```
+
+**アカウント** — AMM v4 と同様。`model_data_account` を読み取り専用で含めます。
+
+**前提条件**
+
+- `user_lp_token_account` が少なくとも `amount` を保有していること。
+
+**事後条件**
+
+- `amount` 分の LP トークンがバーンされます。
+- ユーザーは現在のプロラタに基づき、累積手数料を調整した coin および pc を受け取ります。
+
+## `SwapBaseIn`
+
+ルックアップテーブルを使って価格を計算する、入力量指定の swap。
+
+**引数**
+
+```
+amount_in: u64
+minimum_amount_out: u64
+```
+
+**アカウント**（計約 17）
+
+| # | 名前 | W | S | 備考 |
+|---|------|---|---|-------|
+| 1 | `token_program` |   |   | |
+| 2 | `amm` | W |   | |
+| 3 | `amm_authority` |   |   | |
+| 4 | `amm_open_orders` | W |   | |
+| 5 | `amm_target_orders` | W |   | |
+| 6 | `pool_coin_token_account` | W |   | |
+| 7 | `pool_pc_token_account` | W |   | |
+| 8 | `model_data_account` |   |   | **読み取り専用のルックアップテーブル。** |
+| 9 | `serum_program` |   |   | |
+| 10 | `serum_market` | W |   | |
+| 11 | `serum_bids` | W |   | |
+| 12 | `serum_asks` | W |   | |
+| 13 | `serum_event_queue` | W |   | |
+| 14 | `serum_coin_vault` | W |   | |
+| 15 | `serum_pc_vault` | W |   | |
+| 16 | `serum_vault_signer` |   |   | |
+| 17 | `user_source_token` | W |   | ユーザーの入力トークンアカウント。 |
+| 18 | `user_dest_token` | W |   | ユーザーの出力トークンアカウント。 |
+| 19 | `user_owner` |   | S | ユーザー（トランザクションの署名者）。 |
+
+**前提条件**
+
+- `amm.status` が swap を許可していること。
+- `user_source_token` が `amount_in` 以上を保有していること。
+
+**事後条件**
+
+- ユーザーは `amount_in` を失い、`amount_out ≥ minimum_amount_out` を得ます。
+- プール手数料が `need_take_pnl_*` カウンターに加算されます。
+- 約定済みの場合、OpenBook 注文が精算される場合があります。
+
+**計算** — [`products/stable/math`](/ja/products/stable/math) で説明されているルックアップテーブル補間。
+
+## `SwapBaseOut`
+
+出力量指定の swap（`SwapBaseIn` の逆）。アカウントは同じで、計算の方向が異なります。
+
+**引数**
+
+```
+max_amount_in: u64
+amount_out: u64
+```
+
+## `MonitorStep`
+
+パーミッションレスの crank: OpenBook の約定を精算し、指値注文グリッドを更新します。
+
+**引数**
+
+```
+plan_order_limit: u16
+place_order_limit: u16
+cancel_order_limit: u16
+```
+
+**アカウント**（計約 18） — AMM v4 の `MonitorStep` と同じ構成に、読み取り専用の `model_data_account` を追加。
+
+**前提条件**
+
+- OpenBook アカウントの参照がプールにバインドされたマーケットと一致していること。
+
+**事後条件**
+
+- 保留中の OpenBook 約定がプールの vault に精算されます。
+- ルックアップテーブルのカーブに基づいた新しい指値注文が OpenBook に投稿されます。
+- `TargetOrders` が更新されます。
+
+## `SetParams`
+
+管理者専用。プールパラメータ（ステータス、状態、手数料、オーナー、model-data キーなど）を変更します。
+
+**引数**
+
+```
+param: u8              // 変更するパラメータ（Status、State、Fees など）
+value: Option<u64>    // 新しい値（param が数値の場合）
+new_pubkey: Option<Pubkey>  // 新しいアドレス（param がアカウントキーの場合）
+fees: Option<Fees>    // 新しい手数料（param が Fees の場合）
+```
+
+**アカウント** — param によって異なります。常に `amm_admin` の署名が必要です。
+
+**主な param 値:**
+
+- `param = 0`（Status） — 操作ビットマスクを変更します。
+- `param = 9`（Fees） — trade_fee、pnl 分配などを変更します。
+- `param = 11`（ModelDataKey） — ルックアップテーブルを再バインドします（まれ。管理者アクションが必要）。
+
+## `WithdrawPnl`
+
+管理者専用。`need_take_pnl_*` に累積したプロトコル手数料を指定の PnL アカウントに回収します。
+
+**引数** — なし（状態駆動）。
+
+**アカウント**（計約 14）
+
+| # | 名前 | W | S | 備考 |
+|---|------|---|---|-------|
+| 1 | `token_program` |   |   | |
+| 2 | `amm` | W |   | |
+| 3 | `amm_authority` |   |   | |
+| 4 | `amm_open_orders` | W |   | |
+| 5 | `pool_coin_token_account` | W |   | |
+| 6 | `pool_pc_token_account` | W |   | |
+| 7 | `coin_pnl_dest` | W |   | 管理者の coin アカウント（手数料を受け取る）。 |
+| 8 | `pc_pnl_dest` | W |   | 管理者の pc アカウント（手数料を受け取る）。 |
+| 9 | `pnl_admin` |   | S | 署名者（プールの所有権と一致している必要あり）。 |
+| 10+ | OpenBook アカウント（約 4） |   |   | 保留中の約定を先に精算します。 |
+
+**前提条件**
+
+- `pnl_admin` が承認されていること。
+
+**事後条件**
+
+- `need_take_pnl_coin` と `need_take_pnl_pc` が管理者のアカウントに転送されます。
+- カウンターがゼロにリセットされます。
+
+## `WithdrawSrm`
+
+**レガシー**（**新しいプールでは使用しないでください**）。初期の Serum 時代のプールからの SRM 手数料割引トークンリベートを回収します。
+
+**引数**
+
+```
+amount: u64
+```
+
+## `SimulateInfo`
+
+クライアントおよび SDK 向けの読み取り専用クォートヘルパー。
+
+**引数**
+
+```
+param: u8              // PoolInfo、SwapBaseInInfo、SwapBaseOutInfo、RunCrankInfo
+swap_base_in_value: Option<SwapInstructionBaseIn>
+swap_base_out_value: Option<SwapInstructionBaseOut>
+```
+
+**使い方** — swap を実行せずにクォートを取得するため、`simulateTransaction` 経由で呼び出します。
+
+## 次のステップ
+
+- [アカウント](/ja/products/stable/accounts) — アカウントフィールドのレイアウトとサイズについて。
+- [計算](/ja/products/stable/math) — ルックアップテーブル補間のロジックについて。
+- [コードデモ](/ja/products/stable/code-demos) — SDK からこれらを呼び出す方法について。
+
+参照:
+
+- `raydium-stable/program/src/instruction.rs`（enum および pack/unpack）
+- `raydium-stable/program/src/processor.rs`（実行ロジック）

@@ -1,0 +1,174 @@
+---
+title: "Oracle- und Token-Risiken"
+description: "Wie Raydium Oracle-Eingaben verarbeitet und welche spezifischen Risiken durch Token-2022-Erweiterungen entstehen — Einfrierberechtigungen, Transfer-Hooks, permanente Delegierte, standardmäßig eingefroren — einschließlich dessen, wogegen die Programme schützen und was Nutzer akzeptieren müssen."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/security/oracle-and-token-risks)
+</Info>
+
+<Info>
+  Raydiums Kernprodukte sind für die Preisgestaltung nicht auf externe Oracles angewiesen — der Pool-Zustand *ist* der Oracle. Die API und das SDK verwenden jedoch externe Oracles für die USD-Preisanzeige gegenüber Nutzern, und Token-2022-Mints bieten einen umfangreicheren Satz an Kontrollen als SPL Token, von denen einige das Vertrauensmodell eines Pools grundlegend verändern. Diese Seite katalogisiert beides.
+</Info>
+
+## Oracles in Raydium
+
+### Intern: Der Pool ist der Oracle
+
+Für AMM v4, CPMM und CLMM wird die protokollinterne Definition von „aktuellem Preis" ausschließlich aus dem Pool-Zustand abgeleitet:
+
+- AMM v4 / CPMM: `price = vaultB_balance / vaultA_balance` (unter Berücksichtigung der Dezimalstellen).
+- CLMM: `price = (sqrtPriceX64 / 2^64)^2 × 10^(decimalsA - decimalsB)`.
+
+Während eines Swaps, einer Einzahlung oder einer Auszahlung wird kein externer Oracle abgefragt. Das ist der „vertrauenslose" Teil des AMM-Designs: Wenn die Pool-Mathematik korrekt ist, kann keine externe Manipulation eines Preis-Feeds sie korrumpieren.
+
+### CLMM `ObservationState` als TWAP-Oracle
+
+CLMM-Pools pflegen ein `ObservationState`-Konto, das historische `sqrt_price`-Snapshots aufzeichnet. Andere Programme können darauf aufbauen, um einen manipulationsresistenten zeitgewichteten Durchschnittspreis abzuleiten:
+
+```rust
+// A simplified TWAP: average of (current, N slots ago).
+let obs_now  = load_observation(pool, Clock::slot());
+let obs_past = load_observation(pool, Clock::slot() - 300);  // ~2 min ago
+let twap = (obs_now.price_cumulative - obs_past.price_cumulative)
+         / (obs_now.slot - obs_past.slot);
+```
+
+Dies entspricht dem gleichen Muster, das Uniswap V3 verwendet. Eine kurzfristige Preismanipulation (ein Wal, der den Pool vorübergehend verschiebt) korrumpiert den TWAP nicht, da er über Hunderte von Slots gemittelt wird.
+
+Programme, die einen sichereren Preis-Feed für CLMM-Mints benötigen (Liquidations-Oracles, Optionspreisgestaltung usw.), sollten ObservationState-TWAPs anstelle von Sofortpreisen verwenden.
+
+**Verwende keine Sofort-CLMM-Preise für Komposabilität.** Ein einzelner großer Swap kann den Spot-Preis in einem flachen Pool um mehr als 10 % verschieben; der TWAP dämpft dies. Siehe [`products/clmm/accounts#observation-state`](/de/products/clmm/accounts) für das Datenlayout.
+
+### Extern: USD-Preisgestaltung im Frontend/API
+
+Raydiums Frontend und `api-v3.raydium.io` zeigen USD-Werte an (TVL, Gebühren-APR, $ Volumen). Diese stammen aus:
+
+- **Pyth** als primärer Oracle für wichtige Mints.
+- **Jupiters Aggregator-Preis** als Fallback.
+- **Pool-abgeleiteter Preis** für Long-Tail-Mints ohne externe Oracle-Abdeckung.
+
+USD-Anzeigen sind rein kosmetisch — On-Chain-Operationen lesen Pyth nie, und keine Pool-Mathematik verwendet USD. Wenn Pyth keine Daten mehr für einen Mint liefert, zeigt die UI „—"; der Pool funktioniert weiterhin.
+
+### Oracle-Manipulation nicht auf Raydium-Pools anwendbar
+
+Da der Pool-Zustand der Oracle ist, gibt es keinen „Oracle-Angriff" in dem Sinne, den Bug-Bounty-Literatur meint — keine externe, manipulierbare Datenquelle, die ein Angreifer korrumpieren kann. Wirtschaftliche Angriffe auf den Pool-Zustand (Flash-Loan-ähnliche Manipulationen) werden unter [`security/attack-vectors`](/de/security/attack-vectors) behandelt.
+
+## Token-2022-Erweiterungsrisiken
+
+SPL Token-2022 (auch „Token Extensions" genannt) fügt Mints über Erweiterungen konfigurierbares Verhalten hinzu. Einige Erweiterungen verändern die Vertrauenseigenschaften von Pools, die sie enthalten. Raydium-Programme behandeln einige davon automatisch und zeigen andere als Nutzerwarnungen an.
+
+### Transfer-Gebühr
+
+**Was es ist:** Eine konfigurierbare Gebühr (Prozentsatz des Transfers, bis zu einer `maximum_fee`-Grenze in absoluten Beträgen), die der Sender bei jeder Überweisung an die Mint-Autorität zahlt.
+
+**Risiko:** Die Gebühr kann von der Gebührenkonfigurations-Autorität des Mints geändert werden. Wenn du Liquidität einzahlst, wenn die Gebühr 1 % beträgt, und die Autorität sie auf 50 % erhöht, liefern nachfolgende Swaps viel weniger als erwartet.
+
+**Gegenmaßnahme in Raydium:** Pools lesen die aktuelle `transferFeeConfig` zum Swap-Zeitpunkt und passen die Berechnung an. Der Pool selbst wird nicht korrumpiert, aber Nutzer erhalten eine schlechtere Ausgabe. Die Gebühren-Autorität kann auch eine verzögerte Gebührenänderung planen; Raydiums UI kennzeichnet Pools mit bevorstehenden Gebührenänderungen.
+
+**Verbleibendes Risiko:** Wenn eine böswillige Gebühren-Autorität die Gebühr während deines laufenden Swaps ändert, schützt dein `minimumAmountOut` vor dem schlimmsten Fall — die Transaktion wird rückgängig gemacht. Wenn du dem Mint-Herausgeber vertraust, ist das in Ordnung; wenn nicht, solltest du kein LP bereitstellen.
+
+### Transfer-Hook
+
+**Was es ist:** Eine Überweisung ruft ein separates Programm (den „Hook") auf, um benutzerdefinierte Validierungen oder Nebeneffekte auszuführen.
+
+**Risiko:** Der Hook kann jede Überweisung blockieren, einschließlich der internen Überweisungen des Pools während eines Swaps. Ein upgradebarer Hook kann später böswillig werden — was zum Einzahlungszeitpunkt sicher war, kann zum Auszahlungszeitpunkt nicht mehr swappbar sein.
+
+**Gegenmaßnahme in Raydium:** Raydium listet eine Hook-Programm-ID im Pool-Zustand auf. Integrationen sollten die Hook-Programm-ID den Nutzern anzeigen, damit sie überprüfen können, ob es sich um das erwartete (nicht-upgradebare, geprüfte) Programm handelt.
+
+**Verbleibendes Risiko:** Wenn ein Hook upgradebarbar ist und seine Autorität feindlich wird, kann der Pool eingefroren werden. Raydium blockiert keine Pools mit Transfer-Hooks, kennzeichnet sie jedoch. Stelle nur dann LP in einem Transfer-Hook-Pool bereit, wenn der Hook als sicher verifiziert wurde.
+
+### Einfrierautorität
+
+**Was es ist:** Die Einfrierautorität eines Mints kann jedes Token-Konto, das diesen Mint hält, einfrieren und so alle Überweisungen verhindern.
+
+**Risiko:** Eine Einfrierautorität, die das Vault-Konto des Pools einfrieren kann, schaltet den Pool effektiv ab — Nutzer können nicht abheben, Händler können nicht swappen. Dies gilt für SPL Token *und* Token-2022; es ist kein neues Merkmal von Token-2022, aber dennoch ein Risiko.
+
+**Gegenmaßnahme in Raydium:** Keine auf Programmebene — SPL Tokens Einfrierung ist für den Pool undurchsichtig. Raydiums UI warnt bei Pools mit einfrierb­aren Mints. Nutzer, die einzahlen, sollten überprüfen, ob die Einfrierautorität null oder ein von ihnen vertrauenswürdiges Multisig ist (USDC hat eine Einfrierautorität; es ist der Herausgeber Circle).
+
+**Verbleibendes Risiko:** Akzeptiere, dass einfrierbare Mints eingefroren werden können. Wichtige Mints (USDC, USDT, USDY) haben Einfrierautoritäten, die vom Herausgeber gehalten und nur für regulatorische Compliance verwendet werden; das ist in der Regel akzeptabel.
+
+### Permanenter Delegierter
+
+**Was es ist:** Eine Token-2022-Erweiterung, die einen permanenten Delegierten bestimmt, der Token von jedem Inhaber ohne Genehmigung übertragen kann.
+
+**Risiko:** Der permanente Delegierte kann das Vault des Pools jederzeit leeren.
+
+**Gegenmaßnahme in Raydium:** CPMM und CLMM **verweigern die Pool-Erstellung** mit Mints, die einen permanenten Delegierten haben. Die Initialisierung wird rückgängig gemacht. Kein laufender Raydium-Pool hat einen permanent-delegate Mint.
+
+**Verbleibendes Risiko:** Null (solange die Prüfung korrekt ist, was beide Audits bestätigt haben).
+
+### Nicht übertragbar
+
+**Was es ist:** Mints, die von Inhabern nicht übertragen werden können.
+
+**Risiko:** Pools sind auf Übertragbarkeit angewiesen, um Token zwischen Nutzer-ATAs und Pool-Vaults zu verschieben. Nicht übertragbare Mints brechen Pools trivialerweise.
+
+**Gegenmaßnahme in Raydium:** Die Pool-Erstellung wird bei nicht übertragbaren Mints rückgängig gemacht. Farms verweigern auch nicht übertragbare Staking-Mints.
+
+### Standardmäßig eingefroren / Close-Authority / Zinstragendes
+
+Erweiterungen mit geringerem Einfluss, die von Raydium behandelt werden:
+
+- **Default-frozen**: Neue Token-Konten müssen vor der Verwendung aufgetaut werden. Raydium behandelt dies bei der ATA-Erstellung transparent.
+- **Close-authority**: Eine bestimmte Autorität kann Token-Konten schließen. Pool-Vaults werden von der programm-abgeleiteten Autorität des Pools verwaltet, sodass die Close-Authority auf dem *Mint* nicht für das Vault gilt.
+- **Interest-bearing**: Der angezeigte Kontostand sammelt Zinsen an; `amount` bleibt fest, aber `uiAmount` wächst. Die Pool-Mathematik von Raydium verwendet `amount`, nicht den zinsakkumulierten Wert; die Anzeige passt sich separat an.
+
+### Mint-Autorität
+
+Kein Token-2022-spezifisches Risiko, aber erwähnenswert: Wenn ein Mint eine Mint-Autorität behält, kann der Inhaber das Angebot nach Belieben erhöhen. Bei gestarteten Token verwässert dies die LPs zum aktuellen Preis des Pools. LaunchLab verweigert die Erstellung von Launches, es sei denn, die Mint-Autorität ist null.
+
+## Risikokennzeichnungen in der UI
+
+Raydiums Frontend kennzeichnet jeden Pool mit anwendbaren Risikomarkierungen:
+
+- **TRANSFER_FEE** — Nicht-null Transfer-Gebühr.
+- **TRANSFER_HOOK** — Transfer-Hook-Erweiterung aktiv.
+- **FREEZE** — Mint hat eine Einfrierautorität.
+- **MINT** — Mint hat eine Mint-Autorität (Angebot kann sich erhöhen).
+- **CLOSE** — Mint hat eine Close-Authority.
+
+Aggregatoren, die Raydiums API nutzen, sollten diese Kennzeichnungen den Nutzern anzeigen.
+
+## Integrations-Checkliste
+
+Bevor du mit einem Raydium-Pool komponierst:
+
+- [ ] Überprüfe die Erweiterungen jedes Mints via `getMint(mint, TOKEN_2022_PROGRAM_ID)`.
+- [ ] Überspringe Pools, bei denen ein Mint permanent_delegate oder non_transferable hat (diese sollten in Raydium nicht existieren, aber Defense in Depth).
+- [ ] Überprüfe die Einfrierautorität für beide Mints; nur null oder vertrauenswürdige Autorität.
+- [ ] Überprüfe für Transfer-Hook-Pools die Hook-Programm-ID gegen eine Whitelist.
+- [ ] Bemesse das Engagement anhand von Transfer-Gebühren-Szenarien (was, wenn die Gebühr auf das Maximum steigt?).
+- [ ] Verwende CLMM TWAP (ObservationState) anstelle des Spot-Preises für Derivate-Preisgestaltung.
+
+## Erklärung zur Akzeptanz verbleibender Risiken
+
+Raydiums Programme setzen durch, was auf Programmebene durchgesetzt werden kann:
+
+- Die Pool-Erstellung verweigert permanent-delegate / non-transferable Mints.
+- Die Swap-Mathematik passt sich korrekt an aktuelle Transfer-Gebühren an.
+- ObservationState bietet einen manipulationsresistenten Oracle.
+
+Verbleibende Risiken, die Nutzer akzeptieren müssen:
+
+- Die Einfrierautorität eines Mints kann den Pool einfrieren.
+- Die Gebühren-Autorität eines Mints kann die Transfer-Gebühr jederzeit erhöhen (bis zur `maximum_fee`-Grenze).
+- Ein Transfer-Hook-Programm kann auf böswilligen Code upgegradet werden.
+- Die Aufzinsungsrate eines zinstractenden Mints kann geändert werden.
+
+Die richtige Verteidigung ist Sorgfalt vor dem LP-Einsatz: Zahle nicht in Pools mit Mints ein, die konzentrierte Autoritäten haben, denen du nicht vertraust. Raydium kann dieses Vertrauen nicht für dich entscheiden; es kann nur die relevanten Fakten aufzeigen.
+
+## Weiterführende Links
+
+- [`algorithms/token-2022-transfer-fees`](/de/algorithms/token-2022-transfer-fees) — Mathematische Anpassungen für Transfer-Gebühren-Mints.
+- [`security/attack-vectors`](/de/security/attack-vectors) — Wie sich diese Risiken als konkrete Angriffe manifestieren.
+- [`integration-guides/wallet-integration`](/de/integration-guides/wallet-integration) — Anzeige von Token-2022-Risikokennzeichnungen.
+- [`products/clmm/accounts`](/de/products/clmm/accounts) — ObservationState-Layout.
+
+Quellen:
+
+- [SPL Token-2022 Extensions Dokumentation](https://spl.solana.com/token-2022/extensions).
+- Pool-Initialisierungs-Validierungslogik: `src/raydium/cpmm/instrument.ts`, `src/raydium/clmm/instrument.ts`.
+- [Pyth](https://pyth.network) — Externer Preis-Oracle, der im Frontend verwendet wird.

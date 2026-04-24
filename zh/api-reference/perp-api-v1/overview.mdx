@@ -1,0 +1,319 @@
+---
+title: Perps API 概述
+description: Raydium 永续合约的配置与元数据服务。
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/api-reference/perp-api-v1/overview)
+</Info>
+
+## 什么是 Perps API？
+
+Raydium Perps API（V1）是 Raydium 永续合约前端及集成方的配置与元数据服务。它提供：
+
+- **UI 配置** – 当前版本、最低版本支持
+- **RPC 端点** – 供 UI 使用的白名单 Solana RPC 端点
+- **市场统计** – 24h/7d/30d 交易量及未平仓量
+- **地区限制** – 按国家的可用性检查
+- **Pool 元数据** – 活跃的永续市场及交易量数据
+- **活动数据** – 排行榜、用户统计及奖励
+- **P&L 分享** – 生成可分享的持仓截图
+
+**重要说明**：订单的实际下单由 Orderly Network 的 API 处理。本服务专注于前端支持与元数据。
+
+## 架构概述
+
+Perps 系统由两个独立组件构成：
+
+1. **Raydium Perp API（本服务）** – 读取配置、提供 UI 数据、生成图片
+2. **Orderly Network** – 执行订单、管理仓位及结算
+
+当用户通过 Raydium UI 下永续合约订单时：
+1. UI 从本 API 获取市场配置（pool、RPC、可用性）
+2. UI 将订单发送至 Orderly Network 的 API
+3. Orderly 执行订单并维护仓位状态
+4. UI 从 Orderly 的 API 或我们的活动端点获取仓位数据和统计信息
+
+这种分离使 Raydium 可以管理元数据和品牌形象，而 Orderly 则负责订单撮合与结算的核心工作。
+
+## 按类别划分的 API 端点
+
+### 主要端点
+核心服务信息及可用性检查。
+
+#### `GET /main/version`
+返回当前稳定的 UI 版本及最低支持版本。
+
+**用途**：检查客户端 UI 版本是否仍受支持。
+
+**响应**：
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "latest": "1.2.0",
+    "least": "1.0.0"
+  }
+}
+```
+
+#### `GET /main/rpcs`
+返回供 UI 使用的白名单 Solana RPC 端点。
+
+**用途**：在 UI 中填充 RPC 选择器；确保客户端连接到稳定的、经 Raydium 认可的端点。
+
+#### `GET /main/info`
+返回全市场统计数据。
+
+**用途**：在仪表板上展示 24h 交易量、7d 交易量、30d 交易量以及总/多/空未平仓量。
+
+**响应**：
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "volume": {
+      "24h": 1234567,
+      "7d": 9876543,
+      "30d": 50000000
+    },
+    "openInterest": {
+      "long": 5000000,
+      "short": 3000000,
+      "all": 8000000
+    }
+  }
+}
+```
+
+#### `GET /main/availability-check`
+检查用户所在地区是否可以使用永续合约交易。
+
+**用途**：对受限地区（如美国）进行警告或限制访问。
+
+**工作原理**：
+- 从 Cloudflare 读取 `cf-ipcountry` 请求头（如使用 Cloudflare）
+- 若请求头缺失，则回退至默认配置
+- 按地区返回可用性状态
+
+**响应**：
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "available": true,
+    "country": "US"
+  }
+}
+```
+
+#### `GET /main/temp-key?wallet=...`
+生成用于初始认证或临时签名的临时 Ed25519 密钥对。
+
+**用途**：在某些认证流程中进行非托管的临时密钥生成。
+
+**响应**：
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "key": "ed25519:AAAA..."
+  }
+}
+```
+
+### Pool 端点
+永续市场配置。
+
+#### `GET /pool/default-list`
+返回默认永续市场列表，包含 24h/7d/30d 交易量。
+
+**用途**：在市场选择器或仪表板小组件中展示可用的永续交易对。
+
+**响应**：
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": [
+    {
+      "symbol": "BTC/USDC",
+      "volume24h": "1000000",
+      "volume7d": "7000000",
+      "volume30d": "30000000"
+    }
+  ]
+}
+```
+
+### 活动端点
+排行榜、用户统计及奖励数据。
+
+#### `GET /campaign/configs`
+返回当前活动的参数和规则。
+
+**用途**：在 UI 中展示活动条款及参与要求。
+
+#### `GET /campaign/user?wallet=...&index=0`
+返回用户的活动统计数据（交易量、P&L、积分、已获奖励）。
+
+**用途**：在用户个人主页或账户仪表板中展示。
+
+**响应**（无历史记录的用户默认返回清零数据）：
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "userInfo": {
+      "index": "42",
+      "walletAddress": "11111...1111",
+      "volume": 500000,
+      "pnl": 25000,
+      "pnlW": 22500,
+      "score": 850,
+      "rewards": [...]
+    }
+  }
+}
+```
+
+#### `GET /campaign/list?index=0`
+返回指定活动索引的排行榜（分页）。
+
+**用途**：展示顶级交易者及排名。
+
+**响应**：
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "updateTime": 1699999999000,
+    "rows": [
+      {
+        "rank": 1,
+        "wallet": "11111...1111",
+        "volume": 5000000,
+        "pnl": 250000,
+        "score": 9500
+      }
+    ]
+  }
+}
+```
+
+### 分享端点
+生成可分享的持仓截图。
+
+#### `POST /share/position`
+生成用户当前永续仓位的可分享图片。
+
+**用途**：在社交媒体（Twitter、Discord）上分享实时仓位。
+
+**请求**：
+```json
+{
+  "symbol": "BTC/USDC",
+  "side": "long",
+  "size": "0.5",
+  "entryPrice": "45000",
+  "markPrice": "46000",
+  "pnl": "500",
+  "leverage": "5x"
+}
+```
+
+**响应**：
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "imgFileName": "abc123def456",
+    "msg": "Position image generated"
+  }
+}
+```
+
+#### `POST /share/history-position`
+生成包含已实现 P&L 的已平仓仓位可分享图片。
+
+**用途**：分享已平仓交易的盈亏详情。
+
+**请求**：
+```json
+{
+  "symbol": "ETH/USDC",
+  "side": "short",
+  "size": "10",
+  "entryPrice": "2500",
+  "exitPrice": "2450",
+  "realizedPnl": "500"
+}
+```
+
+**响应**：与 `/share/position` 相同。
+
+## 响应信封
+
+所有端点均返回标准信封格式：
+
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "success": true,
+  "data": { ... }
+}
+```
+
+出错时：
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "success": false,
+  "msg": "Error message or code"
+}
+```
+
+## 缓存
+
+大多数端点会返回 `cache-control: max-age=60` 响应头，这意味着：
+- 结果在服务端被缓存，每 60 秒更新一次
+- 客户端也可以缓存 60 秒以减少负载
+- 不保证实时数据；预计数据延迟为 0–60 秒
+
+## 地区可用性
+
+地区限制通过 `cf-ipcountry` 请求头（Cloudflare）处理。支持的地区及限制在服务端配置，并定期更新。
+
+## 网络端点
+
+| 环境 | 主机 |
+|------|------|
+| 生产环境 | `api-perp-v1.raydium.io` |
+
+暂无 devnet 版本；永续合约交易仅在主网可用。
+
+## 与 Orderly Network 的集成
+
+下单流程：
+
+1. 调用 `/campaign/user` 或 `/main/info` 获取元数据并展示给用户
+2. 将订单发送至 **Orderly Network 的 API**（而非本 API）
+3. Orderly 返回交易确认及仓位状态
+4. 稍后再次调用 `/campaign/user` 查看更新后的统计数据
+
+Raydium 的 perp API 不处理订单下单；它纯粹是只读的元数据和配置服务。
+
+## 另请参阅
+
+- [OpenAPI 规范](/zh/api-reference/openapi/perp-api-v1.yaml)
+- [Raydium 永续合约](/zh/products/perps)
+- [Orderly Network](https://orderly.network)

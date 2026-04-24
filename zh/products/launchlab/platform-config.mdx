@@ -1,0 +1,237 @@
+---
+title: "LaunchLab PlatformConfig"
+description: "每个平台的配置，用于自定义品牌、费用分配、NFT 迁移份额、归属分配，以及通过该平台发起的任何启动所允许的曲线形状白名单。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/launchlab/platform-config)
+</Info>
+
+<Info>
+  `PlatformConfig` 是位于 [`GlobalConfig`](/zh/products/launchlab/global-config) 之上的**平台级**覆盖层。`GlobalConfig` 定义协议范围内的规则（"交易费为 1%，供应量至少为 1000 万，只有此钱包可以毕业"），而 `PlatformConfig` 是每个发射平台——pump.fun、Raydium 自有 UI、第三方发射台——用来添加其费用、申领毕业后 LP 份额、限制启动可选曲线形状，以及在链上展示品牌信息（名称、网站、图片）的工具。
+</Info>
+
+## 它是什么
+
+一个 `PlatformConfig` 账户管理平台的四个核心关注点：
+
+1. **品牌** — 名称、网站、图片链接，全部内联存储，任何浏览器或聚合器都可以显示发行代币的平台信息。
+2. **平台费** — 在协议 `trade_fee_rate` 之上额外收取的交易费（`fee_rate`）。累积到平台的 `platform_fee_wallet`。由 `GlobalConfig.max_share_fee_rate` 限制为最高 100 bps。
+3. **NFT 迁移拆分** — 三个整数（`platform_scale`、`creator_scale`、`burn_scale`）之和等于 `RATE_DENOMINATOR_VALUE = 1_000_000`，将毕业后的 LP 分为铸造给平台 NFT 钱包的部分、铸造给创建者 NFT 钱包的部分，以及销毁（Burn & Earn）的部分。仅在毕业目标为 CPMM（`migrate_type = 1`）时有意义。
+4. **曲线参数白名单** — 一个 `Vec<PlatformCurveParam>`，列出该平台上允许的 `(supply, total_base_sell, total_quote_fund_raising, migrate_type, migrate_cpmm_fee_on, vesting_params...)` 组合。若向量为空或所有条目均无效，则允许**任意**组合；否则启动必须精确匹配其中一个条目。
+
+PDA 推导：
+
+```ts
+const [platformConfigPda] = PublicKey.findProgramAddressSync(
+  [
+    Buffer.from("platform_config"),
+    platformAdmin.toBuffer(),       // platform's owning pubkey
+  ],
+  LAUNCHLAB_PROGRAM_ID,
+);
+```
+
+（规范种子列表请参见源码中的 `create_platform_config`。）
+
+## 布局
+
+```rust
+// states/platform_config.rs
+pub const PLATFORM_CONFIG_SEED: &str = "platform_config";
+pub const NAME_SIZE: usize = 64;
+pub const WEB_SIZE:  usize = 256;
+pub const IMG_SIZE:  usize = 256;
+pub const MAX_CREATOR_FEE_RATE: u64 = 5000;       // 50 bps (denominator 1_000_000)
+pub const MAX_TRANSFER_FEE_RATE: u16 = 500;       // 5%   (denominator 10_000)
+pub const MAX_CURVE_PARAMS: usize = 10;
+
+#[account]
+pub struct PlatformConfig {
+    pub epoch:                       u64,
+    pub platform_fee_wallet:         Pubkey,            // signs ClaimPlatformFee
+    pub platform_nft_wallet:         Pubkey,            // receives the platform NFT slice at CPMM graduation
+    pub platform_scale:              u64,               // share of LP minted to platform NFT
+    pub creator_scale:               u64,               // share of LP minted to creator NFT
+    pub burn_scale:                  u64,               // share of LP burned via Burn & Earn
+    pub fee_rate:                    u64,               // platform's trade fee (1/1_000_000)
+    pub name:                        [u8; 64],          // utf-8 padded with zeros
+    pub web:                         [u8; 256],
+    pub img:                         [u8; 256],
+    pub cpswap_config:               Pubkey,            // CPMM AmmConfig that the post-grad pool will bind to
+    pub creator_fee_rate:            u64,               // creator-side fee taken pre-graduation
+    pub transfer_fee_extension_auth: Pubkey,            // for Token-2022 launches: who inherits transfer-fee authorities post-graduation
+    pub platform_vesting_wallet:     Pubkey,
+    pub platform_vesting_scale:      u64,               // platform's slice of total_locked_amount
+    pub platform_cp_creator:         Pubkey,            // optional creator-of-record on the post-graduation CPMM pool
+    pub padding:                     [u8; 108],
+    pub curve_params:                Vec<PlatformCurveParam>, // whitelist of permitted curve shapes
+}
+```
+
+`platform_scale + creator_scale + burn_scale` 必须等于 `1_000_000`（由 `MigrateNftInfo::check` 验证）。生产中常见的拆分方式：
+
+- `(0, 100_000, 900_000)` — 90% LP 销毁，10% 给创建者。标准 pump 风格公平发射。
+- `(50_000, 100_000, 850_000)` — 平台小份额（5%），10% 创建者，85% 销毁。
+- `(0, 0, 1_000_000)` — 全额销毁，无 NFT 铸造。严格的"无内部人"发射。
+
+## 品牌字段
+
+`name`、`web` 和 `img` 是内联字节数组，用零填充至各自的大小常量。读取为字符串时，截取到第一个 `\0` 处：
+
+```ts
+function readString(bytes: Uint8Array): string {
+  const end = bytes.indexOf(0);
+  return Buffer.from(end === -1 ? bytes : bytes.subarray(0, end)).toString("utf-8");
+}
+```
+
+这些常量刻意设计得较为宽裕（`name: 64`、`web: 256`、`img: 256`），使平台可以包含足够的元数据供浏览器和聚合器使用，而无需依赖链下存储。超出这些大小的内容在 `CreatePlatformConfig` 时会因 `InvalidInput` 而回滚。
+
+## 费用机制
+
+绑定到某个 `PlatformConfig` 的曲线上的 swap 会收取三层费用：
+
+```
+trade_fee     = amount_in × global_config.trade_fee_rate    / 1_000_000
+platform_fee  = amount_in × platform_config.fee_rate        / 1_000_000
+creator_fee   = amount_in × platform_config.creator_fee_rate / 1_000_000
+
+amount_after_fee = amount_in − trade_fee − platform_fee − creator_fee
+```
+
+- `trade_fee` 累积到协议的 `protocol_fee_owner`（通过 `CollectFee` 领取）。
+- `platform_fee` 累积到每平台的金库（通过 `ClaimPlatformFee` 或 `ClaimPlatformFeeFromVault` 领取；参见 [`instructions`](/zh/products/launchlab/instructions)）。
+- `creator_fee` 累积到以创建者公钥 + quote mint 为键的每创建者金库（通过 `ClaimCreatorFee` 领取）。
+
+`creator_fee_rate` 上限为 `MAX_CREATOR_FEE_RATE = 5000`（50 bps）。`fee_rate`（平台费）由 `GlobalConfig.max_share_fee_rate` 限制为最高 `10000`（100 bps）。
+
+## NFT 迁移拆分（仅限 CPMM）
+
+当一个启动毕业至 CPMM（`migrate_type = 1`，由 `migrate_to_cpswap_wallet` 签名）时，迁移指令将 `CPMM::InitializeWithPermission` 铸造的 LP 代币三向拆分：
+
+```
+lp_to_platform = lp_total × platform_scale / 1_000_000   → platform_nft_wallet
+lp_to_creator  = lp_total × creator_scale  / 1_000_000   → creator NFT (Fee Key)
+lp_to_burn     = lp_total × burn_scale     / 1_000_000   → Burn & Earn lock program
+```
+
+平台和创建者的份额由 LP-Lock 程序（`LockrWmn6K5twhz3y9w1dQERbmgSaRkfnTeTKbpofwE`）包装为 **NFT** —— NFT 持有者有权无限期领取累积的 CPMM 费用，但无法提取底层流动性。毕业后的 Fee Key 流程请参见 [`products/launchlab/creator-fees`](/zh/products/launchlab/creator-fees)。
+
+销毁份额以 `is_burn = true` 发送给 Lock 程序，使 LP 代币永久不可访问——它们在不向任何人支付费用的情况下确保了池子的价格下限。
+
+当 `migrate_type = 0`（毕业至 AMM v4）时，NFT 拆分字段被忽略，全部 LP 按照独立的 AMM v4 流程锁定/销毁。
+
+## 曲线参数白名单
+
+`curve_params: Vec<PlatformCurveParam>` 是平台限制其启动可选曲线形状的机制。若向量非空且至少有一个有效条目，程序在 `Initialize` 时会强制要求启动参数精确匹配至少一个条目。
+
+```rust
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub struct PlatformCurveParam {
+    pub epoch:                u64,
+    pub index:                u8,           // ordinal within this platform's whitelist
+    pub global_config:        Pubkey,       // which GlobalConfig this entry applies to
+    pub bonding_curve_param:  BondingCurveParam,
+    pub padding:              [u64; 50],
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub struct BondingCurveParam {
+    pub migrate_type:               u8,    // 0 = AMM v4, 1 = CPMM. u8::MAX = wildcard
+    pub migrate_cpmm_fee_on:        u8,    // 0 = quote-only, 1 = both. u8::MAX = wildcard
+    pub supply:                     u64,   // 0 = wildcard
+    pub total_base_sell:            u64,   // 0 = wildcard
+    pub total_quote_fund_raising:   u64,   // 0 = wildcard
+    pub total_locked_amount:        u64,   // u64::MAX = wildcard
+    pub cliff_period:               u64,   // u64::MAX = wildcard
+    pub unlock_period:              u64,   // u64::MAX = wildcard
+}
+```
+
+每个字段都有一个表示**通配符**的哨兵值（任何值均匹配）：`u64` 字段为 `u64::MAX`，`u8` 字段为 `u8::MAX`，supply / sell / fund-raising 字段为 `0`。所有字段均为哨兵值的 `BondingCurveParam` 表示"允许任何内容"——等同于空白名单行为。
+
+`Initialize` 时的匹配算法：
+
+1. 将 `curve_params` 过滤为 `global_config` 与启动所选 `GlobalConfig` 匹配的条目。
+2. 若过滤后的列表为空，则允许任意参数（平台未对该 `GlobalConfig` 进行白名单限制）。
+3. 若过滤后列表中的每个条目均为 `all_is_invalid()`（每个字段都是通配符），则允许任意参数。
+4. 否则遍历条目；对于每个条目，将启动参数与所有非通配符字段进行检查。若所有非通配符字段均匹配，则接受并返回。
+5. 若没有条目匹配，则以 `InvalidInput` 回滚。
+
+这使得平台可以通过写入一个对四个字段使用具体值、其余字段使用通配符的条目，声明"我们只允许标准的 10 亿供应量 / 8 亿已售 / 3 万 USDC 募资 / 无归属"形状。更严格的平台可以列举三到四种离散形状，每种对应一个支持的发射层级。
+
+`MAX_CURVE_PARAMS = 10` 限制白名单大小上限。
+
+## `PlatformGlobalAccess` — 授权平台
+
+当 `GlobalConfig` 的 `requires_platform_auth = 1` 时，针对该 `GlobalConfig` 的每次 `Initialize` 都必须包含一个 `PlatformGlobalAccess` PDA，以证明该平台已获预授权：
+
+```rust
+// states/platform_global_access.rs
+pub const PLATFORM_GLOBAL_ACCESS_SEED: &str = "platform_global_access";
+
+#[account]
+pub struct PlatformGlobalAccess {
+    pub bump:            u8,
+    pub global_config:   Pubkey,
+    pub platform_config: Pubkey,
+    pub padding:         [u64; 8],
+}
+```
+
+PDA 种子：`[b"platform_global_access", global_config, platform_config]`。
+
+协议管理员通过 `CreatePlatformGlobalAccess` 为每对 `(GlobalConfig, PlatformConfig)` 创建一个此类账户，并通过 `ClosePlatformGlobalAccess` 撤销。没有此账户，启动将无法从受管控的平台绑定到该 `GlobalConfig`。
+
+## 读取路径
+
+```ts
+const platformConfig = await raydium.launchpad.getPlatformConfig(platformConfigPda);
+
+console.log("Platform:", readString(platformConfig.name));
+console.log("Fee rate:", platformConfig.feeRate, "(/1M)");
+console.log("NFT split:",
+  platformConfig.platformScale,
+  platformConfig.creatorScale,
+  platformConfig.burnScale,
+);
+console.log("Curve whitelist size:", platformConfig.curveParams.length);
+```
+
+对于显示"该代币从哪里发射"的 UI，`PoolState.platform_config` 直接指向原始的 `PlatformConfig`——获取一次并缓存品牌信息即可。
+
+## 更新路径
+
+| 指令 | 签名者 | 更改内容 |
+|-------------|-----------|--------------|
+| `CreatePlatformConfig` | 平台管理员（一次性） | 使用 `PlatformParams` 初始化账户。 |
+| `UpdatePlatformConfig` | 平台管理员 | 由 `param: u8` 键控的通用分发；每次调用修改一个字段。品牌字段、费率、归属钱包及各种钱包均可通过此指令设置。 |
+| `UpdatePlatformCurveParam` | 平台管理员 | 通过 `(global_config, index)` 添加或替换一个 `PlatformCurveParam` 条目。 |
+| `RemovePlatformCurveParam` | 平台管理员 | 清除一个条目（将其设置为全哨兵 = 通配符）。 |
+| `ClaimPlatformFee` | `platform_fee_wallet` | 从 `PoolState.quote_vault` 中提取每池平台费用。 |
+| `ClaimPlatformFeeFromVault` | `platform_fee_wallet` | 提取每平台费用金库（PDA 位于 `[platform_config, quote_mint]`）。 |
+
+钱包轮换（`platform_fee_wallet`、`platform_nft_wallet`、`platform_vesting_wallet`、`platform_cp_creator`、`transfer_fee_extension_auth`、`cpswap_config`）均通过 `UpdatePlatformConfig` 进行。具体 `param` 代码请参阅源码中的 `update_platform_config` 分发表。
+
+## 常见陷阱
+
+- **白名单哨兵值设置错误。** `total_locked_amount = 0` 的 `BondingCurveParam` *不是*通配符——它匹配明确选择不归属的启动。该字段的通配符是 `u64::MAX`。`cliff_period` 和 `unlock_period` 存在同样的陷阱。使用 `clear()`（程序暴露的方法）来正确设置哨兵值。
+- **NFT 拆分取整问题。** 三个比例之和必须精确等于 `1_000_000`。`CreatePlatformConfig` 时的差一错误会导致回滚；运行时的差一错误会多铸造或多销毁一个 LP 单位，这正是严格相等检查存在的原因。
+- **平台归属双重分配。** 若 `platform_vesting_scale > 0`，平台必须在启动募资结束后调用一次 `CreatePlatformVestingAccount`；若忘记，该份额将永久未分配并处于休眠状态（启动的 `total_locked_amount` 预算已被消耗，但平台永远无法领取）。
+- **`platform_cp_creator` 歧义。** 当设置为 `Pubkey::default()` 时，启动创建者被记录为毕业后 CPMM 池的 `pool_creator`；当设置为真实密钥时，该密钥被记录。这会影响后续谁可以调用 `CPMM::CollectCreatorFee`。请在平台配置创建时决定使用哪种模式。
+
+## 相关链接
+
+- [`products/launchlab/global-config`](/zh/products/launchlab/global-config) — 启动必须满足的协议端规则。
+- [`products/launchlab/vesting`](/zh/products/launchlab/vesting) — `platform_vesting_scale` 机制。
+- [`products/launchlab/creator-fees`](/zh/products/launchlab/creator-fees) — Fee Key NFT、Burn & Earn。
+- [`products/launchlab/platforms`](/zh/products/launchlab/platforms) — 平台集成者操作指南。
+
+源码：
+
+- `raydium-launch/programs/launchpad/src/states/platform_config.rs` — `PlatformConfig`、`PlatformParams`、`MigrateNftInfo`、`PlatformCurveParam`、`BondingCurveParam`、`is_valid_curve_param`。
+- `raydium-launch/programs/launchpad/src/states/platform_global_access.rs` — `PlatformGlobalAccess`。
+- `raydium-launch/programs/launchpad/src/lib.rs` — `create_platform_config`、`update_platform_config`、`update_platform_curve_param`、`remove_platform_curve_param`、`create_platform_global_access`、`close_platform_global_access`、`claim_platform_fee`、`claim_platform_fee_from_vault`。

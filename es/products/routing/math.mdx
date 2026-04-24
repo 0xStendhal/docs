@@ -1,0 +1,161 @@
+---
+title: "Matemáticas del enrutamiento"
+description: "El router no realiza ningún cálculo de precios por sí mismo; cada salto delega en la curva del programa de pool correspondiente. El slippage en rutas multi-salto se acumula; los saltos CLMM usan limit_prices."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/routing/math)
+</Info>
+
+## El router no hace cálculos
+
+El programa de enrutamiento **no implementa ninguna lógica de precios**. Es un orquestador puro: acepta una ruta, pasa cuentas a los programas hijos y encadena los flujos de tokens.
+
+Cada salto calcula su precio según la curva de su propio programa de pool:
+
+- **Saltos AMM v4:** utilizan la fórmula de producto constante (`x · y = k`) con precios híbridos de OpenBook. Ver [`products/amm-v4/math`](/es/products/amm-v4/math).
+- **Saltos CPMM:** utilizan la fórmula de producto constante con niveles de comisión configurables. Ver [`products/cpmm/math`](/es/products/cpmm/math).
+- **Saltos CLMM:** utilizan la matemática de ticks de liquidez concentrada. Ver [`algorithms/clmm-math`](/es/algorithms/clmm-math).
+- **Saltos Stable:** utilizan la curva stable-swap para activos de tipo similar. Ver [`products/stable/math`](/es/products/stable/math).
+
+La única participación del router es:
+
+1. Llamar a la instrucción de swap de cada pool mediante CPI.
+2. Recoger el monto de salida.
+3. Pasarlo como monto de entrada al siguiente salto.
+4. Verificar la salida final contra el límite de slippage del llamador.
+
+## Acumulación del slippage
+
+En una ruta multi-salto, el slippage en cada salto se acumula. Un pequeño slippage en el salto 1 se convierte en un slippage mayor en el salto 2, porque el volumen que entra al salto 2 ya está reducido.
+
+**Ejemplo:**
+
+```
+Route: USDC → SOL → STEP
+
+Pool 1 (USDC / SOL):
+  Input: 1000 USDC
+  Slippage: 1% (spot would give 0.5 SOL, but you get 0.495 SOL)
+  Output: 0.495 SOL
+
+Pool 2 (SOL / STEP):
+  Input: 0.495 SOL (already reduced)
+  Slippage: 1% (spot would give 495 STEP, but you get 490 STEP)
+  Output: 490 STEP
+
+Total effective slippage on USDC → STEP: 1.99%, not 1% + 1% = 2%.
+```
+
+Cuando proporcionas `minimum_amount_out`, el router verifica tu salida final contra este límite global. Cada salto también verifica su propio swap contra su estructura de comisiones local, pero el router no recalcula cotizaciones en mitad de la ruta — debes calcular la ruta con anticipación e incorporar suficiente tolerancia al slippage.
+
+## Saltos CLMM y limit_prices
+
+Para cada salto hacia un pool CLMM, el router verifica que el `sqrt_price_x64` actual del pool esté dentro de un rango especificado. Los límites se pasan como un `VecDeque<u128>` llamado `limit_prices`:
+
+- Un `sqrt_price_x64` por cada salto CLMM en la ruta.
+- `sqrt_price_x64` es la representación de precio basada en ticks que usa CLMM. Ver [`algorithms/clmm-math`](/es/algorithms/clmm-math) para la definición.
+- El router impone:
+
+```
+  sqrt_price_lower <= pool.sqrt_price_x64 <= sqrt_price_upper
+```
+
+para cada salto CLMM, rechazando el swap si el precio está fuera de los límites.
+
+### Variantes de instrucción y limit_prices
+
+- **`SwapBaseInWithUserAccount`, `SwapBaseOutWithUserAccount` (Legacy, etiquetas 0 y 1):** el `VecDeque` de `limit_prices` es **obligatorio**. Un deque vacío es rechazado con un error si algún salto es un pool CLMM. Debes proporcionar un precio por cada salto CLMM, en orden.
+
+- **`SwapBaseIn`, `SwapBaseOut` (Actual, etiquetas 8 y 9):** el `VecDeque` de `limit_prices` es **opcional**. Un deque vacío se ignora silenciosamente; no se realiza ninguna verificación de precio. El código nuevo debería usar estas.
+
+### Construcción de limit_prices
+
+Para una ruta con M saltos CLMM, el deque debe contener exactamente M entradas. Ordénalas por salto:
+
+```
+limit_prices = [
+  sqrt_price_for_first_clmm_hop,
+  sqrt_price_for_second_clmm_hop,
+  ...
+]
+```
+
+### Cuándo verificar limit_prices
+
+El `sqrt_price_x64` es una instantánea del precio actual del pool. Cambia continuamente a medida que se ejecutan swaps. Debes:
+
+1. Obtener el estado actual del pool desde la cadena.
+2. Calcular los límites aceptables (p. ej., ±0.5% del precio actual).
+3. Codificar esos límites en `limit_prices`.
+4. Incluir los límites en tu instrucción de router.
+
+Si el precio del pool se desplaza más allá de tus límites antes de que la transacción se confirme, el router la rechazará.
+
+## Manejo de comisiones
+
+Cada pool cobra su propia comisión según su configuración:
+
+- **AMM v4:** 0.25% (fijo) dividido entre LP, protocolo y fondo.
+- **CPMM:** configurable por `AmmConfig` (por defecto 0.25%, la distribución varía según el nivel).
+- **CLMM:** configurable por pool, descontado del monto de entrada.
+- **Stable:** igual que AMM v4, 0.25% distribuido.
+
+El router **no cobra ninguna comisión propia**. Todo el manejo de comisiones se delega a cada pool hijo. La salida del salto N ya tiene deducida la comisión de ese salto.
+
+Consulta la documentación de comisiones de cada pool:
+
+- [`products/amm-v4/fees`](/es/products/amm-v4/fees)
+- [`products/cpmm/fees`](/es/products/cpmm/fees)
+- [`products/clmm/fees`](/es/products/clmm/fees) (si está disponible)
+- [`products/stable/fees`](/es/products/stable/fees) (si está disponible)
+
+## Ejemplo de contabilidad multi-salto
+
+Supón que enrutas USDC → SOL → STEP a través de dos pools de producto constante, cada uno con una comisión del 0.25%:
+
+```
+Input: 1000 USDC
+Pool 1 (USDC/SOL):
+  Fee taken: ceil(1000 * 0.25%) = 2.5 USDC
+  Net input to curve: 997.5 USDC
+  Curve output (before slippage): 0.5 SOL
+  Slippage margin: assume 1%, so you get ~0.495 SOL
+
+Pool 2 (SOL/STEP):
+  Input: 0.495 SOL
+  Fee taken: ceil(0.495 * 0.25%) ≈ 0.001 SOL
+  Net input to curve: 0.494 SOL
+  Curve output: ~494 STEP
+  Slippage margin: 1%, so you get ~489 STEP
+
+Final output: ~489 STEP
+```
+
+El router verifica:
+
+```
+489 >= minimum_amount_out  // specified by caller
+```
+
+Si es falso, toda la ruta falla de forma atómica.
+
+## Consideraciones de precisión
+
+Como todos los programas de Solana, el router utiliza aritmética de enteros:
+
+- Todos los montos son `u64` (lamports o unidades mínimas del token).
+- Los cálculos de curva usan intermediarios `u128` donde sea necesario para evitar desbordamientos.
+- Las convenciones de redondeo dependen del programa hijo. El router no vuelve a redondear.
+
+Si un salto produce un monto cero debido a relaciones de precio extremas (p. ej., intercambiar 1 lamport en un pool 1B:1), el router propagará ese cero al siguiente salto, que puede rechazarlo como insuficiente. Consulta los códigos de error del pool individual.
+
+## Dónde ir a continuación
+
+- [`products/amm-v4/math`](/es/products/amm-v4/math) — matemáticas de producto constante.
+- [`products/cpmm/math`](/es/products/cpmm/math) — producto constante CPMM con Token-2022.
+- [`algorithms/clmm-math`](/es/algorithms/clmm-math) — precios de liquidez concentrada.
+- [`products/stable/math`](/es/products/stable/math) — curva stable-swap.
+- [`products/routing/code-demos`](/es/products/routing/code-demos) — ejemplos de cotización previa al enrutamiento.

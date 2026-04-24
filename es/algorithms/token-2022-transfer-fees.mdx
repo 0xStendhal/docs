@@ -1,0 +1,179 @@
+---
+title: "Comisiones de transferencia de Token-2022 en swaps"
+description: "Cómo la extensión de comisión de transferencia de Token-2022 cambia la contabilidad de montos pre/post-swap, qué productos de Raydium la soportan y los casos límite que los integradores deben manejar (comisiones asimétricas, actualizaciones de comisiones, límites máximos de comisión, extensiones no transferibles)."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/algorithms/token-2022-transfer-fees)
+</Info>
+
+<Info>
+  Matriz de soporte: **CPMM** soporta Token-2022 completamente, incluyendo mints con comisión de transferencia. **CLMM** soporta Token-2022 con comisiones de transferencia mediante cuentas `SwapV2` explícitas. **AMM v4** no soporta Token-2022 en absoluto. **LaunchLab** no soporta Token-2022 para el mint base (crea mints SPL clásicos). **Farm v6** soporta Token-2022 tanto en mints de staking como de recompensa.
+</Info>
+
+## Qué es una comisión de transferencia
+
+Token-2022 es el segundo programa SPL Token (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` → `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`). Entre sus extensiones, la extensión **transfer-fee** hace que cada `TransferChecked` sobre un mint de token deduzca una comisión del monto transferido. La comisión se dirige a un destinatario designado por la autoridad del mint y puede ser actualizada por dicha autoridad (dentro de ciertos límites).
+
+Un mint con comisión de transferencia tiene dos parámetros relevantes:
+
+- **`transfer_fee_basis_points`** — la tasa (p. ej., 100 = 1%).
+- **`maximum_fee`** — un límite absoluto por transferencia (para que ballenas que mueven grandes cantidades no paguen comisiones ilimitadas).
+
+Un mint puede tener **dos** configuraciones de comisión de transferencia activas a la vez: la "más nueva" (vigente ahora) y la "más antigua" (siendo reemplazada). Este es el diseño de "transición de época" — los cambios de comisión de transferencia entran en vigor al cruzar un límite de época para evitar sorpresas en transacciones en curso.
+
+## Por qué esto importa para los swaps
+
+Las bóvedas de un pool contienen saldos reales. Cuando un usuario llama a un swap de Raydium:
+
+1. El usuario envía `amount_in` a la bóveda del pool. Si el **in-mint** tiene comisión de transferencia, la bóveda recibe `amount_in − fee_in`, no `amount_in`.
+2. La lógica matemática del swap opera sobre el monto recibido por la bóveda.
+3. El pool envía `amount_out` a la ATA del usuario. Si el **out-mint** tiene comisión de transferencia, el usuario recibe `amount_out − fee_out`, no `amount_out`.
+
+Si el programa de swap es ingenuo y usa el argumento `amount_in` en bruto, la verificación del invariante falla porque la bóveda recibió menos de lo que el programa cree. A la inversa, si calcula `amount_out` sin restar la comisión de transferencia saliente, el usuario ve un déficit y culpa al programa.
+
+CPMM y CLMM de Raydium (mediante `SwapV2`) manejan esto de la siguiente manera:
+
+- **Pre-swap**: calculando `in_after_fee = amount_in − transfer_fee_on(amount_in, in_mint)`, y usando `in_after_fee` en la matemática de la curva.
+- **Post-swap**: calculando `out_gross = amount_out_from_curve`, enviando `out_gross` al usuario mediante `TransferChecked`, que el propio programa Token-2022 reducirá por la comisión de transferencia.
+
+El límite de slippage `minAmountOut` del usuario se verifica contra `out_gross` (lo que el pool envía), **no** contra lo que el usuario recibe. Así es como todos los DEX principales de Solana manejan Token-2022, y esto importa porque:
+
+- Si el pool verificara post-comisión, una actualización de comisión entre la cotización y la ejecución haría revertir la operación.
+- Verificar pre-comisión vincula el fallo a la calidad de la propia cotización, no a los cambios de comisión externos del usuario.
+
+Las interfaces de usuario deben restar la comisión de transferencia Token-2022 esperada al mostrar "Recibirás" al usuario.
+
+## Calculando la comisión Token-2022
+
+El programa SPL Token-2022 expone un helper determinista. En Rust:
+
+```rust
+use spl_token_2022::extension::transfer_fee::TransferFeeConfig;
+use spl_token_2022::extension::StateWithExtensions;
+
+let mint_data = ...;
+let state = StateWithExtensions::<Mint>::unpack(&mint_data)?;
+let config = state.get_extension::<TransferFeeConfig>()?;
+
+let epoch = Clock::get()?.epoch;
+let fee_bp = config.get_epoch_fee(epoch).transfer_fee_basis_points;
+let max_fee = u64::from(config.get_epoch_fee(epoch).maximum_fee);
+
+let fee = (amount as u128 * fee_bp as u128 / 10_000).min(max_fee as u128) as u64;
+```
+
+En TypeScript (mediante `@solana/spl-token`):
+
+```ts
+import { getTransferFeeConfig, getTransferFeeAmount } from "@solana/spl-token";
+
+const config = getTransferFeeConfig(mintAccount);
+const currentEpochFee = config.olderTransferFee.epoch <= currentEpoch
+  ? config.newerTransferFee
+  : config.olderTransferFee;
+
+const rate   = currentEpochFee.transferFeeBasisPoints;
+const maxFee = currentEpochFee.maximumFee;
+const fee    = Math.min(Math.floor(amount * rate / 10_000), Number(maxFee));
+```
+
+## Fórmulas de swap ajustadas (CPMM, entrada exacta)
+
+Sea `f_pool` la tasa de comisión del pool, `f_in` la tasa de comisión de transferencia del in-mint, `max_in` su límite máximo, `f_out` la tasa de comisión de transferencia del out-mint, `max_out` su límite máximo.
+
+```
+transfer_fee_in  = min(amount_in · f_in / 10_000, max_in)
+vault_received   = amount_in − transfer_fee_in
+
+pool_fee         = ceil(vault_received · f_pool / 1_000_000)
+amount_after     = vault_received − pool_fee
+amount_out_gross = y · amount_after / (x + amount_after)
+
+transfer_fee_out = min(amount_out_gross · f_out / 10_000, max_out)
+user_receives    = amount_out_gross − transfer_fee_out
+```
+
+Verificación de slippage: `amount_out_gross ≥ min_amount_out` (no `user_receives ≥ min_amount_out`). El `minAmountOut` del usuario es fijado por el SDK en `expected_gross · (1 − slippage)` — mantener el límite en el lado del "enviado", no en el del "recibido".
+
+## Fórmulas ajustadas (CPMM, salida exacta)
+
+El SDK itera para encontrar `amount_in` tal que `user_receives = amount_out_exact`:
+
+```
+# el usuario quiere recibir amount_out_exact después de la comisión de transferencia
+amount_out_gross = amount_out_exact + transfer_fee_out_for(amount_out_exact)
+
+# luego resolver CPMM exacto-salida para amount_after:
+amount_after     = ceil(x · amount_out_gross / (y − amount_out_gross))
+
+# luego agregar comisión del pool:
+vault_received   = ceil(amount_after · 1_000_000 / (1_000_000 − f_pool))
+
+# luego agregar comisión de transferencia de entrada:
+amount_in = ceil(vault_received · 10_000 / (10_000 − f_in))
+# (o iterar — ver caso límite del límite máximo a continuación)
+```
+
+Los límites `max_in` / `max_out` hacen que el cálculo sea no lineal porque una vez que se alcanza el límite, la comisión deja de crecer. `computeAmountIn` / `computeAmountOut` del SDK manejan esto iterando si la fórmula ingenua superaría el límite.
+
+## Casos límite
+
+### Comisiones asimétricas (un lado tiene comisión, el otro no)
+
+Común en la práctica. Las fórmulas anteriores ya manejan esto — si un lado tiene `f_in = 0`, los términos relevantes se cancelan. No existe un caso especial en el programa.
+
+### Actualizaciones de comisión durante el swap
+
+Si la comisión de transferencia del mint cambia entre el momento de la cotización y la ejecución, el swap aterrizará con una economía ligeramente peor (el usuario asume la diferencia dentro de la tolerancia de slippage) o revertirá (la salida bruta cae por debajo de `minAmountOut`). Los límites de slippage absorben esto; no se necesita protección adicional.
+
+### Límite máximo de comisión
+
+Una vez que la operación es lo suficientemente grande como para alcanzar `maximum_fee`, la comisión se satura y el crecimiento adicional es cero. Esto hace que la tasa efectiva sea asintótica a cero para operaciones muy grandes, lo que puede causar curvas de precios extrañas en mercados con poca liquidez. `computeAmountOut` del SDK tiene esto en cuenta.
+
+### Extensión no transferible
+
+Algunos mints de Token-2022 usan la extensión `NonTransferable`, que rechaza todas las llamadas `Transfer` excepto hacia y desde la autoridad del mint. Tales mints **no pueden** usarse en un pool de Raydium en absoluto. `CreatePool` los rechaza en la inicialización.
+
+### Mints con devengo de intereses
+
+Token-2022 también soporta una extensión `InterestBearingConfig` que hace que los saldos parezcan crecer con el tiempo. Los pools de Raydium leen saldos de bóveda en bruto (que ignoran el devengo de intereses), por lo que en un pool con un mint que devenga intereses, los LPs capturan el interés acumulado como un beneficio puro cuando redimen (el saldo de la bóveda creció más rápido que la representación del suministro de LP). Los integradores deben tratar esto como un no-problema, pero documentarlo para el lado del LP.
+
+### Transfer hooks
+
+La extensión `TransferHook` de Token-2022 permite CPI arbitrario en cada transferencia. El CPMM de Raydium los soporta — la instrucción de swap reenvía las cuentas del hook — pero añade sobrecarga de CU y requiere que el hook se comporte correctamente. `SwapV2` de CLMM también soporta hooks. AMM v4 no soporta Token-2022 en absoluto, por lo que la pregunta no aplica.
+
+## Ejemplo práctico
+
+Pool CPMM, `x = 1_000_000 USDY, y = 1_000_000 USDC`, comisión del pool 0.25%.
+
+- USDY tiene una comisión de transferencia del 1%, `max_fee = 10_000` (0.01 USDY con 6 decimales).
+- USDC no tiene comisión de transferencia.
+
+El usuario intercambia `amount_in = 1_000 USDY` por USDC (entrada exacta).
+
+```
+transfer_fee_in = min(1_000 · 100 / 10_000, 10_000)  = 10     // 1%, bien por debajo del límite
+vault_received  = 1_000 − 10 = 990
+
+pool_fee        = ceil(990 · 2_500 / 1_000_000)  = 3    // 0.25%
+amount_after    = 990 − 3 = 987
+
+amount_out_gross = 1_000_000 · 987 / (1_000_000 + 987) = 986_027 / ...  ≈ 985.97
+```
+
+≈ 985.97 USDC. Sin comisión de transferencia de salida, por lo que el usuario recibe 985.97 USDC.
+
+## Referencias
+
+- [`products/cpmm/overview`](/es/products/cpmm/overview) — Soporte de Token-2022 en CPMM.
+- [`products/clmm/instructions`](/es/products/clmm/instructions) — `SwapV2` vs `Swap` para el enrutamiento de Token-2022.
+- [`solana-fundamentals/spl-token-and-token-2022`](/es/solana-fundamentals/spl-token-and-token-2022) — el modelo general de extensiones Token-2022.
+
+Fuentes:
+
+- [Documentación de la extensión transfer-fee de SPL Token-2022](https://spl.solana.com/token-2022/extensions#transfer-fees)
+- Código fuente del programa CPMM de Raydium (manejo de Token-2022 en `SwapBaseInput` / `SwapBaseOutput`).
+- Código fuente del programa CLMM de Raydium (`SwapV2`).

@@ -1,0 +1,109 @@
+---
+title: "Farm / Staking 개요"
+description: "Raydium의 farm 프로그램이 스테이커에게 보상 토큰을 분배하는 방식 — 1주당 회계 처리, farm 버전 세대(v3, v5, v6), 그리고 farm이 AMM / CLMM 풀과 어떻게 연관되면서도 구별되는지를 설명합니다."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/products/farm-staking/overview)
+</Info>
+
+## Farm이란 무엇인가
+
+**Farm**은 **스테이킹 민트(staking mint)**를 스테이킹한 계정에게 하나 이상의 **보상 민트(reward mint)**를 분배하는 독립적인 온체인 프로그램입니다. 스테이킹 민트는 거의 항상 CPMM, AMM v4, 또는 레거시 페어 풀이 발행한 LP 토큰이지만, 단일 자산 farm(SOL, RAY, 또는 거버넌스 민트를 직접 스테이킹)도 지원되며 소수의 장기 운영 프로그램에서 사용됩니다.
+
+주요 특성:
+
+- **수수료 기반이 아닌 배출 기반.** CLMM의 내장 보상 스트림과 달리, farm 보상은 스왑 거래량이나 풀 활동과 연동되지 않습니다. Farm의 예산은 생성자가 미리 예치하며, 소진될 때까지 초당 일정 비율로 배출됩니다.
+- **풀과 독립적.** 풀은 farm의 존재를 알지 못합니다. LP를 지갑 간에 이동해도 farm에 알림이 전송되지 않으며, 사용자는 먼저 farm에서 `Withdraw`를 직접 실행해야 합니다. 마찬가지로 풀에서의 `Withdraw`는 farm에서의 출금을 의미하지 않습니다.
+- **사용자별, 보상별 원장.** 각 스테이커는 farm당 `UserStake`(또는 "Ledger") 계정을 보유하며, 이 계정은 스테이킹된 수량과 각 보상 스트림의 reward-per-share 카운터 스냅샷을 추적합니다.
+- **멀티 보상.** Farm v5는 최대 2개의 보상을 지원하며, v6는 최대 5개를 지원합니다. 각 보상은 자체 볼트, 초당 비율, 시작 시간, 종료 시간을 가집니다.
+
+## 세 가지 라이브 버전
+
+Raydium은 세 가지 farm 프로그램 버전을 출시했습니다. 모두 라이브 상태이며, 각각 고유한 PDA 체계와 명령어 세트를 가집니다. 통합자는 이를 개념적 모델을 공유하는 세 개의 독립된 프로그램으로 취급해야 합니다.
+
+| 버전 | 프로그램 ID 위치 | 최대 보상 수 | 주요 차이점 |
+|---------|---------------------|-------------|----------------------|
+| **v3** | [`reference/program-addresses`](/ko/reference/program-addresses) 참조 | 1 | 가장 오래된 스키마. 가장 오래된 farm(RAY-USDC, SOL-USDC)이 여전히 이 버전을 통해 라우팅됩니다. |
+| **v5** | [`reference/program-addresses`](/ko/reference/program-addresses) 참조 | 2 | 두 번째 보상 슬롯 및 `AddReward` 방식의 추가 충전 기능 추가. |
+| **v6** | [`reference/program-addresses`](/ko/reference/program-addresses) 참조 | 5 | 현재 버전. 확장된 슬롯, 개선된 관리자 기능, v6 전용 어댑터를 통한 CLMM 포지션 farming 지원(실제로는 드묾). |
+
+SDK는 `raydium.farm`을 단일 파사드로 노출하며, 버전은 farm 계정의 소유자로부터 추론됩니다. 온체인 통합을 구축할 때는 수동으로 디스패치해야 합니다.
+
+## Reward-per-share 회계 처리
+
+Farm 프로그램은 DeFi 수익 컨트랙트 전반에서 볼 수 있는 표준 "master-chef" 패턴을 사용합니다:
+
+```
+reward_per_share := total_rewards_distributed_by_stream / total_staked
+pending(user)    := user.staked × (reward_per_share − user.reward_debt)
+```
+
+- **`reward_per_share`**는 farm 계정에 고정 소수점 카운터(v5+에서는 Q64.64, v3에서는 Q56.8)로 저장됩니다. 이 값은 오직 증가만 합니다.
+- **`user.reward_debt`**는 사용자의 마지막 상호작용 시점의 `reward_per_share` 스냅샷입니다. 사용자가 부담하는 부채가 아니라 미래 발생 보상을 계산하는 데 사용되는 오프셋입니다.
+- `Deposit` 및 `Withdraw` 시, farm은 먼저 미지급 보상을 정산(버전에 따라 `user.pending_reward`에 적립하거나 사용자의 ATA로 직접 전송)한 후, `user.reward_debt`를 현재 카운터 값으로 업데이트합니다.
+- `Harvest` 시, farm은 `pending_reward`를 지급하고 `reward_debt`를 다시 스냅샷합니다.
+
+초당 배출 비율은 지연 업데이트를 통해 회계 처리에 반영됩니다:
+
+```
+elapsed        := min(now, reward.end_time) − reward.last_update_time
+new_emissions  := reward.per_second × elapsed
+if total_staked > 0:
+    reward_per_share += new_emissions / total_staked
+reward.last_update_time := now
+```
+
+지연 방식: "매 초마다" 명령어가 실행되지 않습니다. 카운터는 누군가 farm을 조작할 때마다(`Deposit`, `Withdraw`, `Harvest`, 관리자 업데이트) 갱신됩니다. 활동이 없는 farm은 점점 커지는 간격을 누적하며, 이는 다음 상호작용 시 한꺼번에 반영됩니다.
+
+## 스테이킹 민트 vs 보상 민트
+
+**스테이킹 민트는 소각되지 않고 에스크로에 보관됩니다.** 사용자가 100 LP를 스테이킹하면, farm은 100 LP를 사용자의 ATA에서 farm의 스테이킹 볼트로 이동시킵니다. `Withdraw` 시에는 100 LP가 다시 반환됩니다. Farm은 절대 풀을 호출하지 않습니다.
+
+**보상 민트는 생성자가 미리 채운 볼트에서 지급됩니다.** 생성자가 farm을 구성할 때, 전체 보상 예산(예: 1,000,000 RAY + 500,000 USDC)을 두 개의 보상 볼트에 예치합니다. Farm 프로그램은 새 토큰을 민팅하지 않으며, 스트림 기간 동안 볼트에 있는 것만 분배합니다. `end_time` 이전에 볼트가 소진되면 배출이 중단됩니다.
+
+## 배출 일정
+
+각 보상 스트림에는 세 가지 시간 파라미터가 있습니다:
+
+- **`start_time`** — 배출이 시작되는 UNIX 타임스탬프. 이 시점 이전에는 발생이 없습니다.
+- **`end_time`** — 배출이 중단되는 타임스탬프. 이 시점 이후에는 이 스트림의 `reward_per_share`가 더 이상 증가하지 않습니다.
+- **`per_second`** — `start_time ≤ now < end_time` 동안의 배출 비율.
+
+보상은 v5 / v6의 `AddReward` / `SetRewards`를 통해 연장(`end_time` 연장, 볼트 추가 충전)할 수 있습니다. `end_time` 이후에는 `RestartRewards`를 통해 재시작할 수 있습니다. 관리자의 협조 없이는 단축할 수 없습니다.
+
+## Farm이 아닌 것
+
+- **수수료 분배기가 아닙니다.** CPMM과 CLMM은 거래 수수료를 풀 상태에 직접 수집합니다. Farm은 풀 수수료를 건드리지 않습니다. 풀 수수료가 토큰 보유자에게 전달되는 유일한 경로는 LP 상환 또는 CLMM의 `CollectFee`입니다.
+- **자동이 아닙니다.** Farm 보상을 받으려면 LP를 명시적으로 스테이킹해야 합니다. 지갑에 LP를 보유한 채로 두면 farm에서 아무것도 얻을 수 없습니다.
+- **대체 불가능합니다.** 각 `UserStake` 계정은 하나의 `(farm, user)` 쌍에 연결됩니다. 먼저 언스테이킹하지 않고는 스테이크를 다른 지갑으로 이전할 수 없습니다.
+- **CLMM 포지션과 직접 호환되지 않습니다.** Farm v6에서 CLMM 어댑터를 도입했지만, 실제로 CLMM 풀은 farm 배출보다는 자체 내장 보상 스트림을 사용합니다(참조: [`products/clmm/fees`](/ko/products/clmm/fees)).
+
+## Farm이 적합한 경우
+
+다음의 경우 farm을 사용하세요:
+
+- 외부 토큰(프로젝트의 거버넌스 토큰, 파트너 토큰 등)으로 CPMM 또는 AMM v4 풀의 LP를 인센티브화하려는 경우.
+- 자체 컨트랙트를 배포하지 않고 단일 자산 민트에 스테이킹 프로그램(클래식 "RAY 스테이킹, RAY 획득")을 운영하려는 경우.
+- 해당 풀의 관리자 권한 없이 기존 풀 위에 추가 보상을 레이어링하려는 경우.
+
+풀이 CLMM인 경우에는 CLMM의 내장 보상 스트림을 대신 사용하세요. 동일한 경제 구조를 가지지만 포지션의 fee-growth-inside 회계(범위 내 포지션은 비례 배분 획득, 범위 외 포지션은 미획득)에 참여하며, 사용자가 포지션 NFT를 이동할 필요가 없습니다.
+
+## 챕터 목차
+
+- [`accounts`](/ko/products/farm-staking/accounts) — 버전별 전체 온체인 상태 레이아웃.
+- [`instructions`](/ko/products/farm-staking/instructions) — 계정 목록 및 사전/사후 조건을 포함한 모든 farm 명령어.
+- [`code-demos`](/ko/products/farm-staking/code-demos) — 스테이킹, 수확, 새 farm 생성을 위한 TypeScript 예제.
+
+## 다음으로 이동할 곳
+
+- [`products/clmm/fees`](/ko/products/clmm/fees) — farm 배출과 CLMM의 내장 보상 모델 비교.
+- [`reference/program-addresses`](/ko/reference/program-addresses) — 세 가지 farm 프로그램 ID.
+- [`protocol-overview/versions-and-migration`](/ko/protocol-overview/versions-and-migration) — 각 farm 버전을 사용해야 하는 경우.
+
+출처:
+
+- SDK에 번들된 Farm v6 IDL: [`raydium-io/raydium-sdk-V2`](https://github.com/raydium-io/raydium-sdk-V2) 내 `src/raydium/farm/`.
+- [Raydium SDK v2 `Farm` 모듈](https://github.com/raydium-io/raydium-sdk-V2)

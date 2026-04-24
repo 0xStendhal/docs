@@ -1,0 +1,109 @@
+---
+title: "Farm / Staking 概览"
+description: "Raydium 的 farm 程序如何向质押者分发奖励代币——按份额计算、farm 版本迭代（v3、v5、v6），以及 farm 与其所配套的 AMM / CLMM 池之间的关联与区别。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/farm-staking/overview)
+</Info>
+
+## 什么是 Farm
+
+**Farm** 是一个独立的链上程序，负责将一种或多种**奖励代币（reward mints）**分发给质押了**质押代币（staking mint）**的账户。质押代币几乎总是由 CPMM、AMM v4 或旧版配对池发行的 LP 代币，但单资产 farm（直接质押 SOL、RAY 或治理代币）也受支持，并在少数长期运行的程序中使用。
+
+核心特性：
+
+- **基于排放，而非基于手续费。** 与 CLMM 内置的奖励流不同，farm 奖励与 swap 交易量或池子活动无关。Farm 的预算由创建者预先存入，并以固定的每秒速率持续释放，直到耗尽为止。
+- **独立于池子。** 池子本身不知道 farm 的存在。在钱包之间转移 LP 不会通知 farm；用户必须先主动从 farm 执行 `Withdraw`。同样，从池子执行 `Withdraw` 并不会从 farm 中提款。
+- **按用户、按奖励记账。** 每个质押者在每个 farm 中都有一个 `UserStake`（或称"账本"）账户，用于跟踪其质押数量以及每个奖励流的每份额奖励计数器快照。
+- **多奖励。** Farm v5 最多支持 2 种奖励；v6 最多支持 5 种。每种奖励都有自己的金库、每秒速率、开始时间和结束时间。
+
+## 三个在用版本
+
+Raydium 已发布三个 farm 程序版本，均在运行中，每个版本有其独立的 PDA 方案和指令集。集成方应将它们视为三个共享概念模型但相互独立的程序。
+
+| 版本 | 程序 ID 位置 | 最大奖励数 | 主要区别 |
+|------|-------------|-----------|---------|
+| **v3** | 参见 [`reference/program-addresses`](/zh/reference/program-addresses) | 1 | 最早期的结构。最老的 farm（RAY-USDC、SOL-USDC）仍通过此版本路由。 |
+| **v5** | 参见 [`reference/program-addresses`](/zh/reference/program-addresses) | 2 | 新增第二个奖励槽位及 `AddReward` 式追加功能。 |
+| **v6** | 参见 [`reference/program-addresses`](/zh/reference/program-addresses) | 5 | 当前版本。扩展了槽位、简化了管理员操作，并通过 v6 专属适配器支持 CLMM 仓位挖矿（实际中较少见）。 |
+
+SDK 将 `raydium.farm` 作为统一入口暴露——版本由 farm 账户的 owner 自动推断。构建链上集成时需手动分发。
+
+## 每份额奖励计算
+
+Farm 程序使用 DeFi 收益合约中常见的标准"master-chef"模式：
+
+```
+reward_per_share := total_rewards_distributed_by_stream / total_staked
+pending(user)    := user.staked × (reward_per_share − user.reward_debt)
+```
+
+- **`reward_per_share`** 以定点数形式存储在 farm 账户中（v5+ 为 Q64.64，v3 为 Q56.8），只增不减。
+- **`user.reward_debt`** 是用户上次交互时 `reward_per_share` 的快照。它不是用户欠下的债务，而是用于计算未来应计奖励的偏移量。
+- 在 `Deposit` 和 `Withdraw` 时，farm 首先结算待领奖励（根据版本不同，记入 `user.pending_reward` 或直接发送到用户的 ATA），然后将 `user.reward_debt` 更新为当前计数器值。
+- 在 `Harvest` 时，farm 支付 `pending_reward` 并再次快照 `reward_debt`。
+
+每秒排放速率通过懒更新的方式进入计算：
+
+```
+elapsed        := min(now, reward.end_time) − reward.last_update_time
+new_emissions  := reward.per_second × elapsed
+if total_staked > 0:
+    reward_per_share += new_emissions / total_staked
+reward.last_update_time := now
+```
+
+懒更新意味着：不会"每秒"发出一条指令，计数器在每次有人操作 farm（`Deposit`、`Withdraw`、`Harvest`、管理员更新）时刷新。无活动的 farm 会积累越来越大的差距，并在下次交互时一次性补齐。
+
+## 质押代币与奖励代币
+
+**质押代币以托管方式持有，不会被销毁。** 当用户质押 100 LP 时，farm 将 100 LP 从用户的 ATA 转入 farm 的质押金库。执行 `Withdraw` 时，farm 将 100 LP 归还。Farm 从不调用池子。
+
+**奖励代币从创建者预先注资的金库中支付。** 创建者创建 farm 时，需将全部奖励预算（例如 1,000,000 RAY + 500,000 USDC）存入两个奖励金库。Farm 程序不铸造新代币，只是在流的持续时间内分发金库中的代币。若金库在 `end_time` 之前耗尽，排放将停止。
+
+## 排放计划
+
+每个奖励流有三个时间参数：
+
+- **`start_time`** — 排放开始的 UNIX 时间戳。在此之前不计入应计。
+- **`end_time`** — 排放停止的时间戳。此后，`reward_per_share` 不再因该流增长。
+- **`per_second`** — 在 `start_time ≤ now < end_time` 期间的排放速率。
+
+奖励可通过 v5/v6 上的 `AddReward` / `SetRewards` 延期（将 `end_time` 向后推、向金库补充资金）。可在 `end_time` 之后通过 `RestartRewards` 重启。在没有管理员配合的情况下无法缩短排放时间。
+
+## Farm 不是什么
+
+- **不是手续费分发器。** CPMM 和 CLMM 直接将交易手续费归集到池子状态中。Farm 不涉及池子手续费。从池子手续费到代币持有者的唯一路径是赎回 LP 或 CLMM 的 `CollectFee`。
+- **不是自动的。** LP 必须明确质押才能获得 farm 奖励。将代币留在钱包中的 LP 持有者不会从 farm 中获得任何收益。
+- **不可转让。** 每个 `UserStake` 账户绑定到唯一的 `(farm, user)` 对。不先取消质押就无法将质押转移到另一个钱包。
+- **不直接兼容 CLMM 仓位。** Farm v6 引入了 CLMM 适配器，但实际上 CLMM 池使用其自身内置的奖励流（参见 [`products/clmm/fees`](/zh/products/clmm/fees)），而非 farm 排放。
+
+## Farm 适用场景
+
+在以下情况下使用 farm：
+
+- 希望通过外部代币（你的治理代币、合作方代币等）激励项目 CPMM 或 AMM v4 池的 LP。
+- 在单资产代币上运行质押程序（经典的"质押 RAY，赚取 RAY"），无需部署自己的合约。
+- 在不需要该池管理员权限的情况下，在现有池子之上叠加额外奖励。
+
+如果你的池子是 CLMM，请改用 CLMM 的内置奖励流。它们具有相同的经济模型，但参与仓位的 fee-growth-inside 计算（区间内仓位按比例获得奖励，区间外仓位不获得），且不需要用户移动其仓位 NFT。
+
+## 本章内容
+
+- [`accounts`](/zh/products/farm-staking/accounts) — 各版本完整的链上状态布局。
+- [`instructions`](/zh/products/farm-staking/instructions) — 所有 farm 指令及其账户列表和前置/后置条件。
+- [`code-demos`](/zh/products/farm-staking/code-demos) — 质押、收割以及创建新 farm 的 TypeScript 示例。
+
+## 进一步阅读
+
+- [`products/clmm/fees`](/zh/products/clmm/fees) — 对比 farm 排放与 CLMM 内置奖励模型。
+- [`reference/program-addresses`](/zh/reference/program-addresses) — 三个 farm 程序 ID。
+- [`protocol-overview/versions-and-migration`](/zh/protocol-overview/versions-and-migration) — 何时使用哪个 farm 版本。
+
+参考资料：
+
+- SDK 中内置的 Farm v6 IDL：[`raydium-io/raydium-sdk-V2`](https://github.com/raydium-io/raydium-sdk-V2)，位于 `src/raydium/farm/` 目录下。
+- [Raydium SDK v2 `Farm` 模块](https://github.com/raydium-io/raydium-sdk-V2)

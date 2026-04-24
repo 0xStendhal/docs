@@ -1,0 +1,238 @@
+---
+title: "Paramètres de frais"
+description: "Tous les frais configurables des produits Raydium — où ils sont définis, qui peut les modifier, comment les modifications se propagent, et l'historique des ajustements passés."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/operations/fee-parameters)
+</Info>
+
+<Info>
+  La surface de frais de Raydium est plus étendue que les utilisateurs ne le réalisent. Chaque produit possède des frais de swap, une part de frais de protocole, et parfois des frais de création. Chacun est défini par config, et non par pool, et chacun a une autorité de modification distincte. Cette page est la référence exhaustive.
+</Info>
+
+## Types de frais
+
+Il existe quatre types de frais distincts dans Raydium, chacun avec ses propres mécanismes :
+
+### 1. Frais de swap
+
+Prélevés sur chaque swap sous forme de fraction du montant d'entrée. Distribués entre les LPs et le protocole.
+
+### 2. Part des frais de protocole
+
+La portion des frais de swap qui va à la trésorerie du protocole (par opposition aux LPs).
+
+### 3. Frais de création de pool
+
+Payés une fois par le créateur du pool. Alimentent la trésorerie du protocole ; compensent la surface d'abus liée à la création sans permission.
+
+### 4. Frais de dépôt uniques (LaunchLab)
+
+Appliqués lors d'événements de lancement ou de graduation. Répartis entre le créateur du projet et le protocole.
+
+## Détail par produit
+
+### AMM v4
+
+| Frais | Valeur | Config | Autorité de modification |
+|-------|--------|--------|--------------------------|
+| Frais de swap | 0,25% (25 / 10 000) | Codé en dur dans l'état du pool à la création | Admin du pool (multisig 3/5 de la trésorerie) par pool |
+| Part des frais de protocole | 12% des frais de swap (3 / 25) | Même | Admin du pool |
+| Création de pool | ~0,6 SOL de loyer | Loyer OpenBook + compte pool | Basé sur le loyer, pas un frais |
+
+**Notes** : Les modifications via l'instruction `updateAmm` affectent un pool à la fois ; pas de commutateur à l'échelle du système. Les pools actuels n'ont pas été modifiés depuis le déploiement.
+
+### CPMM
+
+| Frais | Valeur | Config | Autorité de modification |
+|-------|--------|--------|--------------------------|
+| Frais de swap (défaut) | 0,25% (2 500 / 1 000 000) | AmmConfig | Admin AmmConfig (multisig 3/5 de la trésorerie) |
+| Part des frais de protocole | 12% des frais de swap | AmmConfig (champ `protocolFeeRate`) | Admin AmmConfig |
+| Part des frais de fonds | 0% (réservé pour un usage futur) | AmmConfig | Admin AmmConfig |
+| Création de pool | ~0,15 SOL de loyer + 0,2 SOL de frais protocole | Codé en dur | Équipe du protocole via mise à jour |
+| Frais de retrait | 0% | — | N/A |
+
+D'autres AmmConfigs existent à différents niveaux de frais de swap (0,01%, 1%). Chacune est sa propre config avec ses propres paramètres d'administration, mais en pratique toutes les configs gérées par Raydium utilisent la même autorité.
+
+### CLMM
+
+| Frais | Valeur | Config | Autorité de modification |
+|-------|--------|--------|--------------------------|
+| Frais de swap | Variable par AmmConfig (0,01–1%) | AmmConfig (`tradeFeeRate`) | Admin AmmConfig |
+| Part des frais de protocole | 12% | AmmConfig (`protocolFeeRate`) | Admin AmmConfig |
+| Part des frais de fonds | 0% | AmmConfig (`fundFeeRate`) | Admin AmmConfig |
+| Espacement des ticks | 1 / 10 / 60 / 200 (lié au niveau de frais) | AmmConfig | Admin AmmConfig |
+| Création de pool | ~0,1 SOL (pool + tableaux de ticks) | Basé sur le loyer | N/A |
+| Création de position | ~0,006 SOL par position | Basé sur le loyer | N/A |
+
+### Farm v6
+
+| Frais | Valeur | Config | Autorité de modification |
+|-------|--------|--------|--------------------------|
+| Dépôt / retrait / récolte | 0% | N/A | N/A |
+| Création de farm | ~0,1 SOL de loyer | Basé sur le loyer | N/A |
+| Récupération des récompenses inutilisées | 0% | N/A | Créateur du farm (pas le protocole) |
+
+Les farms ne facturent pas de frais de swap car ce ne sont pas des pools ; aucun frais de protocole n'existe.
+
+### LaunchLab
+
+| Frais | Valeur | Config | Autorité de modification |
+|-------|--------|--------|--------------------------|
+| Frais de swap lors de la courbe de liaison | 1% à l'achat, 1% à la vente | LaunchConfig | Admin LaunchLab |
+| Part des frais du créateur | 50% des frais de swap | LaunchConfig | Admin LaunchLab |
+| Part des frais de protocole | 50% des frais de swap | LaunchConfig | Admin LaunchLab |
+| Frais de graduation | 5% du quote levé | LaunchConfig | Admin LaunchLab |
+| Prime de graduation | 0,1 SOL (fixe) | Codé en dur | Via mise à jour |
+| Frais de swap du pool post-graduation | 0,25% (suit le défaut CPMM) | CPMM AmmConfig | Admin CPMM AmmConfig |
+
+## Résumé des autorités de modification
+
+| Niveau | Autorité | Verrouillage temporel | Portée |
+|--------|----------|-----------------------|--------|
+| Code du programme (logique des frais) | Multisig 3/4 | 24h | Tous les programmes |
+| Frais AmmConfig (CPMM/CLMM) | Multisig 3/5 de la trésorerie | Aucun | Limité à la config (affecte tous les pools à ce niveau) |
+| AMM v4 par pool | Multisig 3/5 de la trésorerie | Aucun | Un seul pool |
+| Config LaunchLab | Multisig 3/5 de la trésorerie | Aucun | Tous les lancements |
+
+## Propagation
+
+### Modification d'AmmConfig → tous les pools utilisant cette config
+
+Les pools CPMM et CLMM référencent leur AmmConfig via un PDA. Modifier le taux de frais d'un AmmConfig modifie simultanément les frais de tous les pools utilisant cette config. C'est pourquoi le multisig est prudent lors des mises à jour — un seul clic peut potentiellement affecter des centaines de pools.
+
+En pratique, l'équipe du protocole crée de *nouveaux* AmmConfigs pour de nouveaux niveaux de frais plutôt que de modifier ceux existants. Les configs déployées actuellement n'ont jamais été modifiées depuis leur création.
+
+### Modification AMM v4 par pool
+
+Les mises à jour de frais AMM v4 sont limitées au pool, donc la propagation ne concerne qu'un seul pool.
+
+### Mise à jour du programme → tous les pools
+
+Une mise à jour modifiant la *logique* des frais (par ex. un correctif dans le calcul des frais) affecte tous les pools de ce produit. C'est pourquoi les mises à jour sont verrouillées 24h — les utilisateurs ont le temps de se désengager.
+
+## Historique des modifications de paramètres
+
+### AMM v4
+
+- **Déploiement 2021** : 0,25% / 12% de part protocole. Inchangé depuis.
+
+### CPMM
+
+- **Déploiement 2024** : Config par défaut à 0,25% / 12% de part protocole. Création de configs supplémentaires à 1% et 0,01% pour les paires exotiques et stables.
+- **2025-03** : Aucune modification ; propositions de réduction de la part protocole à 8% en attente de discussion DAO.
+
+### CLMM
+
+- **Déploiement 2022** : Configs pour 0,01%, 0,05%, 0,25%, 1%.
+- **2023-05** : Ajout d'une config à 0,1% suite à une demande de la communauté (paires de stablecoins bridgés).
+- **2023-09** : Ajout d'une config à 2% pour les paires à longue traîne / haute volatilité.
+- **2024-02** : Part du protocole réduite de 15% à 12% conformément au RIP-11.
+
+### Farm v6
+
+- Aucune modification de frais ; pas de frais de protocole.
+
+### LaunchLab
+
+- **Déploiement 2024** : 1% / 1% à l'achat/vente ; répartition 50/50 créateur/protocole ; frais de graduation à 5%.
+- **2024-11** : Prime de graduation introduite à 0,1 SOL pour garantir que la graduation se déroule rapidement.
+
+## Comment lire les valeurs actuelles
+
+### AmmConfig CPMM / CLMM
+
+```ts
+const ammConfig = await raydium.cpmm.getAmmConfig(configId);
+console.log({
+  tradeFeeRate:    ammConfig.tradeFeeRate,     // 2500 = 0.25%
+  protocolFeeRate: ammConfig.protocolFeeRate,  // 120_000 = 12% (of 1_000_000)
+  fundFeeRate:     ammConfig.fundFeeRate,      // 0
+});
+```
+
+Rappel : CPMM utilise un dénominateur `1/1_000_000` partout ; CLMM de même. AMM v4 utilise `1/10_000`.
+
+### Frais de pool AMM v4
+
+```ts
+const pool = await raydium.liquidity.getPoolInfoFromRpc({ poolId });
+console.log({
+  tradeFeeNumerator: pool.poolInfo.tradeFeeNumerator,   // 25 out of 10_000
+  ownerTradeFeeNumerator: pool.poolInfo.ownerTradeFeeNumerator,  // 0 or 3 out of 10_000
+  ownerTradeFeeDenominator: pool.poolInfo.ownerTradeFeeDenominator, // 10_000
+});
+```
+
+### Config LaunchLab
+
+```ts
+const launchConfig = await raydium.launchpad.fetchLaunchConfig();
+console.log({
+  buyFeeRate:        launchConfig.buyFeeRate,       // 10_000 = 1%
+  sellFeeRate:       launchConfig.sellFeeRate,      // 10_000 = 1%
+  creatorShare:      launchConfig.creatorShare,     // 500_000 = 50%
+  graduationFeeRate: launchConfig.graduationFeeRate, // 50_000 = 5%
+});
+```
+
+## Modèle économique des frais
+
+### Part des LPs
+
+Les LPs reçoivent la portion non-protocole des frais de swap : pour des frais de swap de 0,25% avec une part protocole de 12%, les LPs obtiennent `0,25% × 0,88 = 0,22%` par swap.
+
+Le rendement annuel réel pour les LPs dépend du volume :
+
+```
+Volume_quotidien × 0,22% / TVL_du_pool × 365 = % annualisé
+```
+
+Un pool avec 10M$ de TVL réalisant 5M$/jour de volume : `5M × 0,0022 / 10M × 365 = 40%` de rendement annuel par les frais seuls. Les incitations de farm s'y ajoutent.
+
+### Accumulation dans la trésorerie du protocole
+
+Les frais de protocole s'accumulent sur le compte `protocolOwner` de l'AmmConfig (un PDA détenu par le multisig). Retirables par l'admin à tout moment. Flux typique : l'admin effectue des retraits mensuels, ~50% va au rachat-brûlage de RAY (conformément au RIP-7), le reste est conservé en trésorerie.
+
+### Part du créateur (LaunchLab)
+
+Les frais du créateur s'accumulent dans un coffre par lancement que le créateur peut réclamer :
+
+```ts
+await raydium.launchpad.collectCreatorFees({ launchId });
+```
+
+Les frais créateur non réclamés restent dans le coffre indéfiniment.
+
+## Pièges à éviter
+
+### 1. Mélanger les conventions de frais
+
+CPMM/CLMM utilisent `x/1_000_000` ; AMM v4 utilise `x/10_000`. La construction d'un outil d'analyse multi-produit nécessite de connaître le dénominateur applicable. Voir [`algorithms/constant-product`](/fr/algorithms/constant-product).
+
+### 2. Taux de frais de protocole obsolète
+
+Si votre code met en cache le taux de frais de l'AmmConfig et que l'admin le met à jour, vos estimations divergent. Récupérez l'AmmConfig périodiquement (un cache d'1 heure est sûr ; 24h est trop obsolète).
+
+### 3. Les frais de transfert Token-2022 ≠ frais Raydium
+
+Les frais de transfert d'un mint Token-2022 sont payés à l'autorité du mint, pas aux LPs ou à Raydium. Le total effectif des frais sur un swap Token-2022 est `frais_pool + frais_transfert`, mais les deux ont des destinations différentes.
+
+### 4. Le 1% de LaunchLab est élevé
+
+Un frais de swap DEX typique est de 0,25% ; le 1% de LaunchLab reflète la nature spéculative du trading sur le marché primaire. Les utilisateurs doivent le comprendre avant de participer.
+
+## Références
+
+- [`operations/dao-and-ray`](/fr/operations/dao-and-ray) — qui propose/vote sur les modifications de frais.
+- [`security/admin-and-multisig`](/fr/security/admin-and-multisig) — détails du multisig.
+- [`products/cpmm/accounts`](/fr/products/cpmm/accounts), [`products/clmm/accounts`](/fr/products/clmm/accounts) — représentation on-chain.
+- [`reference/fee-comparison`](/fr/reference/fee-comparison) — tableau comparatif côte à côte.
+
+Sources :
+
+- Lectures on-chain de l'AmmConfig via le SDK Raydium v2.
+- Historique des RIP sur l'[interface de gouvernance Realms](https://app.realms.today).

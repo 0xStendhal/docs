@@ -1,0 +1,78 @@
+---
+title: "Routing 概覽"
+description: "AMM Routing 程式的功能、為何作為獨立程式存在，以及何時應使用它而非在客戶端拼接指令。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/routing/overview)
+</Info>
+
+## 一段摘要
+
+AMM Routing 程式將多跳（multi-hop）swap 打包成單一的鏈上交易，串聯各流動性池的流動性。您提供一條路由（一組池子與中間 mint 的清單）以及一條帶有 slippage 參數的指令；router 依序執行所有 N 跳，將每一跳的輸出移入下一跳的輸入。價格計算不需要額外的鏈上 router 邏輯——每一跳的手續費與曲線皆由各自的池子程式透過 CPI 處理——但 router 負責協調帳戶傳遞與代幣移動。
+
+## 為何需要獨立的 router 程式？
+
+Raydium 的客戶端與聚合器（aggregator）始終可以在客戶端拼接多跳 swap，而無需使用 router：建立 N 條 swap 指令（每個池子一條）並在單一交易中提交。既然如此，為什麼還需要一個專用的 router 程式？
+
+### 使用 router 的理由
+
+1. **從其他程式進行 CPI。** 如果您自己的程式需要在較大型交易中調用路由（例如，將手續費換成目標代幣的流動性管理器），透過 CPI 調用 router 比在合約中打包 N 個子 CPI 並管理所有帳戶更為簡潔。
+
+2. **原子化帳戶狀態。** 每一跳的帳戶清單在同一個指令上下文中進行驗證。若某個中間池子的狀態損壞，或限價斷言失敗，整條路由將原子性地失敗，不會有部分結算的情況。
+
+3. **單一指令組合。** SDK 和前端可以將多跳路由表示為一個邏輯操作，而非 N 條恰好連續的獨立指令。
+
+### 客戶端拼接仍是預設做法
+
+對於大多數應用程式而言，為每個池子建立獨立的 `Swap` 指令並依序提交，不僅更簡單、更具組合性，同樣有效。Raydium SDK 的 `Trade.makeSwapTransaction` 及類似流程對大多數路由正是如此處理的。
+
+Router 是一種替代方案，而非取代品。以下情況適合使用：
+- 您正在實作一個需要在較大型原子操作中進行路由的程式。
+- 您正在建立一個聚合器，希望以單一「提交此路由」操作來處理。
+
+## 運作原理
+
+一條 router 指令包含：
+
+- **Swap 參數**：精確輸入（`amount_in`、`minimum_amount_out`）或精確輸出（`maximum_amount_in`、`amount_out`）。
+- **路由規格**：每一跳依序排列的 `program_id` + 子程式帳戶清單。Router 讀取每個跳組的第一個帳戶來決定要調用哪個程式。
+- **限價**（適用於 CLMM）：`VecDeque<u128>` 形式的 `sqrt_price_x64` 邊界。僅用於進入 CLMM 池子的跳；對於舊版指令變體而言，空的 deque 為錯誤。
+
+Router 的執行流程：
+
+1. **執行第一跳：** 將 `amount_in`（或為精確輸出計算所需輸入）轉移至第一個池子的輸入金庫，調用該池子的 swap，並收集輸出。
+2. **串聯後續各跳：** 對於第 N 跳，使用第 N−1 跳的輸出作為第 N 跳的輸入。
+3. **執行 slippage 保護：** 在每個 CLMM 跳，對照對應的 `limit_price` 檢查 `sqrt_price`；在最後一跳，對照全域的 `minimum_amount_out` 檢查總輸出。
+
+中間代幣可透過**使用者控制的 ATA**（每跳一個，速度較慢但透明）或**共享的 PDA 衍生帳戶**（所有跳共用一個地址，速度較快，但不透明）進行流轉。
+
+## 定價與手續費的委託
+
+Router **本身不計算價格**。每一跳委託給子程式的曲線：
+
+- **AMM v4**：使用恆定乘積公式，搭配 OpenBook 混合定價。
+- **CPMM**：使用恆定乘積公式，搭配設定的手續費等級。
+- **CLMM**：使用集中流動性數學，搭配基於 tick 的定價。
+- **Stable**：對同類代幣使用穩定 swap 曲線。
+
+手續費由各池子依其自身配置收取。Router 本身不收取任何費用。
+
+## 何時避免使用 router
+
+- **跳數少（1–2 跳）。** 帳戶傳遞的開銷極小；直接使用兩條獨立的 swap 指令即可。
+- **非 Raydium 的池子。** Router 僅支援四種 Raydium 池子類型。若路由跨越外部程式，請在客戶端拼接指令。
+- **條件式路由。** 若需要在路由中途根據價格或池子狀態進行分支，鏈上路由的靈活性不如客戶端組合。
+
+## 心智模型
+
+將 router 視為一個**交易打包工具**。它接收您的路由規格，並將其打包成一條指令、一筆交易、一個運算預算。每一跳在內部透過 CPI 調用其池子程式，並在那裡處理曲線數學。Router 的工作是正確傳遞帳戶、在跳之間移動代幣，以及檢查 slippage。
+
+## 下一步
+
+- [`products/routing/accounts`](/zh-Hant/products/routing/accounts) — 路由授權 PDA 與共享帳戶模式。
+- [`products/routing/instructions`](/zh-Hant/products/routing/instructions) — 完整指令 API（全部 10 種變體）。
+- [`products/routing/code-demos`](/zh-Hant/products/routing/code-demos) — 以 TypeScript 和原生 Rust 建立路由的範例。
+- [`integration-guides/routing-and-mev`](/zh-Hant/integration-guides/routing-and-mev) — 多跳路由的整體策略。

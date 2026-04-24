@@ -1,0 +1,104 @@
+---
+title: "Comptes de routage"
+description: "Comment les comptes sont transmis par saut dans le programme de routage AMM : les ATAs utilisateur pour chaque token intermédiaire, puis le bloc de comptes par pool pour chaque segment de la route."
+---
+
+<Info>
+  **Cette page est traduite automatiquement par IA. La version anglaise fait foi.**
+
+  [Voir la version anglaise →](/products/routing/accounts)
+</Info>
+
+## Disposition des comptes : des ATAs utilisateur de bout en bout
+
+Chaque variante de swap activée route les tokens intermédiaires via des **ATAs contrôlées par l'utilisateur**. L'utilisateur possède l'ATA d'entrée, toutes les ATAs intermédiaires et l'ATA de sortie finale. Il n'existe pas de compte de token intermédiaire partagé ou appartenant au routeur dans la surface active.
+
+Propriétés :
+
+- L'utilisateur possède une ATA par token intermédiaire.
+- L'utilisateur fournit chaque ATA dans la liste des comptes.
+- Chaque ATA intermédiaire doit déjà exister (initialisez-la avec `CreateSyncNative` pour wSOL, ou via le programme SPL Associated Token Account pour toute autre mint, avant le routage).
+- Le routeur transfère depuis une ATA vers le vault du pool suivant à chaque saut.
+- Chaque ATA intermédiaire termine chaque route avec le même solde qu'au départ — la route consomme ce que le saut précédent a produit.
+
+Exemple de flux pour la route `USDC → SOL → STEP` :
+
+```
+Accounts list:
+  [
+    USDC_input_ata (user, signer),
+    SOL_intermediate_ata (user),
+    STEP_output_ata (user),
+    token_program,
+
+    amm_program_1, *amm1_accounts,    // hop 1: USDC → SOL
+    amm_program_2, *amm2_accounts,    // hop 2: SOL → STEP
+  ]
+
+Hop 1: USDC_input_ata → AMM1 → SOL_intermediate_ata
+Hop 2: SOL_intermediate_ata → AMM2 → STEP_output_ata
+```
+
+## Disposition des comptes par saut
+
+Les comptes de chaque saut sont passés consécutivement. Le routeur identifie le programme enfant en lisant le premier compte du bloc de chaque saut (l'ID du programme), puis dispatche vers le gestionnaire approprié.
+
+Pour chaque saut, le routeur attend des comptes regroupés comme suit :
+
+```
+[
+  program_id,         // Identifies which pool program (AMM v4, CPMM, CLMM, Stable)
+  *child_accounts,    // All accounts required by that pool's swap instruction
+]
+```
+
+Les comptes enfants varient selon le type de pool :
+
+### Saut AMM v4
+
+Environ 18 comptes : pool, authority, vaults, mints, comptes OpenBook market (conservés dans la liste des comptes pour la rétrocompatibilité même si l'intégration OpenBook d'AMM v4 n'est plus active), programmes de tokens. Consultez [`products/amm-v4/accounts`](/fr/products/amm-v4/accounts) pour la liste complète.
+
+### Saut CPMM
+
+Environ 11–13 comptes : état du pool, authority, vaults (2), mints (2), programmes de tokens, programme système, programme associated token. Consultez [`products/cpmm/accounts`](/fr/products/cpmm/accounts).
+
+### Saut CLMM
+
+Environ 15 comptes ou plus : pool, tick arrays, vaults, mints, état d'observation, signer, programmes de tokens. Consultez [`products/clmm/accounts`](/fr/products/clmm/accounts).
+
+### Saut Stable
+
+Similaire à AMM v4. Consultez [`products/stable/accounts`](/fr/products/stable/accounts).
+
+## Flux de tokens et propriété des ATAs
+
+- L'appelant signe avec `user_input_ata`.
+- L'appelant **doit posséder** toutes les ATAs d'entrée, intermédiaires et de sortie. Le routeur rejettera la transaction si le propriétaire d'une ATA intermédiaire n'est pas le signataire.
+- Le solde de `user_input_ata` de l'appelant doit être suffisant pour l'entrée du premier saut (`amount_in` pour le tag 0 / 8, ou `maximum_amount_in` pour le tag 1 / 9).
+- Chaque ATA intermédiaire doit déjà exister on-chain. Si ce n'est pas le cas, créez-la à l'avance — généralement via le [programme SPL Associated Token Account](https://spl.solana.com/associated-token-account), ou avec `CreateSyncNative` (tag 5) pour une ATA wSOL.
+
+## L'instruction CreateSyncNative
+
+Si vous avez besoin de router via du wrapped SOL et ne souhaitez pas créer et synchroniser manuellement une ATA wSOL, utilisez [`CreateSyncNative`](/fr/products/routing/instructions#createsyncnative-tag-5) (tag 5) :
+
+```
+CreateSyncNative(amount)
+```
+
+Cela crée une ATA wSOL dans le wallet de l'appelant, y transfère `amount` de SOL via le System Program, et la synchronise en une seule instruction. Utile pour initialiser une ATA wSOL fraîche avant le routage.
+
+## L'instruction CloseTokenAccount
+
+Après la fin d'une route, vous souhaiterez peut-être fermer les ATAs intermédiaires — le plus souvent une ATA wSOL — pour récupérer le loyer. Utilisez [`CloseTokenAccount`](/fr/products/routing/instructions#closetokenaccount-tag-6) (tag 6) :
+
+```
+CloseTokenAccount
+```
+
+Le compte de token doit avoir un solde nul avant la fermeture ; le routeur ne le videra pas automatiquement pour vous.
+
+## Pour aller plus loin
+
+- [`products/routing/instructions`](/fr/products/routing/instructions) — formes des arguments et ordre de la liste des comptes par instruction.
+- [`products/routing/code-demos`](/fr/products/routing/code-demos) — construction d'une route en TypeScript.
+- [`reference/program-addresses`](/fr/reference/program-addresses) — IDs des programmes enfants.

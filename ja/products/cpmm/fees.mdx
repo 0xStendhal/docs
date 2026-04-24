@@ -1,0 +1,208 @@
+---
+title: "CPMM の手数料"
+description: "CPMM がトレード手数料を LP・プロトコルトレジャリー・ファンドマルチシグ・（任意で）プール作成者にどう分配するか、また誰がいつ何を回収するか。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/cpmm/fees)
+</Info>
+
+## 4 つの手数料区分
+
+CPMM のトレード手数料はユーザーの入力量から差し引かれ、最大 4 つの宛先に分配されます。
+
+1. **LP 手数料** — バルトに留まり `k` を増加させる。LP トークンを焼却することで暗黙的に回収される。
+2. **プロトコル手数料** — `PoolState.protocol_fees_token*` カウンターに累積され、`protocol_owner` 署名者が `CollectProtocolFee` で回収する。
+3. **ファンド手数料** — `PoolState.fund_fees_token*` に累積され、`fund_owner` 署名者が `CollectFundFee` で回収する。
+4. **クリエイター手数料**（任意） — プールごとに累積され、プール作成者が `CollectCreatorFee` で回収する。プール初期化時にクリエイター手数料率がゼロ以外に設定された場合のみ有効。
+
+4 つのうち 3 つ（LP・プロトコル・ファンド）はプールの `AmmConfig` によって管理される。クリエイター手数料率は `PoolState` 自体に存在し、プール作成時に固定される。
+
+## 料率と単位
+
+4 つの料率はいずれも `u64` で、`FEE_RATE_DENOMINATOR = 1_000_000` を分母とする単位で表される。
+
+- **`trade_fee_rate`** は **取引量** の割合。`2500` ⇒ ユーザー入力量の 0.25%。
+- **`protocol_fee_rate`**、**`fund_fee_rate`**、**`creator_fee_rate`** は取引量ではなく **トレード手数料** の割合。`120_000` ⇒ トレード手数料の 12%。
+
+メインネット上の `AmmConfig[index=0]`（「標準」0.25% プール）のデフォルトパラメーター（参考）:
+
+| フィールド | 値 | 実効パーセント |
+|-------|-------|-------------------|
+| `trade_fee_rate` | `2500` | 取引量の 0.25% |
+| `protocol_fee_rate` | `120000` | トレード手数料の 12% ≈ **取引量の 0.030%** |
+| `fund_fee_rate` | `40000` | トレード手数料の 4% ≈ **取引量の 0.010%** |
+| `creator_fee_rate` | `0`（デフォルト） | 0% |
+| → LP 手数料実効値 | | **取引量の 0.210%** |
+
+`AmmConfig[0]` に対する \$1,000 のスワップの場合: トレード手数料合計 \$2.50 のうち、\$2.10 が LP に残り、\$0.30 がプロトコルへ、\$0.10 がファンドへ、\$0 がクリエイターへ。
+
+現在のメインネット値は `GET https://api-v3.raydium.io/main/cpmm-config` で確認すること — 料率は管理者が変更可能なため、ハードコードせず常に最新値を取得すること。
+
+## コードによる分割処理
+
+```rust
+// From raydium-cp-swap/programs/cp-swap/src/states/curve.rs, paraphrased:
+
+const FEE_RATE_DENOMINATOR_VALUE: u64 = 1_000_000;
+
+pub struct FeeBreakdown {
+    pub amount_in_after_fee: u64,
+    pub trade_fee:     u64,
+    pub protocol_fee:  u64,
+    pub fund_fee:      u64,
+    pub creator_fee:   u64,
+}
+
+fn take_fee(
+    amount: u64,
+    trade_rate: u64,
+    protocol_rate: u64,
+    fund_rate: u64,
+    creator_rate: u64,
+) -> FeeBreakdown {
+    let trade_fee =
+        ((amount as u128) * (trade_rate as u128))
+            .div_ceil(FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+
+    let protocol_fee = (trade_fee as u128 * protocol_rate as u128
+                        / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+    let fund_fee     = (trade_fee as u128 * fund_rate as u128
+                        / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+    let creator_fee  = (trade_fee as u128 * creator_rate as u128
+                        / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+
+    FeeBreakdown {
+        amount_in_after_fee: amount - trade_fee,
+        trade_fee,
+        protocol_fee,
+        fund_fee,
+        creator_fee,
+    }
+}
+```
+
+注意点:
+
+- `trade_fee` は**切り上げ**されるため、プールが過少請求することはない。
+- サブ分割は**切り捨て**されるため、合計がトレード手数料を超えることはない（残余は LP のシェアに回る）。
+- `lp_fee = trade_fee − protocol_fee − fund_fee − creator_fee` は暗黙的 — カーブ内に残るトレード手数料の部分。
+
+## 「累積」手数料とカーブの関係
+
+重要な点: **プロトコル・ファンド・クリエイターのトレード手数料分は、それぞれの `Collect*` インストラクションが呼ばれるまで物理的にバルトの中に留まる**。ただし、それらはカーブから見たバルト残高には含まれない。
+
+1 回のスワップ後の具体的なイメージ:
+
+```
+raw_vault_0_balance = getTokenAccountBalance(vault_0).amount
+                    = lp_entitled + protocol_fees_token0
+                      + fund_fees_token0 + creator_fees_token0
+
+curve_x = raw_vault_0_balance − (protocol_fees_token0
+                                  + fund_fees_token0
+                                  + creator_fees_token0)
+```
+
+プログラムは `k' ≥ k` を検証する際に `curve_x`（および対応する `curve_y`）を使用する。これにより、LP 以外の手数料が LP のプールシェアを膨らませることなく各宛先に届く仕組み。
+
+設計時に考慮すべき点:
+
+- **生のバルト残高でクォートするのは誤り。** `getTokenAccountBalance` でクォーターを構築すると、プールが実際に約束する価格を常に過大評価することになる。累積手数料を差し引くか、`SwapBaseInput` / API でシミュレーションすること。
+- **`CollectProtocolFee` は価格を動かさない。** トークンをバルトから移動させ、`protocol_fees_token*` カウンターをゼロにするため、`curve_x` と `curve_y` は変わらない。
+- **LP 手数料はカウンターに累積されない。** バルト残高に暗黙的に含まれている。累積 LP 手数料に対する LP の権利は LP トークンを焼却する（つまり `Withdraw` を呼ぶ）ことで行使される — `CollectLpFee` は存在しない。
+
+## Token-2022 転送手数料との相互作用
+
+Token-2022 の転送手数料は CPMM ではなく**ミント**によって適用される。スワップ・預け入れ・引き出し、および `Collect*` の回収を含むすべてのトークン転送に作用する。CPMM のトレード手数料計算は、**実際にバルトに到着した**量（入力ミントの転送手数料控除後）を基準に行われる。
+
+したがって、最悪のケースでユーザーは入力額固定スワップで 3 つの異なる課税を受ける:
+
+1. `amount_in` に対する入力ミントの転送手数料（ミントの手数料権限者へ）。
+2. 残余に対するプールの `trade_fee`（上記の分配に従う）。
+3. `amount_out` に対する出力ミントの転送手数料（ミントの手数料権限者へ）。
+
+SDK のクォーターはこれら 3 つすべてを考慮するため、`minimum_amount_out` はユーザーが実際に受け取る量で表される。独自のクォーターを書く場合は同じ挙動を再現すること。そうしなければスリッページチェックが系統的に甘くなる。
+
+詳細な導出については [`algorithms/token-2022-transfer-fees`](/ja/algorithms/token-2022-transfer-fees) を参照。
+
+## クリエイター手数料
+
+クリエイター手数料は任意かつプールごとの設定であり、手数料ティアごとではない:
+
+- **`Initialize` 時に有効化**。インストラクションデータのフラグで設定し、料率は `PoolState` に直接書き込まれる。
+- **上限あり**。CPMM プログラムの管理者が定める上限によってキャップされる（執筆時点では上限はトレード手数料の 10%、すなわち `creator_fee_rate ≤ 100_000`。設定前にプログラムのソースで確認すること）。
+- **`CollectCreatorFee` で回収**。`PoolState.pool_creator` が署名する。
+- **作成後の無効化は非対応。** クリエイターが手数料を放棄したい場合は永続的にゼロのままにする必要がある。署名者の変更には管理者によるマイグレーションが必要。
+
+クリエイター手数料は Raydium の「Burn & Earn」パターンの仕組み: LP トークンは [LP Lock](/ja/reference/program-addresses) プログラムにロックされてクリエイターが流動性を引き出せない一方、`CollectCreatorFee` は無期限に請求できる。
+
+## 回収の運用フロー
+
+| 署名者 | インストラクション | ゼロになるソースカウンター | 典型的な頻度 |
+|--------|-------------|------------------------|-----------------|
+| `amm_config.protocol_owner` | `CollectProtocolFee` | `protocol_fees_token{0,1}` | 週次またはプログラマティック |
+| `amm_config.fund_owner` | `CollectFundFee` | `fund_fees_token{0,1}` | 週次またはプログラマティック |
+| `pool_state.pool_creator` | `CollectCreatorFee` | クリエイターカウンター | 随時 |
+
+プロトコルおよびファンドのオーナーはメインネットでは Raydium のマルチシグ。詳細は [`security/admin-and-multisig`](/ja/security/admin-and-multisig) を参照。クリエイター署名者は `Initialize` を実行したアカウント。
+
+## 手数料ティアの変更
+
+手数料率は管理者が `UpdateAmmConfig` で変更できる（[`products/cpmm/instructions`](/ja/products/cpmm/instructions) 参照）。変更はその `AmmConfig` に紐づくすべてのプールの**次のスワップ**から適用される — プールはスワップごとにコンフィグをロードするため、マイグレーションは不要。
+
+管理者ができないこと:
+
+- プールを別の `AmmConfig` に移動すること。
+- すでに累積済みの手数料を遡及して再計算すること。
+- `protocol_owner` / `fund_owner` 署名者なしに手数料を回収すること。
+
+## 稼働中のプールから手数料を読み取る
+
+```ts
+// Off-chain: current accrued fees
+const pool = await connection.getAccountInfo(poolStatePda);
+const decoded = PoolState.decode(pool.data);
+console.log(
+  "Protocol accrued:",
+  decoded.protocolFeesToken0.toString(),
+  decoded.protocolFeesToken1.toString(),
+);
+console.log(
+  "Fund accrued:",
+  decoded.fundFeesToken0.toString(),
+  decoded.fundFeesToken1.toString(),
+);
+
+// Off-chain: effective rates today
+const config = await fetch("https://api-v3.raydium.io/main/cpmm-config")
+  .then((r) => r.json());
+const tier = config.data.find((t) => t.index === decoded.ammConfigIndex);
+console.log(
+  "LP effective:",
+  (tier.tradeFeeRate - tier.protocolFeeRate - tier.fundFeeRate) /
+    1_000_000 *
+    100,
+  "%",
+);
+```
+
+## CLMM および AMM v4 との比較
+
+並列比較マトリックスについては [`reference/fee-comparison`](/ja/reference/fee-comparison) を参照。概要:
+
+- **AMM v4** は固定 0.25% のトレード手数料を使い、LP/プロトコル分配が異なり、ファンド手数料はない。
+- **CLMM** の手数料はティックスペーシングティアごとで、プールごとではなくポジションごとに累積され、`DecreaseLiquidity` または `CollectFees` で回収する。
+
+## 次のステップ
+
+- [`products/cpmm/math`](/ja/products/cpmm/math) — トレード手数料控除がカーブにどう組み込まれるか。
+- [`products/cpmm/instructions`](/ja/products/cpmm/instructions) — `Collect*` インストラクションのアカウント一覧。
+- [`algorithms/token-2022-transfer-fees`](/ja/algorithms/token-2022-transfer-fees) — プールのトレード手数料とミント転送手数料を正しく組み合わせる方法。
+
+ソース:
+
+- [`raydium-io/raydium-cp-swap` — `states/config.rs`, `states/pool.rs`, `states/curve.rs`](https://github.com/raydium-io/raydium-cp-swap)
+- [Raydium API — `GET /main/cpmm-config`](https://api-v3.raydium.io/main/cpmm-config)

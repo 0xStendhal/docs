@@ -1,0 +1,146 @@
+---
+title: "LaunchLab 개요"
+description: "Raydium의 본딩 커브 런치 플랫폼이 처음부터 끝까지 어떻게 작동하는지: 결정론적 커브에 대한 졸업 전 거래, 졸업을 트리거하는 자금 조달 임계값, 그리고 표준 CPMM 풀로의 자동 이전."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/products/launchlab/overview)
+</Info>
+
+## LaunchLab이 해결하는 문제
+
+LaunchLab이 등장하기 전, Raydium에서 새 토큰을 출시하려면 크리에이터가 페어 양쪽의 유동성을 모두 AMM 풀에 미리 채워야 했습니다. 즉, 팀이 자기 자금으로 쿼트 사이드 유동성(SOL 또는 USDC)을 직접 제공해야 했습니다. 이는 자금이 충분한 프로젝트에게 유리했고, 초기 자본을 기준으로 런치패드 메커니즘에 대한 접근을 제한했습니다.
+
+LaunchLab은 이 초기 단계를 **본딩 커브**로 대체합니다. 토큰은 쿼트 민트(일반적으로 SOL 또는 USDC)로 가격이 책정된 커브에 대해 배포됩니다. 구매자는 커브에 쿼트를 보내어 토큰을 취득하며, 이 과정에서 커브 공식과 현재 공급량에 따라 결정된 가격으로 베이스 토큰 단위가 원자적으로 발행되거나 출시됩니다. 미리 채워진 유동성이 필요하지 않습니다.
+
+커브가 실제 AMM 풀의 유동성 공식을 충족할 만큼 충분한 쿼트를 모으면, **졸업**합니다. 프로그램은 커브의 베이스 리저브와 쿼트 리저브로 시드된 CPMM 풀을 메인넷에 생성하고, 그 시점부터 거래는 AMM으로 이전됩니다.
+
+## 라이프사이클
+
+```
+             ┌───────────────────────┐
+creator  ──▶ │  Initialize (Launch)  │   ▸ mints the base token, funds the curve vaults,
+             │                        │     sets curve params and graduation threshold
+             └───────────┬────────────┘
+                         │
+                         ▼
+             ┌───────────────────────┐       repeated N times
+             │   Buy  /  Sell        │ ◀─── traders interact with the curve
+             └───────────┬────────────┘
+                         │ curve quote_reserve
+                         │ crosses threshold
+                         ▼
+             ┌───────────────────────┐   ▸ snapshots curve state
+             │      Graduate         │   ▸ deploys CPMM pool seeded with curve reserves
+             │                        │   ▸ locks / burns remaining base supply per policy
+             └───────────┬────────────┘
+                         │
+                         ▼
+             ┌───────────────────────┐
+             │   CPMM pool live      │   ▸ standard CPMM behavior going forward
+             └───────────────────────┘
+```
+
+모든 런치는 이 시퀀스를 정확히 한 번 통과합니다. `Buy`와 `Sell`은 중간 단계에서 사용자가 호출할 수 있는 유일한 명령어이며, `Graduate`는 권한 없이 호출 가능합니다(임계값을 넘기면 누구든 호출 가능). 실제로는 SDK가 임계값을 넘기는 트랜잭션 안에서 자동으로 호출합니다.
+
+## 두 고정 당사자
+
+LaunchLab 상태에는 두 개의 특별한 계정이 있습니다:
+
+- **베이스 민트** — 출시되는 토큰. 그 민트 권한은 졸업 전까지 LaunchLab 프로그램이 보유하며, 졸업 후에는 폐기됩니다.
+- **쿼트 민트** — 담보. 항상 주요 민트(SOL / USDC / RAY)입니다. 런치 config가 `Initialize` 시 하나를 선택하며, 이후 변경 불가합니다.
+
+그리고 두 개의 볼트:
+
+- **`base_vault`** — 커브에 미리 발행되었지만 아직 판매되지 않은 베이스 공급량을 보유합니다. 사용자가 구매할수록 감소합니다.
+- **`quote_vault`** — 구매자가 지불한 쿼트를 누적합니다. 사용자가 구매할수록 증가합니다. 이 잔액이 졸업 임계값과 비교되는 값입니다.
+
+## 가격 모델
+
+LaunchLab은 여러 커브 공식을 지원합니다([`bonding-curve`](/ko/products/launchlab/bonding-curve) 참조). 가장 일반적인 것은 Pump.fun / Curve.fi / Bancor 계열과 유사한 **이차** 본딩 커브입니다:
+
+```
+price(s) = k × (s / S_max)²     (or similar — exact formula is curve-config dependent)
+```
+
+여기서 `s`는 사용자에게 이미 판매된 베이스 수량이고, `S_max`는 커브의 최대 공급량입니다. 가격은 구매할 때마다 단조롭게 상승하고 판매할 때마다 하락합니다. 프로그램이 AMM 적분 비용을 정확하게 계산하기 때문에, 어떤 크기의 구매에 대해서도 올바른 적분 수량이 반환됩니다. 커브의 자연스러운 볼록성 외에 거래당 슬리피지는 없습니다.
+
+## 졸업
+
+`quote_vault.balance ≥ graduation_threshold`가 되면 런치가 졸업합니다. 임계값은 `Initialize` 시 설정되며, 일반적으로 졸업 시점에 커브의 내재 가격이 수집된 리저브로 AMM 풀이 열릴 가격과 일치하도록 선택됩니다. 구체적으로:
+
+```
+threshold ≈ S_graduate × price(S_graduate) × f
+```
+
+여기서 `S_graduate`는 이미 판매된 베이스 수량, `price(S_graduate)`는 그 시점의 커브 한계 가격, `f`는 수수료 라인(1–2%)을 감안한 소인수입니다.
+
+졸업 시:
+
+1. 프로그램이 `(base_vault_remaining, quote_vault)`를 스냅샷합니다.
+2. 이 두 리저브로 CPMM `CreatePool` CPI를 호출하여 초기 LP를 프로그램 소유 권한 주소로 발행합니다(보통 정책에 따라 소각 또는 잠금).
+3. 베이스 민트의 민트 권한을 폐기합니다(이후 베이스 토큰을 더 이상 발행할 수 없음).
+4. `LaunchState.status`가 `Graduated`로 전환됩니다.
+
+졸업 후에는 `Buy`와 `Sell`이 거부됩니다. 거래는 생성된 CPMM 풀에서 계속되며, 이 풀은 다른 Raydium CPMM 풀과 구별되지 않습니다.
+
+## 수수료
+
+커브 단계에서 각 `Buy` 및 `Sell`에는 다음으로 분배되는 수수료가 발생합니다:
+
+- **커브 LP 사이드** — 커브의 내재 `k`를 증가시켜 이후 구매자에게 혜택을 줍니다(더 촘촘한 가격).
+- **프로토콜** — LaunchLab 어드민에게 발생하며, `CollectFees`를 통해 수집됩니다.
+- **크리에이터** — 선택 사항으로, `Initialize` 시 설정 가능합니다. 일부 런치는 크리에이터에게 지속적인 수익 스트림으로 지분을 배분합니다.
+
+기본 요율은 [`bonding-curve`](/ko/products/launchlab/bonding-curve)에 문서화되어 있습니다. 정확한 분배 비율은 `LaunchState.fees`에 저장되며 런치마다 다를 수 있습니다.
+
+졸업 후 수수료는 풀이 생성될 때 사용된 CPMM config(일반적으로 `AmmConfig[0]`, 0.25% 티어)를 따릅니다.
+
+## 졸업 후 LP는 누가 보유하나?
+
+LaunchLab은 여러 가지 졸업 후 LP 정책을 지원합니다:
+
+- **소각(Burn)** — LP가 사망 주소로 발행됩니다. 풀은 영구적이 되며, 누구도 유동성을 제거할 수 없습니다.
+- **잠금(Lock)** — LP가 베스팅 기간 이후 크리에이터에게 릴리즈되는 타임락 에스크로로 발행됩니다.
+- **크리에이터 즉시 수령** — 허가된 런치에만 사용됩니다.
+
+정책은 `Initialize` 시 설정되며 변경할 수 없습니다. 대부분의 공개 런치는 **소각**을 사용합니다 — 풀이 존재하면 그 유동성은 영원히 그곳에 있습니다.
+
+## 중요한 불변 조건
+
+- **베이스 민트는 졸업 후 인플레이션이 없습니다.** `mint_authority`가 폐기되며, `freeze_authority`는 설정된 적이 없습니다.
+- **Token-2022는 `initialize_with_token_2022`를 통해 지원됩니다.** 표준 `Initialize` / `InitializeV2`는 SPL Token 런치를 생성하며, 전용 `InitializeWithToken2022` 명령어는 베이스 민트가 Token-2022(선택적 `TransferFeeConfig` 포함)인 런치를 생성합니다. Token-2022 런치는 반드시 CPMM 풀로 졸업해야 하며 — SPL Token 전용인 AMM v4로는 졸업할 수 없습니다.
+- **커브 상태는 한 방향으로 단조롭습니다.** `base_sold`는 Buy 중에만 증가하고, `quote_vault`는 Buy 중에만 증가합니다(Sell 중에는 감소하며 대칭적으로 `base_sold`도 줄어듭니다). 프로그램은 커브가 음수가 되는 것을 절대 허용하지 않습니다.
+- **졸업은 일방통행 관문입니다.** 졸업 후 거래가 AMM 풀 가격을 졸업 가격 아래로 밀어도, 런치는 커브로 되돌아가지 않습니다.
+
+## LaunchLab을 사용해야 할 때
+
+- 기존 시장이 없는 새로운 토큰을 출시할 때.
+- 시장이 개시 CPMM 가격을 결정하도록 하고 싶을 때.
+- 내부자에게 할인된 가격으로 사전 배분하는 대신, 팀 자신을 포함한 누구나 커브로 결정된 동일한 가격으로 구매할 수 있도록 하고 싶을 때.
+
+다음 경우에는 LaunchLab을 **사용하지 마세요**:
+
+- 확립된 시장이 있는 기존 토큰(CPMM에서 직접 `CreatePool` 사용).
+- 개시 AMM 가격을 정밀하게 제어해야 하는 런치(커브 config를 신중하게 설정하여 근사할 수 있지만, 메커니즘은 여전히 커브 기반입니다).
+- LaunchLab이 허용 목록에 없는 Token-2022 확장이 필요한 토큰(런치 프로그램은 Token-2022 경로에서도 `TransferHook` 및 `PermanentDelegate` 같은 확장을 거부합니다).
+
+## 챕터 내용
+
+- [`bonding-curve`](/ko/products/launchlab/bonding-curve) — 커브 공식, 비용 및 수익 계산, 졸업 임계값 도출.
+- [`accounts`](/ko/products/launchlab/accounts) — `LaunchConfig`, `LaunchState`, 볼트, 권한 PDA.
+- [`instructions`](/ko/products/launchlab/instructions) — `Initialize`, `Buy`, `Sell`, `Graduate`, `CollectFees`, `SetParams`.
+- [`code-demos`](/ko/products/launchlab/code-demos) — 엔드투엔드 TypeScript 예시.
+
+## 다음으로 가야 할 곳
+
+- [`products/cpmm/overview`](/ko/products/cpmm/overview) — 런치가 졸업한 후 무슨 일이 일어나는지.
+- [`user-flows/create-cpmm-pool`](/ko/user-flows/create-cpmm-pool) — 커브가 필요 없는 토큰을 위한 대체 경로.
+- [`reference/program-addresses`](/ko/reference/program-addresses) — LaunchLab 프로그램 ID.
+
+출처:
+
+- [Raydium SDK v2 `LaunchLab` 모듈](https://github.com/raydium-io/raydium-sdk-V2) (IDL은 `src/raydium/launchpad/` 아래에 있음).
+- LaunchLab 프로그램 소스는 현재 독립 저장소로 공개되어 있지 않습니다. SDK에 번들된 IDL이 공식 인터페이스입니다.

@@ -1,0 +1,280 @@
+---
+title: "トランザクションと手数料"
+description: "Solanaトランザクションの構造、適用される制限、および典型的なスワップが支払う2種類の手数料（Solanaネットワーク手数料とRaydiumプロトコル手数料）について解説します。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/solana-fundamentals/transactions-and-fees)
+</Info>
+
+<Info>
+  Solanaトランザクションは、アトミックに実行される命令のリストです。トランザクション構造（命令、アカウント、署名者、コンピュートバジェット）を理解することは、Raydiumを使ったビルド・デバッグ・最適化の前提条件です。このページでは、その構造、制約となる制限、そして実際のスワップにおける2つの手数料カテゴリ（Solanaネットワーク手数料、Raydiumプロトコル手数料）の積み重なり方を説明します。
+</Info>
+
+## トランザクションの構造
+
+Solanaトランザクションには3つの主要コンポーネントがあります：
+
+- **メッセージ**: 命令の順序付きリスト、それらが参照するアカウント、および最新のブロックハッシュ。
+- **署名**: 署名者ごとに1つ、トランザクションが承認されたことを証明します。
+- **最新ブロックハッシュ**: トランザクションが最新であることを証明します。古いブロックハッシュ（150スロット以上）のトランザクションは拒否されます。
+
+### 命令
+
+命令には以下が含まれます：
+
+- `program_id` — 呼び出すプログラム。
+- `accounts` — プログラムが操作できるアカウント（および書き込み可能/署名者フラグ）。
+- `data` — プログラムが解釈する不透明なバイト列。
+
+1つのトランザクションには複数の命令を含めることができます。命令は順番に実行され、いずれかが失敗した場合、それ以前のすべての命令はロールバックされます（アトミック）。
+
+典型的なRaydiumスワップトランザクションには以下が含まれます：
+
+1. `ComputeBudget::SetComputeUnitLimit` — デフォルトのCU制限を引き上げる。
+2. `ComputeBudget::SetComputeUnitPrice` — 優先手数料を設定する。
+3. オプション `CreateAssociatedTokenAccount` — ユーザーが出力ATAを持っていない場合に作成する。
+4. `Raydium::SwapBaseInput` — スワップを実行する。
+5. オプション `CloseAccount` — wrapped-SOL ATAをクローズする。
+
+SDKは `raydium.trade.swap()` を通じてこれらを自動的にパックします。
+
+## トランザクション内のアカウント
+
+トランザクション内のいずれかの命令が触れるすべてのアカウントは、トランザクションのアカウントキーにリストされる必要があります。各アカウントにはフラグが付きます：
+
+- **署名者 / 非署名者**: アカウントのオーナーはトランザクションに署名する必要があるか？
+- **書き込み可能 / 読み取り専用**: トランザクションはアカウントを変更できるか？
+
+ランタイムはこれらのフラグを強制します。書き込み不可のアカウントに書き込もうとするプログラムは失敗し、必要な署名者が不足しているトランザクションはランタイムに拒否されます。
+
+CPMMスワップの場合、アカウントリストには約13エントリがあります（[`solana-fundamentals/account-model`](/ja/solana-fundamentals/account-model)を参照）。複数のtick array越えを伴うCLMMスワップは20件以上になることがあります。
+
+## トランザクションサイズ制限
+
+Solanaは、署名、メッセージ、ヘッダーを含めて**1232バイト**でトランザクションを制限しています。これは複雑なトランザクションにとって最も一般的な障害です。マルチホップルーティングを持つRaydiumのCLMMはこの制限に定期的に近づきます。
+
+典型的な約1000バイトのRaydiumスワップの内訳：
+
+| コンポーネント | サイズ |
+|-----------|------|
+| 署名 | 64 B |
+| 署名数 | 1 B |
+| メッセージヘッダー | 3 B |
+| ブロックハッシュ | 32 B |
+| アカウントキー (13 × 32 B) | 416 B |
+| 命令 (4 × ~100-150 B) | 400–600 B |
+| **合計** | ~900–1100 B |
+
+### アドレスルックアップテーブル（ALT）
+
+ALTを使うと、トランザクションは完全な32バイトの公開鍵ではなく、公開されたテーブルへの1バイトのインデックスでアカウントを参照できます。これによりトランザクションが大幅に圧縮されます：
+
+- 20アカウントを直接参照するトランザクション：公開鍵で約640 B。
+- ALTを使った同じトランザクション：インデックス約20 B + ALT参照。
+
+RaydiumはメインネットのCPMM/CLMMスワップパス用のALTを管理しています。SDKはそれらを自動的に使用します。マルチホップルートを構築するアグリゲーターはALTに大きく依存しています。
+
+```ts
+import { VersionedTransaction } from "@solana/web3.js";
+
+// SDK builds a v0 (versioned) tx with ALT references
+const { transaction } = await raydium.trade.swap({ /* ... */ });
+// transaction is a VersionedTransaction, not a legacy Transaction.
+```
+
+## コンピュートバジェット
+
+すべてのトランザクションには**コンピュートユニット（CU）バジェット**があります。これを超えると実行が終了し、トランザクションは失敗します。
+
+- **デフォルト**: トランザクションあたり200,000 CU。
+- **最大**: トランザクションあたり1,400,000 CU（`ComputeBudget::SetComputeUnitLimit`で引き上げ）。
+- **ブロックあたりの上限**: ブロックあたり48M CU（プロトコルレベル）。
+
+典型的なRaydiumのCU消費量（完全なテーブルは[`integration-guides/priority-fee-tuning`](/ja/integration-guides/priority-fee-tuning)を参照）：
+
+| 命令 | CU |
+|-------------|-----|
+| CPMMスワップ | ~140,000 |
+| CLMMスワップ（tick越えなし） | ~170,000 |
+| CLMMスワップ（tick 4回越え） | ~320,000 |
+| Farm v6ステーク | ~130,000 |
+| CPMMプール作成 | ~250,000 |
+
+`ComputeBudget`を使って明示的にCU制限を設定してください。そうしないと200kのデフォルトが適用されますが、これはほとんどのRaydium命令には低すぎます。
+
+```ts
+import { ComputeBudgetProgram } from "@solana/web3.js";
+
+tx.add(
+  ComputeBudgetProgram.setComputeUnitLimit({ units: 300_000 }),
+);
+```
+
+CU制限を低く設定しすぎると、上限に達した時点でトランザクションが失敗します。高すぎると、輻輳時に優先順位が下げられるリスクがあります（また、価格設定モデルによっては、使用しなかったコンピュートに対しても料金が発生します）。
+
+## 優先手数料
+
+基本トランザクション手数料（署名あたり5000 lamports）に加えて、バリデーターはマイクロlamports単位のCUあたりのチップである**優先手数料**を支払うトランザクションをますます優先するようになっています。
+
+```
+priority_fee = compute_unit_price (micro-lamports) × compute_unit_limit
+```
+
+例：10,000 µL/CU × 300,000 CU = 3,000,000 µL = 0.003 SOL。
+
+優先手数料はローカルなもので、ブロック内での順序付けにのみ影響します。含まれるかどうかの確率には影響しません。輻輳時には適切な優先手数料を設定することが不可欠です。
+
+```ts
+tx.add(
+  ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 10_000 }),
+);
+```
+
+動的なサイズ設定方法については[`integration-guides/priority-fee-tuning`](/ja/integration-guides/priority-fee-tuning)を参照してください。
+
+## 命令数とアカウント数の制限
+
+1232バイトの総制限に加えて：
+
+- **トランザクションあたりの最大アカウント数**: 128。
+- **命令あたりの最大アカウント数（CPI）**: 64。
+- **トランザクションあたりの最大命令数**: ハード制限なし、サイズ制限のみで制約。
+- **最大CPI深度**: 4（あるプログラムが別のプログラムを呼び出し、さらに別のプログラムを呼び出せる、4レベルまで）。
+
+複数のtick arrayをまたぐRaydium CLMMスワップは、アカウント制限に対して厳しく押し付けられることがあります。1つのスワップはプール、入出力ボールト、入出力ATA、複数のtick array、場合によってはtransfer-hookプログラムの追加アカウント、さらに必須のコンピュートバジェット/システム/トークンプログラム参照に触れます。CPI経由でRaydiumを組み合わせる設計（例：自動コンパウンダー）では、これを考慮する必要があります。
+
+## Raydiumスワップにおける手数料カテゴリ
+
+ユーザーのスワップトランザクションは2つのカテゴリで手数料を支払います：
+
+### Solanaネットワーク手数料
+
+SOLでバリデーターに支払われます。
+
+- **基本署名手数料**: 署名あたり5000 lamports。ほぼ常に1署名 = 0.000005 SOL。
+- **優先手数料**: マイクロlamports単位のCU価格 × CU制限。輻輳によって変動します。[`integration-guides/priority-fee-tuning`](/ja/integration-guides/priority-fee-tuning)を参照。
+
+これらの手数料はバリデーターに支払われ、Raydiumとは無関係で、失敗したトランザクションにも請求されます（一部の優先手数料のエッジケースを除く）。
+
+### Raydiumプロトコル手数料
+
+スワップ金額から差し引かれます。
+
+- **スワップ手数料**: 入力の割合（CPMM 0.25%が典型、CLMM 0.01%～1%のティア別）。LPとプロトコル間で分配されます。[`operations/fee-parameters`](/ja/operations/fee-parameters)を参照。
+
+これらの手数料はRaydiumの会計内部のものです。ユーザーには手数料ゼロのプールで得られるよりも少ない出力として現れます。
+
+### 例：\$1000 USDC → SOL（CPMM 0.25%ティア経由）
+
+| 手数料カテゴリ | 金額 | 支払先 |
+|--------------|--------|---------|
+| 基本署名手数料 | 0.000005 SOL (~\$0.0007) | バリデーター |
+| 優先手数料 (10k µL × 300k CU) | 0.003 SOL (~\$0.45) | バリデーター |
+| CPMMスワップ手数料 (0.25%) | \$2.50 | LP + プロトコル |
+| **ユーザーのトータルコスト** | ~\$2.95 | |
+
+スリッページ（価格インパクト + 市場変動）は手数料ではありませんが、同じ最終結果に影響します。
+
+## バージョン管理されたトランザクション
+
+Solanaには2つのトランザクション形式があります：
+
+- **レガシー**: 元の形式、ALTサポートなし。
+- **v0（バージョン管理済み）**: ALTをサポートし、将来のバージョンへの拡張が可能。
+
+最新のSolanaツールはすべてv0を使用します。Raydium SDKはデフォルトでv0トランザクションを生成します。
+
+```ts
+// Building a v0 tx directly
+import { VersionedTransaction, TransactionMessage } from "@solana/web3.js";
+
+const msg = new TransactionMessage({
+  payerKey:        owner.publicKey,
+  recentBlockhash: blockhash,
+  instructions:    [ /* ... */ ],
+}).compileToV0Message([lookupTableAccount]);
+
+const tx = new VersionedTransaction(msg);
+tx.sign([owner]);
+```
+
+## ブロックハッシュの鮮度
+
+トランザクションには直近約150スロット（約60秒）以内のブロックハッシュを含める必要があります。その期間を超えると、バリデーターはそれを拒否します。
+
+リトライループでは、リトライのたびに新しいブロックハッシュを取得してください：
+
+```ts
+async function sendWithRetry(tx, maxRetries = 3) {
+  for (let i = 0; i < maxRetries; i++) {
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash();
+    tx.message.recentBlockhash = blockhash;
+    tx.sign([owner]);
+    try {
+      return await connection.sendRawTransaction(tx.serialize());
+    } catch (e) {
+      if (i === maxRetries - 1) throw e;
+    }
+  }
+}
+```
+
+段階的に手数料を引き上げながらリトライする完全なパターンについては[`integration-guides/priority-fee-tuning`](/ja/integration-guides/priority-fee-tuning)を参照してください。
+
+## 並列実行
+
+Solanaは、競合しないトランザクションをマルチコアバリデーター上で並列に実行します。2つのトランザクションは、同じアカウントに両方が書き込む場合に競合します。
+
+Raydiumへの影響：
+
+- 同じプール上の2つのスワップは並列に実行できません。どちらもプール状態に書き込むためです。
+- プールAのスワップとプールBのスワップは、アカウントリストが重複しなければ並列に実行されます。
+- 読み取り専用トランザクションは同じアカウントの書き込み者をブロックしません（読み取り専用は自身とは並行するが、書き込みとは並行しない）。
+
+これが、Solanaがシングルプールのシリアライゼーションにもかかわらず高いDEXスループットを維持できる理由です。
+
+## トランザクション確認レベル
+
+トランザクションを送信する際に確認レベルを選択します：
+
+| レベル | 待機時間 | ファイナリティ |
+|-------|------|----------|
+| `processed` | ~400 ms | 確定していない。ロールバックの可能性あり |
+| `confirmed` | ~1 s | スーパーマジョリティが投票済み |
+| `finalized` | ~13 s | スーパーマジョリティがルート済み |
+
+スワップのUXには `confirmed` が標準です。大きな価値を扱う操作（プール作成、報酬の追加）には `finalized` がより安全です。
+
+```ts
+await connection.sendAndConfirmTransaction(tx, [owner], {
+  commitment: "confirmed",
+});
+```
+
+## シミュレーション
+
+Solanaはトランザクションを送信前にシミュレートする機能をサポートしています：
+
+```ts
+const sim = await connection.simulateTransaction(tx);
+console.log(sim.value.logs);
+console.log(sim.value.unitsConsumed);
+```
+
+Raydium SDKは、`getBestSwapInfo`でコンピュートする際に、選択したルートが実際に成功するかを検証するために内部的にシミュレーションを使用します。シミュレーションは無料ではありません（RPCキャパシティを消費します）が、費用を払う前にエラーを検出します。
+
+## 関連リンク
+
+- [`solana-fundamentals/account-model`](/ja/solana-fundamentals/account-model) — トランザクション内のアカウント。
+- [`solana-fundamentals/pdas-and-cpis`](/ja/solana-fundamentals/pdas-and-cpis) — プログラムが互いを呼び出す方法。
+- [`integration-guides/priority-fee-tuning`](/ja/integration-guides/priority-fee-tuning) — CU制限と優先手数料のサイズ設定。
+- [`operations/fee-parameters`](/ja/operations/fee-parameters) — Raydiumプロトコル手数料の構造。
+
+参考資料：
+
+- [Solana Transactionドキュメント](https://docs.solana.com/developing/programming-model/transactions)。
+- [アドレスルックアップテーブルの提案](https://docs.solana.com/developing/lookup-tables)。
+- [コンピュートバジェットのドキュメント](https://docs.solana.com/developing/programming-model/runtime)。

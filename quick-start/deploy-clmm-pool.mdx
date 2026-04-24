@@ -1,0 +1,189 @@
+---
+title: "Deploy a CLMM pool"
+description: "Paste-and-go Node script that creates a new CLMM pool and opens an initial concentrated position."
+---
+
+<Info>
+  **What this does.** Creates a new CLMM pool at a fee tier of your choice, then opens a single concentrated position covering ±20% around the current price. Two operations, one script.
+</Info>
+
+## Setup
+
+Make sure you've read the [Quick start prerequisites](/quick-start) and have `RPC_URL`, `KEYPAIR`, and the deps installed.
+
+CLMM pools also have a one-time creation fee (~0.15 SOL on mainnet). You'll need both seed mints in your wallet.
+
+## The script
+
+Save as `create-clmm.mjs`:
+
+```ts
+// create-clmm.mjs
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+import Decimal from "decimal.js";
+import fs from "node:fs";
+
+// ── Config from env ──────────────────────────────────────────────
+const RPC_URL    = process.env.RPC_URL    ?? "https://api.mainnet-beta.solana.com";
+const KEYPAIR    = process.env.KEYPAIR    ?? `${process.env.HOME}/.config/solana/id.json`;
+const MINT_A     = process.env.MINT_A;     // required
+const MINT_B     = process.env.MINT_B;     // required
+const INIT_PRICE = process.env.INIT_PRICE; // required, decimal price of B per A (e.g. "160" for 160 USDC/SOL)
+const AMOUNT_A   = process.env.AMOUNT_A;   // required, raw units of mint A to deposit
+const FEE_TIER   = process.env.FEE_TIER ?? "0.0025"; // 0.0001 / 0.0005 / 0.0025 / 0.01
+
+if (!MINT_A || !MINT_B || !INIT_PRICE || !AMOUNT_A) {
+  console.error("Set MINT_A, MINT_B, INIT_PRICE, AMOUNT_A env vars.");
+  process.exit(1);
+}
+
+// ── Setup ────────────────────────────────────────────────────────
+const connection = new Connection(RPC_URL, "confirmed");
+const owner = Keypair.fromSecretKey(
+  new Uint8Array(JSON.parse(fs.readFileSync(KEYPAIR, "utf8"))),
+);
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: false,
+  blockhashCommitment: "finalized",
+});
+
+// ── Pick the matching fee tier ──────────────────────────────────
+const ammConfigs = await raydium.api.getClmmConfigs();
+const ammConfig  = ammConfigs.find(
+  (c) => Math.abs(c.tradeFeeRate / 1e6 - parseFloat(FEE_TIER)) < 1e-9,
+);
+if (!ammConfig) throw new Error(`No CLMM config for fee tier ${FEE_TIER}`);
+
+// ── Resolve mints ───────────────────────────────────────────────
+const mintA = await raydium.token.getTokenInfo(new PublicKey(MINT_A));
+const mintB = await raydium.token.getTokenInfo(new PublicKey(MINT_B));
+
+// ── Create pool ─────────────────────────────────────────────────
+const { execute: executeCreate, extInfo } = await raydium.clmm.createPool({
+  mint1:           mintA,
+  mint2:           mintB,
+  ammConfig,
+  initialPrice:    new Decimal(INIT_PRICE),
+  startTime:       new BN(0),
+  txVersion:       TxVersion.V0,
+});
+
+const { txId: createTxId } = await executeCreate({ sendAndConfirm: true });
+const poolId = extInfo.address.id;
+
+console.log(`Pool ID:    ${poolId.toBase58()}`);
+console.log(`Create tx:  https://solscan.io/tx/${createTxId}`);
+
+// ── Open initial position: ±20% around current price ────────────
+const { poolInfo, poolKeys } = await raydium.clmm.getPoolInfoFromRpc(poolId);
+
+const currentPrice = new Decimal(poolInfo.price);
+const lowerPrice   = currentPrice.mul(0.8);
+const upperPrice   = currentPrice.mul(1.2);
+
+const { tickLower, tickUpper } = raydium.clmm.getPriceAndTick({
+  poolInfo,
+  baseIn: true,
+  price: lowerPrice,
+});
+const { tickLower: _t, tickUpper: tickUpperFromUpper } = raydium.clmm.getPriceAndTick({
+  poolInfo,
+  baseIn: true,
+  price: upperPrice,
+});
+
+const { execute: executePosition, extInfo: posInfo } =
+  await raydium.clmm.openPositionFromBase({
+    poolInfo,
+    poolKeys,
+    tickLower,
+    tickUpper: tickUpperFromUpper,
+    base:     "MintA",
+    baseAmount: new BN(AMOUNT_A),
+    otherAmountMax: new BN("18446744073709551615"), // u64::MAX as cap
+    txVersion: TxVersion.V0,
+  });
+
+const { txId: posTxId } = await executePosition({ sendAndConfirm: true });
+
+console.log(`Position NFT: ${posInfo.nftMint.toBase58()}`);
+console.log(`Position tx:  https://solscan.io/tx/${posTxId}`);
+```
+
+## Run it
+
+Example: create a SOL/USDC CLMM pool at 0.25% fee, init price 160 USDC/SOL, deposit 1 SOL of position liquidity:
+
+```bash
+export MINT_A="So11111111111111111111111111111111111111112"
+export MINT_B="EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+export INIT_PRICE="160"
+export AMOUNT_A="1000000000"   # 1 SOL
+export FEE_TIER="0.0025"       # 0.25%
+
+node create-clmm.mjs
+```
+
+Expected output:
+
+```
+Pool ID:      Bz1k...4Mqr
+Create tx:    https://solscan.io/tx/7Yp...
+Position NFT: 9Hc2...vY3X
+Position tx:  https://solscan.io/tx/2Jw...
+```
+
+## What just happened
+
+The script ran two transactions in sequence:
+
+**Transaction 1 — `createPool`** initialized:
+- the pool state account at the canonical PDA for `(mintA, mintB, ammConfig)`,
+- vault accounts for both mints,
+- the tick array bitmap,
+- the price oracle,
+
+and set the initial sqrt-price from your `INIT_PRICE`.
+
+**Transaction 2 — `openPositionFromBase`** opened a concentrated position:
+- minted a Position NFT to your wallet (the NFT *is* the position; transferring it transfers the position),
+- allocated tick arrays at the lower and upper bounds (one-time rent if first position in those ranges),
+- deposited `AMOUNT_A` of mint A and the matching pair amount of mint B (computed by the SDK from the price range and current price),
+- credited the position with liquidity proportional to the range width.
+
+The narrower the range, the higher the capital efficiency. The trade-off is impermanent loss: the tighter the range, the more painful it gets when price drifts out of range. ±20% around the current price is a reasonable starting point for a stable-volatile pair like SOL/USDC; tighten or widen based on volatility.
+
+## Picking a fee tier
+
+| `FEE_TIER` | Use when |
+|---|---|
+| `0.0001` (1bp) | Stable/stable, very low impermanent loss expected |
+| `0.0005` (5bp) | Highly correlated assets (e.g. liquid-staked vs underlying) |
+| `0.0025` (25bp) | Standard token pair, blue-chip + stable |
+| `0.01` (1%) | Volatile or thin pair where IL risk is high |
+
+See [`user-flows/choosing-a-pool-type`](/user-flows/choosing-a-pool-type) for a full decision matrix.
+
+## Common errors
+
+- **`Pool already exists for this config`** — A CLMM pool already exists for this `(mintA, mintB, fee_tier)` triple. Look it up.
+- **`Insufficient funds for amount B`** — Your wallet has the requested amount of mint A but not the matching mint B. CLMM requires both sides to open a position when the price is inside the range.
+- **`Tick out of range`** — Your `lowerPrice` or `upperPrice` falls outside CLMM's representable price range (sqrt-price bounds). Use a more reasonable range relative to current price.
+
+## Caveats
+
+- **Position NFT is your only handle.** Lose the NFT (or transfer it), lose access to the position. Treat it like a key.
+- **Out-of-range positions earn no fees.** If price moves outside `[lowerPrice, upperPrice]`, your position is parked entirely in the now-cheaper asset and earns nothing until you rebalance.
+- **Tick array rent.** First position in a never-used tick array pays ~0.005 SOL of rent for that array. This rent goes to the array account, not Raydium.
+
+## Next
+
+- [`products/clmm/overview`](/products/clmm/overview) — full CLMM mechanics.
+- [`products/clmm/ticks-and-positions`](/products/clmm/ticks-and-positions) — the math behind ticks.
+- [`algorithms/impermanent-loss`](/algorithms/impermanent-loss) — quantifying CLMM IL amplification.
+- [`user-flows/create-clmm-pool`](/user-flows/create-clmm-pool) — the same flow via the Raydium UI.

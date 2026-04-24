@@ -1,0 +1,211 @@
+---
+title: "LaunchLab GlobalConfig"
+description: "Аккаунты конфигурации на уровне протокола, задающие параметры каждого запуска LaunchLab — ставки комиссий, минимальный объём поставки, потолки lock-rate, кошельки для миграции, управляющие выпуском, и схема индексации по кривым."
+---
+
+<Info>
+  **Эта страница переведена с помощью ИИ. За эталон принимается английская версия.**
+
+  [Открыть английскую версию →](/products/launchlab/global-config)
+</Info>
+
+<Info>
+  `GlobalConfig` — это аккаунт конфигурации **на уровне протокола**. Таких аккаунтов может быть несколько — каждый идентифицируется по ключу `(curve_type, index)` — и при вызове `Initialize` каждый запуск выбирает ровно один из них. Значения выбранного `GlobalConfig` становятся жёсткими ограничениями для параметров этого запуска. Для настройки на уровне платформы (ставка комиссии для конкретной платформы, допустимые формы кривых, распределение NFT при graduation) см. [`products/launchlab/platform-config`](/ru/products/launchlab/platform-config).
+</Info>
+
+## Что это такое
+
+`GlobalConfig` — это PDA, уникальный для пары `(curve_type, index)`, фиксирующий правила протокола, которым обязан следовать каждый запуск:
+
+- Допустимый тип кривой привязки (`curve_type`).
+- Ставка торговой комиссии, взимаемой кривой при каждой покупке и продаже.
+- Комиссия за миграцию, взимаемая при graduation.
+- Нижние границы для supply, lock rate, sell rate и migrate rate.
+- Quote mint (как правило, wrapped SOL или USDC) — актив, которым пользователи покупают токены.
+- Три кошелька на стороне протокола: владелец комиссии протокола, владелец комиссии за миграцию и два кошелька контроля миграции, авторизующие graduation в AMM v4 / CPMM.
+- Опциональный флаг (`requires_platform_auth`), ограничивающий, какие платформы могут использовать данный конфиг.
+
+Аккаунты `GlobalConfig` создаются и обновляются администратором программы LaunchLab (захардкоженный pubkey администратора, общий для всех программ Raydium на базе Anchor — см. [`reference/program-addresses`](/ru/reference/program-addresses)).
+
+## Структура
+
+```rust
+// states/config.rs
+pub const GLOBAL_CONFIG_SEED: &str = "global_config";
+
+#[account]
+pub struct GlobalConfig {
+    pub epoch:                   u64,         // recent_epoch tracker
+    pub curve_type:              u8,          // 0 = ConstantProduct, 1 = FixedPrice, 2 = LinearPrice
+    pub index:                   u16,         // discriminator within a curve_type
+    pub migrate_fee:             u64,         // SOL paid on graduation
+    pub trade_fee_rate:          u64,         // 1/1_000_000 of volume
+    pub max_share_fee_rate:      u64,         // 100 bps cap on platform share fee
+    pub min_base_supply:         u64,         // floor on Initialize supply (no decimals)
+    pub max_lock_rate:           u64,         // ceiling on vesting locked / supply
+    pub min_base_sell_rate:      u64,         // floor on base_supply_graduation / supply
+    pub min_base_migrate_rate:   u64,         // floor on tokens that seed the post-graduation pool
+    pub min_quote_fund_raising:  u64,         // floor on quote_reserve_target (with decimals)
+    pub quote_mint:              Pubkey,
+    pub protocol_fee_owner:      Pubkey,      // claims protocol fees via CollectFee
+    pub migrate_fee_owner:       Pubkey,      // claims migration fees via CollectMigrateFee
+    pub migrate_to_amm_wallet:   Pubkey,      // can sign MigrateToAmm
+    pub migrate_to_cpswap_wallet:Pubkey,      // can sign MigrateToCpswap
+    pub requires_platform_auth:  u8,          // 0/1 flag
+    pub padding_alignment:       [u8; 7],
+    pub padding:                 [u64; 15],
+}
+```
+
+Деривация PDA:
+
+```ts
+const [globalConfig] = PublicKey.findProgramAddressSync(
+  [
+    Buffer.from("global_config"),
+    Buffer.from(quoteMint.toBytes()),
+    Buffer.from([curveType]),
+    u16ToBytes(index),
+  ],
+  LAUNCHLAB_PROGRAM_ID,
+);
+```
+
+(Проверьте точный порядок seeds из on-chain аккаунта перед подписанием — источником истины является инструкция `create_config` программы.)
+
+## Семантика полей
+
+### `curve_type` и `index`
+
+Вместе эти поля уникально идентифицируют `GlobalConfig`. Для каждой пары `(curve_type, index)` существует один `GlobalConfig`:
+
+- `curve_type = 0` — кривая виртуального резерва с постоянным произведением (Constant-product). Используется по умолчанию и наиболее распространена.
+- `curve_type = 1` — кривая с фиксированной ценой (Fixed-price).
+- `curve_type = 2` — кривая с линейной ценой (Linear-price).
+
+`index` — это `u16`, позволяющий администратору публиковать несколько конфигураций для одного типа кривой (например, одну с более жёсткой комиссией, другую с более высоким минимальным объёмом привлечения quote). При `Initialize` запуск указывает пару `(curve_type, index)`, и программа загружает соответствующий `GlobalConfig`.
+
+### Комиссии
+
+- `trade_fee_rate` — выражается в `1/1_000_000` от объёма сделки. Применяется к каждой покупке и продаже на кривой. `protocol_fee_owner` получает свою долю через `CollectFee`.
+- `migrate_fee` — фиксированная комиссия в lamports (или единицах quote, в зависимости от конфигурации), взимаемая однократно при graduation. Получается `migrate_fee_owner` через `CollectMigrateFee`.
+- `max_share_fee_rate` — инициализируется значением `10_000` (100 bps). Ограничивает сверху **платформенную** долю комиссии из привязанного `PlatformConfig` (см. [`platform-config`](/ru/products/launchlab/platform-config)). Программа обеспечивает соблюдение условия `trade_fee_rate + max_share_fee_rate < RATE_DENOMINATOR_VALUE`.
+
+### Нижние границы supply и rate
+
+Эти нижние границы определяют, какие параметры формы кривой может выбрать запуск при `Initialize`. Если `CurveParams` создателя нарушает хотя бы одну из них, `Initialize` откатывается с ошибкой `InvalidInput`.
+
+- `min_base_supply` — минимальный `supply` (без десятичных знаков), который может задать кривая. По умолчанию `10_000_000`.
+- `max_lock_rate` — выражается в `1/1_000_000`; по умолчанию `300_000` (30%). Ограничивает вестинг: `total_locked_amount <= supply * max_lock_rate / 1_000_000`.
+- `min_base_sell_rate` — выражается в `1/1_000_000`; по умолчанию `200_000` (20%). Задаёт нижнюю границу для `base_supply_graduation / supply`.
+- `min_base_migrate_rate` — выражается в `1/1_000_000`; по умолчанию `200_000` (20%). Задаёт нижнюю границу числа токенов, оставшихся для формирования пула после graduation.
+- `min_quote_fund_raising` — минимальный `quote_reserve_target`, который может объявить запуск (с десятичными знаками). По умолчанию `30_000_000_000` единиц quote mint.
+
+### Quote mint и кошельки протокола
+
+- `quote_mint` — актив, которым пользователи покупают токены. Большинство запусков используют wrapped SOL (`So111…112`) или USDC (`EPjF…Dt1v`). Один `GlobalConfig` привязан к одному quote mint; запуски, которым нужен другой quote, обращаются к другой паре `(curve_type, index)`.
+- `protocol_fee_owner` — pubkey, подписывающий `CollectFee` и получающий накопленные комиссии протокола по всем запускам, привязанным к данному конфигу. Хранится on-chain; администратор может сменить его через `UpdateConfig`.
+- `migrate_fee_owner` — pubkey, подписывающий `CollectMigrateFee`.
+
+### Кошельки миграции
+
+Два пути graduation требуют разных подписантов:
+
+- `migrate_to_amm_wallet` — должен подписывать `MigrateToAmm`. Используется для запусков с `migrate_type = 0` (graduation в AMM v4 + OpenBook).
+- `migrate_to_cpswap_wallet` — должен подписывать `MigrateToCpswap`. Используется при `migrate_type = 1` (graduation в CPMM). Запуски на Token-2022 всегда используют этот путь.
+
+Как правило, эти кошельки находятся под управлением graduation-краулера Raydium, поэтому graduation происходит вскоре после достижения кривой порогового значения, а не по явному вызову создателя.
+
+### `requires_platform_auth`
+
+Флаг `u8` (`0` = любой может использовать этот конфиг; ненулевое значение = только платформы с действующим PDA `PlatformGlobalAccess` могут запускать против него). При установленном флаге каждый вызов `Initialize` против данного `GlobalConfig` должен включать соответствующий аккаунт `PlatformGlobalAccess`, подтверждающий, что платформа была предварительно авторизована через `CreatePlatformGlobalAccess` (инструкция только для администратора). Механику на стороне платформы см. в [`platform-config`](/ru/products/launchlab/platform-config).
+
+## Значения по умолчанию при инициализации
+
+При вызове `CreateConfig` программа заполняет многие поля захардкоженными значениями по умолчанию:
+
+```rust
+self.max_share_fee_rate     = 10_000;                  // 100 bps
+self.min_base_supply        = 10_000_000;              // no decimals
+self.max_lock_rate          = 300_000;                 // 30%
+self.min_base_migrate_rate  = 200_000;                 // 20%
+self.min_base_sell_rate     = 200_000;                 // 20%
+self.min_quote_fund_raising = 30_000_000_000;
+self.requires_platform_auth = 0;
+```
+
+Администратор явно задаёт `curve_type`, `index`, `migrate_fee`, `trade_fee_rate`, `quote_mint` и четыре pubkey кошельков при создании; последующие значения можно скорректировать через `UpdateConfig`.
+
+## Как запуск выбирает `GlobalConfig`
+
+При `Initialize` создатель передаёт:
+
+- `(curve_type, index)` — для выбора нужного PDA `GlobalConfig`.
+- `CurveParams` — описывающий форму кривой (`supply`, `total_base_sell`, `total_quote_fund_raising`, `migrate_type`).
+- `VestingParams` — описывающий заблокированный supply.
+- `MintParams` — для base mint.
+
+Программа проверяет:
+
+- `curve_type` совпадает с `global_config.curve_type`.
+- `supply >= global_config.min_base_supply`.
+- `total_locked_amount <= supply * max_lock_rate / 1_000_000`.
+- `total_base_sell >= supply * min_base_sell_rate / 1_000_000`.
+- `(supply − total_base_sell − total_locked_amount) >= supply * min_base_migrate_rate / 1_000_000` — то есть достаточно токенов для формирования пула после graduation.
+- `total_quote_fund_raising >= min_quote_fund_raising`.
+- Если `requires_platform_auth != 0`, включён действующий PDA `PlatformGlobalAccess`.
+
+После `Initialize` в `PoolState` запуска напрямую хранится pubkey `global_config`, поэтому привязка является постоянной.
+
+## Путь обновления
+
+`UpdateConfig` доступен только администратору и принимает пару `(param: u8, value: u64)`. Каждое значение `param` выбирает, какое поле изменить:
+
+| `param` | Изменяемое поле |
+|---------|-----------------|
+| 0 | `migrate_fee` |
+| 1 | `trade_fee_rate` |
+| 2 | `max_share_fee_rate` |
+| 3 | `min_base_supply` |
+| 4 | `max_lock_rate` |
+| 5 | `min_base_sell_rate` |
+| 6 | `min_base_migrate_rate` |
+| 7 | `min_quote_fund_raising` |
+
+Смена кошельков (`protocol_fee_owner`, `migrate_fee_owner`, `migrate_to_amm_wallet`, `migrate_to_cpswap_wallet`) использует отдельную форму аргумента с `Pubkey`; перед составлением транзакции администратора сверьтесь с исходным кодом `update_config` для точной таблицы диспетчеризации.
+
+`requires_platform_auth` переключается через `set_requires_platform_auth(bool)`.
+
+## Чтение `GlobalConfig` из клиента
+
+```ts
+import { Raydium } from "@raydium-io/raydium-sdk-v2";
+
+// Fetch by PDA derivation:
+const [configPda] = PublicKey.findProgramAddressSync(
+  [
+    Buffer.from("global_config"),
+    quoteMint.toBytes(),
+    Buffer.from([curveType]),
+    u16ToBytes(index),
+  ],
+  LAUNCHLAB_PROGRAM_ID,
+);
+
+const config = await raydium.launchpad.getGlobalConfig(configPda);
+console.log(config.tradeFeeRate, config.minQuoteFundRaising);
+```
+
+Для отображения в UI всех доступных конфигов используйте вспомогательный метод SDK `getAllGlobalConfigs` или запросите API endpoint LaunchLab, который их зеркалирует; число on-chain аккаунтов невелико (на практике — единицы).
+
+## Ссылки
+
+- [`products/launchlab/platform-config`](/ru/products/launchlab/platform-config) — оверлей на уровне платформы, дополнительно ограничивающий форму кривой.
+- [`products/launchlab/accounts`](/ru/products/launchlab/accounts) — полный граф аккаунтов для запуска.
+- [`products/launchlab/instructions`](/ru/products/launchlab/instructions) — инструкции `Initialize` и обновления.
+- [`reference/program-addresses`](/ru/reference/program-addresses) — pubkey администратора, ID программы, общие authorities.
+
+Источники:
+
+- `raydium-launch/programs/launchpad/src/states/config.rs` — структура `GlobalConfig` и `initialize`.
+- `raydium-launch/programs/launchpad/src/lib.rs` — `create_config`, `update_config`.

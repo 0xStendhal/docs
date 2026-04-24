@@ -1,0 +1,241 @@
+---
+title: "LaunchLab 베스팅"
+description: "잠긴 토큰, 클리프 및 선형 잠금 해제 일정, 수혜자별 VestingRecord 계정, 그리고 창작자와 플랫폼이 졸업 후 예약 공급량을 배분하는 데 사용하는 create / claim 명령어."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/products/launchlab/vesting)
+</Info>
+
+<Info>
+  베스팅은 LaunchLab 런치에서 **선택 사항**입니다. `Initialize` 시 `vesting_param.total_locked_amount = 0`으로 설정하면 아래 섹션은 적용되지 않습니다. 한 번 활성화되면 일정은 런치의 전체 기간 동안 고정되며, 클리프 및 잠금 해제 기간은 소급하여 변경할 수 없습니다.
+</Info>
+
+## 베스팅이 필요한 이유
+
+본딩 커브는 자금 조달 중에 `base_supply_graduation` 토큰을 판매하고, 나머지로 졸업 후 풀에 유동성을 공급합니다. 베스팅은 공급량에서 추가적인 일부를 떼어내 설정 가능한 클리프 기간 동안 잠근 다음, 하나 이상의 수혜자(일반적으로 창작자 팀, 어드바이저 또는 플랫폼 파트너)에게 선형적으로 지급합니다.
+
+실제 사용 사례:
+
+- **팀 배분.** 창작자가 창립 팀을 위해 공급량의 5%를 예약하고, 6개월 잠금 후 이후 12개월에 걸쳐 선형적으로 잠금 해제.
+- **플랫폼 배분.** 런치 플랫폼이 `CreatePlatformVestingAccount`를 통해 동일한 일정으로 목록에 올린 모든 토큰의 일부를 수령.
+- **어드바이저 / 기여자 지급.** 각자의 `VestingRecord` 계정을 가진 여러 수혜자가 각자의 청구 금액을 독립적으로 추적.
+
+잠긴 토큰은 커브에 진입하지 않으며 졸업 LP의 일부가 아닙니다. 각 수혜자가 `ClaimVestedToken`을 호출할 때까지 풀의 `base_vault`에 비활성 상태로 유지됩니다.
+
+## 일정 구조
+
+런치의 베스팅은 `Initialize` 시점에 한 번 기록되는 세 가지 숫자로 설명됩니다:
+
+| 필드 | 타입 | 의미 |
+|-------|------|---------|
+| `total_locked_amount` | `u64` | 모든 수혜자(창작자 + 플랫폼)에 걸쳐 잠긴 전체 기본 토큰의 합계. 바인딩 `GlobalConfig`에서 `total_locked_amount <= supply * max_lock_rate / 1_000_000`을 만족해야 합니다. |
+| `cliff_period` | `u64` (초) | 자금 조달 종료 후 토큰이 잠금 해제되기 전 대기 시간. |
+| `unlock_period` | `u64` (초) | 클리프 이후 선형 잠금 해제 기간. `0`은 클리프 종료 시 즉시 모든 것이 잠금 해제됨을 의미. |
+
+이 세 값은 `PoolState.vesting_schedule`(`VestingSchedule` 구조체)과 온체인 `start_time`에 저장되며, `start_time`은 자금 조달이 성공적으로 종료될 때(졸업 조건이 처음 충족될 때) 프로그램이 `block_time + cliff_period`로 기록합니다.
+
+```rust
+// states/pool.rs
+pub struct VestingSchedule {
+    pub total_locked_amount:     u64,
+    pub cliff_period:            u64,
+    pub unlock_period:           u64,
+    pub start_time:              u64,   // set by the program at fundraising end
+    pub allocated_share_amount:  u64,   // running sum of allocations to vesting records
+}
+```
+
+`allocated_share_amount`는 `CreateVestingAccount` / `CreatePlatformVestingAccount`를 통해 `VestingRecord` 계정에 이미 할당된 총 금액입니다. 이 값은 절대 `total_locked_amount`를 초과할 수 없습니다. 창작자가 과도하게 할당하면 다음 `CreateVestingAccount` 호출은 `InvalidTotalLockedAmount`로 되돌아갑니다.
+
+## 선형 잠금 해제 공식
+
+자금 조달이 종료된 후, 프로그램은 각 `VestingRecord`의 누적 잠금 해제 금액을 다음과 같이 계산합니다:
+
+```
+elapsed         = min(now, start_time + unlock_period) − start_time
+unlocked_amount = token_share_amount × elapsed / unlock_period
+```
+
+`unlock_period == 0`이면, 전체 `token_share_amount`가 `start_time`에 한 번에 청구 가능해집니다. 그렇지 않으면 커브는 `start_time`의 0에서 `start_time + unlock_period`의 `token_share_amount`까지 직선이며, 이후 `token_share_amount`로 상한이 설정됩니다.
+
+각 `ClaimVestedToken` 호출 시 전송되는 금액은 새로 재계산된 누적 잠금 해제 금액과 레코드의 실행 중인 `claimed_amount` 필드의 차이입니다.
+
+```
+delta_amount    = unlocked_amount − vesting_record.claimed_amount
+vesting_record.claimed_amount = unlocked_amount
+```
+
+`start_time` 이전의 청구는 `VestingNotStarted`로 되돌아갑니다. `start_time + unlock_period` 이후의 청구는 전체 나머지를 정산합니다.
+
+## 계정 구조
+
+### `VestingSchedule`
+
+`PoolState`에 인라인으로 저장됩니다. [`accounts`](/ko/products/launchlab/accounts)를 참조하세요.
+
+### `VestingRecord`
+
+수혜자별 레코드. PDA는 다음과 같이 파생됩니다:
+
+```
+seeds = [
+  b"pool_vesting",
+  pool_state.key(),
+  beneficiary.key(),
+]
+program = LaunchLab program
+```
+
+```rust
+// states/vesting.rs
+#[account]
+pub struct VestingRecord {
+    pub epoch:               u64,         // recent_epoch tracker
+    pub pool:                Pubkey,      // back-pointer to PoolState
+    pub beneficiary:         Pubkey,      // who can call ClaimVestedToken
+    pub claimed_amount:      u64,         // cumulative claimed
+    pub token_share_amount:  u64,         // total allocated to this beneficiary
+    pub padding:             [u64; 8],
+}
+```
+
+수혜자는 런치당 **하나**의 `VestingRecord`만 가질 수 있습니다. 동일한 런치에서 동일한 수혜자에게 다시 할당하면 PDA가 이미 존재하므로 되돌아갑니다.
+
+## 명령어
+
+### `CreateVestingAccount`
+
+창작자 전용. 새 `VestingRecord` PDA를 초기화하여 풀의 `total_locked_amount` 중 일부를 새 수혜자에게 할당합니다.
+
+**인수**
+
+```
+share_amount: u64    // tokens to assign to this beneficiary
+```
+
+**계정**
+
+| # | 이름 | W | S | 참고 |
+|---|------|---|---|-------|
+| 1 | `creator` | W | S | `pool_state.creator`와 일치해야 합니다; 새 계정의 렌트를 지불. |
+| 2 | `beneficiary` | W |   | 나중에 잠금 해제된 토큰을 수령. pubkey는 여기에 고정되며 변경 불가. |
+| 3 | `pool_state` | W |   | `vesting_schedule.allocated_share_amount`를 증가시키기 위해 변경. |
+| 4 | `vesting_record` | W |   | `init`; PDA `[b"pool_vesting", pool_state, beneficiary]`. |
+| 5 | `system_program` |   |   | 계정 생성에 필요. |
+
+**사전 조건**
+
+- `share_amount > 0`.
+- `pool_state.vesting_schedule.allocated_share_amount + share_amount <= total_locked_amount`.
+- `beneficiary` pubkey가 이 풀에 대한 기존 `VestingRecord`가 없어야 합니다.
+
+**사후 조건**
+
+- `vesting_record`가 `token_share_amount = share_amount`, `claimed_amount = 0`으로 초기화됨.
+- `pool_state.vesting_schedule.allocated_share_amount += share_amount`.
+
+**일반 오류** — `InvalidTotalLockedAmount`, `InvalidInput`.
+
+### `CreatePlatformVestingAccount`
+
+`CreateVestingAccount`의 플랫폼 관리자 변형. 플랫폼의 베스팅 지갑(`PlatformConfig.platform_vesting_wallet`에 저장됨)이 수혜자이며, 지분은 `PlatformConfig.platform_vesting_scale`로 제한됩니다.
+
+서명자는 `platform_config.platform_vesting_wallet`과 일치해야 합니다. 다른 계정은 `CreateVestingAccount`를 따릅니다. 플랫폼이 목록에 올리는 모든 런치에서 고정 베스팅 지분을 수령하도록 계약할 때 사용합니다.
+
+### `ClaimVestedToken`
+
+수혜자 전용. 풀의 `base_vault`에서 수혜자의 ATA로 새로 잠금 해제된 토큰을 전송합니다.
+
+**인수**
+
+없음 (프로그램이 일정에서 청구 금액을 계산합니다).
+
+**계정**
+
+| # | 이름 | W | S | 참고 |
+|---|------|---|---|-------|
+| 1 | `beneficiary` | W | S | `vesting_record.beneficiary`와 일치해야 합니다. |
+| 2 | `authority` |   |   | PDA `[b"vault_auth_seed"]`; 볼트 전송에 서명. |
+| 3 | `pool_state` | W |   | 일정 재검증이 필요한 경우에만 변경. |
+| 4 | `vesting_record` | W |   | `claimed_amount`가 업데이트됨. |
+| 5 | `base_vault` | W |   | 풀의 기본 토큰 볼트; 차감. |
+| 6 | `beneficiary_ata` | W |   | 잠금 해제된 토큰을 수령; `init_if_needed`. |
+| 7 | `base_mint` |   |   | 풀의 기본 민트. |
+| 8 | `token_program` |   |   | SPL Token 또는 Token-2022 프로그램. |
+| 9 | `associated_token_program` |   |   | 필요 시 ATA 생성용. |
+| 10 | `system_program` |   |   | 계정 생성에 필요. |
+
+**사전 조건**
+
+- `block_time >= pool_state.vesting_schedule.start_time` (그렇지 않으면 `VestingNotStarted`).
+- `pool_state.status == PoolStatus::Migrated` — 졸업이 이미 완료되어야 합니다. 졸업 전 호출은 되돌아갑니다.
+- 잠금 해제 금액 델타가 0보다 커야 합니다. 계산된 델타가 0인 no-op 호출은 되돌아갑니다.
+
+**사후 조건**
+
+- `vesting_record.claimed_amount`가 새 누적 잠금 해제 금액으로 진행됩니다.
+- `delta_amount`의 기본 토큰이 `beneficiary_ata`로 전송됩니다.
+
+**일반 오류** — `VestingNotStarted`, `NoAssetsToCollect`, `MathOverflow`.
+
+## 실제 예시
+
+런치 설정:
+
+- `supply = 1_000_000_000`
+- `total_locked_amount = 100_000_000` (공급량의 10%)
+- `cliff_period = 180 * 86400` (180일)
+- `unlock_period = 365 * 86400` (클리프 이후 1년 선형)
+
+창작자는 `Initialize` 직후 두 개의 `VestingRecord` 계정을 할당합니다:
+
+- 수혜자 A (팀): `share_amount = 70_000_000`
+- 수혜자 B (어드바이저): `share_amount = 30_000_000`
+
+`allocated_share_amount = 100_000_000`, `total_locked_amount`와 동일 — 추가 할당 불가.
+
+자금 조달이 `2027-01-01T00:00Z`에 완료됩니다. 프로그램은 `start_time = 2027-01-01 + 180일 = 2027-06-30`으로 설정합니다.
+
+`2027-09-30`(`start_time` 이후 90일)에 수혜자 A가 `ClaimVestedToken`을 호출합니다:
+
+```
+elapsed         = min(now, start_time + 365·86400) − start_time
+                = 90 · 86400
+unlocked_amount = 70_000_000 × (90 / 365) ≈ 17_260_274
+delta_amount    = 17_260_274 − 0 = 17_260_274
+```
+
+A의 지갑은 17.26M 기본 토큰을 수령합니다. `vesting_record.claimed_amount`는 17_260_274로 진행됩니다.
+
+6개월 후(`2028-03-31`, `start_time` 이후 270일), A가 다시 청구합니다:
+
+```
+unlocked_amount = 70_000_000 × (270 / 365) ≈ 51_780_822
+delta_amount    = 51_780_822 − 17_260_274 = 34_520_548
+```
+
+A는 추가로 34.52M 토큰을 수령합니다. `2028-06-30`(`unlock_period` 종료) 이후, 다음 청구에서 나머지 ~18.22M이 전송되고 `claimed_amount == token_share_amount`가 됩니다.
+
+## 엣지 케이스
+
+- **수혜자가 키를 분실한 경우.** `VestingRecord.beneficiary`의 pubkey만 `ClaimVestedToken`을 호출할 수 있는 서명자입니다. 복구 경로가 없습니다. 복구가 중요하다면 수혜자를 멀티시그로 설정하세요.
+- **Token-2022 전송 수수료.** 기본 민트가 전송 수수료 확장이 있는 Token-2022 민트인 경우, 수혜자는 전체 델타가 아닌 `delta_amount − transfer_fee`를 받습니다. 풀의 볼트는 여전히 총액을 전송된 것으로 기록합니다 — 차액은 민트의 withheld-fee 계정에 누적됩니다.
+- **풀이 졸업하지 않은 경우.** 졸업 전에 `ClaimVestedToken`을 호출하면 되돌아갑니다. 베스팅 클락은 자금 조달이 실제로 완료될 때만 시작됩니다; 중단된 런치(`start_time`을 설정하지 않음)는 잠긴 토큰을 볼트에서 접근 불가 상태로 남겨둡니다.
+- **과도한 할당 시도.** 프로그램은 모든 `CreateVestingAccount`에서 `allocated_share_amount <= total_locked_amount`를 강제합니다. 할당되지 않은 `total_locked_amount`의 나머지(있는 경우)는 **손실**됩니다 — 해당 토큰은 런치가 졸업하면 볼트에 영구적으로 남습니다. 의도하지 않는 한 전체 금액을 할당하세요.
+
+## 관련 링크
+
+- [`products/launchlab/accounts`](/ko/products/launchlab/accounts) — `VestingSchedule`을 포함한 전체 `PoolState` 구조.
+- [`products/launchlab/instructions`](/ko/products/launchlab/instructions) — 졸업 라이프사이클.
+- [`products/launchlab/platform-config`](/ko/products/launchlab/platform-config) — 플랫폼 할당을 위한 `platform_vesting_scale` 의미.
+- [`products/launchlab/global-config`](/ko/products/launchlab/global-config) — `total_locked_amount`를 제한하는 `max_lock_rate` 상한.
+
+출처:
+
+- `raydium-launch/programs/launchpad/src/states/vesting.rs` — `VestingRecord`.
+- `raydium-launch/programs/launchpad/src/states/pool.rs` — `VestingSchedule`, `VestingParams`, `is_vesting_started`, `vesting_end_time`.
+- `raydium-launch/programs/launchpad/src/instructions/create_vesting_account.rs`.
+- `raydium-launch/programs/launchpad/src/instructions/claim_vested_token.rs`.

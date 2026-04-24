@@ -1,0 +1,161 @@
+---
+title: "路由數學"
+description: "路由器本身不執行任何定價計算；每個 hop 委派給其池程式的曲線。多跳滑點會複利累積；CLMM hop 使用 limit_prices。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/routing/math)
+</Info>
+
+## 路由器不做任何計算
+
+路由程式**不實作任何定價邏輯**。它是一個純粹的協調器：接受路由、將帳戶傳遞給子程式，並串聯 token 流。
+
+每個 hop 依照其自身池程式的曲線進行定價：
+
+- **AMM v4 hop：** 使用常數乘積公式（`x · y = k`）搭配 OpenBook 混合定價。參見 [`products/amm-v4/math`](/zh-Hant/products/amm-v4/math)。
+- **CPMM hop：** 使用常數乘積公式搭配可設定的費用層級。參見 [`products/cpmm/math`](/zh-Hant/products/cpmm/math)。
+- **CLMM hop：** 使用集中流動性 tick 數學。參見 [`algorithms/clmm-math`](/zh-Hant/algorithms/clmm-math)。
+- **Stable hop：** 使用穩定幣兌換曲線處理同類資產。參見 [`products/stable/math`](/zh-Hant/products/stable/math)。
+
+路由器唯一的參與是：
+
+1. 透過 CPI 呼叫每個池的 swap 指令。
+2. 收集輸出金額。
+3. 將其作為下一個 hop 的輸入金額傳遞。
+4. 對照呼叫者的滑點限制檢查最終輸出。
+
+## 滑點複利
+
+在多跳路由中，每個 hop 的滑點會複利累積。hop 1 的小幅滑點在 hop 2 會變成更大的滑點，因為進入 hop 2 的交易量已經減少了。
+
+**範例：**
+
+```
+Route: USDC → SOL → STEP
+
+Pool 1 (USDC / SOL):
+  Input: 1000 USDC
+  Slippage: 1% (spot would give 0.5 SOL, but you get 0.495 SOL)
+  Output: 0.495 SOL
+
+Pool 2 (SOL / STEP):
+  Input: 0.495 SOL (already reduced)
+  Slippage: 1% (spot would give 495 STEP, but you get 490 STEP)
+  Output: 490 STEP
+
+Total effective slippage on USDC → STEP: 1.99%, not 1% + 1% = 2%.
+```
+
+當你提供 `minimum_amount_out` 時，路由器會對照這個全域限制檢查你的最終輸出。每個 hop 也會對照其本地費用結構檢查自身的 swap，但路由器不會在路由途中重新報價——你必須預先計算路由並納入足夠的滑點容忍度。
+
+## CLMM hop 與 limit_prices
+
+對於進入 CLMM 池的每個 hop，路由器會檢查池的當前 `sqrt_price_x64` 是否在指定範圍內。這些範圍以名為 `limit_prices` 的 `VecDeque<u128>` 傳遞：
+
+- 路由中每個 CLMM hop 對應一個 `sqrt_price_x64`。
+- `sqrt_price_x64` 是 CLMM 使用的基於 tick 的價格表示方式。定義請參見 [`algorithms/clmm-math`](/zh-Hant/algorithms/clmm-math)。
+- 路由器強制執行：
+
+```
+  sqrt_price_lower <= pool.sqrt_price_x64 <= sqrt_price_upper
+```
+
+對每個 CLMM hop 進行檢查，若價格超出範圍則拒絕 swap。
+
+### 指令變體與 limit_prices
+
+- **`SwapBaseInWithUserAccount`、`SwapBaseOutWithUserAccount`（Legacy，標籤 0 和 1）：** `limit_prices` VecDeque 是**必要的**。若任何 hop 是 CLMM 池，空的 deque 會以錯誤拒絕。你必須按順序為每個 CLMM hop 提供一個價格。
+
+- **`SwapBaseIn`、`SwapBaseOut`（Current，標籤 8 和 9）：** `limit_prices` VecDeque 是**可選的**。空的 deque 會被靜默忽略；不執行價格檢查。新程式碼應使用這些。
+
+### 建立 limit_prices
+
+對於有 M 個 CLMM hop 的路由，deque 應包含恰好 M 個條目。按 hop 順序排列：
+
+```
+limit_prices = [
+  sqrt_price_for_first_clmm_hop,
+  sqrt_price_for_second_clmm_hop,
+  ...
+]
+```
+
+### 何時檢查 limit_prices
+
+`sqrt_price_x64` 是池當前價格的快照。隨著 swap 執行，它會持續變化。你應該：
+
+1. 從鏈上獲取池的當前狀態。
+2. 計算可接受的範圍（例如，當前價格的 ±0.5%）。
+3. 將這些範圍編碼到 `limit_prices` 中。
+4. 將範圍包含在你的路由器指令中。
+
+如果池的價格在交易落鏈前超出你的範圍，路由器將拒絕它。
+
+## 費用處理
+
+每個池根據其設定收取自己的費用：
+
+- **AMM v4：** 0.25%（固定），在 LP、協議和基金之間分配。
+- **CPMM：** 每個 `AmmConfig` 可設定（預設 0.25%，分配比例因層級而異）。
+- **CLMM：** 每個池可設定，從輸入金額中扣除。
+- **Stable：** 與 AMM v4 相同，0.25% 分配。
+
+路由器**不收取自己的費用**。所有費用處理均委派給每個子池。來自 hop N 的輸出已扣除該 hop 的費用。
+
+參見各個池的費用文件：
+
+- [`products/amm-v4/fees`](/zh-Hant/products/amm-v4/fees)
+- [`products/cpmm/fees`](/zh-Hant/products/cpmm/fees)
+- [`products/clmm/fees`](/zh-Hant/products/clmm/fees)（如有）
+- [`products/stable/fees`](/zh-Hant/products/stable/fees)（如有）
+
+## 多跳記帳範例
+
+假設你透過兩個各收 0.25% 費用的常數乘積池路由 USDC → SOL → STEP：
+
+```
+Input: 1000 USDC
+Pool 1 (USDC/SOL):
+  Fee taken: ceil(1000 * 0.25%) = 2.5 USDC
+  Net input to curve: 997.5 USDC
+  Curve output (before slippage): 0.5 SOL
+  Slippage margin: assume 1%, so you get ~0.495 SOL
+
+Pool 2 (SOL/STEP):
+  Input: 0.495 SOL
+  Fee taken: ceil(0.495 * 0.25%) ≈ 0.001 SOL
+  Net input to curve: 0.494 SOL
+  Curve output: ~494 STEP
+  Slippage margin: 1%, so you get ~489 STEP
+
+Final output: ~489 STEP
+```
+
+路由器驗證：
+
+```
+489 >= minimum_amount_out  // specified by caller
+```
+
+若為 false，整個路由以原子方式失敗。
+
+## 精度考量
+
+與所有 Solana 程式一樣，路由器使用整數運算：
+
+- 所有金額均為 `u64`（lamports 或 token 最小單位）。
+- 曲線計算在需要時使用 `u128` 中間值以避免溢位。
+- 四捨五入慣例取決於子程式。路由器不會重新四捨五入。
+
+如果某個 hop 因極端價格比率而產生零金額（例如，在 1B:1 的池上 swap 1 lamport），路由器會將該零值傳遞給下一個 hop，下一個 hop 可能因不足而拒絕它。參見各個池的錯誤代碼。
+
+## 接下來的步驟
+
+- [`products/amm-v4/math`](/zh-Hant/products/amm-v4/math) — 常數乘積數學。
+- [`products/cpmm/math`](/zh-Hant/products/cpmm/math) — 搭配 Token-2022 的 CPMM 常數乘積。
+- [`algorithms/clmm-math`](/zh-Hant/algorithms/clmm-math) — 集中流動性定價。
+- [`products/stable/math`](/zh-Hant/products/stable/math) — 穩定幣兌換曲線。
+- [`products/routing/code-demos`](/zh-Hant/products/routing/code-demos) — 路由前報價的範例。

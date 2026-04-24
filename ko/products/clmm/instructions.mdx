@@ -1,0 +1,334 @@
+---
+title: "CLMM 명령어"
+description: "완전한 CLMM 명령어 참조: 풀 생명주기, 포지션 관리, 스왑, 보상 스트림."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/products/clmm/instructions)
+</Info>
+
+<Info>
+  이 페이지는 [`products/clmm/accounts`](/ko/products/clmm/accounts) (계정 구조 설명)와 [`products/clmm/math`](/ko/products/clmm/math) (수학 설명)와 함께 참조하세요. 인자 및 계정 순서에 대한 공식 문서이며, 구체적인 바이트 레이아웃은 IDL에서 확인하세요.
+</Info>
+
+## 명령어 목록
+
+| 그룹 | 명령어 | 비고 |
+|-------|-------------|-------|
+| 관리자 | `CreateAmmConfig` | 새로운 수수료 티어를 정의합니다. |
+| 관리자 | `UpdateAmmConfig` | 기존 티어의 요율을 변경합니다. |
+| 관리자 | `UpdatePoolStatus` | 풀의 운영을 일시 중지/재개합니다. |
+| 관리자 | `CreateSupportMintAssociated` | CLMM 풀에서 사용할 Token-2022 mint 확장 설정을 허용 목록에 추가합니다. |
+| 관리자 | `CreateOperationAccount` | 프로그램 수준의 운영 계정을 초기화합니다 (최초 1회). |
+| 관리자 | `UpdateOperationAccount` | 운영 계정 화이트리스트를 수정합니다. |
+| 풀 | `CreatePool` | `AmmConfig`에 바인딩된 CLMM 풀을 초기화합니다. |
+| 포지션 | `OpenPosition` / `OpenPositionV2` / `OpenPositionWithToken22Nft` | 포지션 NFT를 발행합니다. `OpenPositionV2`는 V1을 대체하며 (bitmap-extension 슬롯이 포함된 새로운 계정 레이아웃), `OpenPositionWithToken22Nft`는 포지션 NFT를 SPL Token 대신 Token-2022로 발행합니다. 새 코드는 V2 또는 Token-2022 변형을 사용해야 합니다. |
+| 포지션 | `IncreaseLiquidity` / `IncreaseLiquidityV2` | 기존 포지션에 유동성을 추가합니다. |
+| 포지션 | `DecreaseLiquidity` / `DecreaseLiquidityV2` | 유동성을 제거하고 발생한 수수료를 수집합니다. |
+| 포지션 | `ClosePosition` | NFT를 소각하고 `PersonalPositionState`를 닫습니다. |
+| 포지션 | `CloseProtocolPosition` | 관리자: 참조하던 모든 `PersonalPosition` 레코드가 닫힌 후 `ProtocolPositionState` PDA를 폐기합니다. |
+| 스왑 | `Swap` / `SwapV2` | 고정 유동성 스왑; V2는 Token-2022 vault 지원을 추가합니다. |
+| 스왑 | `SwapRouterBaseIn` | 멀티홉, 라우터에서 사용됩니다. |
+| 수수료 | `CollectProtocolFee` | 프로토콜 수수료의 관리자 수집. |
+| 수수료 | `CollectFundFee` | 펀드 수수료의 관리자 수집. |
+| 보상 | `InitializeReward` | 풀에 새 보상 스트림을 추가합니다. |
+| 보상 | `SetRewardParams` | 기존 보상의 방출 속도/종료 시간을 변경합니다. |
+| 보상 | `UpdateRewardInfos` | 현재 시간까지의 보상 증가분을 정산합니다 (스왑 또는 포지션 변경 시 호출됨). |
+| 보상 | `TransferRewardOwner` | 보상 스트림을 설정하거나 보충할 수 있는 권한을 이전합니다. |
+| 보상 | `CollectRemainingRewards` | 보상 스트림의 `end_time` 이후, 할당되지 않은 토큰을 펀더에게 반환합니다. |
+| 유틸리티 | `InitTickArray` | tick-array 계정을 초기화합니다 (`OpenPosition`과 함께 번들로 자주 사용됩니다). |
+
+대부분의 관리자 전용 명령어(`CreateAmmConfig`, `UpdateAmmConfig`, `UpdatePoolStatus`, `CreateSupportMintAssociated`, `CreateOperationAccount`, `UpdateOperationAccount`, `CloseProtocolPosition`)는 프로그램에 하드코딩된 `admin` pubkey로 제한됩니다. 보상 스트림 관리자 명령어(`TransferRewardOwner`, `CollectRemainingRewards`)는 프로그램 관리자가 아닌 보상 펀더로 제한됩니다.
+
+V2 접미사는 "vault/NFT에서 Token-2022를 지원하며, bitmap-extension 슬롯이 필요함"을 의미합니다. SDK는 새 풀에 기본적으로 V2를 선택합니다.
+
+## `CreatePool`
+
+**인자**
+
+```
+sqrt_price_x64: u128           // initial price
+open_time:      u64            // swaps rejected before this time
+```
+
+**계정 (요약)**
+
+| # | 이름 | W | S | 비고 |
+|---|------|---|---|-------|
+| 1 | `pool_creator` | W | S | |
+| 2 | `amm_config` |   |   | 선택된 수수료 티어. |
+| 3 | `pool_state` | W |   | 여기서 `init`. |
+| 4 | `token_mint_0` |   |   | 정렬됨. |
+| 5 | `token_mint_1` |   |   | |
+| 6 | `token_vault_0` | W |   | 여기서 `init`, pool authority PDA 소유. |
+| 7 | `token_vault_1` | W |   | |
+| 8 | `observation_state` | W |   | 여기서 `init`. |
+| 9 | `tick_array_bitmap_extension` | W |   | 여기서 `init` (V2). |
+| 10 | `token_program` |   |   | |
+| 11 | `token_program_2022` |   |   | |
+| 12 | `system_program`, `rent` |   |   | |
+
+**사전 조건**
+
+- `token_mint_0 < token_mint_1` (바이트 순서 기준).
+- `amm_config.disable_create_pool == false`.
+- Mint가 Token-2022 확장 허용 목록에 의해 거부되지 않음.
+
+**사후 조건**
+
+- `pool_state.sqrt_price_x64 = sqrt_price_x64`, `tick_current = floor(log_{1.0001}(price))`.
+- `pool_state.liquidity = 0` (아직 포지션 없음).
+
+## `OpenPositionV2` / `OpenPositionWithToken22Nft`
+
+기존 풀에 새 포지션을 생성합니다.
+
+**인자**
+
+```
+tick_lower_index: i32
+tick_upper_index: i32
+tick_array_lower_start_index: i32
+tick_array_upper_start_index: i32
+liquidity:  u128              // desired L (or 0 to use amounts below)
+amount_0_max: u64
+amount_1_max: u64
+with_metadata: bool           // write NFT metadata (Metaplex)
+base_flag: Option<bool>       // true = fit to amount0; false = fit to amount1
+```
+
+**계정 (요약)**
+
+| # | 이름 | W | S |
+|---|------|---|---|
+| 1 | `payer` | W | S |
+| 2 | `position_nft_owner` |   |   |
+| 3 | `position_nft_mint` | W | S (keypair) |
+| 4 | `position_nft_account` | W |   | NFT에 대한 소유자의 ATA. |
+| 5 | `metadata_account` | W |   | Metaplex (선택, `with_metadata`인 경우). |
+| 6 | `pool_state` | W |   |
+| 7 | `protocol_position` | W |   | 이 범위에 첫 포지션이면 생성됨. |
+| 8 | `tick_array_lower` | W |   | 초기화되지 않은 경우 생성됨. |
+| 9 | `tick_array_upper` | W |   | 동일. |
+| 10 | `personal_position` | W |   | 여기서 생성됨. |
+| 11 | `token_account_0`, `token_account_1` | W |   | 사용자 소스 ATA. |
+| 12 | `token_vault_0`, `token_vault_1` | W |   | |
+| 13 | `rent`, `system_program`, `token_program` |   |   | |
+| 14 | `associated_token_program` |   |   | |
+| 15 | `metadata_program` |   |   | 선택. |
+| 16 | `token_program_2022` |   |   | V2. |
+| 17 | `vault_0_mint`, `vault_1_mint` |   |   | V2. |
+| 18 | `tick_array_bitmap_extension` | W |   | V2 (접촉 시). |
+
+**수학** — [`products/clmm/math`](/ko/products/clmm/math) 참조. `base_flag`에 따라 프로그램은 `liquidity` 또는 `(amount_0_max, amount_1_max)`를 실제 `L`과 실제 소비된 토큰 수량으로 변환합니다.
+
+**사전 조건**
+
+- `tick_lower < tick_upper`, 둘 다 `pool.tick_spacing`의 배수이며, `[MIN_TICK, MAX_TICK]` 범위 내.
+- 필요한 tick 배열이 전달되고 초기화되어 있어야 함 (또는 트랜잭션 내에서 `InitTickArray` CPI를 통해 여기서 생성).
+- 사용자는 소스 ATA에 최소 `amount_0_max` 및 `amount_1_max`를 보유해야 함.
+
+**사후 조건**
+
+- `personal_position`이 존재하며, `liquidity` 설정, `fee_growth_inside_last` 스냅샷 저장.
+- `protocol_position.liquidity += L` 및 수수료 증가 스냅샷 업데이트.
+- `tick_lower` 및 `tick_upper`의 Tick 배열 항목 업데이트 (`liquidity_gross += L`, `liquidity_net ± L`).
+- 포지션이 범위 내인 경우 `pool_state.liquidity += L` (`tick_lower ≤ tick_current < tick_upper`).
+
+**일반적인 오류** — `InvalidTickIndex`, `NotApproved`, `ZeroAmountSpecified`, `TransactionTooLarge` (tick 배열이 너무 많은 경우).
+
+## `IncreaseLiquidityV2`
+
+이미 열린 포지션에 유동성을 추가합니다.
+
+**인자**
+
+```
+liquidity: u128
+amount_0_max: u64
+amount_1_max: u64
+base_flag: Option<bool>
+```
+
+**계정** — NFT mint를 제외한 `OpenPosition`과 동일 (포지션이 이미 존재하며, NFT는 1개의 토큰을 보유한 소유자의 ATA로 전달됨).
+
+**효과**
+
+- 사용자 → vault로 `amount_0_actual` / `amount_1_actual` 이전.
+- `personal_position.liquidity`, `protocol_position.liquidity`, `pool_state.liquidity`를 증가시킴 (범위 내인 경우).
+- **마지막 터치 이후 발생한 수수료와 보상을 수집**하여 `tokens_fees_owed_{0,1}` / `reward_amount_owed`에 적립. 이 금액은 증가 시가 아닌 `DecreaseLiquidity` 또는 `CollectReward` 시에만 지급됩니다.
+
+## `DecreaseLiquidityV2`
+
+포지션에서 유동성을 제거합니다.
+
+**인자**
+
+```
+liquidity: u128
+amount_0_min: u64
+amount_1_min: u64
+```
+
+**계정** — `IncreaseLiquidity`와 동일한 구조.
+
+**효과**
+
+- 현재 `sqrt_price_x64`를 기준으로 제거된 `L`에 대한 `(amount_0, amount_1)`를 계산합니다.
+- `IncreaseLiquidity`와 동일하게 마지막 터치 이후 발생한 수수료/보상을 정산합니다.
+- vault에서 사용자에게 `amount_0 + fees_owed_0` 및 `amount_1 + fees_owed_1`를 이전합니다.
+- 유동성 카운터를 감소시키며, 새 `personal_position.liquidity == 0`이면 `ClosePosition`이 가능합니다.
+
+**슬리피지** — `amount_0_min` 및 `amount_1_min`은 출력 측 Token-2022 이전 수수료를 차감한 후 사용자가 허용하는 최솟값입니다.
+
+## `ClosePosition`
+
+포지션 NFT를 소각하고 `PersonalPositionState`를 닫습니다.
+
+**사전 조건**
+
+- `personal_position.liquidity == 0`.
+- `tokens_fees_owed_{0,1} == 0`.
+- 모든 보상 카운터 `reward_amount_owed == 0`.
+
+(즉, 모든 것을 수집하고 먼저 zero까지 감소시켜야 합니다.)
+
+**효과**
+
+- NFT를 소각합니다.
+- NFT mint 계정과 `personal_position` 계정을 닫고, `payer`에게 임대료를 환불합니다.
+
+## `SwapV2`
+
+유동성 곡선을 따라 이동하며, `is_base_input`에 따라 정확한 입력 *또는* 정확한 출력을 처리합니다.
+
+**인자**
+
+```
+amount: u64                  // input if is_base_input=true, output otherwise
+other_amount_threshold: u64  // min out or max in
+sqrt_price_limit_x64: u128   // hard bound; 0 ⇒ unbounded
+is_base_input: bool
+```
+
+**계정 (요약)**
+
+| # | 이름 | W | S | 비고 |
+|---|------|---|---|-------|
+| 1 | `payer` |   | S | |
+| 2 | `amm_config` |   |   | |
+| 3 | `pool_state` | W |   | |
+| 4 | `input_token_account` | W |   | |
+| 5 | `output_token_account` | W |   | |
+| 6 | `input_vault` | W |   | |
+| 7 | `output_vault` | W |   | |
+| 8 | `observation_state` | W |   | |
+| 9 | `token_program` |   |   | |
+| 10 | `token_program_2022` |   |   | V2. |
+| 11 | `memo_program` |   |   | V2 (일부 Token-2022 경로에 필요). |
+| 12 | `input_vault_mint`, `output_vault_mint` |   |   | V2. |
+| 13 | `tick_array_bitmap_extension` (선택) | W |   | 스왑이 확장 영역으로 진입하는 경우. |
+| 14+ | `tick_array` (나머지) | W |   | 예상 이동 범위를 포함하기에 충분한 배열. |
+
+호출자는 예상 스왑 이동을 포함하는 tick 배열의 순위 목록을 전달하며, 프로그램은 필요한 만큼 사용합니다. SDK는 `PoolUtils.computeAmountOutFormat` 또는 API의 quote 엔드포인트를 통해 이 목록을 계산합니다.
+
+**사전 조건**
+
+- `pool_state.status`가 스왑을 허용함.
+- `now >= open_time`.
+- `sqrt_price_limit_x64`가 방향에 따라 `sqrt_price_x64`의 올바른 쪽에 있음.
+
+**일반적인 오류** — `ExceededSlippage`, `SqrtPriceLimitOverflow`, `TickArrayNotFound`, `LiquidityInsufficient`.
+
+## `CollectProtocolFee` / `CollectFundFee`
+
+CPMM의 `CollectProtocolFee` / `CollectFundFee`와 동일한 구조입니다. 서명자는 `AmmConfig.owner` / `AmmConfig.fund_owner`와 일치해야 합니다. 풀의 vault에서 수신자에게 누적된 프로토콜/펀드 수수료를 수집하고, 해당 `PoolState.protocol_fees_*` / `fund_fees_*` 필드를 0으로 초기화합니다.
+
+## `InitializeReward`
+
+풀에 새 보상 스트림을 추가합니다. 최대 3개의 스트림이 동시에 활성화될 수 있습니다.
+
+**인자**
+
+```
+open_time:     u64
+end_time:      u64
+emissions_per_second_x64: u128   // Q64.64
+```
+
+**계정**
+
+| # | 이름 | W | S |
+|---|------|---|---|
+| 1 | `reward_funder` | W | S |
+| 2 | `funder_token_account` | W |   |
+| 3 | `amm_config` |   |   |
+| 4 | `pool_state` | W |   |
+| 5 | `operation_state` |   |   | 보상 생성을 제한하는 CLMM 운영 상태 PDA. |
+| 6 | `reward_token_mint` |   |   |
+| 7 | `reward_token_vault` | W |   | 여기서 `init`. |
+| 8 | `reward_token_program` |   |   |
+| 9 | `system_program`, `rent` |   |   |
+
+**사전 조건**
+
+- 풀에 현재 활성화된 스트림이 3개 미만.
+- 펀더가 이 명령어의 일부로 `total_emission = emissions_per_second × (end_time − open_time)` 만큼의 보상 토큰을 vault에 예치.
+- `operation_state`에 따른 허용 목록 보상 mint.
+
+## `SetRewardParams`
+
+기존 보상 스트림의 종료 시간을 연장하거나, 보충하거나, 방출 속도를 변경합니다. 일반적으로 풀 생성자 또는 Raydium 멀티시그에 의해 호출됩니다. 온체인 제약 조건: `end_time`을 연장하거나 방출량을 늘릴 수 있지만, 소급하여 줄일 수는 없습니다. `operation_state`의 소유자 목록을 확인하세요.
+
+## `UpdateRewardInfos`
+
+순수 회계 처리 — `emissions_per_second × Δt / liquidity`를 곱하여 현재 시간까지 `reward_growth_global_x64`를 정산합니다. 모든 유동성 관련 명령어 내부에서 호출됩니다. 외부 액터(UI, 크랭크)가 이를 트리거하고 싶은 경우를 위해 독립 명령어로 노출됩니다.
+
+## `CollectReward`
+
+포지션 소유자가 발생한 보상 토큰을 청구합니다.
+
+**계정**
+
+| # | 이름 | W | S |
+|---|------|---|---|
+| 1 | `nft_owner` |   | S |
+| 2 | `nft_account` |   |   | 포지션 NFT를 보유한 소유자의 ATA. |
+| 3 | `personal_position` | W |   |
+| 4 | `pool_state` | W |   |
+| 5 | `protocol_position` | W |   |
+| 6 | `reward_token_vault` | W |   |
+| 7 | `recipient_token_account` | W |   |
+| 8 | `token_program` |   |   |
+| 9 | `token_program_2022` |   |   |
+
+**효과**
+
+- 보상 증가분을 정산합니다 (수수료와 동일한 패턴).
+- 발생한 금액을 수신자 ATA로 이전하고 `reward_amount_owed[i]`를 0으로 초기화합니다.
+
+## 상태 변경 매트릭스
+
+| 명령어 | `pool.liquidity` | `pool.fee_growth_global` | `pool.reward_growth_global` | `personal_position.liquidity` | Tick 배열 |
+|-------------|------------------|---------------------------|------------------------------|--------------------------------|------------|
+| `CreatePool` | 0 | 0 | — | — | — |
+| `OpenPosition` | 범위 내이면 + | — | — | 신규 | liquidity_gross/net 추가 |
+| `IncreaseLiquidity` | 범위 내이면 + | 발생분 정산 | 발생분 정산 | + | 조정 |
+| `DecreaseLiquidity` | 범위 내이면 − | 발생분 정산 | 발생분 정산 | − | 조정 |
+| `ClosePosition` | — | — | — | 소멸 | — |
+| `SwapV2` | 크로싱 시 ± | + | — | — | 크로스 & 외부 플립 |
+| `UpdateRewardInfos` | — | — | + | — | — |
+| `CollectReward` | — | — | 발생분 정산 | — | — |
+
+## 다음 단계
+
+- [`products/clmm/code-demos`](/ko/products/clmm/code-demos) — 실행 가능한 TypeScript 샘플.
+- [`products/clmm/fees`](/ko/products/clmm/fees) — 수수료 및 보상 발생에 대한 세부 정보.
+- [`reference/error-codes`](/ko/reference/error-codes) — 완전한 CLMM Anchor 오류 테이블.
+
+출처:
+
+- [`raydium-io/raydium-clmm` — `programs/amm/src/instructions`](https://github.com/raydium-io/raydium-clmm)
+- Raydium SDK v2 — `@raydium-io/raydium-sdk-v2`

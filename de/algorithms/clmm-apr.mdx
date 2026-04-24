@@ -1,0 +1,160 @@
+---
+title: "CLMM APR schätzen"
+description: "Wie Raydium die auf CLMM-Pools angezeigten APR-Werte berechnet, wie du deinen eigenen APR für eine hypothetische Range vor dem Eröffnen einer Position schätzt und welche Sonderfälle den Trailing-APR irreführend machen."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/algorithms/clmm-apr)
+</Info>
+
+<Info>
+  Der **auf der Raydium-UI angezeigte APR** für einen CLMM-Pool ist der realisierte Gebühren-APR der **in-range Liquidität** der letzten 24 Stunden, hochgerechnet auf ein Jahr. Es ist nicht der APR, den *deine Position* erzielt hätte – das hängt von deiner Range, deiner Zeit in der Range und deinem Anteil an der während des Handelsfensters aktiven Liquidität ab.
+</Info>
+
+## Die Hauptformel
+
+Für einen CLMM-Pool wird der auf Raydium angezeigte tägliche Gebühren-APR wie folgt berechnet:
+
+```
+apr_24h = (fees_24h / tvl_in_range_24h) · 365
+```
+
+Dabei gilt:
+
+- `fees_24h` ist die Summe der LP-seitigen Swap-Gebühren, die in den letzten 24 Stunden angefallen sind (in USD).
+- `tvl_in_range_24h` ist der zeitgewichtete durchschnittliche USD-Wert der Liquidität, die während des Zeitfensters **in range** war.
+
+Der Nenner unterscheidet den CLMM-APR vom CPMM-APR. CPMM verwendet den gesamten Pool-TVL, weil jeder Dollar stets beiträgt. CLMM verwendet nur die in-range Teilmenge, weil außerhalb der Range befindliche Dollars nichts verdienen.
+
+## Dein tatsächlicher APR
+
+Der Headline-APR ist eine Statistik des Pools, nicht deiner Position. Dein APR hängt von vier Multiplikatoren ab:
+
+```
+your_APR = headline_APR
+         · (your_in_range_fraction / pool_in_range_fraction)     # concentration bonus
+         · time_in_range                                          # range discipline
+         · (1 − transfer_fee_haircut)                             # token-2022 tax
+         · compounding_factor                                     # if you auto-restake
+```
+
+- **Concentration Bonus.** Wenn deine Range enger ist als der pool-weite Durchschnitt, hat jeder aktive Tick mehr von deiner Liquidität pro Dollar als der durchschnittliche LP. Enger = größerer Bonus (und proportional größere IL-Verstärkung).
+- **Time in Range.** Wenn du nur 40% der Zeit in der Range bist, multipliziere mit 0,40.
+- **Transfer-Fee-Abzug.** Bei Token-2022-Mints mit Transfer-Fees bleibt bei jeder Gebühreneinziehung durch den Transfer selbst ein Bruchteil auf der Strecke.
+- **Compounding.** Wenn du `collectFee` ausführst und wöchentlich wieder in dieselbe Range deployest, beträgt der effektive APR ca. `(1 + daily_APR)^365 − 1`. Ohne Compounding ist er linear.
+
+### Beispielrechnung
+
+Angenommen, ein SOL/USDC-CLMM-Pool hat:
+
+- 24h-Volumen: \$120M
+- Gebührentier: 0,05% (LP-Anteil 88% der Gebühren nach Protokollabzug)
+- Gesamt-TVL: \$40M
+- In-Range-TVL: \$18M (45% des Pools befinden sich aktuell in der Range)
+
+```
+fees_24h = 120M · 0.0005 · 0.88 = $52,800
+apr_24h  = (52,800 / 18,000,000) · 365 = 107%
+```
+
+Die Raydium-UI zeigt **107% APR** für den Pool an. (Dieses Beispiel verwendet einen tiefen, volumenreichen Pool, um die Zahlen greifbar zu machen; typische CLMM-Pools zeigen APR-Werte zwischen 10% und 50%, volumenarme Pools deutlich unter 10%.)
+
+Du überlegst nun, eine Position zu eröffnen:
+
+- Deine Range: eng genug, dass du die 2-fache durchschnittliche Konzentration hast.
+- Erwartete Zeit in der Range: 70% (du wirst wöchentlich prüfen).
+- Keine Token-2022-Gebühren. Kein Auto-Compounding.
+
+```
+your_APR ≈ 107% · 2 · 0.70 = 150%
+```
+
+Das ist eine Schätzung, keine Garantie. Das realisierte Volumen kann sich innerhalb einer Woche halbieren oder verdoppeln.
+
+## Warum Trailing-APR ein nachlaufendes Signal ist
+
+Der CLMM-APR bewegt sich **schneller** als der CPMM-APR, weil sich der In-Range-TVL-Nenner schnell verändert:
+
+- Eine große Preisbewegung drängt Teile von Positionen aus der Range, was den Nenner schrumpft. Der verbleibende In-Range-TVL erscheint plötzlich „höherer APR" – aber nur weil Wettbewerber ausgestiegen sind, und typischerweise fällt das Volumen dabei ebenfalls.
+- Ein Pool, der ein neues ATH erreicht, kann vorübergehend für eine Stunde 500–1000% APR zeigen, da die meisten Positionen für niedrigere Preise kalibriert waren und nur wenige aggressive LPs in der Range verbleiben.
+- Sobald sich der Markt stabilisiert, balancieren LPs neu aus und der APR mean-revertiert.
+
+Faustregeln:
+
+- **Ignoriere Sub-24h-APR.** Zu viel Rauschen.
+- **Bevorzuge 7-Tage- und 30-Tage-Fenster.** Raydium stellt beides über [`GET /pools/info/ids`](/de/sdk-api/rest-api) bereit – Felder `week.apr` und `month.apr`.
+- **Backteste deine spezifische Range** anhand historischer Volumen- und Preisdaten, bevor du bedeutendes Kapital einsetzt.
+
+## Wie die Mathematik funktioniert (einzelner Tick-Schritt)
+
+Innerhalb eines einzelnen Ticks verhält sich der CLMM wie ein CPMM mit der Liquiditätsmenge `L`, die in diesem Tick aktiv ist. Gebühren akkumulieren in `fee_growth_global_X` und `fee_growth_global_Y` pro Liquiditätseinheit. Für eine Position mit Liquidität `Lₚ`, die Tick-Ranges `[i_lo, i_hi]` überspannt:
+
+```
+fees_earned_X = Lₚ · (fee_growth_inside_X(i_lo, i_hi, now) − fee_growth_inside_X(i_lo, i_hi, t_open))
+fees_earned_Y = Lₚ · (fee_growth_inside_Y(i_lo, i_hi, now) − fee_growth_inside_Y(i_lo, i_hi, t_open))
+```
+
+Dabei subtrahiert `fee_growth_inside` das Gebührenwachstum unterhalb von `i_lo` und oberhalb von `i_hi` vom globalen Akkumulator. Details unter [`algorithms/clmm-math`](/de/algorithms/clmm-math).
+
+Um *erwartete* Gebühren über einen zukünftigen Zeitraum für eine geplante Range zu berechnen, schätze:
+
+```
+expected_fees_per_day = Σ_ticks_in_range (volume_at_tick · fee_rate · your_share_at_tick)
+```
+
+Raydiums SDK stellt `getEstimateAprFromPositionAndPool` bereit, das diese Schätzung anhand des jüngsten Volumen-pro-Tick-Histogramms durchführt.
+
+## SDK-Hilfsfunktion
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+
+const raydium = await Raydium.load({ owner, connection });
+const pool = await raydium.clmm.getPoolInfoFromRpc({ poolId });
+
+const apr = await raydium.clmm.estimatedApr({
+  poolInfo: pool.poolInfo,
+  poolKeys: pool.poolKeys,
+  tickLower: -100,   // your intended range
+  tickUpper:  100,
+  volumeUsd24h: pool.poolInfo.day.volume, // or a custom estimate
+});
+
+console.log(`Expected APR: ${apr.feeApr * 100}% (fee-only, excludes farm incentives)`);
+```
+
+Die Methode gibt außerdem separat den Farm-APR zurück, falls dem Pool eine Farm zugeordnet ist. Dein vollständiger „LP-APR" ist `feeApr + farmApr`.
+
+## Wo der Farm-APR ins Bild kommt
+
+Raydium-CLMM-Pools können Farm-v6-Emissionen obendrauf haben. Farm-Rewards werden in einem **Reward-Mint** (oft RAY oder ein Partner-Token) unabhängig von Swap-Gebühren ausgezahlt. Die Raydium-UI zeigt typischerweise:
+
+```
+Total APR = Fee APR + Farm APR [in $X, Y, Z reward mints]
+```
+
+Der Farm-APR wird ähnlich berechnet, jedoch anhand des Reward-Emissionsplans und des aktuellen USD-Preises des Reward-Mints. Im Gegensatz zum Gebühren-APR ist er nicht volatilitätsabhängig – er folgt einem festen Plan.
+
+Siehe [`products/farm-staking/overview`](/de/products/farm-staking/overview) für die Mathematik der Farm-Emissionen.
+
+## Häufige Fehler
+
+- **„APR wird automatisch verzinst."** Nein. Gebühren müssen über `collectFee` abgerufen und dann manuell wieder deployed werden. Raydium verzinst CLMM-Gebühren nicht automatisch.
+- **„Mein APR = Headline-APR."** Nur wenn deine Konzentration dem Durchschnitt entspricht, deine Zeit in der Range 100% beträgt und du im gleichen Rhythmus compoundest. Alle drei sind meist nicht der Fall.
+- **„Höheres Gebührentier = höherer APR."** Nur wenn das Volumen die höhere Gebühr überlebt. Bei 1% kann ein Paar 50% APR anzeigen, aber nur 1/10 des Volumens erzielen; netto weniger als 0,25% bei 120% × 0,1 = 12%.
+- **„Out-of-range-Positionen haben kein Risiko."** Sie haben kein Gebühreneinkommen, aber volles IL auf die bestehende Token-Zusammensetzung – die Position ist nun „100% von welcher Seite auch immer".
+
+## Weiterführende Links
+
+- [`algorithms/clmm-math`](/de/algorithms/clmm-math) — vollständige Herleitung des Gebührenwachstums-Akkumulators.
+- [`algorithms/impermanent-loss`](/de/algorithms/impermanent-loss) — die Verlustseite der LP-Gleichung.
+- [`user-flows/choosing-a-pool-type`](/de/user-flows/choosing-a-pool-type) — Entscheidungsrahmen, der diese APR-Schätzung verwendet.
+- [`sdk-api/rest-api`](/de/sdk-api/rest-api) — Live-Volumen-/APR-Endpunkte.
+
+Quellen:
+
+- Raydium SDK v2 `estimatedApr`-Implementierung.
+- Raydium-UI-Pool-Seite (Live-APR-Felder).
+- Uniswap-V3-Gebührenwachstums-Herleitung.

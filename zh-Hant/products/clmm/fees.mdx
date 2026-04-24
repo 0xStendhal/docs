@@ -1,0 +1,181 @@
+---
+title: "CLMM 手續費與獎勵"
+description: "CLMM 如何將交易手續費分配給 LP、協議和資金方；三槽位獎勵系統如何向在範圍內的倉位發放；以及兩者如何結算至每個倉位的餘額。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/clmm/fees)
+</Info>
+
+## 費率等級
+
+CLMM 流動池在創建時會綁定一個 `AmmConfig`；該配置決定交易費率、協議與資金方的分成比例，以及 **tick 間距**（參見 [`products/clmm/ticks-and-positions`](/zh-Hant/products/clmm/ticks-and-positions)）。已公佈的典型費率等級如下（請透過 `GET https://api-v3.raydium.io/main/clmm-config` 確認最新數值）：
+
+| `AmmConfig` 索引 | `trade_fee_rate` | Tick 間距 | 典型用途 |
+|---|---|---|---|
+| 0 | `100`（0.01%） | 1 | 穩定幣對 |
+| 1 | `500`（0.05%） | 10 | 相關性高的主流幣對 |
+| 2 | `2_500`（0.25%） | 60 | 標準幣對 |
+| 3 | `10_000`（1.00%） | 200 | 高波動或長尾幣對 |
+
+交易費率的單位為成交量的 `1/FEE_RATE_DENOMINATOR = 1/1_000_000`。協議費率和資金費率使用相同的分母，但係對**交易手續費**（而非成交量）計算——與 CPMM 的慣例相同。
+
+## 每筆 swap 的手續費拆分
+
+在 swap 的每個步驟中（參見 [`products/clmm/math`](/zh-Hant/products/clmm/math)）：
+
+```
+step_trade_fee   = ceil(step_input * trade_fee_rate / 1_000_000)
+step_protocol    = floor(step_trade_fee * protocol_fee_rate / 1_000_000)
+step_fund        = floor(step_trade_fee * fund_fee_rate     / 1_000_000)
+step_lp          = step_trade_fee - step_protocol - step_fund
+```
+
+- `step_lp` 依當前活躍流動性比例流入 `fee_growth_global_{input_side}_x64`：`fee_growth_global += step_lp × 2^64 / pool.liquidity`。
+- `step_protocol` 累積至 `PoolState.protocol_fees_token_{input_side}`——透過 `CollectProtocolFee` 提取。
+- `step_fund` 累積至 `PoolState.fund_fees_token_{input_side}`——透過 `CollectFundFee` 提取。
+
+與 CPMM 相同，協議和資金份額存放在金庫中，但**不計入曲線的流動性視角**：swap 數學運算讀取 `pool.liquidity`，不會因待提取的手續費而膨脹。
+
+## 手續費按代幣端分別計算的原因
+
+與 CPMM 不同（CPMM 中 swap 手續費始終以輸入代幣收取，協議/資金累積不會影響另一側），CLMM 在每個步驟同樣適用此規則：**手續費在該步驟的輸入代幣端累積**。由於多 tick swap 方向一致，所有步驟的手續費均收取同一代幣——因此實際上任何給定 swap 的手續費均歸屬於*單一*一側。
+
+若用戶以 token0 換 token1，`fee_growth_global_0_x64` 上升；`fee_growth_global_1_x64` 不動。該次 swap 中，倉位在 token0 端賺取手續費。下次 swap 可能方向相反，改為累積 `fee_growth_global_1_x64`。長期而言，交易均衡的流動池兩側皆會累積手續費。
+
+## 每個倉位的手續費記帳
+
+每個倉位在最後一次觸碰時儲存：
+
+- `fee_growth_inside_0_last_x64` 和 `fee_growth_inside_1_last_x64`——該快照時刻的範圍特定費率成長值。
+
+在後續每次觸碰時（`IncreaseLiquidity`、`DecreaseLiquidity`，以及任何更新 tick 邊界費率成長的狀態轉換）：
+
+1. 程式從**全域**費率成長值及兩端 tick 的 `fee_growth_outside_*` 重新計算 `fee_growth_inside_{0,1}_x64`。
+2. 差值依倉位的流動性加權加入 `tokens_fees_owed_{0,1}`：
+
+   ```
+   Δ_fee_growth_inside_0 = fee_growth_inside_now_0 - fee_growth_inside_last_0
+   tokens_fees_owed_0  += Δ_fee_growth_inside_0 * position.liquidity / 2^64
+   ```
+
+3. 更新 `fee_growth_inside_{0,1}_last_x64`。
+
+代幣實際轉移僅發生在 `DecreaseLiquidity` 或專用 `CollectFees` 路徑上（在 Raydium 目前的指令集中，手續費作為 `DecreaseLiquidity` 的一部分一同提取）。在 `DecreaseLiquidity` 呼叫中將 `liquidity = 0` 是標準的「僅收取」慣用方式。
+
+### 超出範圍的倉位不賺取任何費用
+
+若倉位的價格範圍不包含 `tick_current`，為其計算的 `fee_growth_inside` 受到**上界限制**，在價格處於範圍外時不會移動。倉位停止累積手續費，直到價格回到其範圍內。這是一個功能特性，而非缺陷——這正是集中流動性同時集中*手續費收益*與資本的方式。
+
+## 獎勵流
+
+一個 CLMM 流動池最多可同時有 **三個**獎勵流處於活躍狀態。每個流是存儲在 `PoolState.reward_infos[i]` 中的（獎勵 mint、排放速率、開始時間、結束時間）元組。
+
+```rust
+pub struct RewardInfo {
+    pub reward_state: u8,               // Uninitialized | Initialized | Open | Ended
+    pub open_time: u64,
+    pub end_time: u64,
+    pub last_update_time: u64,
+    pub emissions_per_second_x64: u128, // Q64.64 reward tokens per second
+    pub reward_total_emissioned: u64,
+    pub reward_claimed: u64,
+    pub token_mint:    Pubkey,
+    pub token_vault:   Pubkey,
+    pub authority:     Pubkey,           // who can SetRewardParams / fund
+    pub reward_growth_global_x64: u128,  // accumulator, Q64.64
+}
+```
+
+### 結算循環
+
+每個觸碰流動性的指令（以及作為獨立指令的 `UpdateRewardInfos`）都會將所有活躍流推進至 `now`：
+
+```
+for each reward_info with state in {Open, Ended within grace}:
+    elapsed         = min(now, end_time) − last_update_time
+    if elapsed > 0 && pool.liquidity > 0:
+        reward_growth_global_x64 += emissions_per_second_x64 × elapsed × 2^64 / pool.liquidity
+        reward_total_emissioned  += emissions_per_second × elapsed
+    last_update_time = min(now, end_time)
+```
+
+若某段時間內 `pool.liquidity == 0`，該段時間的排放**不會**被分配（因為沒有在範圍內的流動性可以接收）。剩餘預算留在獎勵金庫中。鑄造後不再管理的協議可透過 `SetRewardParams` 補充或終止獎勵流。
+
+### 每個倉位的獎勵累積
+
+與手續費完全相同，但每個獎勵流各有一個維度：
+
+```
+for each stream i:
+    reward_growth_inside_now_i   = compute_inside_i(pool, tick_lower, tick_upper)
+    Δ_i = reward_growth_inside_now_i - personal_position.reward_infos[i].growth_inside_last_x64
+    personal_position.reward_infos[i].reward_amount_owed += Δ_i * personal_position.liquidity / 2^64
+    personal_position.reward_infos[i].growth_inside_last_x64 = reward_growth_inside_now_i
+```
+
+用戶透過 `CollectReward` 領取，該指令將 `reward_amount_owed` 從獎勵流的金庫轉至用戶並清零計數器。
+
+### 只有在範圍內的倉位才能賺取獎勵
+
+`reward_growth_inside` 使用與 `fee_growth_inside` 相同的公式——透過 tick 外部累積器——因此不在當前價格範圍內的倉位不會累積獎勵。這反映了 Uniswap v3「激勵歸屬於活躍流動性」的設計選擇，並將 LP 利益與現貨價格覆蓋範圍對齊。
+
+### 資助與終止獎勵流
+
+獎勵流透過 `InitializeReward` 創建，預先將總預算（`emissions_per_second × (end_time − open_time)`）存入獎勵金庫。若資助方餘額不足，程式會拒絕 `InitializeReward`。`SetRewardParams` 可延長 `end_time` 或提高排放速率；縮減任一項均被阻止，以避免「跑路」已承諾給 LP 的排放。
+
+當 `now > end_time` 時，獎勵流轉為 `Ended` 狀態，但其 `reward_growth_global_x64` 仍可被讀取——排放停止後很久，LP 依然可以透過 `CollectReward` 領取歷史賺取的金額。
+
+## 管理員收取
+
+| 簽名者 | 指令 | 效果 |
+|--------|-------------|--------|
+| `amm_config.owner` | `CollectProtocolFee` | 將 `protocol_fees_token_{0,1}` 提取至指定接收方。 |
+| `amm_config.fund_owner` | `CollectFundFee` | 將 `fund_fees_token_{0,1}` 提取至指定接收方。 |
+
+兩者均不影響曲線——累積金額已位於 `pool.liquidity` 之外。關於主網上這些簽名者由誰持有，參見 [`security/admin-and-multisig`](/zh-Hant/security/admin-and-multisig)。
+
+## Token-2022 的互動
+
+手續費和獎勵均以流動池或獎勵流的某個代幣計價。Token-2022 擴展的行為與 CPMM 中相同：
+
+- **swap 輸入 mint 上的轉帳費。** 流動池收到 `amount_in − mint_transfer_fee`。CLMM 程式的步驟輸入以淨額計算，因此流動池的手續費累積器反映金庫中的實際代幣。
+- **輸出 mint 上的轉帳費。** 流動池發送 `amount_out`；用戶收到 `amount_out − mint_transfer_fee`。滑點檢查應以用戶實際收到的金額為準。
+- **獎勵 mint 上的轉帳費。** 排放在 `InitializeReward` 時以「存入金庫」的單位計算（資助方支付 mint 轉帳費存入金庫）。在 `CollectReward` 提取時會再次產生 mint 轉帳費；LP 應預期在有轉帳費的獎勵代幣上會有輕微折扣。
+- **不可轉讓 / 機密 / 群組成員 mint。** 在 `CreatePool` / `InitializeReward` 時被拒絕。
+
+對多跳轉帳費 swap 的綜合影響可能相當顯著。忽略此項的報價器將過度承諾；參見 [`algorithms/token-2022-transfer-fees`](/zh-Hant/algorithms/token-2022-transfer-fees) 以了解參考計算方法。
+
+## 離鏈讀取手續費與獎勵
+
+```ts
+const pool = await raydium.clmm.getPoolInfoFromRpc(poolId);
+const position = await raydium.clmm.getOwnerPositionInfo({
+  wallet: owner.publicKey,
+});
+
+for (const p of position) {
+  console.log("Position", p.nftMint.toBase58(),
+              "range", p.tickLower, "→", p.tickUpper,
+              "L", p.liquidity.toString(),
+              "fees owed:", p.tokenFeesOwed0.toString(),
+              p.tokenFeesOwed1.toString(),
+              "rewards owed:", p.rewardInfos.map(r => r.rewardAmountOwed.toString()));
+}
+```
+
+`tokenFeesOwed*` 和 `rewardAmountOwed` 是倉位最後一次被觸碰時的快照。若要查看**當前**值（反映此後的成長），可在模擬中以零流動性呼叫 `IncreaseLiquidity`，或直接使用全域 `fee_growth_*` 及兩個 tick 外部快照重新計算。
+
+## 延伸閱讀
+
+- [`products/clmm/math`](/zh-Hant/products/clmm/math) — `fee_growth_inside` 的完整推導。
+- [`products/clmm/instructions`](/zh-Hant/products/clmm/instructions) — `CollectReward`、`InitializeReward`、`SetRewardParams` 的帳戶列表。
+- [`algorithms/token-2022-transfer-fees`](/zh-Hant/algorithms/token-2022-transfer-fees) — 使用有轉帳費 mint 進行報價。
+- [`reference/fee-comparison`](/zh-Hant/reference/fee-comparison) — CLMM/CPMM/AMM-v4 手續費矩陣對比。
+
+資料來源：
+
+- [`raydium-io/raydium-clmm` — `states/pool.rs`、`libraries/fixed_point_64.rs`](https://github.com/raydium-io/raydium-clmm)
+- "Uniswap v3 Core" 白皮書，第 7 節（手續費成長）

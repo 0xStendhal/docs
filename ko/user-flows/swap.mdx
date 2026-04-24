@@ -1,0 +1,229 @@
+---
+title: "Swap"
+description: "Raydium을 통한 토큰 스왑 실행: UI 흐름, SDK 흐름, 라우터가 AMM v4 vs CPMM vs CLMM을 선택하는 방법, 슬리피지 및 수수료 조정, 그리고 일반적인 오류 유형."
+---
+
+<Info>
+  **이 페이지는 AI 자동 번역입니다. 모든 내용은 영문판을 기준으로 합니다.**
+
+  [영문판 보기 →](/user-flows/swap)
+</Info>
+
+<Info>
+  Swap은 가장 일반적인 사용자 작업입니다. 이 페이지는 UI와 TS SDK 양쪽에서 전체 흐름을 안내하고, Raydium이 어떤 풀을 통해 라우팅할지 결정하는 방법을 설명하며, 발생할 가능성이 높은 오류 유형을 정리합니다.
+</Info>
+
+## 입력값
+
+모든 스왑에는 다음이 필요합니다:
+
+- **Token in** (mint 주소 + 수량)
+- **Token out** (mint 주소)
+- **슬리피지 허용 범위** (UI 기본값 0.5%; 변동성이 높은 페어는 1%)
+- **우선순위 수수료** (기본값: 자동 설정)
+
+수량은 "exact-in"(지불할 금액 설정; 출력값 계산) 또는 "exact-out"(받을 금액 설정; 입력값 계산)으로 지정합니다. UI는 exact-in이 기본값이며, 프로그래밍 방식은 직접 선택합니다.
+
+## UI 사용 방법
+
+[raydium.io/swap](https://raydium.io/swap)에서:
+
+1. **수량 입력.** 입력 및 출력 토큰을 선택하고, 어느 한 쪽 박스에 수량을 입력하세요. 현재 견적을 기반으로 나머지 값이 자동으로 채워집니다.
+
+2. **라우트 확인.** 라우트 패널에는 Raydium이 선택한 풀이 표시됩니다:
+   - 단일 풀 (가장 일반적): "SOL → USDC via CLMM 0.05%"
+   - 멀티홉: "SOL → USDC via CPMM, then USDC → RAY via CLMM"
+   - 분할: "SOL → USDC via 60% CLMM 0.05%, 40% CPMM 0.25%"
+
+   각 홉별로 TVL, 수수료, 예상 가격 영향이 표시됩니다. 대규모 거래에서 가격 영향이 1%를 초과하면 눈에 띄는 경고가 표시됩니다.
+
+3. **슬리피지 확인.** 기본값은 0.5%입니다. 스테이블 페어는 0.1%, 밈 토큰은 2~5%가 적합합니다. 가격이 변동되는 동안(가격 변동) UI는 10초마다 재견적을 실행하고 깜빡임으로 알립니다.
+
+4. **우선순위 수수료 설정.** 기본값은 자동이며, 세 가지 단계가 있습니다:
+   - **Normal** (50번째 백분위수) — 기본값
+   - **Fast** (75번째 백분위수)
+   - **Turbo** (95번째 백분위수)
+   고급 사용자는 특정 micro-lamports/CU 수치를 직접 입력할 수 있습니다.
+
+5. **확인 및 서명.** 트랜잭션이 전송되고 UI가 컨펌을 추적합니다. 일반적인 혼잡 상황에서 예상 소요 시간은 5~15초입니다.
+
+6. **스왑 완료 후.** UI에 실제 수령 수량(슬리피지 범위 내에서 견적과 다를 수 있음)이 표시됩니다. 트랜잭션 탐색기 링크를 클릭하면 전체 세부 정보를 확인할 수 있습니다.
+
+## 프로그래밍 방식 사용 방법
+
+가장 간단한 방법 — SDK가 풀을 자동으로 선택하도록 하기:
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({
+  connection: new Connection("https://api.mainnet-beta.solana.com"),
+  owner,
+  cluster: "mainnet",
+});
+
+// 1. Fetch pool info for the specific pool you want to route through.
+//    For multi-pool routing, use raydium.trade.getAllRoute and raydium.trade.getBestSwapInfo.
+const pool = await raydium.api.fetchPoolById({
+  ids: "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2",  // SOL-USDC CLMM
+});
+
+// 2. Build and execute.
+const { execute, transaction } = await raydium.trade.swap({
+  poolKeys:   pool[0] as any,
+  amountIn:   new BN(100_000_000),         // 0.1 SOL
+  amountOut:  new BN(0),                    // computed
+  fixedSide:  "in",
+  inputMint:  "So11111111111111111111111111111111111111112",
+  txVersion:  TxVersion.V0,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Swap tx:", txId);
+```
+
+여러 풀에 걸쳐 라우팅하는 경우:
+
+```ts
+// Discover all pools, compute best route, assemble tx:
+const allPools = await raydium.trade.loadRoutePools();
+const route = raydium.trade.getBestSwapInfo({
+  inputMint:  mintIn,
+  outputMint: mintOut,
+  amountIn:   new BN(10_000_000_000),       // 10 SOL
+  slippage:   0.005,
+  pools:      allPools,
+});
+console.log("Chosen route:", route.routeType, "amountOut:", route.amountOut.toString());
+
+const { execute } = await raydium.trade.swap({
+  ...route,
+  txVersion: TxVersion.V0,
+});
+await execute({ sendAndConfirm: true });
+```
+
+## 라우팅이 풀을 선택하는 방법
+
+동일한 페어에 여러 풀이 존재할 때, Raydium의 라우터(및 SDK의 `getBestSwapInfo`)는 다음 기준으로 선택합니다:
+
+1. **수수료 차감 후 `amountOut`이 가장 높은 풀.** 각 적격 풀의 견적을 계산하고, 출력이 가장 많은 풀을 선택합니다.
+2. **TVL로 동점 처리.** TVL이 높을수록 다음 거래의 가격 영향이 작아 견적과 제출 사이의 가격 변동에 강합니다.
+3. **멀티홉보다 단일 풀 선호.** 멀티홉은 수수료와 슬리피지가 복합 적용됩니다. 라우터는 단일 풀 대비 5 bps 이상 유리한 경우에만 멀티홉을 선택합니다.
+4. **대규모 거래 시 분할.** 어느 단일 풀의 TVL 대비 1% 이상인 거래의 경우, 여러 풀로 분할하는 것을 고려합니다(SDK 최신 버전에서 자동으로 처리됩니다).
+
+일반적인 페어에서의 제품 비교:
+
+- **CPMM 풀**은 낮은 TVL(`<$1M`)에서 주로 사용됩니다. 생성 비용이 저렴하고 스왑 수수료 배분이 LP에게 직접 이루어지기 때문입니다.
+- **CLMM 풀**은 변동성이 높은 페어에서 중간/높은 TVL에 주로 사용됩니다. 집중 유동성은 일반적인 가격 범위 내에서 더 나은 견적을 제공합니다.
+- **AMM v4 풀**은 OpenBook 통합이 깊은 오래된 페어(SOL-USDC, RAY-USDC)에서 주로 사용됩니다. 대부분의 새로운 페어는 AMM v4를 사용하지 않습니다.
+
+## Token-2022 전송 수수료
+
+입력 또는 출력 mint가 전송 수수료가 있는 Token-2022인 경우:
+
+- SDK 견적은 이를 자동으로 반영합니다.
+- 견적의 `amountOut`은 수수료 차감 후 사용자가 실제로 받는 순 수령액입니다.
+- UI에 표시되는 "수수료"는 "Pool fee"(LP 수수료)와 "Transfer fee"(mint 발행자에게 지불)로 분리됩니다.
+
+[`algorithms/token-2022-transfer-fees`](/ko/algorithms/token-2022-transfer-fees)를 참고하세요.
+
+## 슬리피지
+
+슬리피지는 견적과 실행 사이의 불리한 가격 변동을 방지합니다. SDK는 슬리피지 비율을 온체인 프로그램이 강제하는 `minimumAmountOut`으로 변환합니다:
+
+```
+minimumAmountOut = expectedAmountOut × (1 - slippage)
+```
+
+실제 출력이 이보다 적으면 트랜잭션은 `ExceededSlippage`로 되돌아갑니다. 일반적인 기본값:
+
+| 페어 유형 | 슬리피지 |
+|-----------|----------|
+| 스테이블-스테이블 | 0.01–0.1% |
+| 메이저-메이저 (SOL/USDC) | 0.1–0.5% |
+| 중간 시총 변동성 자산 | 0.5–1% |
+| 밈 토큰 | 2–5% |
+| 전송 수수료가 있는 Token-2022 | 슬리피지에 전송 수수료 추가 |
+
+슬리피지가 너무 타이트하면 일반적인 가격 변동에서도 자주 되돌아갑니다. 슬리피지가 너무 느슨하면 샌드위치 공격을 유발할 수 있습니다([`integration-guides/routing-and-mev`](/ko/integration-guides/routing-and-mev) 참고).
+
+## 우선순위 수수료
+
+기본값: 대상 풀의 최근 수수료 50번째 백분위수에서 자동 설정됩니다. 긴급한 경우 다음과 같이 재정의합니다:
+
+```ts
+computeBudgetConfig: {
+  units: 300_000,
+  microLamports: 200_000,    // ~5× default, "Turbo"
+}
+```
+
+수수료 설정 로직은 [`integration-guides/priority-fee-tuning`](/ko/integration-guides/priority-fee-tuning)을 참고하세요.
+
+## 일반적인 오류 유형
+
+### `ExceededSlippage`로 트랜잭션 되돌아감
+
+견적과 실행 사이에 허용 범위를 초과하는 가격 변동이 발생했습니다. 해결 방법:
+
+1. 슬리피지를 늘립니다(단, 샌드위치 위험을 먼저 확인하세요).
+2. 거래 크기를 줄입니다(가격 영향 감소).
+3. Jito 번들을 사용합니다(멤풀 없음, 프론트런 없음).
+4. 재견적 후 재시도합니다. 가격이 일시적이었을 수 있습니다.
+
+### 트랜잭션 타임아웃
+
+현재 혼잡 상황에 비해 우선순위 수수료가 너무 낮습니다. 해결 방법: 우선순위 수수료를 올리세요. `integration-guides/priority-fee-tuning`을 참고하세요.
+
+### CLMM 스왑에서 `InvalidAccountData`
+
+`observation_state` 계정이 누락되었거나 tick 배열이 로드되지 않았습니다. SDK는 항상 이를 자동으로 채우지만, 수동으로 작성한 인스트럭션에서는 종종 누락됩니다.
+
+### "Pool not found" / 오래된 풀 데이터
+
+풀이 최근에 생성되어 아직 인덱싱되지 않았습니다. ID로 직접 재조회하세요:
+
+```ts
+await raydium.clmm.getPoolInfoFromRpc({ poolId });
+```
+
+### 출력이 0 또는 매우 작음
+
+스왑 규모가 풀 유동성을 초과했습니다. 풀이 너무 얕습니다. 여러 풀로 거래를 분할하거나 유동성이 더 확보될 때까지 기다리세요.
+
+### 트랜잭션은 체결되었지만 잔액이 변하지 않음
+
+드문 경우: 스왑은 완료되었지만 출력이 다른 ATA로 전송되었을 가능성이 높습니다(예: 기본값이 아닌 ATA를 전달한 경우). 기본 ATA만이 아닌 모든 ATA의 트랜잭션 사후 잔액 변화를 확인하세요.
+
+## 검증
+
+```ts
+// Confirm transaction details after landing:
+const tx = await connection.getParsedTransaction(txId, { maxSupportedTransactionVersion: 0 });
+console.log("Pre/post token balances:");
+for (const balance of tx.meta.postTokenBalances) {
+  const pre = tx.meta.preTokenBalances.find(p => p.accountIndex === balance.accountIndex);
+  const delta = Number(balance.uiTokenAmount.uiAmount) - Number(pre?.uiTokenAmount.uiAmount ?? 0);
+  if (Math.abs(delta) > 0.0001) {
+    console.log(balance.mint, delta);
+  }
+}
+```
+
+예상 출력: 입력 mint에서 음수 델타, 출력 mint에서 양수 델타, 그 외 수수료를 감안하여 대략 순 0.
+
+## 참고 링크
+
+- [`products/cpmm/instructions`](/ko/products/cpmm/instructions) / [`products/clmm/instructions`](/ko/products/clmm/instructions) — 제품별 스왑 인스트럭션 세부 정보.
+- [`algorithms/slippage-and-price-impact`](/ko/algorithms/slippage-and-price-impact) — 공식 정의.
+- [`integration-guides/aggregator`](/ko/integration-guides/aggregator) — 라우팅 로직 심층 분석.
+- [`integration-guides/priority-fee-tuning`](/ko/integration-guides/priority-fee-tuning) — 수수료 설정.
+
+출처:
+
+- Raydium SDK v2 `raydium.trade.swap` 헬퍼.
+- [raydium.io/swap](https://raydium.io/swap) — 프로덕션 스왑 UI.

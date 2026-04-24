@@ -1,0 +1,219 @@
+---
+title: "LaunchLab 账户"
+description: "PoolState（每次发行的根状态）、基础代币金库与报价代币金库、authority PDA，以及每次发行的账户图。协议级 GlobalConfig 和平台级 PlatformConfig 有各自独立的页面。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/products/launchlab/accounts)
+</Info>
+
+<Info>
+  本页记录**每次发行**的账户图：`PoolState`（单次发行的根状态账户）、两个金库、authority PDA，以及发行结束后获得的后毕业引用。
+
+  关于约束所有发行的协议级配置，请参阅 [`products/launchlab/global-config`](/zh/products/launchlab/global-config)。关于每平台的覆盖配置，请参阅 [`products/launchlab/platform-config`](/zh/products/launchlab/platform-config)。关于归属账户（`PoolState` 上的 `VestingSchedule`、每受益人的 `VestingRecord`），请参阅 [`products/launchlab/vesting`](/zh/products/launchlab/vesting)。
+</Info>
+
+## 账户清单
+
+| 账户 | 所有者 | 用途 |
+|---------|-------|---------|
+| [`GlobalConfig`](/zh/products/launchlab/global-config) | LaunchLab 程序 | 协议级规则：手续费、供应下限、迁移钱包。每个 `(curve_type, index)` 对应一个。 |
+| [`PlatformConfig`](/zh/products/launchlab/platform-config) | LaunchLab 程序 | 每平台覆盖配置：品牌、平台手续费、毕业时的 NFT 分配、曲线形状白名单。 |
+| `PoolState` | LaunchLab 程序 | 每次发行的根状态：mint、金库、曲线参数、已售计数器、手续费计数器、归属计划、毕业状态。 |
+| `authority` | LaunchLab 程序 | 种子为 `[b"vault_auth_seed"]` 的单一 PDA，负责管理所有发行的金库并在后毕业 CPI 中签名。 |
+| `base_vault` | SPL Token / Token-2022 | 每次发行的金库，持有未售出的基础代币。 |
+| `quote_vault` | SPL Token | 每次发行的金库，持有累积的报价代币。 |
+| [`VestingRecord`](/zh/products/launchlab/vesting) | LaunchLab 程序 | 每受益人的锁仓期 + 线性解锁记录。可选。 |
+| `creator_fee_vault` | SPL Token | 每创建者 + 每报价 mint 的金库，持有已累积的创建者手续费，由 `ClaimCreatorFee` 提取。 |
+| `platform_fee_vault` | SPL Token | 每平台 + 每报价 mint 的金库，持有已累积的平台手续费，由 `ClaimPlatformFeeFromVault` 提取。 |
+| （后毕业）`cpmm_pool_state` *或* `amm_pool_state` | CPMM / AMM v4 程序 | 由 `MigrateToCpswap` / `MigrateToAmm` 创建的池。 |
+| （后毕业）Fee Key NFT | LP-Lock 程序 | 封装创建者在 CPMM 毕业时的 LP 份额；持有者有权对 CPMM 池调用 `ClaimCreatorFee`。 |
+
+SDK 的 `raydium.launchpad.getLaunchById` 返回 `PoolState` 以及一个标志，指示发行是否已毕业；若已毕业，则包含迁移后的池 ID。
+
+## `PoolState`
+
+每次发行的根状态。下方字段名与链上 Rust 结构体（`states/pool.rs`）一致；部分值为便于阅读做了简化——请参阅源码以获取精确的内存布局。
+
+```rust
+// states/pool.rs (abridged)
+pub struct PoolState {
+    pub epoch:                     u64,        // recent_epoch tracker
+    pub auth_bump:                 u8,
+    pub status:                    u8,         // PoolStatus enum
+    pub base_decimals:             u8,
+    pub quote_decimals:            u8,
+    pub migrate_type:              u8,         // 0 = AMM v4, 1 = CPMM
+    pub supply:                    u64,        // total base tokens (no decimals)
+    pub total_base_sell:           u64,        // base supply allocated to the curve
+    pub virtual_base:              u64,        // virtual-reserve seed
+    pub virtual_quote:             u64,        // virtual-reserve seed
+    pub real_base:                 u64,        // base sold so far
+    pub real_quote:                u64,        // quote raised so far (excl. fees)
+    pub total_quote_fund_raising:  u64,        // graduation threshold in quote
+
+    pub quote_protocol_fee:        u64,        // accrued, pending CollectFee
+    pub platform_fee:              u64,        // accrued, pending ClaimPlatformFee
+    pub migrate_fee:               u64,        // accrued, pending CollectMigrateFee
+    pub vesting_schedule:          VestingSchedule,
+
+    pub global_config:             Pubkey,
+    pub platform_config:           Pubkey,
+    pub creator:                   Pubkey,
+    pub base_mint:                 Pubkey,
+    pub quote_mint:                Pubkey,
+    pub base_vault:                Pubkey,
+    pub quote_vault:               Pubkey,
+
+    pub amm_creator_fee_on:        u8,         // 0 = QuoteToken, 1 = BothToken (CPMM-only)
+    pub token_program_flag:        u8,         // bit flags for SPL Token vs Token-2022
+    pub padding:                   [u8; 54],
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct VestingSchedule {
+    pub total_locked_amount:    u64,
+    pub cliff_period:           u64,
+    pub unlock_period:          u64,
+    pub start_time:             u64,           // set at graduation
+    pub allocated_share_amount: u64,           // running sum across VestingRecords
+}
+```
+
+`PoolStatus` 取值（来自 Anchor IDL）：
+
+```
+0 = Funding         — accepting buys / sells; below quote_reserve_target
+1 = Migrate         — quote_reserve_target reached; awaiting MigrateTo*
+2 = Migrated        — MigrateTo* already executed; vesting clock running
+```
+
+面向集成者的字段：
+
+- **`status`** — 三个取值，单调递增（Funding → Migrate → Migrated）。读取始终安全；写入受限。
+- **`real_base`**、**`real_quote`** — 当前曲线状态。结合 `virtual_base` / `virtual_quote`，无需访问金库即可计算即时价格。参见 [`bonding-curve`](/zh/products/launchlab/bonding-curve)。
+- **`total_base_sell`** vs `real_base` — UI 用于展示"距毕业进度"的比率。
+- **`migrate_type`** — 决定 `MigrateToAmm` 还是 `MigrateToCpswap` 是有效的毕业路径。Token-2022 发行必须使用 CPMM。
+- **`amm_creator_fee_on`** — 仅在毕业至 CPMM 时有意义。在后毕业 CPMM 池上选择 `creator_fee_on = OnlyQuoteToken`（`0`）或 `BothToken`（`1`）。*尽管名称如此，该枚举实际上也驱动迁移目标——在当前实际运营中，`BothToken` 与 `MigrateToAmm` 配对，`QuoteToken` 与 `MigrateToCpswap` 配对。* 参见 [`creator-fees`](/zh/products/launchlab/creator-fees)。
+- **`quote_protocol_fee` / `platform_fee` / `migrate_fee`** — 三个独立的手续费计数器。每个都有各自的提取指令；参见 [`instructions`](/zh/products/launchlab/instructions)。
+- **`vesting_schedule`** — 存在于每个 `PoolState` 上，但当 `total_locked_amount == 0` 时处于非激活状态。完整生命周期请参见 [`vesting`](/zh/products/launchlab/vesting)。
+
+## Authority PDA
+
+LaunchLab 在所有发行中使用**单一** authority PDA，推导时不含每次发行的种子：
+
+```ts
+const LAUNCHLAB_PROGRAM_ID = new PublicKey("<LAUNCHLAB_ID>"); // see reference/program-addresses
+
+const [authority, bump] = PublicKey.findProgramAddressSync(
+  [Buffer.from("vault_auth_seed")],
+  LAUNCHLAB_PROGRAM_ID,
+);
+```
+
+该单一 PDA 是：
+
+- 每次发行的 `base_vault` 和 `quote_vault` 的 authority。
+- 每次发行的 `base_mint` 的 `mint_authority`（毕业前）。
+- 后毕业 CPI 调用 AMM v4 / CPMM（`MigrateTo*`）时的签名者。
+- `ClaimVestedToken` 从 base vault 转出时的签名者。
+
+`mint_authority` 在 `MigrateToAmm` / `MigrateToCpswap` 执行后立即被撤销，供应量永久固定。
+
+另有两个 PDA 负责管理手续费金库：
+
+```ts
+const [creatorFeeVaultAuthority] = PublicKey.findProgramAddressSync(
+  [Buffer.from("creator_fee_vault_auth_seed")],
+  LAUNCHLAB_PROGRAM_ID,
+);
+
+const [platformFeeVaultAuthority] = PublicKey.findProgramAddressSync(
+  [Buffer.from("platform_fee_vault_auth_seed")],
+  LAUNCHLAB_PROGRAM_ID,
+);
+```
+
+这两个 PDA 在 `ClaimCreatorFee` 和 `ClaimPlatformFeeFromVault` 执行时分别对对应的手续费金库转账进行签名。
+
+## Base mint
+
+由 `Initialize` 内联创建，参数如下：
+
+- `mint_authority = authority`（毕业时撤销）。
+- `freeze_authority = None`。
+- `supply = supply`，全部 mint 至 `base_vault`。
+- `decimals` 由创建者在 `Initialize` 时指定（通常为 6）。
+
+由于全部供应量已预先 mint，`base_mint.supply` 在发行生命周期内保持不变。曲线买入将代币从 `base_vault` 转移至买家，但不调用 `mint_to`。
+
+`Initialize` / `InitializeV2` 创建 SPL Token 发行。专用的 `InitializeWithToken2022` 指令允许 base mint 为 Token-2022 mint（可选 `TransferFeeConfig`）；报价 mint 仍为 SPL Token。Token-2022 发行必须毕业至 CPMM 池，因为 AMM v4 仅支持 SPL Token 金库。
+
+## 金库
+
+`base_vault` 和 `quote_vault` 均为标准 SPL Token 账户，由 LaunchLab `authority` PDA 拥有。地址存储在 `PoolState` 上，也可以通过推导获得：
+
+```ts
+const [baseVault] = PublicKey.findProgramAddressSync(
+  [Buffer.from("pool_vault"), poolState.toBuffer(), baseMint.toBuffer()],
+  LAUNCHLAB_PROGRAM_ID,
+);
+const [quoteVault] = PublicKey.findProgramAddressSync(
+  [Buffer.from("pool_vault"), poolState.toBuffer(), quoteMint.toBuffer()],
+  LAUNCHLAB_PROGRAM_ID,
+);
+```
+
+（在生产环境中依赖推导结果前，请从源码的 `Initialize` 账户结构体中核实精确的种子前缀。）
+
+## 手续费金库
+
+两个 PDA 跨发行聚合手续费：
+
+- **创建者手续费金库** — 种子为 `[creator, quote_mint]` 的 PDA。在相同报价 mint 上产生相同创建者手续费的所有发行都汇入同一金库。创建者通过 `ClaimCreatorFee` 提取。
+- **平台手续费金库** — 种子为 `[platform_config, quote_mint]` 的 PDA。通过同一平台路由且使用相同报价 mint 的所有发行都汇入同一金库。平台的 `platform_fee_wallet` 通过 `ClaimPlatformFeeFromVault` 提取。此外还有一个按发行提取的变体（`ClaimPlatformFee`），直接从发行的 `quote_vault` 提取，不经过聚合金库。
+
+聚合金库模式使高频创建者或平台能够在多次发行中摊薄手续费累积的租金成本。
+
+## 报价金库 ↔ `real_quote`
+
+`quote_vault.balance` 与 `PoolState.real_quote` 应保持同步。两者最多可以偏差三个待处理手续费计数器之和（`quote_protocol_fee`、`platform_fee`、`migrate_fee`）——这些金额存在于金库中，但归属于手续费计数器而非曲线储备。曲线计算始终使用 `real_quote`，而非原始金库余额。
+
+毕业前不变量：
+
+```
+quote_vault.balance ==
+   real_quote
+ + quote_protocol_fee
+ + platform_fee
+ + migrate_fee
+```
+
+## 生命周期账户状态变迁
+
+| 事件 | 状态 | `real_base` | `real_quote` | 后毕业池 |
+|-------|--------|-------------|--------------|----------------------|
+| `Initialize` | Funding | 0 | 0 | — |
+| `BuyExactIn` / `BuyExactOut` | Funding | `+base_out` | `+quote_in_after_fee` | — |
+| `SellExactIn` / `SellExactOut` | Funding | `−base_in` | `−quote_out_before_fee` | — |
+| `MigrateToAmm` / `MigrateToCpswap` | Funding → Migrate → Migrated | （冻结） | （冻结） | 创建，LP 按 `PlatformConfig` 分配 |
+| `ClaimCreatorFee` / `ClaimPlatformFee*` | 任意 | — | — | 清空手续费金库 |
+| `CreateVestingAccount` | Funding | — | — | 累加 `vesting_schedule.allocated_share_amount` |
+| `ClaimVestedToken` | 仅 Migrated | — | — | 清空 `base_vault` |
+
+## 下一步
+
+- [`products/launchlab/bonding-curve`](/zh/products/launchlab/bonding-curve) — `real_base` ↔ `real_quote` 背后的数学原理。
+- [`products/launchlab/instructions`](/zh/products/launchlab/instructions) — 每条指令的账户列表。
+- [`products/launchlab/global-config`](/zh/products/launchlab/global-config) — 协议级约束。
+- [`products/launchlab/platform-config`](/zh/products/launchlab/platform-config) — 平台覆盖配置。
+- [`products/launchlab/vesting`](/zh/products/launchlab/vesting) — 锁定供应量机制。
+- [`products/cpmm/accounts`](/zh/products/cpmm/accounts) — 后毕业 `cpmm_pool_state` 的结构。
+
+来源：
+
+- `raydium-launch/programs/launchpad/src/states/pool.rs` — `PoolState`、`PoolStatus`、`VestingSchedule`、`AmmCreatorFeeOn`。
+- `raydium-launch/programs/launchpad/src/lib.rs` — PDA 种子常量（`AUTH_SEED`、`CREATOR_FEE_VAULT_AUTH_SEED`、`PLATFORM_FEE_VAULT_AUTH_SEED`）。
+- [Raydium SDK v2 `launchpad` 模块](https://github.com/raydium-io/raydium-sdk-V2)。

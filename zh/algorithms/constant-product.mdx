@@ -1,0 +1,212 @@
+---
+title: "恒定乘积 AMM"
+description: "x·y=k 不变量、基于储备的定价、滑点推导，以及 Raydium CPMM 和 AMM v4 使用的手续费处理变体。这是 Raydium 所有 x·y=k 产品的数学参考页面。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/algorithms/constant-product)
+</Info>
+
+## 不变量
+
+恒定乘积做市商（CPMM）持有两个储备 `x` 和 `y`，并强制执行：
+
+```
+x · y ≥ k       (after every trade)
+```
+
+其中 `k` 是交易前储备的乘积。对于无手续费市场，`x · y = k` 精确成立。有手续费时，`k` 严格增长（手续费中属于 LP 的部分保留在储备中）。
+
+该不变量在几何上具有刻意设计的意义：它保证无论某一储备变得多小，另一储备都会无限增大以对应——即池子任何一侧都不会被耗尽至零。
+
+## 定价
+
+### 现货价格
+
+任意时刻以 `x` 计价的 `y` 的边际价格是曲线的切线：
+
+```
+p = y / x
+```
+
+（推导：对 `x · y = k` 进行隐函数微分得 `dy/dx = −y/x`；忽略符号，`|dy/dx| = y/x`）。
+
+这是池子对无穷小交易的报价。对于任何有限交易，由于沿曲线的滑点，实际成交价格会更差。
+
+### 精确输入 swap（输入 `Δx`，接收 `Δy`）
+
+有手续费时，设 `f` 为手续费率（例如 `f = 0.0025` 对应 25 bps）。先对输入收取手续费，再用不变量求解输出：
+
+```
+Δx_after_fee = Δx · (1 − f)
+Δy           = y · Δx_after_fee / (x + Δx_after_fee)
+```
+
+交易后储备：
+
+```
+x' = x + Δx
+y' = y − Δy
+```
+
+完整的 `Δx` 进入储备。手续费中属于 LP 的部分留在 `x'` 中；协议部分通过独立的记账步骤从曲线中排除（见下方[手续费记账变体](#fee-accounting-variants)）。
+
+### 精确输出 swap（接收 `Δy`，支付最少的 `Δx`）
+
+```
+Δx_after_fee = x · Δy / (y − Δy)
+Δx           = Δx_after_fee / (1 − f)
+```
+
+`Δx` 向上取整，以确保池子不会少收费用。
+
+## 滑点与价格影响
+
+**价格影响**衡量交易导致池子现货价格的变化幅度：
+
+```
+p_before = y / x
+p_after  = y' / x' = (y − Δy) / (x + Δx)
+impact   = (p_before − p_after) / p_before
+```
+
+对于较小的 `Δx / x`，一阶展开给出：
+
+```
+impact ≈ 2 · Δx / x      (ignoring fees)
+```
+
+直觉理解：1% 的 swap 导致约 2% 的价格影响。这个 2 倍系数是 CPMM 池子在中等规模交易中相比订单薄市场显得"稀薄"的原因——你不只是在对抗当前最优买价，而是在沿着自己的边际价格不断走高。
+
+**交易者实际支付的有效价格**：
+
+```
+effective = Δx / Δy
+```
+
+`p_before` 与 `effective` 之间的差距即为**滑点**。链上滑点 UI 通常表示为 `(effective − p_before) / p_before`；SDK 的 `computeAmountOut` 因此同时返回 `amountOut` 和 `priceImpact`。
+
+## 代码中的不变量检查
+
+swap 后，协议重新验证：
+
+```
+k' = x' · y'  ≥  k  =  x · y
+```
+
+任何违反都是程序错误或算术溢出。Raydium 的 swap 指令将此检查显式作为后置条件：
+
+```rust
+let k_before = coin_reserve_before as u128 * pc_reserve_before as u128;
+let k_after  = coin_reserve_after  as u128 * pc_reserve_after  as u128;
+require!(k_after >= k_before, ErrorCode::InvariantViolation);
+```
+
+## 手续费记账变体
+
+不变量检查假设 LP 手续费留在储备中。不同的 Raydium 产品对协议/基金/创建者部分的处理方式各有不同：
+
+### CPMM 约定
+
+手续费以 `u64` 基点类型费率表示，分母为 `1_000_000`。交易手续费拆分为 `trade_fee_rate`（总计），再通过 `protocol_fee_rate`、`fund_fee_rate`、`creator_fee_rate` 细分。每次 swap 时：
+
+```
+trade_fee     = ceil(Δx · trade_fee_rate / 1_000_000)
+protocol_fee  = trade_fee · protocol_fee_rate / 1_000_000
+fund_fee      = trade_fee · fund_fee_rate     / 1_000_000
+creator_fee   = trade_fee · creator_fee_rate  / 1_000_000
+lp_fee        = trade_fee − protocol_fee − fund_fee − creator_fee
+```
+
+三个非 LP 份额计入独立计数器（`protocol_fees_*`、`fund_fees_*`、`creator_fees_*`），这些计数器被**排除**在不变量使用的储备之外。这就是手续费可以在不移动曲线的情况下被提取的原因。参见 [`products/cpmm/fees`](/zh/products/cpmm/fees)。
+
+### AMM v4 约定
+
+手续费以 `numerator / denominator` 比率表示，分母为 `10_000`。拆分比例在池子创建时固定并存储在 `AmmInfo.fees` 中：
+
+```
+swap_fee  = ceil(Δx · swap_fee_numerator / swap_fee_denominator)    // e.g. 0.25%
+pnl_share = swap_fee · pnl_numerator / swap_fee_numerator            // e.g. 0.03 / 0.25 = 12%
+lp_share  = swap_fee − pnl_share                                     // 0.22% of volume
+```
+
+`pnl_share` 计入 `state_data.need_take_pnl_*` 并从储备中排除；`lp_share` 留在金库中。参见 [`products/amm-v4/fees`](/zh/products/amm-v4/fees)。
+
+两种约定以相同方式保持不变量——差异仅在于形式（分母 + 子类别数量）。
+
+## 取整规则
+
+- **手续费计算向上取整。** 确保池子永远不会少收手续费。
+- **输出金额向下取整。** 确保不变量严格成立（即使在手续费加入之前 `k' > k`）。
+- **精确输出的输入金额向上取整。** 确保用户不会少付。
+
+所有算术对中间的 `x · Δx` 乘积使用 `u128` 以避免大储备溢出。最终结果转换回 `u64` 并进行饱和检查。
+
+## 边界情况
+
+### 空池
+
+在首次 `Deposit` 之前，`x = y = 0`。swap 指令拒绝存款前的操作。
+
+### 零输出
+
+如果 `Δx` 小到向下取整的 `Δy` 为 0，指令会以 `ZeroTradingTokens` 回滚。这防止了不付款就提取价值；也意味着在严重不平衡的池子上的微量 swap 会失败。
+
+### 微量 LP
+
+首次 `Deposit` 有特殊处理：将初始 LP 供应量计算为 `sqrt(x · y)`，并销毁少量"初始销毁"（通常为 100 个 LP 单位），以防止"首个存款人通货膨胀攻击"（攻击者向金库捐款并抬高 LP 代币价值）。后续存款使用按比例分配的数学计算。
+
+## 与套利的关系
+
+CPMM 池子的价格只能通过以下方式变化：
+
+1. 通过池子本身的交易（用户沿曲线操作）。
+2. 捐赠（无需 swap 直接向金库发送代币）。
+
+由于交易会沿曲线确定性地移动价格，任何价格偏离更广泛市场的池子都会创造套利机会。套利者会将池子价格拉回市场价格的预期水平。这就是 CPMM 池子被称为"无需预言机即可报价"的原因：市场通过套利而非池子外部读取来发现价格。
+
+反面效应：池子本身是套利者的对手方，因此任何套利利润都是 LP 的无常损失（减去 LP 获取的手续费）。
+
+## 示例演算
+
+### 示例 1 — 小额交易，可忽略滑点
+
+池子：`x = 1_000_000, y = 2_000_000, k = 2·10^12`。手续费 `f = 0.0025`。
+
+交易 `Δx = 1_000`：
+
+```
+Δx_after_fee = 1000 · 0.9975  = 997.5
+Δy           = 2_000_000 · 997.5 / (1_000_000 + 997.5)
+             = 1_995_000_000 / 1_000_997.5
+             ≈ 1_993.01
+```
+
+有效价格：`1000 / 1993.01 ≈ 0.5018`。交易前现货价：`0.5`。影响：约 0.36%。
+
+### 示例 2 — 中等规模交易，明显滑点
+
+同一池子，`Δx = 100_000`（占 `x` 的 10%）：
+
+```
+Δx_after_fee = 100_000 · 0.9975 = 99_750
+Δy           = 2_000_000 · 99_750 / (1_000_000 + 99_750)
+             = 199_500_000_000 / 1_099_750
+             ≈ 181_405
+```
+
+有效价格：`100_000 / 181_405 ≈ 0.5513`。影响：约 10.3%——大致为 `2 · 10% = 20%` 经验估算的一半（该估算是无手续费恒定乘积曲线的最坏情况上限；交易手续费加上公式中的倒数使其降低）。
+
+## 延伸阅读
+
+- [`products/cpmm/math`](/zh/products/cpmm/math) — CPMM 的具体取整方式及手续费分母选择。
+- [`products/amm-v4/math`](/zh/products/amm-v4/math) — AMM v4 集成 OpenBook 储备如何扩展此模型。
+- [`algorithms/slippage-and-price-impact`](/zh/algorithms/slippage-and-price-impact) — 专门介绍 UI 滑点容忍度大小的页面。
+
+参考来源：
+
+- Uniswap v2 白皮书 — `x · y = k` 的权威陈述。
+- Raydium CPMM 程序源码。
+- Raydium AMM v4 程序源码。

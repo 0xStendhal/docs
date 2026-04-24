@@ -1,0 +1,112 @@
+---
+title: "AMM v4 Gebühren"
+description: "Die 0,25 % Handelsgebühr, ihre LP-/Protokoll-Aufteilung, PnL-Generierung aus OpenBook-Fills und wie der Admin anfallende Protokollgebühren einsammelt."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/products/amm-v4/fees)
+</Info>
+
+## Die eine veröffentlichte Stufe
+
+Anders als CPMM und CLMM hat AMM v4 **kein `AmmConfig`-Konto**. Gebühren werden direkt im `AmmInfo.fees`-Struct jedes Pools gespeichert und sind bei Pool-Erstellung festgelegt. Die Standardwerte, die im Wesentlichen jeden aktiven AMM v4 Pool abdecken:
+
+| On-Chain-Feld | Standard | Bedeutung |
+|----------------|---------|---------|
+| `swap_fee_numerator / swap_fee_denominator` | `25 / 10_000` | **Brutto-Handelsgebühr auf AMM-Pfad-Swaps: 0,25 % des Eingabevolumens.** |
+| `trade_fee_numerator / trade_fee_denominator` | `25 / 10_000` | Wird von der OpenBook-Integration verwendet, um gebühreninklusive Limit-Order-Preise zu berechnen. Standardmäßig dieselben `0,25 %` wie `swap_fee`. |
+| `pnl_numerator / pnl_denominator` | `12 / 100` | **Protokollanteil der Swap-Gebühr: 12 %** — d. h. `0,25 % × 12 % = 0,03 %` des Volumens. Wird in `need_take_pnl_*`-Zählern akkumuliert. |
+| `min_separate_numerator / min_separate_denominator` | `5 / 10_000` | Interner Präzisionsfußboden, der von der Rundungslogik der Gebührenaufteilung verwendet wird. |
+
+Beachte, dass `pnl_numerator / pnl_denominator` ein Bruch **der Swap-Gebühr** ist, nicht des Handelsvolumens — ein häufiges Missverständnis. Der LP-Anteil ist das Komplement (`88 %` der Gebühr = `0,22 %` des Volumens) und ist implizit; es gibt keinen separaten „LP-Anteil"-Zähler.
+
+Eine kleine Anzahl früher Pools wurde mit anderen Zählern erstellt; lies immer `AmmInfo.fees`, bevor du Werte angibst.
+
+Es gibt **keine Fondsgebühr** und **keine Ersteller-Gebühr**: Dies sind CPMM/CLMM-Erfindungen, die im ursprünglichen Gebührenmodell von AMM v4 nicht existierten.
+
+## Wie die Aufteilung berechnet wird
+
+Bei jedem Swap zieht der Pool die Brutto-Handelsgebühr vom Eingabebetrag ab und teilt dann auf:
+
+```
+gross_fee   = ceil(amount_in * swap_fee_numerator / swap_fee_denominator)        // 0.25% of amount_in
+pnl_portion = gross_fee * pnl_numerator / pnl_denominator                        // 12% of gross_fee
+lp_portion  = gross_fee − pnl_portion                                            // 88% of gross_fee
+```
+
+- `lp_portion` verbleibt im Vault und trägt zum nächsten `k` bei. LPs erfassen ihn durch späteres Einlösen von LP-Tokens.
+- `pnl_portion` erhöht `AmmInfo.state_data.need_take_pnl_coin` oder `need_take_pnl_pc` je nachdem, welche Seite der Swap-Input ist.
+
+Derselbe invarianten-bewahrende Trick wie bei CPMM: Der PnL-Betrag befindet sich physisch im Vault, wird aber von den in der Kurve verwendeten Reserven abgezogen, sodass `TakePnl` Token herausbewegt, ohne den Preis zu verschieben.
+
+## PnL aus OpenBook (historisch)
+
+<Note>
+  **Wird nicht mehr akkumuliert.** Die OpenBook-Integration ist deaktiviert, daher wird der *zweite* PnL-Strom, der in diesem Abschnitt beschrieben wird, nicht mehr generiert. `total_pnl_{coin,pc}`-Zähler auf bestehenden Pools können historische Werte tragen, aber es werden keine neuen Beträge hinzugefügt. Der 0,03 % Protokollgebühren-Pfad (oben) ist nicht betroffen und weiterhin aktiv.
+</Note>
+
+Historisch gesehen hatte AMM v4 einen *zweiten* gebührenähnlichen Einnahmestrom: Wenn seine Limit-Orders auf OpenBook ausgeführt wurden, konnte der Pool auf der Taker-Seite des Fills stehen und die Maker/Taker-Spanne des Marktes verdienen oder zahlen. Diese PnL-Ereignisse wurden während `MonitorStep` in den Pool-Vaults abgerechnet und das Programm schrieb sie als Informationszähler in `state_data.total_pnl_{coin,pc}`.
+
+- Wenn das veröffentlichte Grid des Pools korrekt um den Kurvenpreis kalibriert war, tendierten OpenBook-Fills dazu, **gebühren-positiv** für den Pool zu sein — der AMM betrieb effektiv Market-Making auf OpenBook und verdiente Maker-Rabatte.
+- Wenn OpenBook pausierte oder die Event-Queue sich füllte, konnte der Pool auf veralteten Orders sitzen, die zu ungünstigen Preisen ausgeführt wurden, was negativen PnL erzeugte. Diese operative Kopplung war einer der Gründe für den Wechsel weg vom Hybrid-Design.
+
+Dieser OpenBook-PnL war **nicht** dasselbe wie die 0,03 % Protokollgebühr. OpenBook-PnL erhöhte die Pool-Reserven direkt (was LPs + Protokoll proportional zur Gebührenaufteilung zugutekam), während die 0,03 % Protokollgebühr speziell für den Admin-Sweep markiert war. Da die OpenBook-Seite deaktiviert ist, ist heute die einzige Gebührenakkumulation die 0,25 % auf AMM-Swaps und ihre 22/3-Aufteilung.
+
+## Einsammlung
+
+Der Admin (Raydium Multisig) ruft `WithdrawPnl` / `TakePnl` auf, um `need_take_pnl_*` in die auf dem Programm konfigurierten „PnL-Eigentümer"-Konten zu transferieren (`AmmConfig` ist hier eine andere, programm-weit gültige Konfiguration — nicht die CPMM-artige AmmConfig pro Pool). Der Sweep:
+
+1. Schließt zunächst alle ausstehenden OpenBook-Fills ab. *(Keine Operation, da OpenBook inaktiv ist.)*
+2. Überträgt `need_take_pnl_coin` / `need_take_pnl_pc` von den Pool-Vaults zum PnL-Ziel.
+3. Setzt die Zähler auf null zurück.
+
+Die Operation verschiebt die Kurve nicht. LPs sollten keine Preisänderung bei einem `TakePnl`-Aufruf feststellen.
+
+## LP-Gebühren-Einlösung
+
+Es gibt keine dedizierte „LP-Gebühren einsammeln"-Anweisung. LP-Gebühren akkumulieren in den Vaults und erhöhen `k` im Laufe der Zeit; LPs realisieren sie, indem sie LP-Tokens über `Withdraw` verbrennen. Der Wert eines LP-Tokens wächst monoton, wenn `(coin_reserve_effective, pc_reserve_effective)` wachsen.
+
+## Visualisierung: Wohin 1.000 USDC Volumen fließen
+
+Bei einem USDC-lastigen Swap von \$1.000 gegen einen Pool mit Standard-Parametern:
+
+```
+Gross trade fee (0.25%):   $2.50
+  LP share   (0.22%):       $2.20   → stays in pool, raises k
+  PnL share  (0.03%):       $0.30   → need_take_pnl_pc, swept by TakePnl
+Remainder sent to user:   $997.50   (minus curve-driven price impact)
+```
+
+Zum Vergleich CPMM `AmmConfig[0]` (0,25 % Stufe, keine Ersteller-Gebühr): LP erhält \$2,10, Protokoll \$0,30, Fonds \$0,10. CPMM führt die Fondslinie ein, indem es sie aus dem herausschneidet, was in AMM v4's entsprechender Stufe der LP-Anteil gewesen wäre.
+
+## Vergleichstabelle
+
+| | AMM v4 | CPMM `index=0` | CLMM `index=2` |
+|---|---|---|---|
+| Handelsgebühr | 0,25 % | 0,25 % | 0,25 % |
+| LP | 0,22 % | 0,21 % | Variiert je nach Emissionen |
+| Protokoll | 0,03 % | 0,03 % | Pro Stufe |
+| Fonds | N/A | 0,01 % | Pro Stufe |
+| Ersteller (optional) | N/A | Standardmäßig 0 | N/A |
+| Wo Gebühren liegen | Pool-Vault + need_take_pnl_* | Pool-Vault + protocol_fees_* + fund_fees_* | Global + pro Tick + pro Position |
+
+Vollständige Matrix unter [`reference/fee-comparison`](/de/reference/fee-comparison).
+
+## Hinweise für Integratoren
+
+- **Kursstellung.** Lade `AmmInfo` über das SDK oder `api-v3.raydium.io/pools/info/ids`. Berechne **keine** eigenen Kurse gegen rohe Vault-Salden — die auf OpenBook hinterlegten Beträge und der PnL-Ausschluss ziehen die effektiven Reserven von dem weg, was `getTokenAccountBalance` anzeigt.
+- **Veraltete Gebührenparameter.** Prinzipiell könnte `SetParams` `swap_fee_numerator` ändern, aber in der Praxis hat der Raydium Multisig die Standardwerte für keinen aktiven Pool geändert. Lies dennoch immer aus dem On-Chain-Zustand, anstatt hart zu kodieren.
+- **Keine Rewards.** AMM v4 unterstützt keine On-Pool-Reward-Emissionen. Legacy-Ökosystem-Farms (Farm v3 / v5 / v6) sind das entsprechende Staking-Layer — siehe [`products/farm-staking`](/de/products/farm-staking).
+
+## Nächste Schritte
+
+- [`products/amm-v4/math`](/de/products/amm-v4/math) — die Handelsgebühr-Herleitung innerhalb der Kurve.
+- [`products/amm-v4/instructions`](/de/products/amm-v4/instructions) — `WithdrawPnl` / `SetParams` Kontolisten.
+- [`reference/fee-comparison`](/de/reference/fee-comparison) — Seite-an-Seite-Matrix.
+
+Quellen:
+
+- [Raydium AMM Programm — `raydium-io/raydium-amm`](https://github.com/raydium-io/raydium-amm)
+- On-Chain AMM v4 Gebühren-Zähler/Nenner-Felder (verifiziert gegen Mainnet `AmmInfo`-Konten).

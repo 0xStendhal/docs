@@ -1,0 +1,208 @@
+---
+title: "LaunchLab 聯合曲線"
+description: "LaunchLab 支援的曲線公式、買入與賣出成本的封閉解、畢業門檻推導，以及從首次買入到畢業的完整數值演算範例。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/launchlab/bonding-curve)
+</Info>
+
+<Info>
+  LaunchLab 支援三種曲線形狀，在 `Initialize` 時選定：**constant-product**（最常見，為標準 `x · y = k` 曲線的虛擬儲備形式）、**linear-price** 以及 **fixed-price**。畢業門檻公式在三種曲線中通用。本頁詳細說明 constant-product 的數學原理；linear 與 fixed 形式則在末尾摘要說明。
+</Info>
+
+## `LaunchState` 上儲存的參數
+
+| 欄位 | 說明 |
+|-------|---------|
+| `curve_type` | `0` = constant-product（虛擬儲備），`1` = fixed-price，`2` = linear-price。 |
+| `base_supply_max` | 曲線能鑄造的 base token 總量上限。 |
+| `base_supply_graduation` | 達到畢業所需售出的 base token 數量。通常為 `0.8 × base_supply_max`；剩餘的 20% 將成為畢業後流動池的初始 LP。 |
+| `quote_reserve_target` | 觸發畢業的 quote 數量。在 `Initialize` 時依曲線參數與 `base_supply_graduation` 推導得出。 |
+| `virtual_base` / `virtual_quote` | constant-product 曲線的虛擬儲備初始值。 |
+| `migrate_type` | 選擇畢業目標：AMM v4 或 CPMM。請參見 [`instructions`](/zh-Hant/products/launchlab/instructions)。 |
+| `fees.buy_numerator / buy_denominator` | 買入手續費，例如 `100 / 10_000 = 1.00%`。 |
+| `fees.sell_numerator / sell_denominator` | 賣出手續費，通常與買入相同。 |
+| `fees.protocol_share`、`fees.creator_share`、`fees.lp_share` | 上述手續費的分配比例，加總等於分母。 |
+
+Rust 結構體中的欄位名稱與 [`accounts`](/zh-Hant/products/launchlab/accounts) 中描述的 `PoolState` 欄位相符；以上單位為概念性說明。
+
+## 含虛擬儲備的 constant-product 曲線（`curve_type = 0`）
+
+預設且最常使用的曲線。Pump 風格的發行皆採用此形式。曲線從一開始即假設存在**虛擬 quote 儲備** `V_q` 與**虛擬 base 儲備** `V_b`（儲存於 `PoolState` 的 `virtual_quote` 與 `virtual_base`），使有效池的行為如同具備這些儲備的 CPMM。買入遵循 `x · y = k` 數學：
+
+```
+(V_q + real_quote_in_after_fee) × (V_b + real_base_remaining − base_out) = V_q × V_b
+```
+
+求解 `base_out`：
+
+```
+base_out = (V_b + real_base_remaining) × quote_in_after_fee / (V_q + real_quote_in_after_fee)
+```
+
+在已售出 `s` 個 base token 時的有效價格：
+
+```
+price(s) = (V_q + real_quote_in(s)) / (V_b + real_base_remaining(s))
+```
+
+LaunchLab 在畢業前採用的 `x · y = k` 不變式，畢業後正好對應 CPMM（或 AMM v4）曲線，因此畢業交接在機制上無縫銜接：`base_sold = base_supply_graduation` 時的邊際價格，等於畢業後流動池以 `(quote_vault, base_vault_remaining)` 作為儲備開盤的價格。
+
+## Fixed-price 曲線（`curve_type = 1`）
+
+固定價格曲線。每次買入／賣出均以恆定價格執行，可在 `Initialize` 時設定：
+
+```
+price(s) = virtual_quote / virtual_base    （對所有 s 均為常數）
+```
+
+適合希望無論何時買入均能享有統一定價的公平發行（fair launch）。當 `base_supply_graduation` 售出完畢即觸發畢業（線性成本關係使 `quote_reserve_target` 的推導相當直觀）。
+
+## Linear-price 曲線（`curve_type = 2`）
+
+價格隨 `base_sold` 線性增長：
+
+```
+price(s) = a · s     （a = 斜率，由 virtual_base / virtual_quote 推導）
+```
+
+積分成本：
+
+```
+cost(s_0, s_1) = a · (s_1² − s_0²) / 2
+```
+
+對 `base_sold` 呈二次關係——早期買入者支付接近零的價格，晚期買入者支付大幅更高的價格，邊際價格始終以固定斜率上升。鏈上實作位於 `curve/linear_price.rs`。
+
+## 曲線形狀比較
+
+```
+price
+  │   linear (steep tail)               linear (curve_type = 2)
+  │       ╱
+  │      ╱
+  │     ╱            const-product (curve_type = 0)
+  │    ╱            ╱
+  │   ╱           ╱
+  │  ╱         ╱
+  │ ╱       ╱
+  │╱_____╱_______________________  fixed-price (curve_type = 1)
+  └──────────────────────────────── base_sold
+  0                  S_grad         S_max
+```
+
+## 畢業門檻
+
+`quote_reserve_target` 在 `Initialize` 時計算，為將 `base_sold` 從 0 推進至 `base_supply_graduation` 所需的 quote 量：
+
+```
+quote_reserve_target = cost(0, base_supply_graduation) × (1 + buy_fee_rate)
+                                                         ^^^^^^^^^^^^^^^^^
+                                                         近似值；精確形式
+                                                         與 Buy 時使用的
+                                                         手續費取整方式一致。
+```
+
+一旦 `quote_vault.balance ≥ quote_reserve_target`，發行即達到畢業條件。由於買入以離散大小進行，畢業時的實際餘額可能略超過目標值——超出部分將成為後續 CPMM 池 quote 側的額外流動性。
+
+## 完整演算範例——二次曲線發行
+
+參數：
+
+- `base_supply_max        = 1_000_000_000`（10 億個 base token，6 位小數）
+- `base_supply_graduation = 800_000_000`（售出 80% 觸發畢業）
+- `k                      = 40`（價格縮放係數）
+- 手續費：買入 1%，賣出 1%，分配比例 `lp:creator:protocol = 60:20:20`。
+
+**初始價格**（`s = 0`）：`0`（純二次曲線從零開始）。
+
+**50% 售出時的價格**（`s = 500_000_000`）：
+
+```
+price = 40 × (500e6 / 1e9)² = 40 × 0.25 = 10  （quote per base，6 位小數）
+```
+
+**畢業時的價格**（`s = 800_000_000`）：
+
+```
+price = 40 × (800e6 / 1e9)² = 40 × 0.64 = 25.6
+```
+
+**達到畢業所需的 quote**（積分成本）：
+
+```
+cost(0, 800_000_000) = (40 / (3 × 1e18)) × ((800e6)³ − 0)
+                     = (40 / 3e18) × 5.12e26
+                     ≈ 6.827e9
+```
+
+即約 6.827 個 quote 原生單位（以所設定的 6 位小數 quote mint 計算，例如若 quote 為 USDC，則約為 6,827 USDC）。
+
+**加上手續費**：
+
+```
+quote_reserve_target ≈ 6.827e9 × 1.01 ≈ 6.895e9  （6,895 USDC）
+```
+
+**首次買入** `10 USDC`：
+
+- 虛擬狀態：`s = 0`，`quote_vault = 0`。
+- 扣除手續費：`quote_after_fee = 10 × 0.99 = 9.9`。
+- 求解 `(40 / (3e18)) × s³ = 9.9` ⇒ `s ≈ 6.22e6` 個 base token 被購入。
+- 1% 手續費（`0.1 USDC`）分配：lp `0.06`，creator `0.02`，protocol `0.02`。lp 份額留在 `quote_vault`；其他兩份路由至各自的累計計數器。
+
+**75% 售出時的買入**（接近畢業）：
+
+相同的 10 USDC 此時能買到的 base token 遠少於之前，因為曲線已相當陡峭。在 `s₀ = 750e6`、`quote_in_after_fee = 9.9` 的條件下進行 Newton 求解，約得 `∆s ≈ 0.4e6`——與首次買入相比，每 USDC 獲得的 base token 減少了約 15 倍。
+
+## 曲線階段的手續費機制
+
+每次 `Buy`：
+
+```
+gross_fee      = ceil(quote_in_gross × buy_numerator / buy_denominator)
+lp_share       = gross_fee × fees.lp_share / fees.total_share
+protocol_share = gross_fee × fees.protocol_share / fees.total_share
+creator_share  = gross_fee × fees.creator_share / fees.total_share
+```
+
+- `lp_share` 留存於 `quote_vault`。這使有效曲線更緊縮（相同 base 供應量對應更多 quote 儲備）。
+- `protocol_share` 累計至 `LaunchState.state_data.protocol_fees_quote`。
+- `creator_share` 累計至 `LaunchState.state_data.creator_fees_quote`。
+
+`Sell` 時採用相同的分配方式，但手續費從輸出的 `quote_out` 中扣取。
+
+兩個計數器均可透過 `CollectFees`（管理員或創作者，各自對應自己的計數器）提領。
+
+## 精度
+
+- Base 側數量：`u64`。
+- Quote 側數量：`u64`。
+- 中間立方／乘積：`u128`。
+- 「精確買入 quote」與「精確賣出 quote」的 Newton 求解在 `u128` 定點數下迭代，最大迭代次數可設定（預設為 10）。失敗情形為 `NotConverged`——除接近畢業的邊界案例外極為罕見。
+
+## 交接至 CPMM
+
+當 `Graduate` 觸發時：
+
+```
+cpmm_quote_reserve = quote_vault − swept_protocol_fees − swept_creator_fees
+cpmm_base_reserve  = base_vault                       // 即 base_supply_max − base_sold
+cpmm_initial_price = cpmm_quote_reserve / cpmm_base_reserve
+```
+
+對二次曲線而言，`cpmm_initial_price` 在機制上等於 `price(base_sold)`（即交接時刻的邊際曲線價格）。CPMM 池正好以該價格開盤，因此觀察者從曲線介面切換至 CPMM 介面時不會看到價格跳躍。
+
+## 後續參考
+
+- [`products/launchlab/accounts`](/zh-Hant/products/launchlab/accounts) — 儲存這些參數的 `LaunchState` 欄位。
+- [`products/launchlab/instructions`](/zh-Hant/products/launchlab/instructions) — `Buy`、`Sell`、`Graduate` 的帳戶清單。
+- [`algorithms/constant-product`](/zh-Hant/algorithms/constant-product) — 畢業後流動池所使用的 CPMM 數學原理。
+
+資料來源：
+
+- [Raydium SDK v2 `LaunchLab` 模組](https://github.com/raydium-io/raydium-sdk-V2)
+- Raydium LaunchLab 程式原始碼

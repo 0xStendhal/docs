@@ -1,0 +1,267 @@
+---
+title: "Instrucciones de Farm / Staking"
+description: "CreateFarm, Deposit, Withdraw, Harvest, AddReward / SetRewards / RestartRewards, WithdrawReward — la superficie completa de instrucciones para farm v3, v5 y v6."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/products/farm-staking/instructions)
+</Info>
+
+<Info>
+  Las instrucciones de Farm son específicas por versión. Un `Deposit` en v6 no es invocable en un farm v5 y viceversa. El SDK despacha leyendo el propietario del programa del farm; para CPI on-chain debes elegir el ID de programa correcto desde el principio.
+</Info>
+
+## Inventario de instrucciones
+
+| Propósito | v3 | v5 | v6 |
+|-----------|----|----|----|
+| Crear un farm | `CreateFarm` | `CreateFarm` | `CreateFarm` |
+| Agregar un ledger de usuario (puede ser implícito) | `CreateUserLedger` | `CreateAssociatedLedger` | Implícito en `Deposit` |
+| Hacer stake | `Deposit` | `Deposit` | `Deposit` |
+| Retirar stake | `Withdraw` | `Withdraw` | `Withdraw` |
+| Reclamar recompensas únicamente | N/A (usar `Deposit 0`) | N/A (usar `Deposit 0`) | `Harvest` |
+| Agregar un flujo de recompensa tras la creación | N/A | `AddReward` | `AddReward` |
+| Editar un flujo de recompensa existente | N/A | `SetRewards` | `SetRewards` |
+| Reiniciar una recompensa después de end_time | N/A | `RestartRewards` | `RestartRewards` |
+| Retirar el presupuesto de recompensa no reclamado (admin) | N/A | `WithdrawReward` | `WithdrawReward` |
+
+En v3 y v5, la forma canónica de reclamar recompensas sin cambiar el stake es llamar a `Deposit` con `amount = 0`. El programa lo trata como una liquidación pura. v6 introdujo un `Harvest` explícito para mayor claridad.
+
+El SDK abstrae todo esto detrás de `raydium.farm.deposit({ ... })` etc. Las secciones a continuación documentan las listas de cuentas subyacentes para integradores que necesitan construir instrucciones manualmente (agregadores, herramientas de monitoreo, extensiones del SDK).
+
+## `CreateFarm` (v6)
+
+Inicializa un nuevo farm v6.
+
+**Argumentos**
+
+```
+reward_info_count: u8               // number of reward streams at creation (1..=5)
+reward_infos: [
+  {
+    open_time:            u64,
+    end_time:             u64,
+    emission_per_second_x64: u128,   // Q64.64
+    mint:                 Pubkey,    // reward mint
+    token_program:        Pubkey,    // SPL or Token-2022
+  }
+]
+```
+
+**Cuentas** (abreviadas, para `reward_info_count = 1`)
+
+| # | Nombre | W | S | Notas |
+|---|--------|---|---|-------|
+| 1 | `creator` | W | S | Paga el rent, es propietario del farm. |
+| 2 | `farm_state` | W |   | Nueva cuenta `FarmState`. |
+| 3 | `farm_authority` |   |   | PDA `[farm_id]`. |
+| 4 | `staking_mint` |   |   | |
+| 5 | `staking_vault` | W |   | Creado como ATA de la autoridad o un vault PDA. |
+| 6 | `staking_token_program` |   |   | |
+| 7 | `reward_mint` |   |   | |
+| 8 | `reward_vault` | W |   | Recibirá el presupuesto inicial. |
+| 9 | `reward_token_program` |   |   | |
+| 10 | `reward_sender_ata` | W |   | ATA del creador en el reward mint; vaciada por esta instrucción. |
+| 11 | `system_program` |   |   | |
+| 12 | `token_program` |   |   | |
+| 13 | `associated_token_program` |   |   | |
+| 14 | `rent` |   |   | |
+
+**Precondiciones**
+
+- `open_time > now`, `end_time > open_time`.
+- Las ATAs del `creator` contienen al menos `emission_per_second_x64 × (end_time − open_time) / 2^64` del reward mint.
+- `staking_mint` no tiene freeze authority, o esta está deshabilitada.
+
+**Postcondiciones**
+
+- `FarmState` inicializado, `total_staked = 0`.
+- El(los) vault(s) de recompensa financiado(s) con el presupuesto completo del flujo.
+- La ATA de recompensa del creador es vaciada por ese monto.
+
+## `Deposit` (v6)
+
+Hacer stake de `amount` del staking mint.
+
+**Argumentos**
+
+```
+amount: u64
+```
+
+**Cuentas**
+
+| # | Nombre | W | S |
+|---|--------|---|---|
+| 1 | `user` | W | S |
+| 2 | `user_ledger` | W |   |
+| 3 | `farm_state` | W |   |
+| 4 | `farm_authority` |   |   |
+| 5 | `staking_vault` | W |   |
+| 6 | `user_staking_ata` | W |   |
+| 7..(7+n) | `reward_vault_{i}` | W |   |
+| ... | `user_reward_ata_{i}` | W |   |
+| last−2 | `system_program` |   |   |
+| last−1 | `token_program` |   |   |
+| last | `associated_token_program` |   |   |
+
+Si el `user_ledger` no existe, el SDK antepone una ix de estilo `CreateAccount`; el programa v6 también puede crearlo de forma lazy dado la cuenta del system program. Patrón de cuentas restantes: por cada recompensa activa, agregar `(reward_vault, user_reward_ata)` para que la liquidación pueda pagar.
+
+**Efecto**
+
+1. Refrescar `reward_per_share_x64[i]` para cada flujo de recompensa activo usando la fórmula de actualización lazy.
+2. Calcular `pending_i = user_ledger.deposited × reward_per_share_x64[i] / 2^64 − user_ledger.reward_debts[i]`.
+3. Transferir `pending_i` desde `reward_vault_{i}` a `user_reward_ata_{i}`.
+4. Transferir `amount` del staking mint desde `user_staking_ata` a `staking_vault`.
+5. Actualizar `user_ledger.deposited += amount` y volver a registrar `reward_debts[i]`.
+6. Actualizar `farm_state.total_staked += amount`.
+
+**Precondiciones**
+
+- `amount > 0` para un stake real (v6 prohíbe `amount = 0` — usar `Harvest` para solo reclamar).
+- `user_staking_ata` contiene al menos `amount`.
+- Cada vault de recompensa activo contiene al menos el monto pendiente adeudado a este usuario.
+
+## `Withdraw` (v6)
+
+Retirar stake de `amount`.
+
+**Argumentos**
+
+```
+amount: u64
+```
+
+**Cuentas** — idénticas a `Deposit`.
+
+**Efecto** — la misma liquidación que `Deposit`, luego mueve el staking mint de vuelta al usuario: `staking_vault → user_staking_ata`. `total_staked` y `user_ledger.deposited` ambos disminuyen.
+
+**Precondiciones**
+
+- `amount ≤ user_ledger.deposited`.
+- El farm no está pausado.
+
+## `Harvest` (v6)
+
+Reclamar recompensas pendientes sin cambiar el stake.
+
+**Argumentos** — ninguno.
+
+**Cuentas** — igual que `Deposit`, sin movimiento del lado del staking.
+
+**Efecto** — refrescar `reward_per_share_x64[i]`, pagar `pending_i`, volver a registrar `reward_debts[i]`. Sin cambios en `total_staked` ni en `deposited`.
+
+## `AddReward` (v5/v6)
+
+Agregar un nuevo flujo de recompensa a un farm existente que tiene un slot libre.
+
+**Argumentos**
+
+```
+reward_info: {
+  open_time:            u64,
+  end_time:             u64,
+  emission_per_second_x64: u128,
+  mint:                 Pubkey,
+  token_program:        Pubkey,
+}
+```
+
+**Precondiciones**
+
+- Existe un slot libre (`reward_info_count < 5` en v6, `< 2` en v5).
+- `open_time ≥ now` (puede ser en el futuro) o `open_time < now` solo está permitido si la versión del programa lo permite — v6 sí, v5 no.
+
+**Postcondiciones**
+
+- El nuevo flujo se inicializa en el índice `reward_info_count`, `reward_info_count++`.
+- El vault de recompensa es acreditado con el presupuesto completo del flujo desde la ATA del caller.
+
+**Error común** — `RewardAlreadyExists` si el mint colisiona con un slot existente.
+
+## `SetRewards` (v5/v6)
+
+Extender o recargar un flujo de recompensa existente. No se puede cambiar el mint; no se puede acortar `end_time`; no se puede reducir `emission_per_second_x64` una vez en ejecución.
+
+**Argumentos**
+
+```
+reward_index:         u8
+new_open_time:        u64,
+new_end_time:         u64,
+new_emission_per_second_x64: u128,
+```
+
+**Precondiciones**
+
+- El flujo sigue activo (`reward_state == 1`).
+- `new_end_time ≥ current end_time`.
+- El presupuesto adicional requerido `(new_emission × new_duration − already_emissioned)` está presente en la ATA del remitente y es transferido al vault de recompensa por la instrucción.
+
+En v5, la llamada equivalente es `SetRewards` con un conjunto de argumentos más reducido (sin cambios por segundo en flujos activos).
+
+## `RestartRewards` (v5/v6)
+
+Reiniciar un flujo después de que haya pasado su `end_time`. Conceptualmente equivalente a `AddReward` para un mint que ya tiene un slot.
+
+**Argumentos** — forma idéntica a `AddReward` en ese índice.
+
+**Precondiciones**
+
+- `reward_state == 2` (finalizado).
+- El caller es `reward_sender` del slot (v6) o el `owner` del farm (v5).
+
+## `WithdrawReward` (v5/v6)
+
+Barrido administrativo del saldo no reclamado del vault de recompensa después de que un flujo ha finalizado y todos los stakers han tenido oportunidad de hacer harvest.
+
+**Argumentos**
+
+```
+reward_index: u8
+```
+
+**Precondiciones**
+
+- El flujo ha finalizado (`reward_state == 2`).
+- `reward_total_emissioned == reward_claimed + vault_balance` (no se debe nada actualmente).
+
+**Efecto** — mueve el remanente a `reward_sender_ata`. El programa no impide retirar mientras los stakers aún tienen reclamos pendientes; se espera que el admin haga harvest en nombre de los stakers rezagados primero (o dejar que ellos lo hagan). Si retiras antes de tiempo, los usuarios pierden acceso a sus recompensas no reclamadas. **No llames a esto antes de tiempo.**
+
+## Variaciones de v5
+
+- `Deposit` / `Withdraw` tienen la misma forma que v6 pero usan hasta 2 slots de recompensa y `reward_per_share` es `u128` (punto fijo con un radix diferente).
+- `CreateAssociatedLedger` es una llamada separada requerida antes del primer `Deposit`; v6 la incorporó.
+- `AddReward` está disponible, `Harvest` no (usar `Deposit 0`).
+
+## Variaciones de v3
+
+- Flujo de recompensa único. Sin `AddReward`, sin segundo slot.
+- `Deposit 0` es la única forma de reclamar.
+- `CreateUserLedger` debe llamarse antes del primer `Deposit`.
+
+## Matriz de cambios de estado
+
+| Instrucción | `total_staked` | `user.deposited` | `reward_per_share` | Vaults de recompensa |
+|-------------|----------------|------------------|---------------------|----------------------|
+| `CreateFarm` | 0 | — | 0 | financiado por el creador |
+| `Deposit(n)` | +n | +n | refrescado | −pendiente (pagado) |
+| `Withdraw(n)` | −n | −n | refrescado | −pendiente |
+| `Harvest` | — | — | refrescado | −pendiente |
+| `AddReward` | — | — | — | +nuevo presupuesto |
+| `SetRewards` | — | — | — | +delta presupuesto |
+| `RestartRewards` | — | — | — | +presupuesto |
+| `WithdrawReward` | — | — | — | −remanente |
+
+## A dónde ir después
+
+- [`products/farm-staking/code-demos`](/es/products/farm-staking/code-demos) — ejemplos en TypeScript.
+- [`products/farm-staking/accounts`](/es/products/farm-staking/accounts) — layouts de `FarmState` / `UserLedger` / `UserStake`.
+- [`reference/error-codes`](/es/reference/error-codes) — enum de errores del farm.
+
+Fuentes:
+
+- [Módulo `Farm` del SDK v2 de Raydium](https://github.com/raydium-io/raydium-sdk-V2)
+- Código fuente del programa farm de Raydium (v3 / v5 / v6)

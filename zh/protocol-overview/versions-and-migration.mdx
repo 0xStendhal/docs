@@ -1,0 +1,174 @@
+---
+title: "版本与迁移"
+description: "Raydium 每个程序的发布版本历史、各代产品的弃用状态，以及版本间的实际迁移路径。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/protocol-overview/versions-and-migration)
+</Info>
+
+<Info>
+  Raydium 已运行五年，其中多个程序已迭代至第三或第四代。本页从运营者视角解答三个核心问题：我应该使用哪个程序版本？旧版本的状态如何？如果我目前仍在使用旧版本，该如何完成迁移？
+</Info>
+
+## 状态速览
+
+| 程序 | 当前版本 | 已弃用 | 新部署 | 现有实例 |
+|---------|---------|-----------|-----------------|--------------------|
+| **AMM v4** | v4（单代） | 否 | 不鼓励但可接受 | 完全运行 |
+| **CPMM** | v1 | — | **推荐默认选项** | 完全运行 |
+| **CLMM** | v1 | — | 推荐用于区间 LP | 完全运行 |
+| **Farm** | v6 | v3、v5 | 仅 v6 | v3 + v5 正在逐步退出（大部分只读） |
+| **LaunchLab** | v1 | — | 推荐用于新发射 | 完全运行 |
+
+此表最重要的结论：**AMM v4 并未被弃用**，**CPMM 是新的默认选项** —— 但两者是有意共存的。AMM v4 池拥有多年的交易历史，不会被强制迁移。选择在哪个程序上创建新池是一项建议，而非强制约束。
+
+## AMM v4 —— 状态与走向
+
+AMM v4 是 Raydium 最初的池设计：恒定乘积定价（`x · y = k`）。它以混合 AMM 的形式启动，集成了 OpenBook（前身为 Serum）订单簿，将曲线的部分流动性以限价单形式镜像到绑定市场。**OpenBook 集成此后已被停用** —— 池不再向 OpenBook 共享流动性，所有 swap 通过 V2 swap 入口纯粹在曲线上执行。实际上，AMM v4 如今是一个纯恒定乘积 AMM，OpenBook 账户作为惰性状态保留在链上。
+
+### 已冻结的内容
+
+- **不再新增费率档位。** AMM v4 的费用结构是按池设置的，在部署时确定。新池沿用相同的硬编码约 0.25% 交易费，约 12% 归协议。
+- **不再新增功能。** 自 CPMM 成为新默认选项以来，团队未向 AMM v4 新增任何指令。该程序处于维护模式——仅修复 bug，不扩展功能。
+- **不支持 Token-2022。** AMM v4 编写于 Token-2022 出现之前，集成工作从未补充进去。Token-2022 mint 必须使用 CPMM（或在适当情况下使用 CLMM）。
+- **OpenBook 集成已停用。** 每个 AMM v4 池在链上仍绑定对应的 OpenBook 市场账户，但池不再在该市场上挂单或维护订单。OpenBook 中断不再影响 AMM v4 的 swap。
+
+### 仍在正常运行的内容
+
+- **现有池交易正常。** 未强制进行状态迁移；2021 年创建的 v4 池在 2026 年仍是许多高交易量交易对的活跃场所。
+- **LP 可照常存款、取款并领取 Farm 奖励。** 迁移至 CPMM 是自愿的。
+- **聚合器仍通过它路由。** Jupiter 和 Raydium Trade API 均将 v4 池作为一级场所进行索引。
+
+### 何时仍应使用 AMM v4
+
+坦率地说：很少。v4 是更佳选择的场景非常有限：
+
+- 该交易对已有一个深度良好、交易活跃的 v4 池，而你希望向现有深度添加流动性，而非分裂市场。
+
+（OpenBook 集成路由已不再是选择 AMM v4 的理由 —— 该集成已关闭。）
+
+在所有其他情况下，**请在 CPMM 上创建新池。** 完整决策树见 [`user-flows/choosing-a-pool-type`](/zh/user-flows/choosing-a-pool-type)。
+
+## CPMM —— 采用曲线与 v4 → CPMM 迁移
+
+CPMM（恒定乘积做市商，内部名称 `raydium-cp-swap`）于 2024 年作为全新重写版本部署，旨在成为新的默认恒定乘积池。它是 Raydium 程序中结构最简单的：纯 `x · y = k`，无订单簿，原生支持 Token-2022，交易占用的账户更少。
+
+### CPMM 相比 AMM v4 的优势
+
+- **默认情况下更优的 LP 经济模型。** CPMM 的默认 AmmConfig 将 100% 的交易费路由给 LP（协议费可按档位切换）。AMM v4 硬编码约 12% 归协议。
+- **更低的池创建成本。** 无需 OpenBook 市场。创建只需一笔交易，约 0.15 SOL 的租金，而 v4 需要约 0.6 SOL。
+- **支持 Token-2022。** 转账费用 mint、转账钩子 mint（有注意事项）、机密转账 —— CPMM 全部支持，v4 均不支持。
+- **更简洁的集成接口。** CPMM 提供对 Anchor CPI 友好的已发布 crate（`raydium-cp-swap`），账户列表更简单，IDL 稳定。AMM v4 提供 IDL 但从未有维护的 Rust CPI crate。
+- **每次 swap 的账户列表更短。** 约 10 个账户，而 v4 约需 17 个（即使不访问 OpenBook 市场账户，也需携带它们）。
+
+### 何时值得迁移
+
+对于交易活跃的池，仅 LP 费用提升通常在几个月内就能证明迁移的价值。计算逻辑如下：一个每日交易量为 $X、手续费率 0.25% 的池，在 v4 上向协议支付 0.03%（缺失的 12%）。切换到 CPMM 后，这部分回归给 LP。一年下来，复利效应相当可观。
+
+对于低交易量的池，迁移更多是为了面向未来 —— 更好的默认配置、如有需要可获得 Token-2022 支持、更便捷的集成。
+
+### 迁移如何进行
+
+没有原地升级。迁移是一个*创建新池、清空旧池、注入新池*的流程。完整步骤见 [`user-flows/migrate-amm-v4-to-cpmm`](/zh/user-flows/migrate-amm-v4-to-cpmm)；大致步骤如下：
+
+1. 为相同交易对创建一个新的 CPMM 池，使用你希望保留的相同费率档位。
+2. 协调 LP：宣布一个时间窗口，在此期间清空旧池并注入新池。
+3. 每个 LP 从 v4 池取款，并存入新的 CPMM 池。
+4. （可选）为 CPMM 池设置 Farm，以吸引激励 LP 进入新池。
+5. 观察交易量随聚合器向更深的池重新分配而迁移。
+
+链本身不强制执行任何这些步骤 —— Raydium 的 API 和前端只是倾向于深度更大的池，聚合器则路由到对用户成本最低的池。
+
+## CLMM —— 单一程序，版本稳定
+
+CLMM 处于第一个程序版本。没有 v2 —— 改进以原地升级的方式发布到同一程序 ID（通过 24 小时时间锁多签），而非发布新一代程序。
+
+这意味着**没有 CLMM 迁移故事**：现有头寸保持原位，程序行为可能在升级发布时有细微变化，但账户布局和 PDA 是稳定的。
+
+CLMM 各次升级中发生的变化：
+
+- **新增 `SwapV2` 指令**，以正确支持 Token-2022 转账费用数学计算。旧版 `Swap` 仍可调用；新集成应以 `SwapV2` 为目标。
+- **奖励流扩展** —— `RewardInfo` 槽位数量有所调整（原始 3 个 → 目前仍为 3 个，但保留模式已收紧）。无需数据迁移。
+- **Tick 数组压缩** —— 内部优化，减少 swap 跨越多个 tick 时的 CU 消耗。对外不可见。
+
+IDL 按发布版本存放于 [`raydium-sdk-V2/src/raydium/clmm/idl/`](https://github.com/raydium-io/raydium-sdk-V2)。如果你在使用旧版 SDK 对接当前程序，最坏的情况是缺少新指令。
+
+## Farm v3 → v5 → v6
+
+在所有 Raydium 程序中，Farm 拥有最明确的版本历史，也是唯一有强制迁移路径的程序。三代程序拥有各自独立的程序 ID 和状态布局。
+
+### 各代版本
+
+| 版本 | 发布时间 | 状态 | 主要特性 |
+|---------|----------|--------|---------------|
+| **v3** | 2021 | **逐步退出。** 现有 Farm 继续运行；不再接受新 Farm。 | 单一奖励流。基于 slot 的释放。 |
+| **v5** | 2022 年 10 月 | **逐步退出。** 现有 Farm 继续运行；不再接受新 Farm。 | 最多 2 个奖励流。基于 slot 的释放。整数 `per_second`。 |
+| **v6** | 2024 | **当前版本。** 所有新 Farm。 | 最多 5 个奖励流。基于挂钟时间的释放。Q64.64 定点数 `per_second`。支持 Token-2022 质押 + 奖励。 |
+
+### 三代版本存在的原因
+
+- **v3 → v5**：需要支持多个并发奖励流（例如双激励 Farm）。v3 的单流设计不经重新设计无法支持。
+- **v5 → v6**：v5 的 `u64` 整数释放速率将最小可表达速率限制在"每秒 1 个 token 单位"。对于 9 位精度的 mint，这意味着每秒 1 个最小单位 —— 对于低释放量程序来说粒度太粗。v6 的 Q64.64 小数速率解决了这个问题。v6 还将基于 slot 的更新改为挂钟时间，并新增了 Token-2022 支持。
+
+### 各代版本保持不变的内容
+
+- "存入 LP、累积每份额计数器、取款时领取"的会计模式在 v3/v5/v6 中完全相同。数学逻辑不变；只有速率计数器的精度和支持的流数量有所不同。
+- `UserStake`（v3/v5）和 `UserLedger`（v6）概念上是相同的记录，布局不同。SDK 对两者均进行了规范化处理。
+
+### 迁移路径
+
+Farm 版本之间没有原地迁移。从 v3/v5 迁移到 v6：
+
+1. 等待现有 Farm 的释放结束（或将其耗尽）。
+2. 质押者在旧 Farm 上取款并领取待领奖励。
+3. Farm 运营者针对相同的质押 mint 创建新的 v6 Farm。
+4. 质押者重新质押到新 Farm。
+
+链上的实际情况是两个不相关的 Farm 账户。同时在两个 Farm 中有质押的用户拥有两条 `UserLedger`（v6）/ `UserStake`（v5）记录。
+
+### v3 和 v5 的"逐步退出"含义
+
+- v3 和 v5 程序仍在部署并可调用。现有 Farm 仍可分发待发奖励并接受取款。
+- Raydium UI 仍展示有活跃奖励的 v3 和 v5 Farm；一旦 v3/v5 Farm 的 `end_time` 过期，UI 将其从"活跃"列表中隐藏，但保留可领取状态。
+- 团队不会创建新的 v3/v5 Farm。SDK 的"创建 Farm"辅助函数仅路由至 v6。
+- v3 和 v5 *接受安全升级，但不接受功能性工作*。如果发现严重 bug，会予以修复；如果某个功能有用，则添加到 v6 中。
+
+每个版本的完整详情见 [`products/farm-staking/accounts`](/zh/products/farm-staking/accounts) 和 [`products/farm-staking/instructions`](/zh/products/farm-staking/instructions)。
+
+## LaunchLab —— 单一程序，配置持续演进
+
+LaunchLab 处于第一个程序版本。与 CLMM 一样，改进以原地升级的方式发布，通过 24 小时时间锁，而非以新一代程序的形式。
+
+通过升级和 DAO 投票演进的内容：
+
+- **每次发射的毕业阈值**（RIP-13）。最初曲线毕业阈值是固定的协议参数；现在每次发射可在 `Initialize` 时设置自己的阈值。
+- **创作者费用槽位。** 新增，使发射可以将毕业后 CPMM 交易费的一部分路由给原始创作者。见 [`products/launchlab/creator-fees`](/zh/products/launchlab/creator-fees)。
+- **曲线公式可配置性。** 原本硬编码为二次曲线；现在 `LaunchConfig` 可从一小组曲线形状中选择。
+
+现有 LaunchLab 发射不受升级影响 —— 一旦发射初始化，其参数在毕业之前即被冻结。
+
+## 跨程序版本兼容性
+
+以下是集成者常遇到的跨产品兼容性注意事项：
+
+- **CLMM 的 `SwapV2` 与 `Swap` 不是同一条指令。** 如果你的客户端只支持 `Swap`，它会默默地错误处理 Token-2022 转账费用 —— 数学计算差了费用金额。请更新至 `SwapV2`。
+- **CLMM 头寸的 Farm v6 质押**不像 LP token 质押那样被支持。CLMM 头寸是 NFT，不是可替代的 LP token。CLMM 有自己的原生奖励机制 —— 见 [`products/clmm/fees`](/zh/products/clmm/fees)。
+- **由 Token-2022 mint 支撑的 CPMM 池仅在 Farm v6 中支持质押。** v3 和 v5 拒绝 Token-2022 质押 mint。
+- **AMM v4 池从不具有 Token-2022 LP mint。** 如果你看到这种情况，那是假的 —— AMM v4 不支持这种组合。
+
+## 延伸阅读
+
+- [`introduction/history-and-milestones`](/zh/introduction/history-and-milestones) —— 按时间顺序排列的发布时间线，以及每个版本推出的原因。
+- [`user-flows/migrate-amm-v4-to-cpmm`](/zh/user-flows/migrate-amm-v4-to-cpmm) —— v4 → CPMM 迁移的运营手册。
+- [`user-flows/choosing-a-pool-type`](/zh/user-flows/choosing-a-pool-type) —— 新池部署的决策树。
+- [`products/farm-staking/accounts`](/zh/products/farm-staking/accounts) —— v3 / v5 / v6 的并排 schema 对比。
+- [`reference/changelog`](/zh/reference/changelog) —— 随程序版本演进，本文档发生的变更记录。
+
+来源：
+
+- 上文内联引用的各产品章节页面。
+- [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2) —— 版本感知的分发逻辑，可确认给定池属于哪个程序。
+- [`reference/program-addresses`](/zh/reference/program-addresses) —— 每个版本的规范 ID。

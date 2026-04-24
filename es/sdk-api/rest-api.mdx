@@ -1,0 +1,132 @@
+---
+title: "Superficie de la REST API"
+description: "Visión general de los once servicios HTTP públicos de Raydium — qué hace cada uno, las convenciones que comparten (envelope de respuesta, autenticación, límites de velocidad, caché) y cómo elegir el servicio correcto para una integración."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/sdk-api/rest-api)
+</Info>
+
+<Info>
+  **La documentación a nivel de endpoint está en la pestaña [API Reference](/es/api-reference).** Cada endpoint incluye un panel interactivo **Try it** impulsado por el playground OpenAPI de Mintlify — completa los parámetros en el navegador y accede directamente a mainnet (o devnet, donde esté disponible). Esta página es el **complemento narrativo**: qué servicios existen, cuándo usar cada uno y las convenciones que aplican a todos. Si buscas "qué acepta `GET /pools/info/ids`", ve a API Reference; si buscas "qué servicio debo integrar", sigue leyendo.
+</Info>
+
+## Los once servicios de un vistazo
+
+Raydium ejecuta once servicios HTTP públicos. Cada uno está documentado como su propio grupo en la pestaña [API Reference](/es/api-reference) y cuenta con una especificación OpenAPI que respalda el playground interactivo.
+
+| Servicio | Host en Mainnet | Host en Devnet | Qué sirve |
+|---------|--------------|-------------|----------------|
+| [API v3](/es/api-reference/api-v3/overview) | `api-v3.raydium.io` | `api-v3-devnet.raydium.io` | API canónica de lectura de pool / mint / config / información de cadena. El punto de entrada predeterminado para la UI y la mayoría de los integradores. |
+| [Transaction API](/es/api-reference/route-api-v2/overview) | `transaction-v1.raydium.io` | `transaction-v1-devnet.raydium.io` | Construcción de transacciones de swap y liquidez en el servidor (el punto de entrada del agregador). |
+| [Perps API](/es/api-reference/perp-api-v1/overview) | `api-perp-v1.raydium.io` | — | Configuración, metadatos de activos y selección de RPC para el front end de Raydium Perps. |
+| [LaunchLab Mint API](/es/api-reference/launch-mint-v1/overview) | `launch-mint-v1.raydium.io` | `launch-mint-v1-devnet.raydium.io` | Búsqueda de tokens, índices, leaderboards y metadatos por mint. |
+| [LaunchLab History API](/es/api-reference/launch-history-v1/overview) | `launch-history-v1.raydium.io` | `launch-history-v1-devnet.raydium.io` | Historial de operaciones y agregados OHLC (k-line) para pools de LaunchLab. |
+| [LaunchLab Forum API](/es/api-reference/launch-forum-v1/overview) | `launch-forum-v1.raydium.io` | `launch-forum-v1-devnet.raydium.io` | Hilos de comentarios y subidas a IPFS en lanzamientos de LaunchLab. **Firmado con wallet.** |
+| [LaunchLab Auth API](/es/api-reference/launch-auth-v1/overview) | `launch-auth-v1.raydium.io` | `launch-auth-v1-devnet.raydium.io` | Emite JWTs `ray-token` de corta duración a partir de un mensaje firmado con la wallet. Requerido por Forum. |
+| [Dynamic IPFS API](/es/api-reference/dynamic-ipfs-v1/overview) | `dynamic-ipfs.raydium.io` | `dynamic-ipfs-devnet.raydium.io` | Regeneración de imágenes / metadatos para NFTs dinámicos (posiciones CLMM, etc.). |
+| [Owner API](/es/api-reference/owner-api-v1/overview) | `owner-v1.raydium.io` | `owner-v1-devnet.raydium.io` | Posiciones, balances y recompensas reclamables por wallet. |
+| [API v1 (legacy)](/es/api-reference/api-v1/overview) | `api.raydium.io` | — | Rutas `/v1` y `/v2` heredadas mantenidas activas para clientes que no han migrado a API v3. |
+| [Temp API](/es/api-reference/temp-api-v1/overview) | `temp-api-v1.raydium.io` | `temp-api-v1-devnet.raydium.io` | Espacio provisional para endpoints temporales a medida. **La superficie puede cambiar sin previo aviso.** |
+
+El versionado se encuentra en el **hostname** para los servicios v3 / v1 — no hay versionado adicional a nivel de ruta. Los cambios que rompen compatibilidad se publican como un nuevo host con solapamiento; el equipo se ha comprometido públicamente a al menos 6 meses de solapamiento en cualquier migración v3 → v4.
+
+## Elige un servicio
+
+| Si quieres… | Usa |
+|---|---|
+| Leer metadatos de pools, precios, APRs, configuraciones de comisiones | **API v3** |
+| Leer metadatos de mint (nombre, símbolo, logo, decimales, etiquetas de riesgo) | **API v3** `/mint/list`, `/mint/price` |
+| Construir una transacción de swap / agregar liquidez / retirar liquidez en el servidor | **Transaction API** |
+| Mostrar las posiciones de una wallet (tokens LP, posiciones CLMM, stakes en farms) | **Owner API** |
+| Buscar tokens de LaunchLab, explorar leaderboards, obtener metadatos por mint | **LaunchLab Mint API** |
+| Renderizar un gráfico k-line / candlestick para un pool de LaunchLab | **LaunchLab History API** |
+| Publicar o leer comentarios en un lanzamiento de LaunchLab | **LaunchLab Auth API** → `ray-token` → **LaunchLab Forum API** |
+| Renderizar la imagen NFT de una posición CLMM | **Dynamic IPFS API** |
+| Mostrar configuraciones de mercados de futuros o listas de activos para la UI de Perps | **Perps API** |
+| Mantener compatibilidad con un cliente que usa prefijos de ruta v1/v2 | **API v1 (legacy)** |
+
+## Convenciones transversales
+
+### Envelope de respuesta
+
+Todos los servicios excepto IPFS devuelven el mismo envelope JSON:
+
+```json
+{
+  "id":      "uuid-v4-per-request",
+  "success": true,
+  "data":    { ... }
+}
+```
+
+En caso de error:
+
+```json
+{
+  "id":      "uuid-v4-per-request",
+  "success": false,
+  "msg":     "human-readable error string",
+  "data":    null
+}
+```
+
+Algunos servicios incluyen adicionalmente un entero `error.code` (API v3 lo usa para identificadores de error estables entre versiones menores). Consulta la página de descripción general de cada servicio para conocer la forma exacta.
+
+### Autenticación
+
+Aparecen dos patrones:
+
+- **Sin autenticación** — todos los servicios excepto Forum. Accede a ellos de forma anónima mediante HTTPS.
+- **Handshake firmado con wallet** — requerido por **LaunchLab Forum API**. Firma un mensaje Solana ed25519 de la forma `time:<unix-seconds>` con tu wallet, envía la firma + dirección de wallet a **LaunchLab Auth API** `/request-token`, recibe un JWT de vuelta y pásalo como encabezado de solicitud `ray-token` en las llamadas posteriores al foro.
+
+El playground de Mintlify acepta `ray-token` en el panel de autenticación antes de enviar solicitudes al foro; el valor se almacena únicamente en tu navegador.
+
+### Límites de velocidad
+
+Todos los hosts están detrás de Cloudflare con límites de velocidad progresivos por IP de origen. Orientación publicada para integradores:
+
+Los picos por encima de los límites publicados devuelven `HTTP 429` con un encabezado `Retry-After`. Los agregadores o bots que necesitan límites más altos deben contactar al equipo de Raydium en lugar de saturar los hosts públicos — ejecutar tu propio indexador contra los IDs de programa on-chain también es una opción para cargas de trabajo con muchas lecturas.
+
+### Caché y consistencia
+
+- La mayoría de los endpoints de lectura de API v3 se cachean en el edge durante 5–60 segundos; los TTL específicos se indican en la página de API Reference de cada endpoint.
+- La caché se invalida por el indexador ante eventos que este observa que tocan el programa.
+- Durante reorganizaciones grandes o congestión, puede haber una divergencia de 1–2 slots entre la vista de la API y el estado on-chain. **El SDK y las lecturas directas de RPC son siempre más actuales** — si un cliente está a punto de firmar una transacción, vuelve a obtener las cuentas relevantes mediante RPC; nunca confíes ciegamente en un valor de la API.
+
+### Formato de error
+
+Los errores se devuelven como HTTP 4xx/5xx con el mismo envelope (`success: false`, `msg` poblado). API v3 incluye adicionalmente un `error.code` estable:
+
+```json
+{
+  "id":      "uuid-v4-per-request",
+  "success": false,
+  "msg":     "Pool not found",
+  "error":   { "code": 40401, "message": "Pool not found" }
+}
+```
+
+El `error.code` es estable entre versiones menores de la API; trátalo como la señal principal en la lógica del cliente y `msg` como la superficie legible por humanos.
+
+### Convención de argumento par de mints
+
+Muchos endpoints de API v3 aceptan `mint1=…&mint2=…` y requieren que `mint1 < mint2` (orden ascendente de bytes de pubkey). Esto permite que la API devuelva el mismo pool canónico independientemente del orden de argumentos preferido por quien llama. Ordena los dos mints en el cliente antes de construir la URL — la documentación a nivel de endpoint en [API Reference](/es/api-reference) repite esta restricción donde aplica.
+
+## Patrones de cliente recomendados
+
+1. **Hidrata una vez, refresca de forma diferida.** Obtén `GET /main/info` y `GET /mint/list` (ambos en API v3) al cargar la aplicación y cachéalos localmente con un TTL de 1 hora. Ambos están fuertemente cacheados en el edge y rara vez cambian.
+2. **Usa peticiones en bloque donde el endpoint lo permita.** `GET /pools/info/ids?ids=…` acepta una lista separada por comas — obtén diez pools en una sola solicitud, no en diez solicitudes.
+3. **Evita obtener precios en rutas críticas.** `GET /mint/price` está bien para renderizar la UI; nunca lo uses en un bucle dentro de un bot. Para bots de trading, ejecuta un indexador o suscríbete directamente a eventos `programSubscribe` de RPC.
+4. **Usa un mirror o proxy para alto rendimiento.** Cualquier tráfico por encima del techo del límite de velocidad publicado debe servirse desde tu propia capa de caché, no directamente desde los hosts públicos. Los agregadores con un sostenido `>120 req/min` contra `transaction-v1` deberían ejecutar su propio motor de cotización / enrutamiento.
+5. **Vuelve a obtener datos justo antes de firmar.** Las respuestas de la API pueden tener 5–60s de antigüedad. Para una instantánea correcta del pool en el momento de la firma, vuelve a leer las cuentas relevantes mediante el SDK o una llamada directa `getMultipleAccounts` de RPC. Trata los valores de la API como una pista de búsqueda, no como una fuente de liquidación.
+6. **Usa la Transaction API para una integración con mínima fricción.** Si no quieres incluir el SDK en tu cliente (móvil nativo, bot en un entorno con restricciones), la Transaction API devolverá una transacción versionada codificada en base64 para que el usuario la firme. El `swapResponse` que devuelve incorpora una cotización — trátala como válida por ~30 segundos.
+
+## Dónde ir a continuación
+
+- **Referencia de endpoints (interactiva)** — [API Reference](/es/api-reference). Cada servicio tiene su propio grupo; haz clic en cualquier endpoint para ver parámetros, forma de respuesta, ejemplos de código y un panel Try-it.
+- **TypeScript SDK** — [`sdk-api/typescript-sdk`](/es/sdk-api/typescript-sdk). El SDK consume API v3 internamente para varias rutas; para la construcción de transacciones siempre vuelve a obtener el estado desde RPC, nunca confía ciegamente en la API.
+- **Integración con la Trade API** — [`integration-guides/aggregator`](/es/integration-guides/aggregator). Patrones para conectar la liquidez de Raydium en un agregador multi-DEX.
+- **Documentación optimizada para IA** — [`sdk-api/ai-integration`](/es/sdk-api/ai-integration). Referencias para agentes de codificación IA que necesitan llamar a estas APIs.

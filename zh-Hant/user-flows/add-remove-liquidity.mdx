@@ -1,0 +1,273 @@
+---
+title: "新增或移除流動性"
+description: "在 Raydium 三種產品中存入與提取流動性 — CPMM 和 AMM v4 使用 LP 代幣，CLMM 使用倉位 NFT。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/user-flows/add-remove-liquidity)
+</Info>
+
+<Info>
+  不同產品的流動性操作方式各有差異。**CPMM 和 AMM v4** 使用可替代的 LP 代幣：你存入兩種 mint，收到代表你份額的 LP 代幣，並燃燒這些 LP 代幣來提取資產。**CLMM** 使用倉位 NFT：每個倉位都是獨一無二的 NFT，擁有自己的價格區間，你透過「增加」或「減少」其底層流動性來操作，而非鑄造可替代份額。
+</Info>
+
+## 產品比較
+
+| | CPMM | AMM v4 | CLMM |
+|--|------|--------|------|
+| LP 表示方式 | 可替代 LP 代幣（SPL Token） | 可替代 LP 代幣（SPL Token） | 倉位 NFT |
+| 價格區間 | 永遠全範圍 | 永遠全範圍 | 使用者自訂 |
+| 存入比例 | 池子當前比例 | 池子當前比例 | 依區間與當前價格而定 |
+| 獎勵計算 | 池子手續費分配給 LP 持有者 | 池子手續費 + OpenBook PnL 分配給 LP 持有者 | Swap 手續費分配給倉位持有者；可設定獨立獎勵流 |
+| 追蹤方式 | SPL Token 餘額 | SPL Token 餘額 | CLMM 倉位 PDAs |
+
+## CPMM：存入
+
+### 介面操作
+
+1. 前往池子頁面。
+2. 輸入其中一種 mint 的數量 — 另一種會依池子當前比例自動填入。
+3. 確認「你將收到 X LP 代幣」以及對應的池子份額。
+4. 確認交易。
+
+### 程式化操作
+
+```ts
+const pool = await raydium.cpmm.getPoolInfoFromRpc({ poolId });
+
+const { execute, transaction } = await raydium.cpmm.addLiquidity({
+  poolInfo:  pool.poolInfo,
+  poolKeys:  pool.poolKeys,
+  inputAmount: new BN(1_000_000_000),   // 1 of mintA (9 decimals)
+  baseIn: true,                          // the amount is for mintA; mintB auto-computed
+  slippage: 0.01,                        // 1% tolerance on ratio
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+SDK 會自動處理 ATA 建立、Token-2022 轉帳費用調整，以及在需要時包裝 SOL。
+
+## CPMM：提取
+
+### 介面操作
+
+1. 池子頁面 → 「移除」分頁。
+2. 輸入要燃燒的 LP 代幣數量（或使用百分比滑桿）。
+3. 預覽你將收到的 mintA + mintB。
+4. 確認交易。
+
+### 程式化操作
+
+```ts
+const { execute } = await raydium.cpmm.withdrawLiquidity({
+  poolInfo: pool.poolInfo,
+  poolKeys: pool.poolKeys,
+  lpAmount: new BN(100_000_000),         // burn 100M LP units
+  slippage: 0.01,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+## AMM v4：存入與提取
+
+API 結構與 CPMM 相同，但透過 `raydium.liquidity`：
+
+```ts
+const pool = await raydium.liquidity.getPoolInfoFromRpc({ poolId });
+
+// Deposit:
+await raydium.liquidity.addLiquidity({
+  poolInfo: pool.poolInfo,
+  amountInA: new BN(1_000_000_000),
+  amountInB: new BN(100_000_000),
+  // ...
+});
+
+// Withdraw:
+await raydium.liquidity.removeLiquidity({
+  poolInfo: pool.poolInfo,
+  lpAmount: new BN(50_000_000),
+  // ...
+});
+```
+
+**與 CPMM 的差異：**
+
+- 不支援 Token-2022 — AMM v4 僅接受 SPL Token mint。
+- 獎勵計算包含 OpenBook PnL，透過 `MonitorStep` crank 記入。若自上次 crank 呼叫後已累積 PnL，你的 LP 份額可能略高於預期。
+- 手續費規則為 `x/10_000` 而非 `x/1_000_000`（詳見 [`algorithms/constant-product`](/zh-Hant/algorithms/constant-product)）。請正確顯示。
+
+大多數使用者應將 AMM v4 倉位遷移至 CPMM — 參見 [`user-flows/migrate-amm-v4-to-cpmm`](/zh-Hant/user-flows/migrate-amm-v4-to-cpmm)。
+
+## CLMM：開啟 / 增加 / 減少 / 關閉倉位
+
+CLMM 倉位是 NFT。共有四種操作：
+
+1. **開啟倉位** — 鑄造一個新倉位 NFT，設定初始區間與流動性。
+2. **增加流動性** — 向現有倉位（同一個 NFT）新增更多流動性。
+3. **減少流動性** — 從倉位中移除流動性（部分提取）。
+4. **關閉倉位** — 將流動性減少至零並燃燒 NFT。
+
+### 開啟
+
+```ts
+const pool = await raydium.clmm.getPoolInfoFromRpc({ poolId });
+
+const { execute, extInfo } = await raydium.clmm.openPositionFromBase({
+  poolInfo:   pool.poolInfo,
+  poolKeys:   pool.poolKeys,
+  tickLower:  TickUtils.getTickWithPriceAndTickspacing(new Decimal("80"),  pool.poolInfo.config.tickSpacing, ...),
+  tickUpper:  TickUtils.getTickWithPriceAndTickspacing(new Decimal("120"), pool.poolInfo.config.tickSpacing, ...),
+  base:       "MintA",
+  baseAmount: new BN(500_000_000),       // 0.5 mintA
+  otherAmountMax: new BN(100_000_000),   // up to 100 mintB
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+console.log("Position NFT:", extInfo.nftMint.toBase58());
+```
+
+`baseAmount` 加上 tick 區間決定了需要多少另一種 mint。若當前價格接近 `tickLower`，另一種 mint 的需求趨近於 0；若接近 `tickUpper`，倉位幾乎全為 mintB。
+
+### 增加
+
+```ts
+const position = await raydium.clmm.getPositionInfo({ nftMint });
+
+await raydium.clmm.increasePositionFromBase({
+  poolInfo:   pool.poolInfo,
+  positionNftMint: position.nftMint,
+  base:       "MintA",
+  baseAmount: new BN(100_000_000),
+  otherAmountMax: new BN(50_000_000),
+  txVersion: TxVersion.V0,
+});
+```
+
+### 減少
+
+```ts
+await raydium.clmm.decreaseLiquidity({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: position.nftMint,
+  liquidity:       new BN(1_000_000_000),  // partial: burn this much liquidity
+  amountMinA:      new BN(0),
+  amountMinB:      new BN(0),
+  closePosition:   false,                   // keep the NFT
+  txVersion: TxVersion.V0,
+});
+```
+
+### 關閉
+
+將 `closePosition: true` 並設定 `liquidity: position.liquidity` 以完全平倉：
+
+```ts
+await raydium.clmm.decreaseLiquidity({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: position.nftMint,
+  liquidity:       position.liquidity,
+  closePosition:   true,
+  amountMinA:      new BN(0),
+  amountMinB:      new BN(0),
+  txVersion: TxVersion.V0,
+});
+```
+
+關閉倉位可回收 NFT 租金（約 0.003 SOL）與倉位 PDA 租金（約 0.003 SOL）。
+
+## CLMM：存入時的比例特殊情況
+
+若當前價格在倉位區間之外，存入將是**單邊**的 — 只需一種 mint：
+
+- 當前價格 < `tickLower`：僅需 mintA。
+- 當前價格 > `tickUpper`：僅需 mintB。
+
+這有時是刻意為之（你想設置一個類似限價單的倉位，等價格進入區間時成交），有時則是無意的（你的區間設定錯誤）。當單邊存入時，介面會顯示警告。
+
+## CLMM 的未收取手續費
+
+CLMM 倉位的累積手續費以 `tokenFeesOwedA` / `tokenFeesOwedB` 記錄 — 不會自動加入倉位流動性。若要收取：
+
+```ts
+await raydium.clmm.collectFee({
+  poolInfo: pool.poolInfo,
+  positionNftMint: position.nftMint,
+  txVersion: TxVersion.V0,
+});
+```
+
+減少流動性也會觸發手續費收取，因此關閉倉位與收取手續費可在同一筆交易中完成。
+
+## 倉位獎勵
+
+若池子有獎勵流，請單獨收取：
+
+```ts
+await raydium.clmm.collectRewards({
+  poolInfo: pool.poolInfo,
+  positionNftMint: position.nftMint,
+  txVersion: TxVersion.V0,
+});
+```
+
+參見 [`user-flows/claim-rewards`](/zh-Hant/user-flows/claim-rewards)。
+
+## 驗證
+
+存入後（CPMM/AMM v4）：
+
+```ts
+const lpBalance = await connection.getTokenAccountBalance(userLpAta);
+console.log("LP token balance:", lpBalance.value.uiAmountString);
+```
+
+開啟/增加後（CLMM）：
+
+```ts
+const position = await raydium.clmm.getPositionInfo({ nftMint });
+console.log("Liquidity:", position.liquidity.toString());
+console.log("Range:", position.tickLower, "→", position.tickUpper);
+```
+
+## 常見陷阱
+
+### 1. 存入比例的滑點
+
+存入比例（每種 mint 的數量）在報價時計算。若池子價格在報價與執行之間發生變動，比例將出現偏差。Raydium 程式會強制執行滑點限制，超出時回滾交易。預設 1% 通常足夠；波動較大的交易對可適當調高。
+
+### 2. 存入時的 Token-2022 轉帳費用
+
+存入帶有轉帳費用的 Token-2022 mint 時：池子金庫收到的金額少於你發送的金額。LP 代幣計算以實際收到的金額為準，因此你的份額會比預期小。介面應揭露此情況；若你正在開發，請閱讀 [`algorithms/token-2022-transfer-fees`](/zh-Hant/algorithms/token-2022-transfer-fees)。
+
+### 3. 提取時的零頭
+
+從 CPMM/AMM v4 提取時，捨入可能在金庫中留下 1–2 個最小單位。這是無害的，除了追求精確精度的 LP 外不影響任何事。CLMM 也有相同問題 — 按流動性減少時，整數代幣單位會有捨入。
+
+### 4. CLMM 倉位 ≠ LP 代幣
+
+CLMM 新用戶有時會嘗試對「LP 代幣」使用 `getTokenAccountBalance`，結果什麼都看不到。CLMM 倉位是 NFT；請透過 `getOwnerPositionInfo` 來列舉。
+
+### 5. 關閉倉位時有未收取的獎勵
+
+`closePosition: true` 需要在交易中包含獎勵領取的剩餘帳號。若你手動構建交易時遺漏了這些帳號，關閉操作將回滾。請使用 `raydium.clmm.decreaseLiquidity`，它會自動處理剩餘帳號。
+
+## 延伸參考
+
+- [`products/cpmm/accounts`](/zh-Hant/products/cpmm/accounts)、[`products/clmm/accounts`](/zh-Hant/products/clmm/accounts)、[`products/amm-v4/accounts`](/zh-Hant/products/amm-v4/accounts) — 鏈上狀態。
+- [`user-flows/claim-rewards`](/zh-Hant/user-flows/claim-rewards) — 獎勵收取。
+- [`integration-guides/wallet-integration`](/zh-Hant/integration-guides/wallet-integration) — 在錢包介面中顯示倉位。
+- [`algorithms/clmm-math`](/zh-Hant/algorithms/clmm-math) — 區間比例公式。
+
+來源：
+
+- Raydium SDK v2 `cpmm` / `liquidity` / `clmm` 模組。

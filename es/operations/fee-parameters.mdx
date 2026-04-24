@@ -1,0 +1,238 @@
+---
+title: "Parámetros de comisiones"
+description: "Todas las comisiones configurables en los productos de Raydium: dónde se establecen, quién puede cambiarlas, cómo se propagan los cambios y el historial de ajustes pasados."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/operations/fee-parameters)
+</Info>
+
+<Info>
+  La superficie de comisiones de Raydium es más amplia de lo que los usuarios perciben. Cada producto tiene una comisión de swap, una participación de protocolo y, a veces, comisiones de creación. Cada una se establece por configuración, no por pool, y cada una tiene una autoridad de cambio distinta. Esta página es la referencia completa.
+</Info>
+
+## Tipos de comisiones
+
+Existen cuatro tipos de comisiones distintos en Raydium, cada uno con mecánicas diferentes:
+
+### 1. Comisión de swap
+
+Se cobra en cada swap como fracción del monto de entrada. Se distribuye entre los LPs y el protocolo.
+
+### 2. Participación de protocolo en la comisión de swap
+
+La porción de la comisión de swap que va al tesoro del protocolo (en contraposición a los LPs).
+
+### 3. Comisión de creación de pool
+
+Se paga una sola vez por el creador del pool. Financia el tesoro del protocolo; compensa por la superficie de abuso que implica la creación sin permisos.
+
+### 4. Comisiones de depósito únicas (LaunchLab)
+
+Se aplican durante eventos de lanzamiento o graduación. Se dividen entre el creador del proyecto y el protocolo.
+
+## Desglose por producto
+
+### AMM v4
+
+| Comisión | Valor | Configuración | Autoridad de cambio |
+|----------|-------|---------------|---------------------|
+| Comisión de swap | 0.25% (25 / 10,000) | Codificada en el estado del pool al crearlo | Admin del pool (multisig 3/5 del tesoro) por pool |
+| Participación de protocolo | 12% de la comisión de swap (3 / 25) | Igual | Admin del pool |
+| Creación de pool | ~0.6 SOL de renta | Renta de OpenBook + cuenta del pool | Basado en renta, no es una comisión |
+
+**Notas**: Los cambios mediante la instrucción `updateAmm` afectan a un pool a la vez; no hay un interruptor a nivel de sistema. Los pools actuales no han sido modificados desde el despliegue.
+
+### CPMM
+
+| Comisión | Valor | Configuración | Autoridad de cambio |
+|----------|-------|---------------|---------------------|
+| Comisión de swap (por defecto) | 0.25% (2,500 / 1,000,000) | AmmConfig | Admin de AmmConfig (multisig 3/5 del tesoro) |
+| Participación de protocolo | 12% de la comisión de swap | AmmConfig (campo `protocolFeeRate`) | Admin de AmmConfig |
+| Participación de fondo | 0% (reservado para uso futuro) | AmmConfig | Admin de AmmConfig |
+| Creación de pool | ~0.15 SOL de renta + 0.2 SOL comisión de protocolo | Codificado | Equipo de protocolo mediante upgrade |
+| Comisión de retiro | 0% | — | N/A |
+
+Existen otros AmmConfigs en diferentes niveles de comisión de swap (0.01%, 1%). Cada uno es su propia configuración con sus propios ajustes de administrador, pero en la práctica todos los configs gestionados por Raydium usan la misma autoridad.
+
+### CLMM
+
+| Comisión | Valor | Configuración | Autoridad de cambio |
+|----------|-------|---------------|---------------------|
+| Comisión de swap | Varía por AmmConfig (0.01–1%) | AmmConfig (`tradeFeeRate`) | Admin de AmmConfig |
+| Participación de protocolo | 12% | AmmConfig (`protocolFeeRate`) | Admin de AmmConfig |
+| Participación de fondo | 0% | AmmConfig (`fundFeeRate`) | Admin de AmmConfig |
+| Espaciado de ticks | 1 / 10 / 60 / 200 (vinculado al nivel de comisión) | AmmConfig | Admin de AmmConfig |
+| Creación de pool | ~0.1 SOL (pool + tick arrays) | Basado en renta | N/A |
+| Creación de posición | ~0.006 SOL por posición | Basado en renta | N/A |
+
+### Farm v6
+
+| Comisión | Valor | Configuración | Autoridad de cambio |
+|----------|-------|---------------|---------------------|
+| Depósito / retiro / harvest | 0% | N/A | N/A |
+| Creación de farm | ~0.1 SOL de renta | Basado en renta | N/A |
+| Reclamación de recompensas no utilizadas | 0% | N/A | Creador del farm (no el protocolo) |
+
+Los farms no cobran comisiones de swap porque no son pools; no existe comisión de protocolo.
+
+### LaunchLab
+
+| Comisión | Valor | Configuración | Autoridad de cambio |
+|----------|-------|---------------|---------------------|
+| Comisión de swap durante la curva de bonding | 1% en compra, 1% en venta | LaunchConfig | Admin de LaunchLab |
+| Participación del creador | 50% de la comisión de swap | LaunchConfig | Admin de LaunchLab |
+| Participación del protocolo | 50% de la comisión de swap | LaunchConfig | Admin de LaunchLab |
+| Comisión de graduación | 5% del quote recaudado | LaunchConfig | Admin de LaunchLab |
+| Recompensa de graduación | 0.1 SOL (fija) | Codificado | Mediante upgrade |
+| Comisión de swap del pool post-graduación | 0.25% (sigue el default de CPMM) | CPMM AmmConfig | Admin de CPMM AmmConfig |
+
+## Resumen de autoridades de cambio
+
+| Nivel | Autoridad | Timelock | Alcance |
+|-------|-----------|----------|---------|
+| Código del programa (lógica de comisiones) | Multisig 3/4 | 24h | Todos los programas |
+| Comisiones AmmConfig (CPMM/CLMM) | Multisig 3/5 del tesoro | Ninguno | Alcance del config (afecta todos los pools en ese nivel) |
+| AMM v4 por pool | Multisig 3/5 del tesoro | Ninguno | Un pool |
+| Config de LaunchLab | Multisig 3/5 del tesoro | Ninguno | Todos los lanzamientos |
+
+## Propagación
+
+### Cambio de AmmConfig → todos los pools que usan ese config
+
+Los pools de CPMM y CLMM referencian su AmmConfig mediante PDA. Cambiar la tasa de comisión de un AmmConfig cambia la comisión para todos los pools que usan ese config simultáneamente. Por eso el multisig es cauteloso con las actualizaciones: un solo clic puede afectar potencialmente cientos de pools.
+
+Operativamente, el equipo de protocolo crea *nuevos* AmmConfigs para nuevos niveles de comisión en lugar de modificar los existentes. Los configs desplegados actualmente nunca han sido modificados desde su creación.
+
+### Cambio por pool en AMM v4
+
+Las actualizaciones de comisiones de AMM v4 tienen alcance de pool, por lo que la propagación afecta solo a ese pool.
+
+### Upgrade de programa → todos los pools
+
+Un upgrade que cambia la *lógica* de comisiones (p. ej., una corrección de errores en cómo se calculan las comisiones) afecta a todos los pools de ese producto. Por eso los upgrades tienen un timelock de 24h: los usuarios tienen tiempo para deshacer posiciones.
+
+## Historial de cambios de parámetros
+
+### AMM v4
+
+- **Despliegue 2021**: 0.25% / 12% de participación de protocolo. Sin cambios desde entonces.
+
+### CPMM
+
+- **Despliegue 2024**: Config por defecto de 0.25% / 12% de participación de protocolo. Se crearon configs adicionales de 1% y 0.01% para pares exóticos y estables.
+- **2025-03**: Sin cambios aún; propuestas para reducir la participación de protocolo al 8% pendientes de discusión en el DAO.
+
+### CLMM
+
+- **Despliegue 2022**: Configs para 0.01%, 0.05%, 0.25%, 1%.
+- **2023-05**: Se añadió config de 0.1% a solicitud de la comunidad (pares de stablecoin con bridge).
+- **2023-09**: Se añadió config de 2% para pares de cola larga / alta volatilidad.
+- **2024-02**: Participación de protocolo reducida del 15% al 12% según RIP-11.
+
+### Farm v6
+
+- Sin cambios de comisiones; no existe comisión de protocolo.
+
+### LaunchLab
+
+- **Despliegue 2024**: 1% / 1% en compra/venta; división creador/protocolo 50/50; 5% de comisión de graduación.
+- **2024-11**: Se introdujo la recompensa de graduación de 0.1 SOL para garantizar que la graduación ocurra puntualmente.
+
+## Cómo leer los valores actuales
+
+### AmmConfig de CPMM / CLMM
+
+```ts
+const ammConfig = await raydium.cpmm.getAmmConfig(configId);
+console.log({
+  tradeFeeRate:    ammConfig.tradeFeeRate,     // 2500 = 0.25%
+  protocolFeeRate: ammConfig.protocolFeeRate,  // 120_000 = 12% (of 1_000_000)
+  fundFeeRate:     ammConfig.fundFeeRate,      // 0
+});
+```
+
+Recuerda que CPMM usa un denominador de `1/1_000_000` en todo; CLMM también. AMM v4 usa `1/10_000`.
+
+### Comisiones del pool en AMM v4
+
+```ts
+const pool = await raydium.liquidity.getPoolInfoFromRpc({ poolId });
+console.log({
+  tradeFeeNumerator: pool.poolInfo.tradeFeeNumerator,   // 25 out of 10_000
+  ownerTradeFeeNumerator: pool.poolInfo.ownerTradeFeeNumerator,  // 0 or 3 out of 10_000
+  ownerTradeFeeDenominator: pool.poolInfo.ownerTradeFeeDenominator, // 10_000
+});
+```
+
+### Config de LaunchLab
+
+```ts
+const launchConfig = await raydium.launchpad.fetchLaunchConfig();
+console.log({
+  buyFeeRate:        launchConfig.buyFeeRate,       // 10_000 = 1%
+  sellFeeRate:       launchConfig.sellFeeRate,      // 10_000 = 1%
+  creatorShare:      launchConfig.creatorShare,     // 500_000 = 50%
+  graduationFeeRate: launchConfig.graduationFeeRate, // 50_000 = 5%
+});
+```
+
+## Modelo económico de comisiones
+
+### Participación de LPs
+
+Los LPs reciben la porción no correspondiente al protocolo de las comisiones de swap: para una comisión de swap del 0.25% con 12% de participación de protocolo, los LPs obtienen `0.25% × 0.88 = 0.22%` por swap.
+
+El APR real para los LPs depende del volumen:
+
+```
+Volumen_diario × 0.22% / TVL_del_pool × 365 = % anualizado
+```
+
+Un pool con $10M de TVL que procesa $5M/día de volumen: `5M × 0.0022 / 10M × 365 = 40%` APR solo por comisiones. Los incentivos de farm se suman encima.
+
+### Acumulación en el tesoro del protocolo
+
+Las comisiones de protocolo se acumulan en la cuenta `protocolOwner` del AmmConfig (un PDA propiedad del multisig). Retirables por el administrador en cualquier momento. Flujo típico: el admin retira mensualmente, ~50% va a recompra-quema de RAY (según RIP-7), el resto se retiene en el tesoro.
+
+### Participación del creador (LaunchLab)
+
+Las comisiones del creador se acumulan en un vault por lanzamiento que el creador puede reclamar:
+
+```ts
+await raydium.launchpad.collectCreatorFees({ launchId });
+```
+
+Las comisiones del creador no reclamadas permanecen en el vault indefinidamente.
+
+## Errores comunes
+
+### 1. Mezclar convenciones de comisiones
+
+CPMM/CLMM usan `x/1_000_000`; AMM v4 usa `x/10_000`. Construir una herramienta de análisis entre productos requiere saber qué denominador aplica. Ver [`algorithms/constant-product`](/es/algorithms/constant-product).
+
+### 2. Tasa de comisión de protocolo desactualizada
+
+Si tu código guarda en caché la tasa de comisión del AmmConfig y el administrador la actualiza, tus cotizaciones divergen. Vuelve a obtener el AmmConfig periódicamente (una caché de 1 hora es segura; 24h es demasiado antigua).
+
+### 3. Las comisiones de transferencia de Token-2022 ≠ comisiones de Raydium
+
+La comisión de transferencia de un mint de Token-2022 se paga a la autoridad del mint, no a los LPs ni a Raydium. La comisión total efectiva en un swap de Token-2022 es `comisión_del_pool + comisión_de_transferencia`, pero las dos tienen destinos diferentes.
+
+### 4. El 1% de LaunchLab es alto
+
+Una comisión de swap típica de DEX es del 0.25%; el 1% de LaunchLab refleja la naturaleza especulativa del trading en el mercado primario. Los usuarios deben entenderlo antes de participar.
+
+## Referencias
+
+- [`operations/dao-and-ray`](/es/operations/dao-and-ray) — quién propone/vota los cambios de comisiones.
+- [`security/admin-and-multisig`](/es/security/admin-and-multisig) — detalles del multisig.
+- [`products/cpmm/accounts`](/es/products/cpmm/accounts), [`products/clmm/accounts`](/es/products/clmm/accounts) — representación en cadena.
+- [`reference/fee-comparison`](/es/reference/fee-comparison) — tabla comparativa lado a lado.
+
+Fuentes:
+
+- Lecturas en cadena de AmmConfig mediante Raydium SDK v2.
+- Historial de RIPs en la [interfaz de gobernanza Realms](https://app.realms.today).

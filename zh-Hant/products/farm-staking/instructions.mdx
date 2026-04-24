@@ -1,0 +1,267 @@
+---
+title: "Farm / Staking 指令"
+description: "CreateFarm、Deposit、Withdraw、Harvest、AddReward / SetRewards / RestartRewards、WithdrawReward — 涵蓋 farm v3、v5 與 v6 的完整指令介面。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/farm-staking/instructions)
+</Info>
+
+<Info>
+  Farm 指令具有版本專屬性。v6 上的 `Deposit` 無法在 v5 farm 上呼叫，反之亦然。SDK 透過讀取 farm 的程式擁有者來分派；若要在鏈上使用 CPI，必須事先選擇正確的程式 ID。
+</Info>
+
+## 指令一覽
+
+| 用途 | v3 | v5 | v6 |
+|---------|----|----|----|
+| 建立 farm | `CreateFarm` | `CreateFarm` | `CreateFarm` |
+| 新增使用者帳本（可能為隱式） | `CreateUserLedger` | `CreateAssociatedLedger` | 隱含於 `Deposit` |
+| 質押 | `Deposit` | `Deposit` | `Deposit` |
+| 解除質押 | `Withdraw` | `Withdraw` | `Withdraw` |
+| 僅領取獎勵 | N/A（使用 `Deposit 0`） | N/A（使用 `Deposit 0`） | `Harvest` |
+| 建立後新增獎勵流 | N/A | `AddReward` | `AddReward` |
+| 編輯現有獎勵流 | N/A | `SetRewards` | `SetRewards` |
+| 在 end_time 後重啟獎勵 | N/A | `RestartRewards` | `RestartRewards` |
+| 提領未使用的獎勵預算（管理員） | N/A | `WithdrawReward` | `WithdrawReward` |
+
+在 v3 和 v5 上，不改變質押量而領取獎勵的標準做法是以 `amount = 0` 呼叫 `Deposit`，程式會將此視為純結算。v6 引入了明確的 `Harvest` 以提升清晰度。
+
+SDK 將上述所有指令封裝於 `raydium.farm.deposit({ ... })` 等方法後。以下章節說明底層帳戶清單，供需要手動建構指令的整合者參考（聚合器、監控工具、SDK 擴充套件）。
+
+## `CreateFarm`（v6）
+
+建立一個新的 v6 farm。
+
+**參數**
+
+```
+reward_info_count: u8               // number of reward streams at creation (1..=5)
+reward_infos: [
+  {
+    open_time:            u64,
+    end_time:             u64,
+    emission_per_second_x64: u128,   // Q64.64
+    mint:                 Pubkey,    // reward mint
+    token_program:        Pubkey,    // SPL or Token-2022
+  }
+]
+```
+
+**帳戶**（簡化，以 `reward_info_count = 1` 為例）
+
+| # | 名稱 | W | S | 備註 |
+|---|------|---|---|-------|
+| 1 | `creator` | W | S | 支付租金，擁有 farm。 |
+| 2 | `farm_state` | W |   | 新的 `FarmState` 帳戶。 |
+| 3 | `farm_authority` |   |   | PDA `[farm_id]`。 |
+| 4 | `staking_mint` |   |   | |
+| 5 | `staking_vault` | W |   | 建立為 authority 的 ATA 或 PDA vault。 |
+| 6 | `staking_token_program` |   |   | |
+| 7 | `reward_mint` |   |   | |
+| 8 | `reward_vault` | W |   | 將接收初始預算。 |
+| 9 | `reward_token_program` |   |   | |
+| 10 | `reward_sender_ata` | W |   | 建立者在獎勵 mint 上的 ATA；由本指令扣款。 |
+| 11 | `system_program` |   |   | |
+| 12 | `token_program` |   |   | |
+| 13 | `associated_token_program` |   |   | |
+| 14 | `rent` |   |   | |
+
+**前置條件**
+
+- `open_time > now`，`end_time > open_time`。
+- `creator` ATA 持有至少 `emission_per_second_x64 × (end_time − open_time) / 2^64` 的獎勵 mint。
+- `staking_mint` 無凍結權限，或凍結權限已停用。
+
+**後置條件**
+
+- `FarmState` 初始化完成，`total_staked = 0`。
+- 獎勵 vault 已注入完整的流式預算。
+- 建立者的獎勵 ATA 被扣除相應金額。
+
+## `Deposit`（v6）
+
+質押 `amount` 數量的 staking mint。
+
+**參數**
+
+```
+amount: u64
+```
+
+**帳戶**
+
+| # | 名稱 | W | S |
+|---|------|---|---|
+| 1 | `user` | W | S |
+| 2 | `user_ledger` | W |   |
+| 3 | `farm_state` | W |   |
+| 4 | `farm_authority` |   |   |
+| 5 | `staking_vault` | W |   |
+| 6 | `user_staking_ata` | W |   |
+| 7..(7+n) | `reward_vault_{i}` | W |   |
+| ... | `user_reward_ata_{i}` | W |   |
+| last−2 | `system_program` |   |   |
+| last−1 | `token_program` |   |   |
+| last | `associated_token_program` |   |   |
+
+若 `user_ledger` 不存在，SDK 會在前面加入一個 `CreateAccount` 風格的指令；v6 程式也可在提供 system program 帳戶的情況下惰性建立它。剩餘帳戶模式：對每個有效獎勵，附加 `(reward_vault, user_reward_ata)` 以便結算時付款。
+
+**效果**
+
+1. 使用惰性更新公式，為每個有效獎勵流刷新 `reward_per_share_x64[i]`。
+2. 計算 `pending_i = user_ledger.deposited × reward_per_share_x64[i] / 2^64 − user_ledger.reward_debts[i]`。
+3. 將 `pending_i` 從 `reward_vault_{i}` 轉移至 `user_reward_ata_{i}`。
+4. 將 `amount` staking mint 從 `user_staking_ata` 轉移至 `staking_vault`。
+5. 更新 `user_ledger.deposited += amount` 並重新快照 `reward_debts[i]`。
+6. 更新 `farm_state.total_staked += amount`。
+
+**前置條件**
+
+- 真正質押時 `amount > 0`（v6 禁止 `amount = 0`，僅領取獎勵請使用 `Harvest`）。
+- `user_staking_ata` 持有至少 `amount`。
+- 每個有效獎勵 vault 至少持有此使用者應得的待領金額。
+
+## `Withdraw`（v6）
+
+解除質押 `amount`。
+
+**參數**
+
+```
+amount: u64
+```
+
+**帳戶** — 與 `Deposit` 相同。
+
+**效果** — 與 `Deposit` 相同的結算流程，然後將 staking mint 退還給使用者：`staking_vault → user_staking_ata`。`total_staked` 與 `user_ledger.deposited` 均減少。
+
+**前置條件**
+
+- `amount ≤ user_ledger.deposited`。
+- Farm 未暫停。
+
+## `Harvest`（v6）
+
+在不改變質押量的情況下領取待領獎勵。
+
+**參數** — 無。
+
+**帳戶** — 與 `Deposit` 相同，無 staking 端的移動。
+
+**效果** — 刷新 `reward_per_share_x64[i]`，付出 `pending_i`，重新快照 `reward_debts[i]`。`total_staked` 與 `deposited` 不變。
+
+## `AddReward`（v5/v6）
+
+向現有 farm 中有空閒槽位的情況下新增一個獎勵流。
+
+**參數**
+
+```
+reward_info: {
+  open_time:            u64,
+  end_time:             u64,
+  emission_per_second_x64: u128,
+  mint:                 Pubkey,
+  token_program:        Pubkey,
+}
+```
+
+**前置條件**
+
+- 存在空閒槽位（v6 上 `reward_info_count < 5`，v5 上 `< 2`）。
+- `open_time ≥ now`（可為未來時間）或 `open_time < now` 僅在程式版本允許時有效 — v6 允許，v5 不允許。
+
+**後置條件**
+
+- 新流在索引 `reward_info_count` 處初始化，`reward_info_count++`。
+- 獎勵 vault 從呼叫者的 ATA 注入完整的流式預算。
+
+**常見錯誤** — 若 mint 與現有槽位衝突，則回傳 `RewardAlreadyExists`。
+
+## `SetRewards`（v5/v6）
+
+延伸或增補現有獎勵流。不能更改 mint；不能縮短 `end_time`；運行中不能降低 `emission_per_second_x64`。
+
+**參數**
+
+```
+reward_index:         u8
+new_open_time:        u64,
+new_end_time:         u64,
+new_emission_per_second_x64: u128,
+```
+
+**前置條件**
+
+- 流仍在運行中（`reward_state == 1`）。
+- `new_end_time ≥ current end_time`。
+- 所需的額外預算 `(new_emission × new_duration − already_emissioned)` 存在於發送者的 ATA 中，並由本指令轉移至獎勵 vault。
+
+在 v5 上，等效呼叫為參數集較小的 `SetRewards`（運行中的流不支援每秒速率更改）。
+
+## `RestartRewards`（v5/v6）
+
+在 `end_time` 過後重啟一個流。概念上等同於對已有槽位的 mint 執行 `AddReward`。
+
+**參數** — 與該索引的 `AddReward` 形狀相同。
+
+**前置條件**
+
+- `reward_state == 2`（已結束）。
+- 呼叫者為該槽位的 `reward_sender`（v6）或 farm `owner`（v5）。
+
+## `WithdrawReward`（v5/v6）
+
+在流結束且所有質押者都有機會領取後，管理員掃出獎勵 vault 的剩餘餘額。
+
+**參數**
+
+```
+reward_index: u8
+```
+
+**前置條件**
+
+- 流已結束（`reward_state == 2`）。
+- `reward_total_emissioned == reward_claimed + vault_balance`（目前無欠款）。
+
+**效果** — 將剩餘金額移至 `reward_sender_ata`。程式不會阻止在質押者仍有待領獎勵時提領；管理員應先代替落後的質押者執行 harvest（或讓他們自行 harvest）。若提早掃出，使用者將無法取得其未領獎勵。**請勿提早呼叫此指令。**
+
+## v5 差異
+
+- `Deposit` / `Withdraw` 與 v6 形狀相同，但最多使用 2 個獎勵槽位，且 `reward_per_share` 為 `u128`（固定小數點，基數不同）。
+- `CreateAssociatedLedger` 是必須在首次 `Deposit` 前單獨呼叫的步驟；v6 已將其合併。
+- 支援 `AddReward`，不支援 `Harvest`（使用 `Deposit 0`）。
+
+## v3 差異
+
+- 單一獎勵流，無 `AddReward`，無第二槽位。
+- 領取獎勵的唯一方式為 `Deposit 0`。
+- 首次 `Deposit` 前必須呼叫 `CreateUserLedger`。
+
+## 狀態變更矩陣
+
+| 指令 | `total_staked` | `user.deposited` | `reward_per_share` | 獎勵 vaults |
+|-------------|----------------|------------------|---------------------|----------------|
+| `CreateFarm` | 0 | — | 0 | 由建立者注資 |
+| `Deposit(n)` | +n | +n | 已刷新 | −pending（付出） |
+| `Withdraw(n)` | −n | −n | 已刷新 | −pending |
+| `Harvest` | — | — | 已刷新 | −pending |
+| `AddReward` | — | — | — | +新預算 |
+| `SetRewards` | — | — | — | +差額預算 |
+| `RestartRewards` | — | — | — | +預算 |
+| `WithdrawReward` | — | — | — | −剩餘餘額 |
+
+## 後續步驟
+
+- [`products/farm-staking/code-demos`](/zh-Hant/products/farm-staking/code-demos) — TypeScript 範例。
+- [`products/farm-staking/accounts`](/zh-Hant/products/farm-staking/accounts) — `FarmState` / `UserLedger` / `UserStake` 佈局。
+- [`reference/error-codes`](/zh-Hant/reference/error-codes) — farm 錯誤列舉。
+
+資料來源：
+
+- [Raydium SDK v2 `Farm` 模組](https://github.com/raydium-io/raydium-sdk-V2)
+- Raydium farm 程式原始碼（v3 / v5 / v6）

@@ -1,0 +1,143 @@
+---
+title: "Stable AMM 數學原理"
+description: "使用查找表進行二元搜尋與線性插值以報價。費用計算方式與 AMM v4 相同。OpenBook 整合與 MonitorStep。"
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/products/stable/math)
+</Info>
+
+## 查找表曲線
+
+Stable AMM 以一個由 (x, y, price) 元組組成的**稀疏查找表**取代 x·y=k 公式。在為 swap 報價時，程式會：
+
+1. 從儲備量計算池的當前比率。
+2. **二元搜尋**表格，找出夾住該比率的兩個條目。
+3. 在兩者之間進行**線性插值**，取得中間價格。
+4. 套用費用並回傳報價。
+
+這種方式以公式的確定性換取管理員在價格塑形上的**彈性**，且其效率足以符合 Solana 的運算預算。
+
+## 表格結構與二元搜尋
+
+`ModelDataInfo` 最多可儲存 50,000 筆由管理員索引的 `DataElement` 條目，其中只有前 `valid_data_count` 筆為有效。每筆條目：
+
+```
+DataElement {
+  x: u64,      // X coordinate (coin-side amount, scaled)
+  y: u64,      // Y coordinate (pc-side amount, scaled)
+  price: u64,  // price = x/y, scaled by multiplier
+}
+```
+
+若要在當前池儲備量 (x_real, y_real) 找出價格：
+
+1. 計算比率：`target_ratio = (x_real * multiplier) / y_real`。
+2. 二元搜尋，找出使 `(element.x * multiplier) / element.y` 夾住 `target_ratio` 的條目。
+3. 當找到區間 `[min_idx, max_idx]` 時，進行插值。
+
+程式的二元搜尋程式碼約 150 行，位於 `state.rs::ModelDataInfo::get_mininum_range_by_xy_real`。關鍵不變式：**條目必須已排序**（x 遞增、y 遞減、price 遞增），搜尋才能正確運作。
+
+## 線性插值
+
+一旦兩個表格點夾住該比率，插值即計算出中間價格與儲備量對：
+
+```
+target = (x_real * multiplier) / y_real
+
+[x1, y1, p1] = table[min_idx]
+[x2, y2, p2] = table[max_idx]
+
+// Interpolate price
+p = p1 + (p2 - p1) * (target - ratio1) / (ratio2 - ratio1)
+
+// Interpolate reserve
+x = x1 + (x2 - x1) * (target - ratio1) / (ratio2 - ratio1)
+y = y1 + (y2 - y1) * (target - ratio1) / (ratio2 - ratio1)
+```
+
+結果是一條分段線性曲線，能平滑連接各表格點。
+
+## 縮放：乘數（multiplier）
+
+池儲備量與價格以不同比例儲存。`ModelDataInfo` 上的 `multiplier` 欄位負責處理此差異。常見模式：
+
+- Coin 有 6 位小數，PC 有 18 位小數。
+- Multiplier = 10^6（或類似值）。
+- 表格條目以縮減比例儲存，以符合 u64 範圍。
+
+程式在讀寫時透過以下方式重新縮放：
+
+```
+real_value = table_value * ratio / multiplier
+table_value = real_value * multiplier / ratio
+```
+
+## Swap 報價：`SwapBaseIn` 與 `SwapBaseOut`
+
+### SwapBaseIn（精確輸入）
+
+給定輸入量 `amount_in`：
+
+1. 從 `(coin_vault, pc_vault)` 取得當前比率。
+2. 找出夾住比率的表格條目並插值，取得表格空間中的比率。
+3. 將輸入轉換至表格空間：`dx_table = amount_in * multiplier / ratio`。
+4. 在新的 X 座標查詢表格，找出新的 Y 值。
+5. `dy_table = y_old - y_new`。
+6. 轉換回來：`dy_real = dy_table * ratio / multiplier`。
+7. 套用交易費用：`dy_output = dy_real - (dy_real * trade_fee_numerator / trade_fee_denominator)`。
+8. 回傳 `dy_output`。
+
+### SwapBaseOut（精確輸出）
+
+對稱邏輯：給定期望的 `amount_out`，反推所需的 `amount_in`。
+
+兩條路徑都會先結算已成交的 OpenBook 訂單（透過內部類似 `MonitorStep` 的邏輯），因此有效儲備量會反映前一個區塊的所有成交。
+
+## 費用計算
+
+與 AMM v4 完全相同，完整推導請參見 [`products/amm-v4/math`](/zh-Hant/products/amm-v4/math)。
+
+```
+gross_fee = amount_in * (swap_fee_numerator / swap_fee_denominator)    // e.g., 0.25%
+lp_portion = gross_fee - (gross_fee * pnl_numerator / pnl_denominator) // e.g., 0.22%
+pnl_portion = gross_fee * (pnl_numerator / pnl_denominator)            // e.g., 0.03%
+```
+
+`pnl_portion` 進入 `need_take_pnl_*`，由管理員透過 `WithdrawPnl` 提取。`lp_portion` 留在 vault 中，使 `k` 膨脹，讓 LP token 持有人受益。
+
+## MonitorStep 與 OpenBook
+
+與 AMM v4 相同，`MonitorStep` 是一個**曲柄指令（crank instruction）**，負責：
+
+1. 結算待處理的 OpenBook 訂單成交（將 token 從 vault 移至池）。
+2. 以新的限價訂單槽格更新 `AmmInfo.target_orders`。
+3. 將新的訂單格發布至 OpenBook。
+
+訂單格由查找表計算得出：程式使用查找表找出價格點，再將其轉換為 OpenBook 訂單。
+
+**`MonitorStep` 的運算成本**：約 150k–180k CU（與 AMM v4 相近）。
+
+## 總結：為何此方式有效
+
+查找表 + 插值設計**兼顧效率與彈性**：
+
+- **效率：** 二元搜尋為 O(log 50,000) ≈ 16 次迭代，每次約 300–500 CU。插值僅需少量乘除法。總報價成本約 5k–15k CU，比每次 swap 重新計算公式便宜許多。
+- **彈性：** 管理員可編碼任意分段線性曲線。穩定幣對在 1:1 附近密度高；有抵押品的交易對可使用自訂曲線。
+- **OpenBook 可組合性：** AMM v4 的 `MonitorStep` / `TargetOrders` 邏輯同樣適用。透過查找表的價格發現功能可供訂單格生成使用。
+
+若需深入了解插值邏輯，請參見 `raydium-stable/program/src/state.rs`，方法包括 `get_data_by_x`、`get_data_by_y`、`get_dy_by_dx_base_in` 等。
+
+## 下一步
+
+- [帳戶](/zh-Hant/products/stable/accounts) — `ModelDataInfo` 與 `DataElement` 欄位參考。
+- [指令](/zh-Hant/products/stable/instructions) — `InitModelData`、`UpdateModelData`，用於填充表格。
+- [費用](/zh-Hant/products/stable/fees) — 費用計算與 `WithdrawPnl`。
+- [`products/amm-v4/math`](/zh-Hant/products/amm-v4/math) — OpenBook 含費用訂單報價邏輯。
+
+來源：
+
+- `raydium-stable/program/src/state.rs`（插值與二元搜尋實作）
+- `raydium-stable/program/src/math.rs`（計算工具函式）

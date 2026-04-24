@@ -1,0 +1,280 @@
+---
+title: "Programme und Anchor"
+description: "Wie Solana-Programme deployed und upgegraded werden, was das Anchor-Framework gegenüber nativem Solana hinzufügt, und wie man Raydiums IDL liest, um eigene Clients zu generieren."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/solana-fundamentals/programs-and-anchor)
+</Info>
+
+<Info>
+  Raydiums neuere Programme (CPMM, CLMM, Farm v6, LaunchLab) sind in **Anchor** geschrieben — einem Rust-Framework, das auf Solanas nativem Programmmodell aufbaut und Account-Validierung, Fehlerbehandlung und ein IDL (Interface Description) bereitstellt. AMM v4 und ältere Farms stammen aus der Zeit vor Anchor. Beide Paradigmen zu verstehen hilft dabei, den Code zu lesen, Clients aus dem IDL zu generieren und unerwartete Fehler zu debuggen.
+</Info>
+
+## Deployment-Modell für Programme
+
+Jedes Solana-Programm lebt an einem `Pubkey`. Der Bytecode des Programms wird in einem **ausführbaren** Account gespeichert, der dem **BPF Upgradable Loader** (`BPFLoaderUpgradeab1e11111111111111111111111`) gehört.
+
+Ein Programm-Deployment besteht aus drei Accounts:
+
+1. **Program account**: kleiner Metadaten-Account an der Programm-ID. Owner: BPF Upgradable Loader.
+2. **ProgramData account**: enthält den eigentlichen Bytecode. Abgeleitet als `[program_id, "programdata"]`.
+3. **Buffer account** (transient): enthält neuen Bytecode während eines Upgrades. Wird nach dem Upgrade verworfen.
+
+Der ProgramData-Account hat eine **Upgrade Authority** — ein Schlüssel, der den Bytecode durch eine neue Version ersetzen kann. Raydiums Upgrade Authority ist ein Multisig hinter einem 24-Stunden-Timelock; siehe [`security/admin-and-multisig`](/de/security/admin-and-multisig).
+
+### Ein deployed Programm verifizieren
+
+Um zu bestätigen, dass das On-Chain-Programm mit dem auditierten Quellcode übereinstimmt:
+
+```bash
+# Dump the program from mainnet
+solana program dump CPMMoo8L3F4NbTegBCKVNunggL7H1Zpdmwpwh8KMoZ0F cpmm-onchain.so
+
+# Build from known source
+cargo build-bpf --manifest-path raydium-cp-swap/programs/cp-amm/Cargo.toml
+cp target/deploy/raydium_cp_swap.so cpmm-source.so
+
+# Compare
+sha256sum cpmm-onchain.so cpmm-source.so
+```
+
+Übereinstimmende Hashes beweisen, dass du mit dem Quellcode interagierst, den du erwartest. Raydium veröffentlicht Verified-Build-Anleitungen in den Release Notes.
+
+## Anchor: ein Framework auf Solana
+
+Rohe Solana-Programme sind Rust-Funktionen mit dieser Signatur:
+
+```rust
+pub fn process_instruction(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    instruction_data: &[u8],
+) -> ProgramResult {
+    // Manually parse instruction_data
+    // Manually validate accounts
+    // Manually deserialize account data
+    // Manually check signer/writable flags
+    // ... then do the actual work
+}
+```
+
+Anchor kapselt den gesamten Boilerplate und ermöglicht dir, Folgendes zu schreiben:
+
+```rust
+#[program]
+pub mod cpmm {
+    use super::*;
+
+    pub fn swap_base_input(
+        ctx: Context<Swap>,
+        amount_in: u64,
+        min_out: u64,
+    ) -> Result<()> {
+        // Just the business logic — ctx is pre-validated
+    }
+}
+
+#[derive(Accounts)]
+pub struct Swap<'info> {
+    pub payer: Signer<'info>,
+    #[account(mut, seeds = [b"pool", config.key().as_ref(), ...], bump)]
+    pub pool_state: AccountLoader<'info, PoolState>,
+    #[account(mut)]
+    pub input_vault: Box<Account<'info, TokenAccount>>,
+    // ... more accounts
+}
+```
+
+Anchor:
+
+- Generiert automatisch einen deterministischen 8-Byte-**Discriminator** für jede Instruction und jeden Account-Typ.
+- Validiert Account-Constraints (Owner, Seeds, Writable, Signer, Mint-Übereinstimmung, Token-Program-Übereinstimmung), bevor dein Code ausgeführt wird.
+- Generiert ein **IDL** — eine Interface-Description-Datei, die Clients verwenden, um das Programm aufzurufen.
+- Wird mit einer Rust-, TypeScript- und Python-Client-Bibliothek ausgeliefert.
+
+### Der 8-Byte-Discriminator
+
+Jeder Anchor-Account und jede Anchor-Instruction beginnt mit einem 8-Byte-Discriminator — den ersten 8 Bytes des SHA-256 eines festen Strings:
+
+```
+Account discriminator:     sha256("account:PoolState")[0..8]
+Instruction discriminator: sha256("global:swap_base_input")[0..8]
+```
+
+Wenn du eine Anchor-Instruction aufrufst, sind die ersten 8 Bytes der Instruction-Daten dieser Discriminator; Anchor leitet zum richtigen Handler weiter, indem es sie nachschlägt.
+
+Wenn du einen Anchor-Account liest, verraten dir die ersten 8 Bytes seinen Typ — entscheidend für Tools wie `getProgramAccounts`, die alle Accounts eines Typs aufzählen.
+
+### Fehler
+
+Anchor-Programme definieren Fehler über `#[error_code]`:
+
+```rust
+#[error_code]
+pub enum ErrorCode {
+    #[msg("Slippage tolerance exceeded")]
+    SlippageExceeded,
+    #[msg("Pool is disabled")]
+    PoolDisabled,
+    // ...
+}
+```
+
+Anchor weist diesen numerischen Codes automatisch ab 6000 (0x1770) zu. Raydiums vollständige Fehlercode-Tabelle findet sich unter [`reference/error-codes`](/de/reference/error-codes).
+
+## Das IDL
+
+Eine Anchor-**IDL**-Datei (Interface Description Language) ist eine JSON-Beschreibung eines Programms: seine Instructions, Accounts, Typen, Fehler und Events. Sie ist das Äquivalent eines Ethereum-ABI.
+
+Raydium veröffentlicht IDLs für alle Anchor-Programme. Live von On-Chain abrufen:
+
+```bash
+anchor idl fetch CPMMoo8L3F4NbTegBCKVNunggL7H1Zpdmwpwh8KMoZ0F -o cpmm.idl.json
+```
+
+Oder aus dem SDK-Quellcode: `src/raydium/*/idl/*.json`.
+
+### IDL-Struktur
+
+```json
+{
+  "version":      "0.1.0",
+  "name":         "raydium_cp_swap",
+  "instructions": [ { "name": "swap_base_input", "accounts": [ ... ], "args": [ ... ] }, ... ],
+  "accounts":     [ { "name": "PoolState", "type": { ... } }, ... ],
+  "types":        [ { "name": "AmmConfig", "type": { ... } }, ... ],
+  "errors":       [ { "code": 6000, "name": "SlippageExceeded", "msg": "..." }, ... ],
+  "events":       [ { "name": "SwapEvent", "fields": [ ... ] }, ... ]
+}
+```
+
+### Einen Client aus dem IDL generieren
+
+Anchors `anchor`-CLI generiert TypeScript- und Rust-Typen:
+
+```bash
+anchor idl build -o target/idl/cpmm.json
+# TypeScript types auto-generated by Anchor's ts-client
+# Raydium SDK already includes these
+```
+
+Drittanbieter-Tools wie [Kinobi](https://github.com/metaplex-foundation/kinobi) können Rust-, Python-, C- oder Go-Clients aus einem IDL generieren.
+
+### Wann das IDL dein Freund ist
+
+Wenn du eine eigene Integration aufbauen möchtest, die nicht über das Raydium SDK läuft:
+
+1. Das IDL abrufen (live von On-Chain oder aus dem SDK-Quellcode).
+2. Die gewünschte Instruction nachschlagen (z. B. `swap_base_input`).
+3. Die Instruction-Daten konstruieren: 8-Byte-Discriminator + kodierte Args.
+4. Accounts in der Reihenfolge übergeben, die das IDL vorgibt.
+
+Unter [`sdk-api/anchor-idl`](/de/sdk-api/anchor-idl) findest du ausgearbeitete Beispiele.
+
+## Pre-Anchor-Programme: AMM v4 und Farm v3/v5
+
+Diese Programme stammen aus der Zeit vor Anchor. Sie verwenden:
+
+- **Manuelles Instruction-Dispatching**: ein `u8`-Tag in `instruction_data` mit einem `match`-Statement.
+- **Manuelle Account-Validierung**: `if accounts[0].owner != &expected_program { ... }`.
+- **Borsh-serialisierte Instruction-Args**: kein Discriminator, nur `instruction_data[1..]`.
+- **Layout via `#[repr(C, packed)]`**: C-Struct-Binärlayout.
+
+Raydium SDK v2 enthält TypeScript-Layouts für die Nicht-Anchor-AMM-v4-Instructions, damit Clients kodieren/dekodieren können ohne Anchor:
+
+```ts
+import { liquidityStateV4Layout, swapInstructionData }
+  from "@raydium-io/raydium-sdk-v2";
+
+const data = swapInstructionData.encode({
+  instruction: 9,   // swap
+  amountIn:    1_000_000n,
+  minAmountOut: 950_000n,
+});
+```
+
+Das Integrationsmuster ist dasselbe — du bekommst nur nicht Anchors IDL-getriebene Auto-Generierung.
+
+## Mechanik von Programm-Upgrades
+
+Nur die `upgrade_authority` des ProgramData-Accounts kann upgraden. Schritte:
+
+1. Den neuen Bytecode kompilieren.
+2. Ihn in einen Buffer-Account schreiben (`solana program write-buffer`).
+3. Eine Upgrade-Instruction einreichen: `BpfLoaderUpgradeable::Upgrade { buffer, program, authority }`.
+4. Die Runtime ersetzt den Bytecode des Programms atomisch durch den Inhalt des Buffers.
+
+Raydium sichert dies hinter einem **24-Stunden-Timelock**, der in den Einstellungen des Squads-Multisig implementiert ist. Ein Upgrade-Vorschlag muss nach Multisig-Genehmigung 24 Stunden warten, bevor er ausgeführt werden kann. Dies schützt vor übereilten oder erzwungenen Upgrades.
+
+Siehe [`security/admin-and-multisig`](/de/security/admin-and-multisig).
+
+### Ein Programm unveränderlich machen
+
+Eine Upgrade Authority kann auf `None` gesetzt werden, woraufhin das Programm dauerhaft unveränderlich wird. Raydium hat dies für kein Produkt getan — das Team behält die Möglichkeit, Sicherheits-Fixes einzuspielen. Abwägung: Nutzer müssen dem Multisig- und Timelock-Prozess vertrauen.
+
+## Programme und Rent
+
+Das Deployen eines Programms verbraucht Rent-exempt Lamports:
+
+- Ein 50-KB-Programm: ~0.35 SOL an Rent.
+- Ein 200-KB-Programm: ~1.4 SOL an Rent.
+
+Das Schließen eines Programms (via `solana program close`) gibt die Lamports zurück. Raydiums Programme bleiben aktiv und sind nicht zur Schließung vorgesehen.
+
+## Anchor-Programme debuggen
+
+### Log-Ausgabe
+
+Anchors `msg!`-Makro schreibt in das Log der Transaktion. Simuliere eine Transaktion, um Logs zu sehen:
+
+```ts
+const sim = await connection.simulateTransaction(tx);
+console.log(sim.value.logs);
+```
+
+Logs enthalten:
+
+- Programm-Invocation (`Program CPMMoo8... invoke [1]`).
+- `msg!`-Aufrufe aus dem Programmcode.
+- Compute-Unit-Verbrauch (`consumed 137842 of 400000 compute units`).
+- Programmerfolg oder -fehler.
+
+### Fehlercodes
+
+Wenn ein Anchor-Programm einen Fehler wirft, zeigt das Log:
+
+```
+Program CPMMoo8... failed: custom program error: 0x1770
+```
+
+0x1770 = 6000 dezimal = der erste Anchor-Fehler (z. B. `SlippageExceeded`). Im `errors`-Array des IDL nachschlagen.
+
+Unter [`reference/error-codes`](/de/reference/error-codes) findest du Raydiums vollständige Fehlertabelle.
+
+### Account-Layout-Fehlanpassungen
+
+Wenn du den falschen Account an der falschen Stelle übergibst, geben Anchors Account-Validierungs-Makros Fehler zurück wie:
+
+```
+AnchorError: AccountNotInitialized. Error Number: 3012
+```
+
+Fehlernummern unter 6000 sind Anchors eingebaute Fehler (siehe Anchors `ErrorCode`-Enum); Fehler ≥6000 sind die benutzerdefinierten Codes des Programms.
+
+## Weiterführende Links
+
+- [`solana-fundamentals/account-model`](/de/solana-fundamentals/account-model) — wie Programme Accounts besitzen.
+- [`solana-fundamentals/pdas-and-cpis`](/de/solana-fundamentals/pdas-and-cpis) — PDAs, wie Anchor sie deklariert.
+- [`sdk-api/anchor-idl`](/de/sdk-api/anchor-idl) — Raydiums IDLs abrufen und verwenden.
+- [`reference/program-addresses`](/de/reference/program-addresses) — Programm-IDs.
+- [`reference/error-codes`](/de/reference/error-codes) — Fehlercode-Referenz.
+- [`security/admin-and-multisig`](/de/security/admin-and-multisig) — Upgrade-Authority-Governance.
+
+Quellen:
+
+- [Anchor book](https://book.anchor-lang.com).
+- [Solana program deployment](https://docs.solana.com/cli/deploy-a-program).
+- Raydium IDLs (veröffentlicht im SDK unter `src/raydium/*/idl/*.json`).

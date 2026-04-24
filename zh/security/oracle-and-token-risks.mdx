@@ -1,0 +1,174 @@
+---
+title: "预言机与代币风险"
+description: "Raydium 如何处理预言机输入，以及 Token-2022 扩展所引入的特定风险——冻结权限、转账钩子、永久委托、默认冻结——包括程序所防护的内容以及用户必须接受的风险。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/security/oracle-and-token-risks)
+</Info>
+
+<Info>
+  Raydium 的核心产品不依赖外部预言机进行定价——池子状态本身*就是*预言机。但 API 和 SDK 使用外部预言机提供向用户展示的 USD 价格，而 Token-2022 铸币带来了比 SPL Token 更丰富的控制集，其中一些从根本上改变了池子的信任模型。本页对两者均有说明。
+</Info>
+
+## Raydium 中的预言机
+
+### 内部预言机：池子即预言机
+
+对于 AMM v4、CPMM 和 CLMM，协议对"当前价格"的定义仅从池子状态中派生：
+
+- AMM v4 / CPMM：`price = vaultB_balance / vaultA_balance`（考虑小数位数）。
+- CLMM：`price = (sqrtPriceX64 / 2^64)^2 × 10^(decimalsA - decimalsB)`。
+
+在 swap、存入或取出过程中，不会查询任何外部预言机。这是 AMM 设计中"无需信任"的部分：如果池子数学计算正确，外部价格馈送的操纵就无法破坏它。
+
+### CLMM `ObservationState` 作为 TWAP 预言机
+
+CLMM 池维护一个 `ObservationState` 账户，记录历史 `sqrt_price` 快照。其他程序可以基于此推导出抗操纵的时间加权平均价格：
+
+```rust
+// A simplified TWAP: average of (current, N slots ago).
+let obs_now  = load_observation(pool, Clock::slot());
+let obs_past = load_observation(pool, Clock::slot() - 300);  // ~2 min ago
+let twap = (obs_now.price_cumulative - obs_past.price_cumulative)
+         / (obs_now.slot - obs_past.slot);
+```
+
+这与 Uniswap V3 使用的模式相同。短期价格操纵（大户暂时推高池子价格）不会破坏 TWAP，因为它是在数百个 slot 上取平均值的。
+
+需要为 CLMM 铸币提供更安全价格馈送（清算预言机、期权定价等）的程序，应使用 ObservationState TWAP 而非即时价格。
+
+**不要将即时 CLMM 价格用于可组合性。** 在流动性较浅的池子中，单笔大额 swap 可能将现货价格推高 10% 以上；TWAP 可以缓解这一问题。数据布局请参见 [`products/clmm/accounts#observation-state`](/zh/products/clmm/accounts)。
+
+### 外部预言机：前端/API 的 USD 定价
+
+Raydium 前端和 `api-v3.raydium.io` 显示 USD 价值（TVL、手续费 APR、美元交易量）。这些数据来源于：
+
+- **Pyth**——主要铸币的首选预言机。
+- **Jupiter 聚合器价格**——备用方案。
+- **池子衍生价格**——针对没有外部预言机覆盖的长尾铸币。
+
+USD 显示纯属装饰性——链上操作永远不会读取 Pyth，任何池子数学计算也不使用 USD。如果 Pyth 停止为某个铸币提供数据，UI 显示"—"；池子照常运行。
+
+### 预言机操纵不适用于 Raydium 池
+
+由于池子状态本身就是预言机，因此不存在漏洞赏金文献中所说的"预言机攻击"——没有攻击者可以破坏的外部可操纵数据源。池子状态上的经济攻击（闪电贷式操纵）在 [`security/attack-vectors`](/zh/security/attack-vectors) 中有所介绍。
+
+## Token-2022 扩展风险
+
+SPL Token-2022（又称"Token Extensions"）通过扩展为铸币添加可配置的行为。某些扩展会改变包含它们的池子的信任属性。Raydium 程序会自动处理部分扩展，并将其他扩展作为用户警告显示。
+
+### 转账手续费
+
+**含义：** 一种可配置的手续费（转账金额的百分比，绝对值上限为 `maximum_fee`），由发送方在每次转账时支付给铸币权限方。
+
+**风险：** 手续费可由铸币的手续费配置权限方更改。如果你在手续费为 1% 时存入流动性，而权限方将其提高到 50%，则后续 swap 的返还量将远低于预期。
+
+**Raydium 的缓解措施：** 池子在 swap 时读取当前 `transferFeeConfig` 并调整数学计算。池子本身不会被破坏，但用户会看到更差的输出。手续费权限方还可以安排延迟的手续费变更；Raydium 的 UI 会对即将发生手续费变更的池子进行标记。
+
+**残余风险：** 如果恶意手续费权限方在你的 swap 进行中更改手续费，你的 `minimumAmountOut` 保护了下行风险——交易将回滚。如果你信任铸币发行方，这没有问题；如果不信任，则不要做 LP。
+
+### 转账钩子
+
+**含义：** 一次转账会调用一个单独的程序（"钩子"）来运行自定义验证或副作用。
+
+**风险：** 钩子可以阻止任何转账，包括 swap 过程中池子的内部转账。可升级的钩子日后可能变为恶意——存款时安全的内容，取款时可能变得无法 swap。
+
+**Raydium 的缓解措施：** Raydium 在池子状态中列出钩子程序 ID。集成方应向用户显示钩子程序 ID，以便他们验证它是预期的（不可升级、已审计的）程序。
+
+**残余风险：** 如果钩子是可升级的且其权限方变得敌对，池子可能被冻结。Raydium 不阻止带有转账钩子的池子，但会对其进行标记。只有在钩子经验证安全的情况下，才向转账钩子池提供流动性。
+
+### 冻结权限
+
+**含义：** 铸币的冻结权限方可以冻结持有该铸币的任何代币账户，阻止所有转账。
+
+**风险：** 能够冻结池子 vault 账户的冻结权限方实际上可以关闭池子——用户无法取款，交易者无法 swap。这适用于 SPL Token *和* Token-2022；这并非 Token-2022 的新特性，但仍是一种风险。
+
+**Raydium 的缓解措施：** 程序层面没有缓解措施——SPL Token 的冻结对池子是不透明的。Raydium 的 UI 会对含有可冻结铸币的池子发出警告。存款用户应验证冻结权限为 null 或他们信任的多签（USDC 有冻结权限；持有方是发行商 Circle）。
+
+**残余风险：** 接受可冻结铸币可能被冻结的现实。主要铸币（USDC、USDT、USDY）的冻结权限由发行商持有，仅用于合规目的；这通常是可以接受的。
+
+### 永久委托
+
+**含义：** Token-2022 的一种扩展，指定一个永久委托方，可以在无需批准的情况下从任何持有者处转移代币。
+
+**风险：** 永久委托方可以随时抽走池子 vault 中的代币。
+
+**Raydium 的缓解措施：** CPMM 和 CLMM **拒绝创建**含有永久委托铸币的池子。初始化将回滚。现有运行中的 Raydium 池不存在具有永久委托铸币的情况。
+
+**残余风险：** 零（只要检查正确无误，两次审计均已验证）。
+
+### 不可转让
+
+**含义：** 持有者无法转让的铸币。
+
+**风险：** 池子依赖可转让性在用户 ATA 和池子 vault 之间移动代币。不可转让铸币会直接破坏池子功能。
+
+**Raydium 的缓解措施：** 对不可转让铸币的池子创建将回滚。Farm 也拒绝不可转让的质押铸币。
+
+### 默认冻结 / 关闭权限 / 计息
+
+Raydium 处理的影响较小的扩展：
+
+- **默认冻结**：新代币账户在使用前需要解冻。Raydium 在 ATA 创建时透明地处理这一问题。
+- **关闭权限**：指定的权限方可以关闭代币账户。池子 vault 由池子的程序派生权限所有，因此*铸币*上的关闭权限不适用于 vault。
+- **计息**：显示余额累计利息；`amount` 保持不变，但 `uiAmount` 会增长。Raydium 池子数学使用 `amount`，而非计息后的值；显示单独调整。
+
+### 铸币权限
+
+这不是 Token-2022 特有的风险，但值得注意：如果铸币保留了铸币权限，持有者可以随意增发供应。对于已发行的代币，这会以池子当前价格稀释 LP。LaunchLab 拒绝在铸币权限不为 null 的情况下创建发行。
+
+## UI 中的风险标签
+
+Raydium 前端为每个池子标注适用的风险标签：
+
+- **TRANSFER_FEE** — 非零转账手续费。
+- **TRANSFER_HOOK** — 转账钩子扩展已激活。
+- **FREEZE** — 铸币具有冻结权限。
+- **MINT** — 铸币具有铸币权限（供应可能增发）。
+- **CLOSE** — 铸币具有关闭权限。
+
+使用 Raydium API 的聚合器应将这些标签展示给用户。
+
+## 集成者检查清单
+
+在与 Raydium 池组合使用之前：
+
+- [ ] 通过 `getMint(mint, TOKEN_2022_PROGRAM_ID)` 检查每个铸币的扩展。
+- [ ] 跳过任何铸币具有 permanent_delegate 或 non_transferable 的池子（这些不应在 Raydium 中存在，但要做到纵深防御）。
+- [ ] 检查两个铸币的冻结权限；仅接受 null 或受信任的权限方。
+- [ ] 对于转账钩子池，将钩子程序 ID 与白名单进行核对。
+- [ ] 针对转账手续费场景调整风险敞口（如果手续费达到最大值会怎样？）。
+- [ ] 对于衍生品定价，使用 CLMM TWAP（ObservationState）而非现货价格。
+
+## 残余风险接受声明
+
+Raydium 程序在程序层面执行可以执行的内容：
+
+- 池子创建拒绝永久委托 / 不可转让铸币。
+- Swap 数学正确调整当前转账手续费。
+- ObservationState 提供抗操纵的预言机。
+
+用户必须接受的残余风险：
+
+- 铸币的冻结权限方可以冻结池子。
+- 铸币的手续费权限方可以随时提高转账手续费（上限为 `maximum_fee`）。
+- 转账钩子程序可能被升级为恶意代码。
+- 计息铸币的计息率可能被更改。
+
+正确的防御是做 LP 前的尽职调查：不要向含有你不信任的集中权限铸币的池子存款。Raydium 无法替你判断这种信任；它只能呈现相关事实。
+
+## 参考链接
+
+- [`algorithms/token-2022-transfer-fees`](/zh/algorithms/token-2022-transfer-fees) — 转账手续费铸币的数学调整。
+- [`security/attack-vectors`](/zh/security/attack-vectors) — 这些风险如何转化为具体攻击。
+- [`integration-guides/wallet-integration`](/zh/integration-guides/wallet-integration) — 显示 Token-2022 风险标签。
+- [`products/clmm/accounts`](/zh/products/clmm/accounts) — ObservationState 布局。
+
+来源：
+
+- [SPL Token-2022 扩展文档](https://spl.solana.com/token-2022/extensions)。
+- 池子初始化验证逻辑：`src/raydium/cpmm/instrument.ts`、`src/raydium/clmm/instrument.ts`。
+- [Pyth](https://pyth.network) — 前端使用的外部价格预言机。

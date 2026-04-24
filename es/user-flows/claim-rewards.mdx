@@ -1,0 +1,202 @@
+---
+title: "Reclamar recompensas"
+description: "Cómo cosechar recompensas de las farms de Raydium y cobrar comisiones y recompensas de posiciones CLMM."
+---
+
+<Info>
+  **Esta página fue traducida automáticamente por IA. La versión en inglés es la fuente autorizada.**
+
+  [Ver versión en inglés →](/user-flows/claim-rewards)
+</Info>
+
+<Info>
+  Las recompensas se acumulan automáticamente; permanecen como "pendientes" hasta que las reclamas activamente. Esta página cubre dos rutas de reclamación: **farm harvest** (para posiciones de farm con stake) y **CLMM collect** (para posiciones de liquidez concentrada, que tienen tanto comisiones de swap como flujos de recompensas opcionales).
+</Info>
+
+## Farm harvest
+
+### Qué se acumula
+
+Para cada flujo de recompensa activo `i`:
+
+```
+pending_i = user_stake × (reward_per_share_i_now - user.reward_debt_i) / 2^64
+```
+
+`reward_per_share` aumenta continuamente en función de `emission_per_second / total_staked × elapsed`. Tu saldo pendiente crece mientras mantienes el stake; un harvest lo transfiere a tu wallet y reinicia la deuda.
+
+### UI
+
+1. Visita tu posición de farm en [raydium.io/portfolio](https://raydium.io/portfolio).
+2. Haz clic en **Harvest**. La UI muestra los montos pendientes por flujo de recompensa.
+3. Confirma. Una sola transacción cosecha todos los flujos a la vez.
+
+Hacer harvest no retira el stake — tu LP permanece en stake y la acumulación continúa después del harvest.
+
+### Programático
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({ connection, owner, cluster: "mainnet" });
+
+// 1. Find user's staked positions from the API.
+const positions = await fetch(
+  `https://api-v3.raydium.io/positions/staking?wallet=${owner.publicKey.toBase58()}`
+).then(r => r.json());
+
+// 2. Harvest per farm.
+for (const p of positions.data.stakings) {
+  const { execute } = await raydium.farm.harvest({
+    farmId:     p.farmId,
+    txVersion:  TxVersion.V0,
+    computeBudgetConfig: { units: 300_000, microLamports: 50_000 },
+  });
+  const { txId } = await execute({ sendAndConfirm: true });
+  console.log("Harvested from", p.farmId, "- tx:", txId);
+}
+```
+
+### Deposit + harvest combinados
+
+Las instrucciones `deposit` / `withdraw` de Farm v6 liquidan las recompensas pendientes como efecto secundario (el programa actualiza el `reward_debt` de cada flujo contra el contador per-share más reciente); los helpers del SDK transfieren automáticamente los montos liquidados a tus ATAs de recompensa. Si ibas a hacer harvest y luego depositar más, un solo depósito con `amount: X` hace ambas cosas en una tx:
+
+```ts
+await raydium.farm.deposit({
+  farmId,
+  amount: new BN(10_000_000),   // depositing 10 LP
+  txVersion: TxVersion.V0,
+});
+// This auto-harvests any pending rewards before adjusting stake.
+```
+
+Lo mismo aplica para `withdraw`. Si solo quieres hacer harvest (sin cambio de stake), pasa `amount: 0` a `deposit` o usa `harvest` explícitamente.
+
+## CLMM collect-fee
+
+Las posiciones CLMM generan **comisiones de swap** en ambos mints del pool. Las comisiones se acumulan como `tokenFeesOwedA` y `tokenFeesOwedB` en el PDA de la posición. Cobrarlas las transfiere a tu wallet.
+
+### UI
+
+1. [Página de Portfolio](https://raydium.io/portfolio) → sección CLMM → tu posición.
+2. Haz clic en **Collect Fees** en la tarjeta de la posición.
+3. Confirma.
+
+### Programático
+
+```ts
+const pool = await raydium.clmm.getPoolInfoFromRpc({ poolId });
+const position = await raydium.clmm.getPositionInfo({ nftMint });
+
+const { execute } = await raydium.clmm.collectFee({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: nftMint,
+  txVersion:       TxVersion.V0,
+  computeBudgetConfig: { units: 200_000, microLamports: 50_000 },
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+### Cuándo cobrar
+
+Las comisiones siguen acumulándose mientras la posición esté en rango. Cobrarlas no las compone — las comisiones cobradas van a tu wallet, no de vuelta a la posición. Para hacer compounding:
+
+1. Cobra las comisiones.
+2. Haz swap de un lado para equilibrar el par.
+3. Llama a `increasePositionFromBase` con los montos rebalanceados.
+
+Existen auto-compounders de terceros que hacen esto mediante CPI. Consulta [`integration-guides/cpi-integration`](/es/integration-guides/cpi-integration) para el patrón de vault.
+
+## CLMM collect-reward
+
+Si el pool tiene flujos de recompensas (opcional, configurado por el creador del pool), se acumulan por posición de forma independiente a las comisiones.
+
+```ts
+const { execute } = await raydium.clmm.collectRewards({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: nftMint,
+  txVersion:       TxVersion.V0,
+  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
+});
+
+await execute({ sendAndConfirm: true });
+```
+
+### Collect-fee y collect-reward combinados
+
+La mayoría de los flujos de usuario quieren ambos en una sola tx. Usa `harvestAllRewards`:
+
+```ts
+await raydium.clmm.harvestAllRewards({
+  poolInfo:        pool.poolInfo,
+  positionNftMint: nftMint,
+  txVersion:       TxVersion.V0,
+});
+```
+
+Esto emite tanto `collectFee` como `collectRewards` en una sola transacción.
+
+## Temporización y economía de gas
+
+Un harvest cuesta aproximadamente \$0.003 en priority fee (~0.00002 SOL a tasas moderadas). Como referencia para comparar con el APR:
+
+- **Harvest diario**: \$1/mes en comisiones. Razonable para stakes >\$5k.
+- **Harvest semanal**: \$0.14/mes. Buena opción por defecto.
+- **Harvest mensual**: \$0.04/mes. Para posiciones más pequeñas.
+
+Si las recompensas pendientes valen menos de 10× el priority fee, omite el harvest — deja que se acumulen más. No hay fecha límite; las recompensas no caducan.
+
+## Problemas comunes
+
+### 1. Hacer harvest justo antes del fin del flujo de recompensa
+
+Si un flujo de recompensa termina mientras tienes un saldo sin reclamar, no pasa nada malo — tu saldo pendiente simplemente deja de crecer para ese flujo. Puedes reclamarlo en cualquier momento antes de que el administrador de la farm llame a `withdrawReward` para recuperar el saldo restante del vault (los administradores suelen dejar los restos para los usuarios; esto solo es una preocupación en cierres de emergencia).
+
+### 2. Transfer-fee en mints de recompensa
+
+Al hacer harvest de una recompensa Token-2022 con transfer fees: el monto recibido es menor que lo que muestra el saldo pendiente. La UI debería mostrar el neto después de comisiones. Si llamas al programa directamente, tenlo en cuenta.
+
+### 3. `user_ledger` / position PDA faltante
+
+El primer harvest tras un largo período inactivo puede fallar con `AccountNotFound` si tu user_ledger nunca fue creado (ocurre si solo recibiste stake por airdrop y nunca depositaste explícitamente). Solución: haz un `deposit` de 0 para inicializar el ledger y luego haz harvest.
+
+### 4. Las recompensas CLMM requieren remaining accounts
+
+`collectRewards` necesita remaining accounts para cada flujo de recompensa activo: pares `(reward_vault, user_reward_ata)`. El SDK lo gestiona; las instrucciones construidas manualmente suelen omitirlos y revertir.
+
+### 5. Priority fee demasiado bajo
+
+Bajo congestión, las transacciones de harvest se quedan en la cola. Si la emisión de tu recompensa es sensible al tiempo (p. ej., un pool con oportunidades de auto-compounding), sube el priority fee temporalmente.
+
+### 6. Reclamar en muchas farms
+
+Hacer harvest de 10+ farms en un solo batch puede alcanzar el límite de tamaño de transacción si cada farm tiene múltiples flujos de recompensa. Divide en múltiples txs con 3–5 farms cada una.
+
+## Verificación
+
+Después del harvest:
+
+```ts
+// Your reward mint balance should have increased.
+const pre  = /* previously recorded */;
+const post = await connection.getTokenAccountBalance(userRewardAta);
+console.log("Received:", Number(post.value.uiAmount) - Number(pre.uiAmount));
+
+// Farm pending should reset.
+const farm = await raydium.farm.fetchFarmInfo({ farmId });
+const userLedger = await raydium.farm.fetchUserLedger({ farmId, owner });
+// userLedger.reward_debts should now equal farm.reward_per_share × userLedger.deposited
+```
+
+## Referencias
+
+- [`products/farm-staking/instructions`](/es/products/farm-staking/instructions) — detalles de la instrucción harvest.
+- [`products/clmm/fees`](/es/products/clmm/fees) — recompensas integradas de CLMM.
+- [`integration-guides/cpi-integration`](/es/integration-guides/cpi-integration) — vaults de auto-compounding.
+- [`integration-guides/wallet-integration`](/es/integration-guides/wallet-integration) — mostrar recompensas pendientes en la UI de una wallet.
+
+Fuentes:
+
+- Raydium SDK v2 `farm.harvest` / `clmm.collectFee` / `clmm.collectRewards`.

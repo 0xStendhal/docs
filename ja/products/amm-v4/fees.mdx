@@ -1,0 +1,112 @@
+---
+title: "AMM v4 手数料"
+description: "0.25%取引手数料、LP/プロトコルの分配、OpenBook約定によるPnL生成、および管理者が累積プロトコル手数料を回収する仕組み。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/amm-v4/fees)
+</Info>
+
+## 公開されている唯一のティア
+
+CPMMおよびCLMMとは異なり、AMM v4には**`AmmConfig`アカウントがありません**。手数料は各プールの`AmmInfo.fees`構造体に直接格納され、プール作成時に固定されます。実質的にすべての稼働中AMM v4プールに適用されるデフォルト値は以下の通りです：
+
+| オンチェーンフィールド | デフォルト | 意味 |
+|----------------|---------|---------|
+| `swap_fee_numerator / swap_fee_denominator` | `25 / 10_000` | **AMMパスのスワップにかかる総取引手数料：入力量の0.25%。** |
+| `trade_fee_numerator / trade_fee_denominator` | `25 / 10_000` | OpenBook統合が手数料込みの指値注文価格を計算するために使用。デフォルトでは`swap_fee`と同じ`0.25%`。 |
+| `pnl_numerator / pnl_denominator` | `12 / 100` | **スワップ手数料のうちプロトコルの取り分：12%** — つまり`0.25% × 12% = 0.03%`（取引量に対して）。`need_take_pnl_*`カウンターに累積される。 |
+| `min_separate_numerator / min_separate_denominator` | `5 / 10_000` | 手数料分割の端数処理ロジックで使用される内部精度の下限値。 |
+
+`pnl_numerator / pnl_denominator`は取引量に対する割合ではなく、**スワップ手数料に対する割合**であることに注意してください — よくある誤解です。LPの取り分は補数（手数料の`88%` = 取引量の`0.22%`）であり、暗黙的なものです。別途「LP取り分」の分子はありません。
+
+一部の初期プールは異なる分子で作成されています。常に`AmmInfo.fees`を読み取ってから計算してください。
+
+**fund-fee**および**creator-fee**の項目は**ありません**：これらはAMM v4の元の手数料モデルには存在しなかったCPMM/CLMMの概念です。
+
+## 分割の計算方法
+
+各スワップにおいて、プールは入力量から総取引手数料を差し引いた後、以下のように配分します：
+
+```
+gross_fee   = ceil(amount_in * swap_fee_numerator / swap_fee_denominator)        // 0.25% of amount_in
+pnl_portion = gross_fee * pnl_numerator / pnl_denominator                        // 12% of gross_fee
+lp_portion  = gross_fee − pnl_portion                                            // 88% of gross_fee
+```
+
+- `lp_portion`はボルト内に残り、次の`k`に寄与します。LPは後でLPトークンを償還することでこれを受け取ります。
+- `pnl_portion`は、スワップの入力側に応じて`AmmInfo.state_data.need_take_pnl_coin`または`need_take_pnl_pc`をインクリメントします。
+
+CPMMと同じインバリアント保持のトリックです：PnL額は物理的にボルト内に存在しますが、カーブで使用される準備金から差し引かれるため、`TakePnl`は価格を動かさずにトークンを引き出せます。
+
+## OpenBookからのPnL（過去の仕組み）
+
+<Note>
+  **現在は累積されていません。** OpenBook統合は無効化されているため、このセクションで説明する*2番目の*PnLストリームは生成されなくなりました。既存プールの`total_pnl_{coin,pc}`カウンターには過去の値が残っている場合がありますが、新たな量は追加されません。0.03%のプロトコル手数料パス（上記）は影響を受けず、引き続き有効です。
+</Note>
+
+歴史的に、AMM v4には*2番目の*手数料に似た収益ストリームがありました：OpenBook上の指値注文が約定された際、プールはフィルのテイカー側になり、マーケットのメイカー/テイカースプレッドを受け取る、または支払う可能性がありました。これらのPnLイベントは`MonitorStep`中にプールボルトに決済され、プログラムは情報カウンターとして`state_data.total_pnl_{coin,pc}`に記録しました。
+
+- プールが掲示したグリッドがカーブ価格を中心に正しく調整されていた場合、OpenBookの約定はプールにとって**手数料プラス**になる傾向がありました — AMMはOpenBookで事実上マーケットメイクを行い、メイカーリベートを獲得していました。
+- OpenBookが一時停止したり、イベントキューが満杯になった場合、プールは不利な価格で約定される古い注文を抱えることがあり、マイナスのPnLが発生しました。このオペレーション上の依存関係が、ハイブリッド設計からの移行を促した理由の一つでした。
+
+このOpenBook PnLは、0.03%のプロトコル手数料とは**別物**です。OpenBook PnLはプールの準備金を直接膨らませ（手数料分割に比例してLPとプロトコルが恩恵を受ける）、一方で0.03%のプロトコル手数料は管理者による回収のために特定タグ付けされていました。OpenBook側が無効になったことで、現在の唯一の手数料累積はAMMスワップの0.25%とその22/3の分割のみです。
+
+## 回収
+
+管理者（Raydium マルチシグ）が`WithdrawPnl` / `TakePnl`を呼び出して、`need_take_pnl_*`をプログラムの`AmmConfig`（プールごとのCPMMスタイルのAmmConfigではなく、プログラムスコープの別のconfig）に設定されたプールレベルの「PnLオーナー」アカウントに送金します。回収の流れ：
+
+1. 保留中のOpenBook約定を最初に決済します。*（OpenBookが無効になった現在はno-opです。）*
+2. `need_take_pnl_coin` / `need_take_pnl_pc`をプールボルトからPnL送金先に転送します。
+3. カウンターをゼロにリセットします。
+
+この操作はカーブを動かしません。LPは`TakePnl`呼び出し前後で価格変動を確認すべきではありません。
+
+## LP手数料の償還
+
+「LP手数料を収集する」専用の命令はありません。LP手数料はボルトに累積し、時間とともに`k`を増加させます。LPは`Withdraw`でLPトークンをバーンすることでこれを実現します。LPトークンの価値は`(coin_reserve_effective, pc_reserve_effective)`の増加に伴って単調に増加します。
+
+## 可視化：1,000 USDCの取引量の行き先
+
+デフォルトパラメータのプールへの\$1,000のUSDC主体のスワップにおいて：
+
+```
+Gross trade fee (0.25%):   $2.50
+  LP share   (0.22%):       $2.20   → stays in pool, raises k
+  PnL share  (0.03%):       $0.30   → need_take_pnl_pc, swept by TakePnl
+Remainder sent to user:   $997.50   (minus curve-driven price impact)
+```
+
+CPMM `AmmConfig[0]`（0.25%ティア、creator手数料なし）と比較すると：LPは\$2.10、プロトコルは\$0.30、ファンドは\$0.10を受け取ります。CPMMは、AMM v4の同等ティアでLPの取り分となっていた分からファンドの項目を切り出すことで導入しています。
+
+## 比較表
+
+| | AMM v4 | CPMM `index=0` | CLMM `index=2` |
+|---|---|---|---|
+| 取引手数料 | 0.25% | 0.25% | 0.25% |
+| LP | 0.22% | 0.21% | エミッションによって異なる |
+| プロトコル | 0.03% | 0.03% | ティアによる |
+| ファンド | N/A | 0.01% | ティアによる |
+| クリエイター（任意） | N/A | デフォルト0 | N/A |
+| 手数料の格納場所 | Pool vault + need_take_pnl_* | Pool vault + protocol_fees_* + fund_fees_* | Global + per-tick + per-position |
+
+全マトリックスは[`reference/fee-comparison`](/ja/reference/fee-comparison)を参照してください。
+
+## インテグレーターへの注意事項
+
+- **価格見積もり。** SDKまたは`api-v3.raydium.io/pools/info/ids`から`AmmInfo`を取得してください。生のボルト残高に対して独自に見積もりを計算**しないでください** — OpenBookエスクロー額とPnL除外の両方が、`getTokenAccountBalance`が示す値から実効準備金を乖離させます。
+- **古い手数料パラメータ。** 理論上、`SetParams`で`swap_fee_numerator`を変更できますが、実際にはRaydiumマルチシグはいかなる稼働中プールのデフォルトも変更していません。それでも、ハードコーディングせず、常にオンチェーンの状態から読み取ってください。
+- **リワードなし。** AMM v4はプール上のリワードエミッションをサポートしていません。レガシーエコシステムファーム（Farm v3 / v5 / v6）はステーキング層の同等物です — [`products/farm-staking`](/ja/products/farm-staking)を参照してください。
+
+## 次のステップ
+
+- [`products/amm-v4/math`](/ja/products/amm-v4/math) — カーブ内の取引手数料の導出。
+- [`products/amm-v4/instructions`](/ja/products/amm-v4/instructions) — `WithdrawPnl` / `SetParams`のアカウントリスト。
+- [`reference/fee-comparison`](/ja/reference/fee-comparison) — サイドバイサイドのマトリックス。
+
+参考資料：
+
+- [Raydium AMMプログラム — `raydium-io/raydium-amm`](https://github.com/raydium-io/raydium-amm)
+- オンチェーンAMM v4手数料の分子/分母フィールド（メインネット`AmmInfo`アカウントに対して検証済み）。

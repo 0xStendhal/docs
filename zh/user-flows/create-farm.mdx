@@ -1,0 +1,258 @@
+---
+title: "创建农场"
+description: "部署 Raydium 农场以激励 LP 持有者：版本选择、奖励计划、金库资金与监控。"
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/user-flows/create-farm)
+</Info>
+
+<Info>
+  农场向质押特定质押 mint（通常是 LP 代币）的用户分发奖励 mint。本页将从头到尾介绍如何部署农场：选择合适的农场版本、设计奖励计划、资助金库，以及上线后对农场的监控。Farm v6 是当前版本，也是唯一接受新农场创建的版本。
+</Info>
+
+## 何时创建农场
+
+农场是一种激励工具。在以下情况下部署：
+
+- 你需要吸引流动性到某个特定池子（例如，你启动了一个带有 CPMM 池的代币，并希望引导 TVL）。
+- 你希望在池子本身的原生 swap 手续费之外奖励 LP。
+- 你是 DAO，向协议对齐用户分发国库代币。
+
+如果池子的 swap 手续费本身已经能提供有吸引力的 APR，农场就显得多余了。在这种情况下，让池子独立运作——额外的激励只是将价值从你的国库转移给短期流动性提供者。
+
+## 你需要准备什么
+
+- **质押 mint**：现有 CPMM/AMM v4 池的 LP 代币，或 CLMM 头寸 NFT 程序，或任何你希望用户质押的 SPL mint。
+- **奖励 mint**：1–5 个用于分发的 mint。通常是你的项目代币；也可以包含合作项目代币或稳定币。
+- **奖励预算**：数量 × 时长。一个为期 30 天、分发 100,000 个代币（每天约 3,333 个）的农场需要提前在你的钱包中准备好这些代币。
+- **钱包**：约 0.1 SOL，用于农场创建租金 + ATA 创建 + 优先费。
+
+Farm v6 支持 Token-2022 mint（质押和奖励均支持）。Farm v3/v5 不支持。
+
+## 农场版本选择
+
+| 版本 | 状态 | 用途 |
+|------|------|------|
+| v3 | 旧版 | 不接受新农场；现有农场仍可收割/提取 |
+| v5 | 旧版 | 不接受新农场；现有农场仍可运行 |
+| v6 | 当前 | 所有新农场 |
+
+**始终使用 v6。** UI 只创建 v6；SDK 创建助手默认为 v6。
+
+## 设计奖励计划
+
+对于每个奖励 mint：
+
+- **排放速率**（每秒奖励）。根据预期总质押量和目标 APR 来确定大小。
+- **开始时间**：Unix 秒；可以是"现在"或预定时间。
+- **结束时间**：开始时间 + 持续时长。通常：30–90 天。短周期（1 周）显得力度不足；长周期（1 年）会占用大量资金。
+- **奖励总量**：`排放速率 × 持续时长`。
+
+### APR 大小设计
+
+目标 APR = `年化奖励价值 / 预期 TVL`。反推如下：
+
+```
+预期 TVL：         $1,000,000
+目标 APR：         20%
+年化奖励价值：     $200,000
+农场周期：         60 天
+60 天奖励价值：    $200,000 × 60/365 = $32,877
+奖励 mint 价格 $0.50，即 60 天内 65,753 个代币。
+排放速率：         65,753 / (60 × 86400) ≈ 0.0127 tokens/sec
+```
+
+如果预期 TVL 有偏差（过高或过低），实际 APR 会有所不同。大多数农场上线时高估了 TVL，最终 APR 高于计划——这不一定是坏事，但会增加预算成本。
+
+### 多奖励流
+
+Farm v6 每个农场最多支持 5 个并发奖励流。适用于：
+
+- **双重激励**（你的代币 + 合作伙伴的代币）：每个都有各自的排放速率、开始/结束时间和 mint。
+- **分阶段激励**：稍后启动的流，可在不提高当前 APR 的情况下延长农场。
+
+每个流是独立的——开始/结束时间不需要对齐。
+
+## UI 操作流程
+
+在 [raydium.io/farms/create](https://raydium.io/farms/create/)：
+
+1. **选择质押 mint。** 粘贴 LP mint 地址；UI 会自动查找对应的池子。
+2. **奖励 mint。** 添加 1–5 个。每个需要地址、总奖励量、开始时间和结束时间。
+3. **审核。** UI 根据当前 TVL 显示预估 APR、总预算和每个奖励的详细信息。
+4. **确认。** 签署两笔交易：第一笔创建农场和奖励金库；第二笔从你的钱包为金库注资。
+5. **索引。** 农场将在 5 分钟内出现在 Raydium 的农场页面。
+
+## 程序化操作流程
+
+```ts
+import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
+import { PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const raydium = await Raydium.load({ connection, owner, cluster: "mainnet" });
+
+// 1. The staking mint — an LP token, for example.
+const stakingMint = new PublicKey("FbJpd8yhrGGayv73jg2JcfnfE6fVwhZ2g4PQEjVUXdxF");
+
+// 2. Reward configurations.
+const rewardMint1 = await raydium.token.getTokenInfo("4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R"); // RAY
+const rewardMint2 = await raydium.token.getTokenInfo("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"); // USDC
+
+const now     = Math.floor(Date.now() / 1000);
+const oneDay  = 86400;
+
+const rewardInfos = [
+  {
+    mint:          rewardMint1,
+    openTime:      new BN(now + 60),                  // start in 1 min
+    endTime:       new BN(now + 30 * oneDay),         // 30 days
+    perSecond:     new BN("10000"),                   // 0.00001 RAY/sec (assuming 9 decimals)
+  },
+  {
+    mint:          rewardMint2,
+    openTime:      new BN(now + 60),
+    endTime:       new BN(now + 60 * oneDay),         // 60 days
+    perSecond:     new BN("100"),                     // 0.0001 USDC/sec (6 decimals)
+  },
+];
+
+// 3. Create farm.
+const { execute, extInfo } = await raydium.farm.create({
+  poolInfo:       { lpMint: { address: stakingMint.toBase58(), decimals: 6 } } as any,
+  rewardInfos,
+  txVersion: TxVersion.V0,
+  computeBudgetConfig: { units: 600_000, microLamports: 50_000 },
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Farm ID:", extInfo.farmId.toBase58());
+```
+
+SDK 会处理：
+
+- 创建 FarmState PDA
+- 推导奖励金库 PDA
+- 创建金库并将奖励代币铸造到其中（从你的钱包注资）
+- 将 reward_per_share 状态初始化为零
+
+## 监控农场
+
+### 质押进度
+
+```ts
+const farm = await raydium.farm.fetchFarmInfo({ farmId });
+console.log("Total staked:",     farm.totalStaked.toString());
+console.log("Live rewards:");
+for (const r of farm.rewardInfos) {
+  if (r.rewardState !== 1) continue;
+  const remainingSec = Number(r.endTime) - Math.floor(Date.now() / 1000);
+  console.log("  ", r.rewardMint.toBase58(), "ends in", remainingSec, "s");
+}
+```
+
+### 实际 APR
+
+```ts
+const stakeTvl = Number(farm.totalStaked) * lpPriceUsd / 1e<decimals>;
+let apr = 0;
+for (const r of farm.rewardInfos) {
+  if (r.rewardState !== 1) continue;
+  const annualRewardTokens = Number(r.perSecond) * 365 * 86400 / 1e<decimals>;
+  const annualRewardUsd    = annualRewardTokens * rewardPriceUsd(r.rewardMint);
+  apr += annualRewardUsd / stakeTvl;
+}
+console.log("Current APR:", (apr * 100).toFixed(2), "%");
+```
+
+### 剩余奖励余额
+
+```ts
+const rewardVault = farm.rewardInfos[0].rewardVault;
+const balance     = await connection.getTokenAccountBalance(rewardVault);
+console.log("Rewards remaining:", balance.value.uiAmountString);
+```
+
+## 追加和延期
+
+如果你想延长正在运行的农场：
+
+```ts
+await raydium.farm.addReward({
+  farmId,
+  rewardMint: mint1,
+  extraAmount: new BN(1_000_000_000),   // 1 reward token
+  newEndTime: new BN(currentEndTime + 30 * oneDay),  // extend 30 days
+  txVersion: TxVersion.V0,
+});
+```
+
+这会增加金库余额并延长结束时间。每秒排放量保持不变，除非你通过 `setRewards` 明确更改。
+
+如果农场已**结束**（所有奖励流均已超过结束时间），使用 `restartRewards`：
+
+```ts
+await raydium.farm.restartRewards({
+  farmId,
+  newRewardInfos: [
+    { mint: mint1, openTime: ..., endTime: ..., perSecond: ... },
+    // ...
+  ],
+  txVersion: TxVersion.V0,
+});
+```
+
+## 回收未使用的奖励
+
+如果你向金库注入的资金超过实际排放量（例如，因为所有质押都被提取导致农场提前结束），你可以回收剩余部分：
+
+```ts
+await raydium.farm.withdrawReward({
+  farmId,
+  rewardMint: mint1,
+  txVersion:  TxVersion.V0,
+});
+```
+
+只有农场管理员（创建它的钱包）可以调用。只有在奖励流的 `endTime` 之后才能执行。
+
+## 常见问题
+
+### 1. 金库资金不足
+
+如果 `perSecond × duration > 金库余额`，农场会在结束时间之前耗尽。链上记账会继续（显示理论上的待领奖励），但用户的收割会失败，因为金库已为空。始终提前将金库注满至完整预算。
+
+### 2. 质押 mint 错误
+
+针对错误的 LP mint 创建农场是不可逆的（除非关闭农场）。仔细核对：质押 mint 应该是你想要激励的池子的 LP 代币。
+
+### 3. 农场不是池子
+
+新农场创建者有时认为农场也提供流动性。事实并非如此——农场只向*已经*质押的用户分发奖励。质押 mint 必须引用外部池子。
+
+### 4. 按秒计价，而非按区块
+
+Farm v6 使用基于时间戳的记账。排放以 `tokens/second` 为单位；基于 slot 的推理无关紧要。24 小时恰好是 86400 秒的排放量。
+
+### 5. 带有转账费的代币
+
+如果你的奖励 mint 有转账费，每次收割都会支付该费用。用户的实际 APR 为 `apr × (1 - transferFee)`。请在农场描述中说明这一点；用户通常会感到意外。
+
+### 6. CLMM 头寸不使用农场
+
+CLMM 有自己内置的奖励机制（参见 [`products/clmm/fees`](/zh/products/clmm/fees)）。不要针对 CLMM 头寸 NFT mint 创建 v6 农场——这不会按预期工作。对于 CLMM 激励，使用 `raydium.clmm.initRewards`。
+
+## 参考链接
+
+- [`products/farm-staking/overview`](/zh/products/farm-staking/overview) — 农场概念。
+- [`products/farm-staking/instructions`](/zh/products/farm-staking/instructions) — 指令级参考。
+- [`user-flows/claim-rewards`](/zh/user-flows/claim-rewards) — 用户侧收割流程。
+- [`algorithms/constant-product`](/zh/algorithms/constant-product) — LP 份额经济学（用于 APR 大小设计）。
+
+来源：
+
+- Raydium SDK v2 `farm.create`。
+- 通过 `api-v3.raydium.io` 端点的农场列表。

@@ -1,0 +1,280 @@
+---
+title: "Transaktionen und Gebühren"
+description: "Wie Solana-Transaktionen strukturiert sind, welche Limits für sie gelten, und die zwei unterschiedlichen Gebührenkategorien – Solana-Netzwerkgebühren und Raydium-Protokollgebühren –, die ein typischer Swap zahlt."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/solana-fundamentals/transactions-and-fees)
+</Info>
+
+<Info>
+  Eine Solana-Transaktion ist eine Liste von Instruktionen, die atomar ausgeführt werden. Die Transaktionsstruktur zu verstehen – Instruktionen, Accounts, Signaturen, Compute-Budget – ist Voraussetzung für das Entwickeln, Debuggen oder Optimieren mit Raydium. Diese Seite erklärt diese Struktur, die sie einschränkenden Limits und wie sich die zwei Gebührenkategorien (Solana-Netzwerkgebühren, Raydium-Protokollgebühren) in einem echten Swap zusammensetzen.
+</Info>
+
+## Aufbau einer Transaktion
+
+Eine Solana-Transaktion besteht aus drei Kernkomponenten:
+
+- **Message**: die geordnete Liste der Instruktionen, die referenzierten Accounts und der aktuelle Blockhash.
+- **Signatures**: eine pro Unterzeichner, die bestätigt, dass die Transaktion autorisiert wurde.
+- **Recent Blockhash**: beweist, dass die Transaktion aktuell ist; Transaktionen mit veralteten Blockhashes (>150 Slots alt) werden abgelehnt.
+
+### Instruktionen
+
+Eine Instruktion gibt an:
+
+- `program_id` — das aufzurufende Programm.
+- `accounts` — die Accounts (und ihre Writable/Signer-Flags), auf die das Programm zugreifen darf.
+- `data` — opake Bytes, die das Programm interpretiert.
+
+Eine einzelne Transaktion kann mehrere Instruktionen enthalten. Sie werden der Reihe nach ausgeführt; schlägt eine fehl, werden alle vorherigen zurückgerollt (atomar).
+
+Eine typische Raydium-Swap-Transaktion umfasst:
+
+1. `ComputeBudget::SetComputeUnitLimit` — das Standard-CU-Limit erhöhen.
+2. `ComputeBudget::SetComputeUnitPrice` — eine Priority Fee setzen.
+3. Optional `CreateAssociatedTokenAccount` — das Ausgabe-ATA erstellen, wenn der Nutzer keines hat.
+4. `Raydium::SwapBaseInput` — den Swap ausführen.
+5. Optional `CloseAccount` — ein Wrapped-SOL-ATA schließen.
+
+Das SDK packt diese automatisch über `raydium.trade.swap()`.
+
+## Accounts in Transaktionen
+
+Jeder Account, der von einer Instruktion in der Transaktion berührt wird, muss in den Account-Keys der Transaktion aufgeführt sein. Jeder Account wird mit Flags versehen:
+
+- **Signer / Non-Signer**: Muss der Eigentümer des Accounts die Transaktion signieren?
+- **Writable / Read-Only**: Darf die Transaktion den Account verändern?
+
+Die Runtime setzt diese Flags durch: Ein Programm, das versucht, in einen nicht-beschreibbaren Account zu schreiben, schlägt fehl, und die Runtime lehnt Transaktionen ab, denen erforderliche Signaturen fehlen.
+
+Für einen CPMM-Swap umfasst die Account-Liste ~13 Einträge (siehe [`solana-fundamentals/account-model`](/de/solana-fundamentals/account-model)). CLMM-Swaps mit mehreren Tick-Array-Crossings können 20+ haben.
+
+## Transaktionsgrößenlimit
+
+Solana begrenzt Transaktionen auf **1232 Bytes** inklusive Signaturen, Message und Header. Dies ist das häufigste Hindernis bei komplexen Transaktionen – Raydiums CLMM mit Multi-Hop-Routing stößt regelmäßig an dieses Limit.
+
+Aufschlüsselung einer typischen ~1000-Byte-Raydium-Swap-Transaktion:
+
+| Komponente | Größe |
+|-----------|------|
+| Signature | 64 B |
+| Signaturanzahl | 1 B |
+| Message-Header | 3 B |
+| Blockhash | 32 B |
+| Account-Keys (13 × 32 B) | 416 B |
+| Instruktionen (4 × ~100–150 B) | 400–600 B |
+| **Gesamt** | ~900–1100 B |
+
+### Address Lookup Tables (ALTs)
+
+ALTs ermöglichen es einer Transaktion, Accounts per 1-Byte-Index in einer veröffentlichten Tabelle zu referenzieren, anstatt den vollständigen 32-Byte-Pubkey zu verwenden. Das komprimiert eine Transaktion erheblich:
+
+- Eine Transaktion, die 20 Accounts direkt referenziert: ~640 B an Pubkeys.
+- Dieselbe Transaktion mit ALTs: ~20 B an Indizes + ALT-Referenzen.
+
+Raydium pflegt ALTs für CPMM/CLMM-Swap-Pfade auf Mainnet. Das SDK verwendet sie automatisch. Aggregatoren, die Multi-Hop-Routen aufbauen, sind stark auf sie angewiesen.
+
+```ts
+import { VersionedTransaction } from "@solana/web3.js";
+
+// SDK builds a v0 (versioned) tx with ALT references
+const { transaction } = await raydium.trade.swap({ /* ... */ });
+// transaction is a VersionedTransaction, not a legacy Transaction.
+```
+
+## Compute-Budget
+
+Jede Transaktion hat ein **Compute-Unit-(CU-)Budget**. Wird es überschritten, wird die Ausführung abgebrochen und die Transaktion schlägt fehl.
+
+- **Standard**: 200.000 CU pro Transaktion.
+- **Maximum**: 1.400.000 CU pro Transaktion (erhöht via `ComputeBudget::SetComputeUnitLimit`).
+- **Block-Obergrenze**: 48M CU pro Block (Protokollebene).
+
+Typischer Raydium-CU-Verbrauch (vollständige Tabelle unter [`integration-guides/priority-fee-tuning`](/de/integration-guides/priority-fee-tuning)):
+
+| Instruktion | CU |
+|-------------|-----|
+| CPMM-Swap | ~140.000 |
+| CLMM-Swap (keine Tick-Crossings) | ~170.000 |
+| CLMM-Swap (4 Tick-Crossings) | ~320.000 |
+| Farm v6 Stake | ~130.000 |
+| CPMM-Pool-Erstellung | ~250.000 |
+
+Setze immer ein explizites CU-Limit via `ComputeBudget`; andernfalls gilt der 200k-Standard, der für die meisten Raydium-Instruktionen zu niedrig ist.
+
+```ts
+import { ComputeBudgetProgram } from "@solana/web3.js";
+
+tx.add(
+  ComputeBudgetProgram.setComputeUnitLimit({ units: 300_000 }),
+);
+```
+
+Setzt du dein CU-Limit zu niedrig, schlägt die Transaktion fehl, wenn sie das Cap erreicht; setzt du es zu hoch, riskierst du bei Überlastung eine Deprioritisierung (und du zahlst je nach Preismodell für Compute, das du nie genutzt hast).
+
+## Priority Fees
+
+Über die Basis-Transaktionsgebühr (5000 Lamports pro Signatur) hinaus priorisieren Validatoren zunehmend Transaktionen, die **Priority Fees** zahlen: ein Pro-CU-Trinkgeld in Microlamports.
+
+```
+priority_fee = compute_unit_price (micro-lamports) × compute_unit_limit
+```
+
+Beispiel: 10.000 µL/CU × 300.000 CU = 3.000.000 µL = 0,003 SOL.
+
+Priority Fees sind lokal – sie beeinflussen nur die Reihenfolge innerhalb eines Blocks; sie verbessern nicht die Wahrscheinlichkeit, aufgenommen zu werden. Eine angemessene Priority Fee ist bei Überlastung unerlässlich.
+
+```ts
+tx.add(
+  ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 10_000 }),
+);
+```
+
+Unter [`integration-guides/priority-fee-tuning`](/de/integration-guides/priority-fee-tuning) erfährst du, wie du diesen Wert dynamisch festlegst.
+
+## Limits für Instruktions- und Account-Anzahl
+
+Über das 1232-Byte-Gesamtlimit hinaus gelten:
+
+- **Max. Accounts pro Transaktion**: 128.
+- **Max. Accounts pro Instruktion (CPI)**: 64.
+- **Max. Instruktionen pro Transaktion**: kein festes Limit, nur durch das Größenlimit begrenzt.
+- **Max. CPI-Tiefe**: 4 (ein Programm kann ein anderes aufrufen, das wiederum ein anderes aufrufen kann, 4 Ebenen tief).
+
+Raydium-CLMM-Swaps, die mehrere Tick-Arrays kreuzen, können hart an das Account-Limit stoßen – ein einzelner Swap berührt den Pool, Input-/Output-Vaults, Input-/Output-ATAs, mehrere Tick-Arrays, möglicherweise die Extra-Accounts eines Transfer-Hook-Programms sowie die obligatorischen Compute-Budget-/System-/Token-Programm-Referenzen. Designs, die Raydium per CPI einbinden (z. B. Auto-Compounder), müssen dies berücksichtigen.
+
+## Gebührenkategorien in einem Raydium-Swap
+
+Eine Nutzer-Swap-Transaktion zahlt Gebühren in zwei Kategorien:
+
+### Solana-Netzwerkgebühren
+
+Werden in SOL an Validatoren gezahlt.
+
+- **Basis-Signaturgebühr**: 5000 Lamports pro Signatur. Fast immer 1 Signatur = 0,000005 SOL.
+- **Priority Fee**: CU-Preis × CU-Limit in Microlamports. Variiert je nach Auslastung; siehe [`integration-guides/priority-fee-tuning`](/de/integration-guides/priority-fee-tuning).
+
+Diese Gebühren gehen an Validatoren, haben nichts mit Raydium zu tun und werden auch bei fehlgeschlagenen Transaktionen erhoben (mit einigen Ausnahmen bei Priority Fees).
+
+### Raydium-Protokollgebühren
+
+Werden vom Swap-Betrag abgezogen.
+
+- **Swap-Gebühr**: Prozentsatz des Inputs (CPMM typischerweise 0,25%, CLMM 0,01%–1% je Tier). Aufgeteilt zwischen LPs und Protokoll. Siehe [`operations/fee-parameters`](/de/operations/fee-parameters).
+
+Diese Gebühren sind intern in Raydiums Buchhaltung – der Nutzer sieht sie als kleineren Ausgabebetrag als ein gebührenfreier Pool liefern würde.
+
+### Beispiel: \$1000 USDC → SOL via CPMM 0,25%-Tier
+
+| Gebührenkategorie | Betrag | Geht an |
+|--------------|--------|---------|
+| Basis-Signaturgebühr | 0,000005 SOL (~\$0,0007) | Validator |
+| Priority Fee (10k µL × 300k CU) | 0,003 SOL (~\$0,45) | Validator |
+| CPMM-Swap-Gebühr (0,25%) | \$2,50 | LPs + Protokoll |
+| **Gesamtkosten für den Nutzer** | ~\$2,95 | |
+
+Slippage (Preisauswirkung + Marktbewegung) ist keine Gebühr, beeinflusst aber dasselbe Ergebnis.
+
+## Versionierte Transaktionen
+
+Solana unterstützt zwei Transaktionsformate:
+
+- **Legacy**: das ursprüngliche Format, ohne ALT-Unterstützung.
+- **v0 (Versioned)**: unterstützt ALTs, erweiterbar für zukünftige Versionen.
+
+Alle modernen Solana-Tools verwenden v0. Das Raydium SDK gibt standardmäßig v0-Transaktionen aus.
+
+```ts
+// Building a v0 tx directly
+import { VersionedTransaction, TransactionMessage } from "@solana/web3.js";
+
+const msg = new TransactionMessage({
+  payerKey:        owner.publicKey,
+  recentBlockhash: blockhash,
+  instructions:    [ /* ... */ ],
+}).compileToV0Message([lookupTableAccount]);
+
+const tx = new VersionedTransaction(msg);
+tx.sign([owner]);
+```
+
+## Blockhash-Aktualität
+
+Eine Transaktion muss einen Blockhash aus den letzten ~150 Slots (~60 Sekunden) enthalten. Außerhalb dieses Fensters wird sie von Validatoren abgelehnt.
+
+Für Retry-Schleifen solltest du bei jedem Versuch einen neuen Blockhash abrufen:
+
+```ts
+async function sendWithRetry(tx, maxRetries = 3) {
+  for (let i = 0; i < maxRetries; i++) {
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash();
+    tx.message.recentBlockhash = blockhash;
+    tx.sign([owner]);
+    try {
+      return await connection.sendRawTransaction(tx.serialize());
+    } catch (e) {
+      if (i === maxRetries - 1) throw e;
+    }
+  }
+}
+```
+
+Unter [`integration-guides/priority-fee-tuning`](/de/integration-guides/priority-fee-tuning) findest du das vollständige Muster für Retries mit eskalierenden Gebühren.
+
+## Parallele Ausführung
+
+Solana führt nicht-konfliktbehaftete Transaktionen parallel auf Multi-Core-Validatoren aus. Zwei Transaktionen konfligieren, wenn beide denselben Account beschreiben.
+
+Auswirkungen für Raydium:
+
+- Zwei Swaps auf demselben Pool können nicht parallel ausgeführt werden – beide schreiben in den Pool-Zustand.
+- Ein Swap auf Pool A und ein Swap auf Pool B werden parallel ausgeführt, wenn sich die Account-Listen nicht überschneiden.
+- Eine Read-Only-Transaktion blockiert keinen Schreiber auf demselben Account (Read-Only ist mit sich selbst concurrent, aber nicht mit Schreibzugriffen).
+
+Deshalb kann Solana hohen DEX-Durchsatz trotz Single-Pool-Serialisierung aufrechterhalten.
+
+## Transaktionsbestätigungslevels
+
+Beim Einreichen einer Transaktion wählst du ein Bestätigungslevel:
+
+| Level | Wartezeit | Finalität |
+|-------|------|----------|
+| `processed` | ~400 ms | Nicht finalisiert; kann zurückgerollt werden |
+| `confirmed` | ~1 s | Supermehrheit hat abgestimmt |
+| `finalized` | ~13 s | Supermehrheit hat gerootet |
+
+Für Swap-UX ist `confirmed` der Standard. Für Operationen mit hohem Wert (Pool-Erstellung, Reward-Auffüllungen) ist `finalized` sicherer.
+
+```ts
+await connection.sendAndConfirmTransaction(tx, [owner], {
+  commitment: "confirmed",
+});
+```
+
+## Simulation
+
+Solana unterstützt die Simulation einer Transaktion vor dem Einreichen:
+
+```ts
+const sim = await connection.simulateTransaction(tx);
+console.log(sim.value.logs);
+console.log(sim.value.unitsConsumed);
+```
+
+Das Raydium SDK nutzt Simulation intern bei der Berechnung von `getBestSwapInfo`, um zu überprüfen, ob die gewählte Route tatsächlich funktioniert. Simulation ist nicht kostenlos – sie verbraucht RPC-Kapazität –, fängt aber Fehler ab, bevor man dafür bezahlt.
+
+## Weiterführende Links
+
+- [`solana-fundamentals/account-model`](/de/solana-fundamentals/account-model) — Accounts in Transaktionen.
+- [`solana-fundamentals/pdas-and-cpis`](/de/solana-fundamentals/pdas-and-cpis) — wie Programme sich gegenseitig aufrufen.
+- [`integration-guides/priority-fee-tuning`](/de/integration-guides/priority-fee-tuning) — CU-Limits und Priority Fees festlegen.
+- [`operations/fee-parameters`](/de/operations/fee-parameters) — Raydium-Protokollgebührenstruktur.
+
+Quellen:
+
+- [Solana Transaction docs](https://docs.solana.com/developing/programming-model/transactions).
+- [Address Lookup Tables proposal](https://docs.solana.com/developing/lookup-tables).
+- [Compute budget documentation](https://docs.solana.com/developing/programming-model/runtime).

@@ -1,0 +1,78 @@
+---
+title: "Routing-Übersicht"
+description: "Was das AMM-Routing-Programm macht, warum es als eigenständiges Programm existiert und wann es anstelle von clientseitigem Instruction-Stitching verwendet werden sollte."
+---
+
+<Info>
+  **Diese Seite wurde mit KI automatisch übersetzt. Maßgeblich ist stets die englische Version.**
+
+  [Englische Version ansehen →](/products/routing/overview)
+</Info>
+
+## Zusammenfassung in einem Absatz
+
+Das AMM-Routing-Programm bündelt Multi-Hop-Swaps in einer einzigen On-Chain-Transaktion, die Liquidität über Pools hinweg verknüpft. Du gibst eine Route (eine Liste von Pools und Zwischenmints) sowie eine Instruction mit Slippage-Parametern an; der Router führt alle N Hops der Reihe nach aus und leitet den Output eines Pools als Input in den nächsten weiter. Für die Preisberechnung ist keine separate On-Chain-Router-Logik erforderlich – die Fee und Kurve jedes Hops werden vom jeweiligen Pool-Programm via CPI verarbeitet –, aber der Router orchestriert die Account-Weitergabe und den Token-Transfer.
+
+## Warum ein separates Router-Programm?
+
+Raydium-Clients und Aggregatoren können Multi-Hop-Swaps immer auch clientseitig zusammensetzen, ohne den Router zu verwenden: N Swap-Instructions erstellen (eine pro Pool) und sie in einer einzigen Transaktion einreichen. Warum gibt es dann ein dediziertes Router-Programm?
+
+### Gründe für die Verwendung des Routers
+
+1. **CPI aus anderen Programmen.** Wenn dein eigenes Programm eine Route als Teil einer größeren Transaktion aufrufen muss (z. B. ein Liquiditätsmanager, der Fees gegen einen Ziel-Token tauscht), ist ein CPI in den Router sauberer als das Bündeln von N Child-CPIs und das Verwalten all ihrer Accounts in deinem Contract.
+
+2. **Atomarer Account-Zustand.** Die Account-Liste jedes Hops wird in einem einzigen Instruction-Kontext validiert. Wenn der Zustand eines Zwischenpools korrumpiert ist oder eine Limit-Preis-Assertion fehlschlägt, schlägt die gesamte Route atomar fehl – ohne partielle Abwicklung.
+
+3. **Einzelne Instruction-Komposition.** SDKs und Frontends können eine Multi-Hop-Route als eine logische Operation darstellen, nicht als N separate Instructions, die zufällig aufeinander folgen.
+
+### Clientseitiges Stitching bleibt der Standard
+
+Für die meisten Anwendungen ist es einfacher, flexibler und gleichermaßen gültig, separate `Swap`-Instructions für jeden Pool zu erstellen und sie der Reihe nach einzureichen. `Trade.makeSwapTransaction` des Raydium SDKs und ähnliche Flows tun genau das für die meisten Routen.
+
+Der Router ist eine Alternative, kein Ersatz. Verwende ihn, wenn:
+- Du ein Programm implementierst, das als Teil einer größeren atomaren Operation routen muss.
+- Du einen Aggregator baust, der eine einzelne „Route einreichen"-Operation benötigt.
+
+## Funktionsweise
+
+Eine Router-Instruction enthält:
+
+- **Swap-Argumente**: exakter Input (`amount_in`, `minimum_amount_out`) oder exakter Output (`maximum_amount_in`, `amount_out`).
+- **Routenspezifikation**: eine Liste von `program_id` + Child-Programm-Accounts für jeden Hop, in der richtigen Reihenfolge. Der Router liest den ersten Account jeder Hop-Gruppe, um zu bestimmen, welches Programm aufgerufen werden soll.
+- **Limit-Preise** (für CLMM): ein `VecDeque<u128>` mit `sqrt_price_x64`-Grenzen. Wird nur für Hops in CLMM-Pools verwendet; eine leere Deque ist bei älteren Instruction-Varianten ein Fehler.
+
+Der Router:
+
+1. **Führt den ersten Hop aus:** überträgt `amount_in` (oder berechnet den erforderlichen Input für einen exakten Output) in den Input-Vault des ersten Pools, ruft den Swap dieses Pools auf und sammelt den Output.
+2. **Verknüpft nachfolgende Hops:** für jeden Hop N wird der Output von Hop N−1 als Input für Hop N verwendet.
+3. **Erzwingt Slippage:** bei jedem CLMM-Hop wird `sqrt_price` gegen den entsprechenden `limit_price` geprüft; beim letzten Hop wird der Gesamt-Output gegen den globalen `minimum_amount_out` geprüft.
+
+Zwischentokens können entweder über **nutzergesteuerte ATAs** (eine pro Hop, langsamer, aber transparent) oder über ein **gemeinsam genutztes PDA-abgeleitetes Account** (eine Adresse für alle Hops, schneller, opak) fließen.
+
+## Delegation von Preisgestaltung und Fees
+
+Der Router **berechnet keine Preise selbst**. Jeder Hop delegiert an die Kurve des Child-Programms:
+
+- **AMM v4**: verwendet die Constant-Product-Formel mit OpenBook-Hybrid-Preisgestaltung.
+- **CPMM**: verwendet die Constant-Product-Formel mit dem konfigurierten Fee-Tier.
+- **CLMM**: verwendet die Concentrated-Liquidity-Mathematik mit Tick-basierter Preisgestaltung.
+- **Stable**: verwendet die Stable-Swap-Kurve für gleichartige Token.
+
+Fees werden von jedem Pool gemäß seiner eigenen Konfiguration erhoben. Der Router erhebt keine eigene Fee.
+
+## Wann du den Router vermeiden solltest
+
+- **Geringe Hop-Anzahl (1–2 Hops).** Der Account-Passing-Overhead ist minimal; verwende einfach zwei separate Swap-Instructions.
+- **Nicht-Raydium-Pools.** Der Router kennt nur die vier Raydium-Pool-Typen. Für Routen, die externe Programme kreuzen, setze die Instructions clientseitig zusammen.
+- **Bedingtes Routing.** Wenn du basierend auf Preisen oder Pool-Zuständen mitten in einer Route verzweigen musst, ist On-Chain-Routing weniger flexibel als clientseitige Komposition.
+
+## Mentales Modell
+
+Stelle dir den Router als ein **Transaktions-Packing-Hilfsmittel** vor. Er nimmt deine Routenspezifikation und packt sie in eine Instruction, eine Transaktion, ein Compute-Budget. Jeder Hop führt intern einen CPI in sein Pool-Programm durch und verarbeitet die Kurvenrechnung dort. Die Aufgabe des Routers besteht darin, Accounts korrekt weiterzugeben, Token zwischen Hops zu verschieben und Slippage zu prüfen.
+
+## Nächste Schritte
+
+- [`products/routing/accounts`](/de/products/routing/accounts) — die Route-Authority-PDA und das Shared-Account-Muster.
+- [`products/routing/instructions`](/de/products/routing/instructions) — die vollständige Instruction-API (alle 10 Varianten).
+- [`products/routing/code-demos`](/de/products/routing/code-demos) — Beispiele zum Erstellen von Routen in TypeScript und reinem Rust.
+- [`integration-guides/routing-and-mev`](/de/integration-guides/routing-and-mev) — übergreifende Strategie für Multi-Hop-Routing.

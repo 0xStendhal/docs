@@ -1,0 +1,319 @@
+---
+title: Perps API 概覽
+description: Raydium 永續合約的配置與元數據服務。
+---
+
+<Info>
+  **本頁內容由 AI 自動翻譯，所有內容以英文版本為準。**
+
+  [查看英文版 →](/api-reference/perp-api-v1/overview)
+</Info>
+
+## 什麼是 Perps API？
+
+Raydium Perps API（V1）是 Raydium 永續合約前端與整合所使用的配置與元數據服務。它提供：
+
+- **UI 配置** – 當前版本、最低版本支援
+- **RPC 端點** – 供 UI 使用的白名單 Solana RPC 端點
+- **市場統計** – 24 小時 / 7 天 / 30 天交易量與未平倉量
+- **地區限制** – 按國家查詢可用性
+- **Pool 元數據** – 活躍的永續合約市場與交易量數據
+- **活動數據** – 排行榜、用戶統計與獎勵
+- **P&L 分享** – 生成可分享的倉位截圖
+
+**重要提示**：下單操作本身由 Orderly Network 的 API 處理。本服務專注於前端支援與元數據。
+
+## 架構概覽
+
+Perps 系統由兩個獨立組件組成：
+
+1. **Raydium Perp API（本服務）** – 讀取配置、提供 UI 數據、生成圖片
+2. **Orderly Network** – 執行訂單、管理倉位與結算
+
+當用戶透過 Raydium UI 下達永續合約訂單時：
+1. UI 從本 API 獲取市場配置（pools、RPC、可用性）
+2. UI 將訂單發送至 Orderly Network 的 API
+3. Orderly 執行訂單並維護倉位狀態
+4. UI 從 Orderly 的 API 或我們的活動端點取得倉位數據與統計
+
+這種分離架構讓 Raydium 管理元數據與品牌，而 Orderly 則負責訂單撮合與結算的繁重工作。
+
+## 按類別分類的 API 端點
+
+### Main 端點
+核心服務資訊與可用性查詢。
+
+#### `GET /main/version`
+返回當前穩定的 UI 版本與最低支援版本。
+
+**用途**：檢查客戶端的 UI 版本是否仍受支援。
+
+**回應**：
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "latest": "1.2.0",
+    "least": "1.0.0"
+  }
+}
+```
+
+#### `GET /main/rpcs`
+返回供 UI 使用的白名單 Solana RPC 端點。
+
+**用途**：在 UI 中填充 RPC 選擇器；確保客戶端連接至穩定且經 Raydium 核准的端點。
+
+#### `GET /main/info`
+返回全市場統計數據。
+
+**用途**：在儀表板上顯示 24 小時交易量、7 天交易量、30 天交易量，以及總計/多單/空單未平倉量。
+
+**回應**：
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "volume": {
+      "24h": 1234567,
+      "7d": 9876543,
+      "30d": 50000000
+    },
+    "openInterest": {
+      "long": 5000000,
+      "short": 3000000,
+      "all": 8000000
+    }
+  }
+}
+```
+
+#### `GET /main/availability-check`
+檢查用戶所在地區是否可使用永續合約交易。
+
+**用途**：在受限地區（例如美國）顯示警告或限制存取。
+
+**運作方式**：
+- 從 Cloudflare 讀取 `cf-ipcountry` 標頭（若位於 Cloudflare 後方）
+- 若標頭不存在則回退至預設配置
+- 按地區返回可用性狀態
+
+**回應**：
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "available": true,
+    "country": "US"
+  }
+}
+```
+
+#### `GET /main/temp-key?wallet=...`
+生成用於初始身份驗證或臨時簽名的臨時 Ed25519 金鑰對。
+
+**用途**：在特定驗證流程中進行非托管式臨時金鑰生成。
+
+**回應**：
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "key": "ed25519:AAAA..."
+  }
+}
+```
+
+### Pool 端點
+永續合約市場配置。
+
+#### `GET /pool/default-list`
+返回預設永續合約市場列表，包含 24 小時 / 7 天 / 30 天交易量。
+
+**用途**：在市場選擇器或儀表板小工具中填充可用的永續合約交易對。
+
+**回應**：
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": [
+    {
+      "symbol": "BTC/USDC",
+      "volume24h": "1000000",
+      "volume7d": "7000000",
+      "volume30d": "30000000"
+    }
+  ]
+}
+```
+
+### Campaign 端點
+排行榜、用戶統計與獎勵數據。
+
+#### `GET /campaign/configs`
+返回活躍活動的參數與規則。
+
+**用途**：在 UI 中顯示活動條款與參與要求。
+
+#### `GET /campaign/user?wallet=...&index=0`
+返回用戶的活動統計數據（交易量、P&L、分數、已獲獎勵）。
+
+**用途**：在用戶個人資料或帳戶儀表板中顯示。
+
+**回應**（無歷史記錄的用戶預設返回歸零數據）：
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "userInfo": {
+      "index": "42",
+      "walletAddress": "11111...1111",
+      "volume": 500000,
+      "pnl": 25000,
+      "pnlW": 22500,
+      "score": 850,
+      "rewards": [...]
+    }
+  }
+}
+```
+
+#### `GET /campaign/list?index=0`
+返回指定活動索引的排行榜（分頁）。
+
+**用途**：顯示頂級交易者與排名。
+
+**回應**：
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "updateTime": 1699999999000,
+    "rows": [
+      {
+        "rank": 1,
+        "wallet": "11111...1111",
+        "volume": 5000000,
+        "pnl": 250000,
+        "score": 9500
+      }
+    ]
+  }
+}
+```
+
+### Share 端點
+生成可分享的倉位截圖。
+
+#### `POST /share/position`
+生成用戶當前永續合約倉位的可分享圖片。
+
+**用途**：在社群媒體（Twitter、Discord）上分享即時倉位。
+
+**請求**：
+```json
+{
+  "symbol": "BTC/USDC",
+  "side": "long",
+  "size": "0.5",
+  "entryPrice": "45000",
+  "markPrice": "46000",
+  "pnl": "500",
+  "leverage": "5x"
+}
+```
+
+**回應**：
+```json
+{
+  "id": "...",
+  "success": true,
+  "data": {
+    "imgFileName": "abc123def456",
+    "msg": "Position image generated"
+  }
+}
+```
+
+#### `POST /share/history-position`
+生成已平倉倉位（含已實現 P&L）的可分享圖片。
+
+**用途**：分享已平倉的交易及盈虧詳情。
+
+**請求**：
+```json
+{
+  "symbol": "ETH/USDC",
+  "side": "short",
+  "size": "10",
+  "entryPrice": "2500",
+  "exitPrice": "2450",
+  "realizedPnl": "500"
+}
+```
+
+**回應**：與 `/share/position` 相同。
+
+## 回應封裝格式
+
+所有端點均返回標準封裝格式：
+
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "success": true,
+  "data": { ... }
+}
+```
+
+發生錯誤時：
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "success": false,
+  "msg": "Error message or code"
+}
+```
+
+## 快取
+
+大多數端點返回 `cache-control: max-age=60` 標頭，意即：
+- 結果在伺服器端快取，每 60 秒更新一次
+- 客戶端也可快取 60 秒以降低負載
+- 不保證即時數據；預期存在 0–60 秒的延遲
+
+## 地區可用性
+
+地區限制透過 `cf-ipcountry` 標頭（Cloudflare）處理。支援的地區與限制在伺服器端配置並定期更新。
+
+## 網路端點
+
+| 環境 | 主機 |
+|------|------|
+| 生產環境 | `api-perp-v1.raydium.io` |
+
+目前沒有開發網版本；永續合約交易僅限主網。
+
+## 與 Orderly Network 的整合
+
+若要下單：
+
+1. 呼叫 `/campaign/user` 或 `/main/info` 以獲取元數據並向用戶顯示
+2. 將訂單發送至 **Orderly Network 的 API**（非本 API）
+3. Orderly 返回交易確認與倉位狀態
+4. 稍後再次呼叫 `/campaign/user` 以查看更新後的統計數據
+
+Raydium 的 Perp API 不處理下單操作；它純粹是唯讀的元數據與配置服務。
+
+## 另請參閱
+
+- [OpenAPI 規格](/zh-Hant/api-reference/openapi/perp-api-v1.yaml)
+- [Raydium 永續合約](/zh-Hant/products/perps)
+- [Orderly Network](https://orderly.network)

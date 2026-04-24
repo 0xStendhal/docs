@@ -1,0 +1,371 @@
+---
+title: "CLMM アカウント"
+description: "CLMM プールが扱うすべてのアカウント: PoolState、AmmConfig、TickArrayState、TickArrayBitmapExtension、PersonalPositionState、ProtocolPositionState、および Observation。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/clmm/accounts)
+</Info>
+
+<Info>
+  このページでは各アカウントの**レイアウトと役割**を説明します。シードは正規のものであり、[`reference/program-addresses`](/ja/reference/program-addresses) に一覧があります。CLMM プールは CPMM プールよりもアカウント数が多くなります。これは流動性がティック範囲全体にわたってスパースに保存されているためです。そのスパース性の理解がこのページの主な内容です。
+</Info>
+
+## アカウント一覧
+
+稼働中の CLMM プールは以下のアカウントファミリーで構成されます。2 つの mint とその vault を除き、すべて CLMM プログラムが所有します。
+
+| アカウント | 用途 | プールあたりの数 |
+|---------|---------|----------------|
+| `AmmConfig` | 手数料ティア: 取引手数料率、プロトコル配分、ファンド配分、デフォルトのティック間隔。このティアのすべてのプールで共有。 | 1 (共有) |
+| `PoolState` | 現在の `sqrt_price_x64`、現在のティック、総流動性、手数料成長グローバル値、報酬情報、観測ポインタ。 | 1 |
+| `TickArrayState` | `TICK_ARRAY_SIZE` 個の隣接ティックのブロック。必要に応じて初期化される。 | 0 ≤ N ≤ range |
+| `TickArrayBitmapExtension` | `PoolState` のインラインビットマップを超えた範囲のティック配列の存在を追跡するオーバーフロービットマップ。 | 0 または 1 |
+| `PersonalPositionState` | LP ポジションごとに 1 つ。範囲、流動性、最終確認時の手数料/報酬成長を保存。Authority = NFT 保有者。 | ポジションあたり 1 |
+| `ProtocolPositionState` | `(pool, tick_lower, tick_upper)` の組み合わせごとに 1 つ。同じ範囲のすべての個人ポジションを集約。 | ユニーク範囲あたり 1 |
+| Position NFT mint | 供給量 1 の mint。`PersonalPositionState` に関連付けられる。転送するとポジションが移転する。 | ポジションあたり 1 |
+| `ObservationState` | TWAP 用の価格観測のリングバッファ。 | 1 |
+| `token_0_vault`, `token_1_vault` | プールの残高を保持するトークンアカウント。プール authority が所有。 | 2 |
+
+## `PoolState`
+
+プールのライブ状態。スワップおよびポジション変更のたびに読み取られます。
+
+```rust
+// programs/amm/src/states/pool.rs
+pub struct PoolState {
+    pub bump:           [u8; 1],
+    pub amm_config:     Pubkey,            // fee tier binding
+    pub owner:          Pubkey,            // admin (multisig)
+    pub token_mint_0:   Pubkey,
+    pub token_mint_1:   Pubkey,
+    pub token_vault_0:  Pubkey,
+    pub token_vault_1:  Pubkey,
+    pub observation_key: Pubkey,
+
+    pub mint_decimals_0: u8,
+    pub mint_decimals_1: u8,
+    pub tick_spacing:   u16,               // inherited from amm_config at init
+
+    pub liquidity:      u128,              // total active (in-range) liquidity
+    pub sqrt_price_x64: u128,              // Q64.64 of sqrt(price)
+    pub tick_current:   i32,               // current tick index
+
+    pub padding3:       u16,
+    pub padding4:       u16,
+
+    // Global fee growth per unit of liquidity, Q64.64.
+    pub fee_growth_global_0_x64: u128,
+    pub fee_growth_global_1_x64: u128,
+
+    // Accrued-but-not-swept protocol fees (per mint).
+    pub protocol_fees_token_0: u64,
+    pub protocol_fees_token_1: u64,
+
+    // Cumulative directional swap volume — informational, not used in math.
+    pub swap_in_amount_token_0:  u128,
+    pub swap_out_amount_token_1: u128,
+    pub swap_in_amount_token_1:  u128,
+    pub swap_out_amount_token_0: u128,
+
+    // Status bitmask: bit0 disables open-position / increase-liquidity,
+    // bit1 disables decrease-liquidity, bit2 disables collect-fee,
+    // bit3 disables collect-reward, bit4 disables swap.
+    pub status:  u8,
+    pub padding: [u8; 7],
+
+    // Live reward streams (up to REWARD_NUM = 3).
+    pub reward_infos: [RewardInfo; 3],
+
+    // Inline bitmap tracking initialized tick-arrays in the primary range.
+    pub tick_array_bitmap: [u64; 16],
+
+    pub total_fees_token_0: u64,           // lifetime counters (informational)
+    pub total_fees_claimed_token_0: u64,
+    pub total_fees_token_1: u64,
+    pub total_fees_claimed_token_1: u64,
+
+    pub fund_fees_token_0: u64,
+    pub fund_fees_token_1: u64,
+
+    pub open_time:    u64,                 // currently disabled by the program
+    pub recent_epoch: u64,
+
+    // Reserved for future upgrades.
+    pub padding1: [u64; 24],
+    pub padding2: [u64; 32],
+}
+```
+
+実際に参照するフィールド:
+
+- **`sqrt_price_x64`** と **`tick_current`** はプールの価格状態です。スワップのたびに一緒に更新されます。`tick_current` は `log_{1.0001}(price)` の床関数です。
+- **`liquidity`** は**アクティブな**流動性、つまり `tick_current` を含む範囲を持つすべてのポジションの `L` 値の合計です。スワップがティックを越えるたびに、またポジションが開かれ/閉じられ/リサイズされるたびに変化します。
+- **`fee_growth_global_{0,1}_x64`** はプール全体の履歴にわたる流動性単位あたりの累積手数料です。ポジションはこれを読み取って、自分に支払われるべき金額を計算します。
+- **`tick_spacing`** は初期化時に `AmmConfig` にロックされ、変更されることはありません。どのティックインデックスがポジションエンドポイントとして許可されるかを決定します。
+- **`tick_array_bitmap`** はスポット価格周辺のよく使われるティック範囲をカバーする**インライン**ビットマップです。ポジションが遠くに及ぶプールでは、オーバーフロー追跡が別の `TickArrayBitmapExtension` に保存されます。
+
+## `AmmConfig`
+
+```rust
+pub struct AmmConfig {
+    pub bump: u8,
+    pub index: u16,                       // uses "amm_config"+u16 seed
+
+    pub owner:             Pubkey,        // admin
+    pub protocol_fee_rate: u32,           // fraction of trade fee to protocol, denom 1e6
+    pub trade_fee_rate:    u32,           // trade fee in 1e6ths of volume
+    pub tick_spacing:      u16,           // default spacing for pools using this config
+    pub fund_fee_rate:     u32,           // fraction of trade fee to fund, denom 1e6
+    pub padding_u32: u32,
+
+    pub fund_owner: Pubkey,
+    pub padding: [u64; 3],
+}
+```
+
+公開されている CLMM 手数料ティアの典型的なセット (`GET https://api-v3.raydium.io/main/clmm-config` で確認してください):
+
+| インデックス | `trade_fee_rate` | ティック間隔 | 主な用途 |
+|-------|------------------|--------------|-------------|
+| 0 | `100` (0.01%) | 1 | ステーブルペア、USDC/USDT |
+| 1 | `500` (0.05%) | 10 | 相関のあるブルーチップ |
+| 2 | `2_500` (0.25%) | 60 | 標準ペア |
+| 3 | `10_000` (1.00%) | 200 | ボラティリティの高い銘柄やロングテール |
+
+`protocol_fee_rate` と `fund_fee_rate` は取引手数料のうちの割合です。CPMM と同じ規則です。[`products/clmm/fees`](/ja/products/clmm/fees) を参照してください。
+
+## `TickArrayState`
+
+CLMM はティックごとに単一のレコードを保存しません。それでは数十億のアカウントが必要になります。代わりに、**`TICK_ARRAY_SIZE` 個の隣接する初期化済み・未初期化のティック**（プログラムバージョンによって通常 60 または 88）を 1 つの `TickArrayState` にグループ化し、最初に使用されるときに遅延作成します。
+
+```rust
+pub const TICK_ARRAY_SIZE: usize = 60;
+pub const TICK_ARRAY_SIZE_USIZE: usize = 60;
+
+pub struct TickArrayState {
+    pub pool_id:                Pubkey,
+    pub start_tick_index:       i32,                            // lowest tick in this array
+    pub ticks:                  [TickState; TICK_ARRAY_SIZE],   // 60 entries
+    pub initialized_tick_count: u8,
+    pub recent_epoch:           u64,
+    pub padding:                [u8; 107],
+}
+
+pub struct TickState {
+    pub tick:                       i32,
+    pub liquidity_net:              i128,                       // ΔL when crossing this tick upward
+    pub liquidity_gross:            u128,                       // total L referencing this tick
+    pub fee_growth_outside_0_x64:   u128,                       // see math.mdx
+    pub fee_growth_outside_1_x64:   u128,
+    pub reward_growths_outside_x64: [u128; 3],
+    pub padding:                    [u32; 13],
+}
+```
+
+ルール:
+
+- ポジションのエンドポイントティック *t* は `t % tick_spacing == 0` を満たす必要があります。間隔外のポジションはプログラムによって拒否されます。
+- ティックの**配列**は `floor(t / (TICK_ARRAY_SIZE * tick_spacing)) * (TICK_ARRAY_SIZE * tick_spacing)` に位置します。
+- ティック配列は遅延初期化されます。未初期化の配列に最初に触れるポジションまたはスワップが、レント費用を支払いながら作成します。
+- ティック配列が**クローズ可能**なのは `initialized_tick_count == 0` のとき、つまりその中のどのティックも参照されていないときだけです。SDK はこれをクリーンアップヘルパー経由で `ClosePosition` として提供します。
+
+### `TickArrayBitmapExtension`
+
+`PoolState.tick_array_bitmap`（インライン）は「スポット近傍」の範囲、つまり ±1,024 ティック配列をカバーします。その範囲外（極端なティック値）では、プログラムは拡張アカウントを管理します:
+
+```rust
+pub struct TickArrayBitmapExtension {
+    pub pool_id: Pubkey,
+    pub positive_tick_array_bitmap: [[u64; 8]; 14],
+    pub negative_tick_array_bitmap: [[u64; 8]; 14],
+}
+```
+
+ポジションの範囲が「通常」であれば、拡張アカウントを意識する必要はありません。フルレンジのポジション（例: `(MIN_TICK, MAX_TICK)`）では必要になりますが、SDK が自動的に解決してくれます。
+
+## ポジション
+
+CLMM のポジションは **3 つのアカウントと 1 つの mint** のバンドルです:
+
+### Position NFT mint
+
+供給量 1 の SPL Token mint。mint のアドレスは決定論的な PDA で、所有者のウォレット内の position NFT はその単一トークンを保持する ATA に過ぎません。NFT を転送することがポジションの移転方法です。プログラムは認可を状態に保存された Pubkey ではなく、**NFT の ATA 残高の現在の保有者**に紐付けます。
+
+### `PersonalPositionState`
+
+オープンポジションごとに 1 つ。NFT mint をキーとします。
+
+```rust
+pub struct PersonalPositionState {
+    pub bump: [u8; 1],
+    pub nft_mint: Pubkey,                 // this position's NFT mint
+    pub pool_id:  Pubkey,
+
+    pub tick_lower_index: i32,
+    pub tick_upper_index: i32,
+
+    pub liquidity: u128,                  // this position's L
+
+    // Fee-growth snapshots at last time the position was touched.
+    pub fee_growth_inside_0_last_x64: u128,
+    pub fee_growth_inside_1_last_x64: u128,
+    pub token_fees_owed_0: u64,           // accrued since last collect
+    pub token_fees_owed_1: u64,
+
+    pub reward_infos: [PositionRewardInfo; 3],
+    pub recent_epoch: u64,
+    pub padding: [u64; 7],
+}
+
+pub struct PositionRewardInfo {
+    pub growth_inside_last_x64: u128,
+    pub reward_amount_owed: u64,
+}
+```
+
+### `ProtocolPositionState`
+
+`(pool, tick_lower, tick_upper)` ごとに 1 つ。同じ範囲を持つ複数の個人ポジションが共有します。ティックマップが流動性の集約管理のために実際に参照するのはこのアカウントです。
+
+```rust
+pub struct ProtocolPositionState {
+    pub bump: u8,
+    pub pool_id: Pubkey,
+    pub tick_lower_index: i32,
+    pub tick_upper_index: i32,
+    pub liquidity: u128,                  // sum of all personal position Ls in this range
+
+    pub fee_growth_inside_0_last_x64: u128,
+    pub fee_growth_inside_1_last_x64: u128,
+    pub token_fees_owed_0: u64,
+    pub token_fees_owed_1: u64,
+
+    pub reward_growth_inside: [u128; 3],
+    pub padding: [u64; 7],
+}
+```
+
+なぜ 2 層構造なのか? プールレベルの数学は個々のポジションではなく**範囲**を対象に動作します。プロトコルポジションがティックの参照先です。各個人ポジションはそのプロトコルポジションに対する部分的な請求権であり、collect 時に精算されます。
+
+## Observation
+
+```rust
+pub const OBSERVATION_NUM: usize = 100;
+
+pub struct Observation {
+    pub block_timestamp: u32,
+    pub tick_cumulative: i64,                            // Σ tick_current × Δt
+    pub padding:         [u64; 4],
+}
+
+pub struct ObservationState {
+    pub initialized:       bool,
+    pub recent_epoch:      u64,
+    pub observation_index: u16,
+    pub pool_id:           Pubkey,
+    pub observations:      [Observation; OBSERVATION_NUM], // 100 entries
+    pub padding:           [u64; 4],
+}
+```
+
+CLMM の観測バッファは累積価格ではなく**累積ティック**を保存します。外部のコンシューマーは `(tick_cumulative[t1] − tick_cumulative[t0]) / (t1 − t0)` から区間の幾何平均価格を計算し、`price = 1.0001 ** tick` で変換します。[`algorithms/clmm-math`](/ja/algorithms/clmm-math) を参照してください。
+
+## 主要アカウントの導出
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+
+const CLMM_PROGRAM_ID = new PublicKey(
+  "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
+); // see reference/program-addresses
+
+function i32ToBytes(n: number): Buffer {
+  const b = Buffer.alloc(4);
+  b.writeInt32BE(n);
+  return b;
+}
+
+export function deriveClmmAccounts(
+  ammConfig: PublicKey,
+  token0Mint: PublicKey,           // must already be sorted
+  token1Mint: PublicKey,
+) {
+  const [poolState] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool"), ammConfig.toBuffer(),
+     token0Mint.toBuffer(), token1Mint.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  const [observation] = PublicKey.findProgramAddressSync(
+    [Buffer.from("observation"), poolState.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  const [tickArrayBitmapExtension] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_tick_array_bitmap_extension"), poolState.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  return { poolState, observation, tickArrayBitmapExtension };
+}
+
+export function deriveTickArray(
+  pool: PublicKey,
+  startTickIndex: number,
+) {
+  const [tickArray] = PublicKey.findProgramAddressSync(
+    [Buffer.from("tick_array"), pool.toBuffer(), i32ToBytes(startTickIndex)],
+    CLMM_PROGRAM_ID,
+  );
+  return tickArray;
+}
+
+export function derivePositionAccounts(
+  nftMint: PublicKey,
+  pool: PublicKey,
+  tickLower: number,
+  tickUpper: number,
+) {
+  const [personalPosition] = PublicKey.findProgramAddressSync(
+    [Buffer.from("position"), nftMint.toBuffer()],
+    CLMM_PROGRAM_ID,
+  );
+  const [protocolPosition] = PublicKey.findProgramAddressSync(
+    [Buffer.from("position"),
+     pool.toBuffer(),
+     i32ToBytes(tickLower),
+     i32ToBytes(tickUpper)],
+    CLMM_PROGRAM_ID,
+  );
+  return { personalPosition, protocolPosition };
+}
+```
+
+シード文字列は常にオンチェーンの IDL および [`reference/program-addresses`](/ja/reference/program-addresses) と照合して確認してください。
+
+## ライフサイクル早見表
+
+| イベント | 作成されるアカウント | 削除されるアカウント |
+|-------|------------------|---------------------|
+| `CreatePool` | `poolState`、`observation`、`token_0_vault`、`token_1_vault` | — |
+| `OpenPosition[WithToken22Nft]` | NFT mint + ATA、`personalPosition`、（多くの場合）`protocolPosition`、場合により新しい `tickArrayState`、まだ存在しない場合は `tickArrayBitmapExtension` | — |
+| `IncreaseLiquidity` | 場合により新しい `tickArrayState` | — |
+| `DecreaseLiquidity` | — | ティックエントリを閉じる可能性あり（配列は閉じない） |
+| `ClosePosition` | — | NFT mint、`personalPosition` |
+| `SwapV2` | 場合により新しい `tickArrayState` | — |
+| `CollectRewards` | — | — |
+| `UpdateRewardInfos` | — | — |
+
+ティック配列とビットマップ拡張は、その中のどのティックも参照されなくなるまで存在し続けます。SDK と UI は参照されていないアカウントを閉じてレントを返還する「クリーンアップ」ヘルパーを提供します。
+
+## 参考リンク
+
+- **ティック数学と範囲メカニクス**: [`products/clmm/ticks-and-positions`](/ja/products/clmm/ticks-and-positions)
+- **スワップウォークと手数料成長の数学**: [`products/clmm/math`](/ja/products/clmm/math)
+- **インストラクションのアカウント一覧**: [`products/clmm/instructions`](/ja/products/clmm/instructions)
+- **手数料と報酬の発生**: [`products/clmm/fees`](/ja/products/clmm/fees)
+- **正規のプログラム ID とシード**: [`reference/program-addresses`](/ja/reference/program-addresses)
+
+ソース:
+
+- [`raydium-io/raydium-clmm` — `programs/amm/src/states`](https://github.com/raydium-io/raydium-clmm)

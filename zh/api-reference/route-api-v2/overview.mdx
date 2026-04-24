@@ -1,0 +1,241 @@
+---
+title: Transaction API 概述
+description: Solana 服务端 swap 交易构建器。
+---
+
+<Info>
+  **本页内容由 AI 自动翻译，所有内容以英文版本为准。**
+
+  [查看英文版 →](/api-reference/route-api-v2/overview)
+</Info>
+
+## 什么是 Transaction API？
+
+Raydium Transaction API（Route V2）是一个服务端服务，无需客户端维护 RPC 连接或集成完整的 Raydium SDK，即可构建序列化的 Solana swap 交易。这极大地简化了以下场景的集成：
+
+- 无法运行本地 RPC 客户端的 Web 前端
+- 资源有限的移动应用
+- 无界面交易机器人
+- 聚合器和钱包提供商
+
+客户端无需自行执行复杂的池路由和交易构建，只需通过我们的 API 请求 swap 报价和交易构建，然后使用任意 Solana RPC 对结果进行签名并广播。
+
+## 工作流程概述
+
+Transaction API 将整个流程分为两个阶段：
+
+### 1. 计算阶段：获取报价
+调用 `/compute/swap-base-in` 或 `/compute/swap-base-out`，根据当前池状态获取预期的 swap 输出（或所需输入）。该端点为**只读**接口，无需任何签名：
+
+```bash
+GET /compute/swap-base-in?inputMint=EPjF...&outputMint=So111...&amount=1000000&slippageBps=50&txVersion=V0
+```
+
+响应内容包括：
+- 预期输出金额
+- 路由详情（使用了哪些池和流动性来源）
+- 价格影响
+
+### 2. 交易阶段：构建并签名
+获得计算响应后，将其（连同钱包和配置信息）提交至 `/transaction/swap-base-in` 或 `/transaction/swap-base-out`：
+
+```bash
+POST /transaction/swap-base-in
+Content-Type: application/json
+
+{
+  "wallet": "YourWalletAddress",
+  "swapResponse": { ...response from /compute/swap-base-in },
+  "txVersion": "V0",
+  "computeUnitPriceMicroLamports": "1000",
+  "wrapSol": false,
+  "unwrapSol": false,
+  "inputAccount": "TokenAccount1...",
+  "outputAccount": "TokenAccount2..."
+}
+```
+
+响应内容包括：
+- 已准备好签名的 base64 编码版本化交易
+- 地址查找表地址（当 txVersion=V0 时）
+
+客户端后续步骤：
+1. 解码交易
+2. 使用用户密钥对进行签名
+3. 通过任意 Solana RPC 广播
+4. 等待确认
+
+## Compute 端点
+
+### `GET /compute/swap-base-in`
+**使用场景**：用户指定输入金额，由我们计算输出金额。
+
+**必填查询参数**：
+- `inputMint` – 要发送的代币 Mint 地址
+- `outputMint` – 要获取的代币 Mint 地址
+- `amount` – 以 lamports 为单位的输入金额（最小单位）
+- `slippageBps` – 最大可接受滑点，单位为基点（0–10000）
+- `txVersion` – `V0` 或 `LEGACY`
+
+**可选参数**：
+- `referrerBps` – 若您有推荐人权限，指定从输出中收取的推荐费基点数
+
+### `GET /compute/swap-base-out`
+**使用场景**：用户指定期望输出金额，由我们计算所需输入金额。
+
+**必填查询参数**：
+- `inputMint`、`outputMint`、`amount`（期望输出）、`slippageBps`、`txVersion`
+
+**注意**：base-out 模式暂不支持推荐人基点（尚未实现）。
+
+## Transaction 端点
+
+### `POST /transaction/swap-base-in`
+为固定输入金额构建交易。
+
+**必填请求体**：
+- `wallet` – 签名钱包地址
+- `swapResponse` – 完整的 compute 响应对象
+- `txVersion` – 交易版本
+- `computeUnitPriceMicroLamports` – 以 micro-lamports 为单位的优先费
+
+**可选参数**：
+- `wrapSol` – 若为 true，将原生 SOL 包装为 WSOL 作为输入
+- `unwrapSol` – 若为 true，将输出的 WSOL 解包为 SOL
+- `inputAccount` – 输入代币账户（不包装 SOL 时必填）
+- `outputAccount` – 输出代币账户
+- `nonceInfo` – 用于离线签名的持久 nonce
+- `jitoInfo` – Jito MEV 保护 bundle 参数
+- `referrerWallet` – 用于费用收取的推荐人钱包
+
+### `POST /transaction/swap-base-out`
+为固定输出金额构建交易。
+
+**参数与 base-in 相同**，但以下情况除外：
+- `referrerInfo` 字段目前已注释（尚未实现）
+
+## 响应封装格式
+
+所有端点均返回标准封装格式：
+
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "success": true,
+  "version": "V1",
+  "data": { ... }
+}
+```
+
+发生错误时，`success` 为 `false`，`msg` 包含错误码（例如 `REQ_WALLET_ERROR`、`REQ_SLIPPAGE_BPS_ERROR`）。
+
+## 交易响应结构
+
+成功的交易响应如下所示：
+
+```json
+{
+  "id": "...",
+  "success": true,
+  "version": "V1",
+  "data": {
+    "transaction": "AgABB...",  // Base64-encoded transaction
+    "addressLookupTableAddresses": ["Address1...", "Address2..."]  // For V0 only
+  }
+}
+```
+
+## 集成示例
+
+以下是伪代码形式的典型流程：
+
+```typescript
+// 1. Get quote
+const quote = await fetch(
+  'https://transaction-v1.raydium.io/compute/swap-base-in?' +
+  'inputMint=EPjF...&outputMint=So111...&amount=1000000&slippageBps=50&txVersion=V0'
+).then(r => r.json());
+
+// 2. Validate quote
+if (!quote.success) {
+  throw new Error(quote.msg);
+}
+
+// 3. Build transaction
+const tx = await fetch(
+  'https://transaction-v1.raydium.io/transaction/swap-base-in',
+  {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      wallet: userWalletAddress,
+      swapResponse: quote,
+      txVersion: 'V0',
+      computeUnitPriceMicroLamports: '1000',
+      inputAccount: userInputTokenAccount,
+      outputAccount: userOutputTokenAccount,
+    }),
+  }
+).then(r => r.json());
+
+// 4. Decode and sign
+const transaction = VersionedTransaction.deserialize(
+  Buffer.from(tx.data.transaction, 'base64')
+);
+transaction.sign([userKeypair]);
+
+// 5. Send via RPC
+const rpc = new Connection('https://api.mainnet-beta.solana.com');
+const sig = await rpc.sendTransaction(transaction);
+await rpc.confirmTransaction(sig);
+```
+
+## 关键参数说明
+
+### `txVersion`
+- **V0**：使用地址查找表（ALT）的现代 Solana 交易格式。序列化体积更小，手续费更低。
+- **LEGACY**：ALT 出现前的交易格式。体积较大，但兼容所有 RPC 端点。
+
+优先选择 **V0**；若您的 RPC 或钱包不支持 ALT，则回退至 **LEGACY**。
+
+### `computeUnitPriceMicroLamports`
+用于加快打包速度的优先费。设为 `0` 表示无优先费；在网络拥堵时可设置更高值（例如 `1000`）以提高竞争力。单位为每计算单元的 micro-lamports。
+
+### `slippageBps`
+以基点表示的最大滑点容忍度。`100` = 1%，`50` = 0.5%。
+- 对于大多数稳定 swap，建议使用较低值（例如 25–50 bps）
+- 对于波动性大或流动性低的交易对，可适当提高
+
+### `wrapSol` 和 `unwrapSol`
+- **wrapSol**：若为 `true`，API 会将您的原生 SOL 包装为 WSOL，无需提供 `inputAccount`。
+- **unwrapSol**：若为 `true`，API 会将输出的 WSOL 解包为原生 SOL，无需提供 `outputAccount`。
+
+若两者均为 `false`，则必须明确提供代币账户。
+
+## 网络端点
+
+| 网络 | 主网 | 开发网 |
+|------|------|--------|
+| 主机 | `transaction-v1.raydium.io` | `transaction-v1-devnet.raydium.io` |
+| 协议 | HTTPS | HTTPS |
+
+## 错误码
+
+常见错误信息：
+
+| 错误码 | 含义 |
+|--------|------|
+| `REQ_SLIPPAGE_BPS_ERROR` | 滑点无效或超出范围 |
+| `REQ_INPUT_MINT_ERROR` | 输入 Mint 地址无效 |
+| `REQ_OUTPUT_MINT_ERROR` | 输出 Mint 地址无效 |
+| `REQ_AMOUNT_ERROR` | 金额不是有效数字 |
+| `REQ_TX_VERSION_ERROR` | txVersion 必须为 V0 或 LEGACY |
+| `REQ_WALLET_ERROR` | 钱包地址无效 |
+| `REQ_INPUT_ACCOUT_ERROR` | 输入代币账户缺失或无效 |
+| `REQ_OUTPUT_ACCOUT_ERROR` | 输出代币账户缺失或无效 |
+| `UNKNOWN_ERROR` | 服务端错误，请检查请求参数 |
+
+## 另请参阅
+
+- [OpenAPI 规范](/zh/api-reference/openapi/route-api-v2.yaml)
+- [聚合器集成指南](/zh/integration-guides/aggregator)

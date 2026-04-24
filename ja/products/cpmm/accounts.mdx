@@ -1,0 +1,288 @@
+---
+title: "CPMMアカウント"
+description: "CPMMプールが使用するすべてのPDAと共有アカウント：PoolState、AmmConfig、authority、LPミント、トークンVault、観測リングバッファ。"
+---
+
+<Info>
+  **このページは AI による自動翻訳です。すべての内容は英語版を正とします。**
+
+  [英語版を表示 →](/products/cpmm/accounts)
+</Info>
+
+<Info>
+  CPMMのプログラムIDとPDAシードの正規リストは [`reference/program-addresses`](/ja/reference/program-addresses) に掲載されています。このページでは**各アカウントの用途とそれが維持する不変条件**に焦点を当てており、ハードコードされたアドレスには触れません。
+</Info>
+
+## CPMMプールの6つのアカウント
+
+すべてのCPMMプールは、CPMMプログラム配下の6つのプログラム派生アドレス（PDA）と、参照する共有の `AmmConfig` アカウント1つによって完全に記述されます。2つのミントさえあれば、ネットワークに接触することなくすべてを決定論的に導出できます。
+
+| アカウント | シード | オーナー | 用途 |
+|---------|---------|-------|---------|
+| `authority` | `"vault_and_lp_mint_auth_seed"` | CPMM | すべてのVault操作とLPのミント/バーンに対する署名者。**すべての**CPMMプールで共有される。 |
+| `poolState` | `"pool"`, `ammConfig`, `token0Mint`, `token1Mint` | CPMM | プールのState構造体 — ミントペア、Vault残高、LP供給量、手数料累積、観測ポインタ。 |
+| `lpMint` | `"pool_lp_mint"`, `poolState` | SPL Token | プールのLPトークン。供給量 = 総LP残高。ミントauthority = CPMM authority PDA。 |
+| `vault0` | `"pool_vault"`, `poolState`, `token0Mint` | SPL Token / Token-2022 | プールのtoken0残高を保持。authority PDAが所有者。 |
+| `vault1` | `"pool_vault"`, `poolState`, `token1Mint` | SPL Token / Token-2022 | プールのtoken1残高を保持。authority PDAが所有者。 |
+| `observation` | `"observation"`, `poolState` | CPMM | TWAPに使用される価格サンプルのリングバッファ。スワップのたびに書き込まれる。 |
+
+共有コンフィグ：
+
+| アカウント | シード | オーナー | 用途 |
+|---------|---------|-------|---------|
+| `ammConfig` | `"amm_config"`, `index: u16` | CPMM | 取引/プロトコル/ファンド/クリエイター手数料率と管理者キーを保持。「手数料ティア」ごとに1つ。PoolStateは作成時に1つにバインドされ、後から変更できない。 |
+
+## 2つのミントだけからプールを導出する
+
+```ts
+import { PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+
+const CPMM_PROGRAM_ID = new PublicKey(
+  "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
+); // mainnet — see reference/program-addresses
+
+function u16ToBytes(n: number): Buffer {
+  const b = Buffer.alloc(2);
+  b.writeUInt16BE(n);
+  return b;
+}
+
+// token0 < token1 by byte order. Getting this wrong yields a valid PDA
+// that points at a nonexistent pool.
+function sortMints(a: PublicKey, b: PublicKey): [PublicKey, PublicKey] {
+  return Buffer.compare(a.toBuffer(), b.toBuffer()) < 0 ? [a, b] : [b, a];
+}
+
+export function deriveCpmmAccounts(
+  mintA: PublicKey,
+  mintB: PublicKey,
+  ammConfigIndex = 0,
+) {
+  const [token0Mint, token1Mint] = sortMints(mintA, mintB);
+
+  const [ammConfig] = PublicKey.findProgramAddressSync(
+    [Buffer.from("amm_config"), u16ToBytes(ammConfigIndex)],
+    CPMM_PROGRAM_ID,
+  );
+  const [authority] = PublicKey.findProgramAddressSync(
+    [Buffer.from("vault_and_lp_mint_auth_seed")],
+    CPMM_PROGRAM_ID,
+  );
+  const [poolState] = PublicKey.findProgramAddressSync(
+    [
+      Buffer.from("pool"),
+      ammConfig.toBuffer(),
+      token0Mint.toBuffer(),
+      token1Mint.toBuffer(),
+    ],
+    CPMM_PROGRAM_ID,
+  );
+  const [lpMint] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_lp_mint"), poolState.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+  const [vault0] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_vault"), poolState.toBuffer(), token0Mint.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+  const [vault1] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_vault"), poolState.toBuffer(), token1Mint.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+  const [observation] = PublicKey.findProgramAddressSync(
+    [Buffer.from("observation"), poolState.toBuffer()],
+    CPMM_PROGRAM_ID,
+  );
+
+  return {
+    ammConfig,
+    authority,
+    poolState,
+    lpMint,
+    token0Mint,
+    token1Mint,
+    vault0,
+    vault1,
+    observation,
+  };
+}
+```
+
+<Tip>
+  **プールのPDAを導出する前に必ずミントをソートしてください。** シードはユーザーの順序ではなくバイト順で2つのミントをハッシュします。`(A, B)` と `(B, A)` の2つのプールはオンチェーンで衝突してしまいます — ソートによってプログラムがマッピングを正規化しています。
+</Tip>
+
+## アカウントのレイアウト
+
+完全なRust定義は [`raydium-cp-swap`](https://github.com/raydium-io/raydium-cp-swap) のソースにあります。以下のフィールドは統合時に読み取るものです。
+
+### `PoolState`
+
+```rust
+// programs/cp-swap/src/states/pool.rs
+pub struct PoolState {
+    pub amm_config: Pubkey,               // binds this pool to an AmmConfig
+    pub pool_creator: Pubkey,             // who ran initialize
+    pub token_0_vault: Pubkey,            // == vault0 PDA
+    pub token_1_vault: Pubkey,            // == vault1 PDA
+
+    pub lp_mint: Pubkey,
+    pub token_0_mint: Pubkey,
+    pub token_1_mint: Pubkey,
+
+    pub token_0_program: Pubkey,          // SPL Token or Token-2022 program
+    pub token_1_program: Pubkey,
+
+    pub observation_key: Pubkey,          // == observation PDA
+    pub auth_bump: u8,
+    pub status: u8,                       // bitmask: deposit | withdraw | swap
+    pub lp_mint_decimals: u8,
+    pub mint_0_decimals: u8,
+    pub mint_1_decimals: u8,
+
+    pub lp_supply: u64,                   // mirrors lp_mint supply
+    pub protocol_fees_token_0: u64,
+    pub protocol_fees_token_1: u64,
+    pub fund_fees_token_0: u64,
+    pub fund_fees_token_1: u64,
+
+    pub open_time: u64,                   // unix; swaps rejected before this
+    pub recent_epoch: u64,
+
+    // Creator-fee state (added after the original layout):
+    pub creator_fee_on: u8,               // 0=BothToken, 1=OnlyToken0, 2=OnlyToken1
+    pub enable_creator_fee: bool,
+    pub padding1: [u8; 6],
+    pub creator_fees_token_0: u64,
+    pub creator_fees_token_1: u64,
+
+    pub padding: [u64; 28],
+}
+```
+
+実際に読み取るべき内容：
+
+- **`lp_supply`** — LPミントの総供給量をプール内部で反映したもの。LP比率の計算に使用する。値はオンチェーンのミント供給量と一致するはずだが、`PoolState` から読み取ることでアカウントの追加フェッチを避けられる。
+- **`protocol_fees_token{0,1}`**、**`fund_fees_token{0,1}`** — まだスイープされていない*累積*手数料。これらはスワップ価格に影響しない。`CollectProtocolFee` / `CollectFundFee` が呼ばれるまでVaultに留まる。
+- **`status`** — `Swap`、`Deposit`、`Withdraw` が許可されているかどうかを制御するビットマスク。管理者が `UpdatePoolStatus` で更新する。SDKはトランザクション構築前にこれをチェックする。CPIで直接呼び出す場合は自分でチェックすること。
+- **`token0_program` / `token1_program`** — 各VaultへのCPIに使用するトークンプログラム。一方がクラシックSPL Tokenで他方がToken-2022になることもある。それぞれ独立している。
+- **`open_time`** — Unixタイムスタンプ。この時刻より前のスワップは失敗する。プールへのシード入れを可能にするため、`open_time` 前のDepositは許可されている。
+- **`creator_fee_on` / `enable_creator_fee`** — 合わせて、このプールのオプションのクリエイター手数料が有効かどうか、スワップのどちら側から徴収するかを制御する。`enable_creator_fee == false` の場合、クリエイター手数料のパスは完全に無効化される。有効な場合、`creator_fee_on` で選択する：`0` = スワップ入力トークンから手数料を取る（`BothToken`）；`1` = `token_0` からのみ（`token_1 → token_0` スワップはスキップ）；`2` = `token_1` からのみ。`InitializeWithPermission` でプール作成時に設定され、後から変更できない。
+- **`creator_fees_token_{0,1}`** — 累積クリエイター手数料。`CollectCreatorFee` でスイープされる。
+
+### `AmmConfig`
+
+```rust
+pub struct AmmConfig {
+    pub bump: u8,
+    pub disable_create_pool: bool,
+    pub index: u16,                       // matches the seed
+    pub trade_fee_rate: u64,              // e.g., 2500 = 0.25%
+    pub protocol_fee_rate: u64,           // fraction of trade fee to protocol
+    pub fund_fee_rate: u64,               // fraction of trade fee to fund
+    pub create_pool_fee: u64,             // paid once at init (in SOL or token)
+    pub protocol_owner: Pubkey,           // can call CollectProtocolFee
+    pub fund_owner: Pubkey,               // can call CollectFundFee
+    pub creator_fee_rate: u64,            // optional pool-creator fee rate (1/1_000_000 of volume)
+    pub padding: [u64; 15],
+}
+```
+
+注意すべき3点：
+
+1. **`trade_fee_rate` の単位は `1/1_000_000`** なので、`2500` は0.25%を意味する。他のすべてのレートも **取引手数料**（ボリュームではない）の `1/1_000_000` 単位で表される。完全な計算式は [`products/cpmm/fees`](/ja/products/cpmm/fees) にある。
+2. **`index` は `u16`** なので、シードハッシュは2バイトのビッグエンディアンを使用する。バイト順のオフバイワンは統合時によくあるバグ。
+3. **`AmmConfig` はプールレベルで不変。** プールは作成時に1つの `AmmConfig` を指定し、変更できない。手数料変更はプールがスワップのたびにコンフィグを読み取るため伝播するが、プールを手数料ティア間で移動させることはできない。
+
+クリエイター手数料について：CPMMは `AmmConfig` ではなく `PoolState` に保存されるオプションのプールごとのクリエイター手数料もサポートしている。これはクリエイターがプール初期化時に有効化し、`CollectCreatorFee` を通じて支払われる。分配の仕組みについては [`products/cpmm/fees`](/ja/products/cpmm/fees) を参照。
+
+### `Permission`
+
+`InitializeWithPermission` で使用される小さなアクセス制御アカウント。CPMMプログラムは、他のプログラム（例：トークンをCPMMに卒業させるときのLaunchLab）が指定の `AmmConfig` に対してプールを作成する権限を証明できるよう、許可されたプール作成パスをサポートしている。
+
+```rust
+pub struct Permission {
+    pub authority: Pubkey,    // who is allowed to call InitializeWithPermission
+    pub padding: [u64; 8],
+}
+```
+
+Permission PDAはCPMM管理者が `CreatePermissionPda` で作成し、`ClosePermissionPda` で失効させる。エンドユーザーはこのアカウントと直接やり取りしない — クロスプログラムフローの配管である。
+
+### VaultとToken-2022
+
+`vault0` と `vault1` はCPMM authority PDAが所有し、トークンプログラムオーナー（`token_program`）はSPL TokenまたはToken-2022のどちらかで、プール作成時にミントのプログラムによって決定される。プールは両方のケースを透過的に処理する — `Swap` / `Deposit` / `Withdraw` のインストラクションアカウントで各サイドに適切なトークンプログラムIDを渡すだけでよい。
+
+CPMMで重要なToken-2022エクステンション：
+
+- **Transfer fee（転送手数料）。** ミントがすべての転送に適用する。プールは `SwapBaseInput` のデポジットでは受信側、引き出しでは送信側になる。プログラムはVaultに着地する**正味**の量を計算し、カーブをそれに合わせて設定する。[`algorithms/token-2022-transfer-fees`](/ja/algorithms/token-2022-transfer-fees) を参照。
+- **Permanent delegate（永久デリゲート）。** デリゲートはプールVaultからトークンを転送できる。これはプールではなくミントのauthorityに対するトラストの前提である。LPに対して文書化すること。
+- **Transfer hook（転送フック）。** サポートされている。フックの追加アカウントをインストラクションのアカウントリストに含める必要がある。SDKがミントからそれらを解決する。
+- **Default account state = Frozen（デフォルトアカウント状態 = 凍結）。** ユーザーのATAが明示的に凍結解除されていない限り、LP作成は失敗する。
+
+プール作成時にCPMMプログラムが拒否するエクステンション（カーブ計算を安全に保つため）：
+
+- **Non-transferable（転送不可）。**
+- **Confidential-transfer（機密転送）。**
+- **Group/Group-member（グループ/グループメンバー）。**
+
+検証済みエクステンションの完全なリストはCP-Swapソースの `utils/token.rs` にあり、今後厳格化される可能性がある。
+
+### Observation
+
+observationアカウントは `ObservationState` エントリのリングバッファで、各エントリに `block_timestamp` と**累積価格**を格納する。スワップのたびに、前回から十分な時間が経過していればプログラムが新しい観測を追記する。TWAPは2つの観測値を読み取り `Δcumulative / Δtime` を計算することで導出される。
+
+```rust
+// OBSERVATION_NUM is hardcoded in the program to 100.
+pub const OBSERVATION_NUM: usize = 100;
+
+pub struct Observation {
+    pub block_timestamp:              u64,
+    pub cumulative_token_0_price_x32: u128,   // Q32.32, top 64 bits left for overflow
+    pub cumulative_token_1_price_x32: u128,
+}
+
+pub struct ObservationState {
+    pub initialized:           bool,
+    pub observation_index:     u16,                            // circular index
+    pub pool_id:               Pubkey,
+    pub observations:          [Observation; OBSERVATION_NUM], // 100 entries
+    pub last_update_timestamp: u64,                            // timestamp of the most recent append
+    pub padding:               [u64; 3],
+}
+```
+
+リングバッファは**100個の観測値**を格納できる。各観測値は40バイトなので、配列だけで4,000バイト。`ObservationState` PDA全体は周辺フィールドとディスクリミネータを含めて約4,100バイトになる。
+
+コンシューマーが守るべき2つのルール：
+
+- **単一の観測値を価格として使用しないこと。** それはスポット価格ではなく*累積値*である。TWAPを計算するには2つの観測値を使用すること。
+- **少なくとも1ブロック離れた観測値を選ぶこと。** 同一ブロック内のスワップでは新しい観測値が生成されない場合があり、連続して読み取ると同じレコードが返される可能性がある。
+
+詳細な計算式は [`products/clmm/accounts`](/ja/products/clmm/accounts) にある。
+
+## アカウントのライフサイクル
+
+| イベント | 作成されるアカウント | 破棄されるアカウント |
+|-------|------------------|---------------------|
+| `Initialize` | `poolState`, `lpMint`, `vault0`, `vault1`, `observation` | — |
+| `Deposit` | — （ユーザーのLP ATAが作成される場合あり） | — |
+| `Withdraw` | — | — |
+| `Swap` | — （ユーザーの送金先ATAが作成される場合あり） | — |
+| `CollectProtocolFee` | — | — |
+| `CollectFundFee` | — | — |
+| `UpdatePoolStatus` | — | — |
+
+CPMMプールとそのPDAは**決してクローズされない**。流動性がゼロになっても `poolState` は残る。これは意図的な設計である。後で同じプールに再シードすると、過去の観測バッファが保持され、PDA導出が安定したままになる。
+
+## どこで何を読むか
+
+- **インストラクションのアカウントリスト**（各インストラクションに対してどのアカウントが書き込み可能/署名者か）：[`products/cpmm/instructions`](/ja/products/cpmm/instructions)。
+- **手数料累積のセマンティクス**：[`products/cpmm/fees`](/ja/products/cpmm/fees)。
+- **スワップ計算/観測更新ルール**：[`products/cpmm/math`](/ja/products/cpmm/math)。
+- **正規シード/プログラムID**：[`reference/program-addresses`](/ja/reference/program-addresses)。
+
+ソース：
+
+- [`raydium-io/raydium-cp-swap` — PoolState, AmmConfig, ObservationState](https://github.com/raydium-io/raydium-cp-swap)
