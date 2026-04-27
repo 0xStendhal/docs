@@ -1,6 +1,6 @@
 ---
 title: "CLMM 수수료 및 보상"
-description: "CLMM이 거래 수수료를 LP, 프로토콜, 펀드로 분배하는 방식, 3개 슬롯 보상 시스템이 범위 내 포지션에 배출되는 방식, 그리고 두 가지 모두 포지션별 잔액으로 정산되는 방식."
+description: "CLMM이 거래 수수료를 LP, 프로토콜, 펀드로 분배하는 방식; 세 슬롯 보상 시스템이 범위 내 포지션에 지급되는 방식; 그리고 두 가지 모두가 포지션별 잔액으로 정산되는 방식."
 ---
 
 <Info>
@@ -9,22 +9,22 @@ description: "CLMM이 거래 수수료를 LP, 프로토콜, 펀드로 분배하�
   [영문판 보기 →](/products/clmm/fees)
 </Info>
 
-## 수수료 티어
+## 수수료 등급
 
-CLMM 풀은 생성 시 `AmmConfig`에 바인딩됩니다. 이 설정은 거래 수수료율, 프로토콜 및 펀드 비율, **틱 간격**을 결정합니다([`products/clmm/ticks-and-positions`](/ko/products/clmm/ticks-and-positions) 참조). 일반적으로 공개된 티어는 다음과 같습니다(`GET https://api-v3.raydium.io/main/clmm-config`에서 실시간으로 확인하세요):
+CLMM 풀은 생성 시 `AmmConfig`에 바인딩됩니다. 이 설정은 거래 수수료율, 프로토콜 및 펀드 배분, 그리고 **틱 간격**을 결정합니다 ([`products/clmm/ticks-and-positions`](/ko/products/clmm/ticks-and-positions) 참조). 현재 공개된 대표 등급 (최신 정보는 `GET https://api-v3.raydium.io/main/clmm-config`에서 확인):
 
 | `AmmConfig` 인덱스 | `trade_fee_rate` | 틱 간격 | 일반적인 사용 |
 |---|---|---|---|
 | 0 | `100` (0.01%) | 1 | 스테이블 페어 |
 | 1 | `500` (0.05%) | 10 | 상관 관계가 높은 블루칩 |
-| 2 | `2_500` (0.25%) | 60 | 표준 페어 |
-| 3 | `10_000` (1.00%) | 200 | 변동성이 크거나 롱테일 |
+| 2 | `2_500` (0.25%) | 60 | 일반 페어 |
+| 3 | `10_000` (1.00%) | 200 | 변동성이 크거나 롱테일 토큰 |
 
-거래 수수료율은 거래량의 `1/FEE_RATE_DENOMINATOR = 1/1_000_000` 단위입니다. 프로토콜 및 펀드 비율도 동일한 분모를 사용하지만 거래량이 아닌 **거래 수수료**에 적용됩니다 — CPMM과 동일한 방식입니다.
+거래 수수료율의 단위는 거래량의 `1/FEE_RATE_DENOMINATOR = 1/1_000_000`입니다. 프로토콜 및 펀드 비율은 동일한 분모를 사용하지만, 거래량이 아닌 **거래 수수료**에 적용됩니다 — CPMM과 동일한 방식입니다.
 
 ## 스왑별 수수료 분배
 
-스왑의 각 단계에서([`products/clmm/math`](/ko/products/clmm/math) 참조):
+스왑의 각 단계에서 ([`products/clmm/math`](/ko/products/clmm/math) 참조):
 
 ```
 step_trade_fee   = ceil(step_input * trade_fee_rate / 1_000_000)
@@ -33,28 +33,113 @@ step_fund        = floor(step_trade_fee * fund_fee_rate     / 1_000_000)
 step_lp          = step_trade_fee - step_protocol - step_fund
 ```
 
-- `step_lp`는 현재 활성 유동성으로 스케일된 `fee_growth_global_{input_side}_x64`로 유입됩니다: `fee_growth_global += step_lp × 2^64 / pool.liquidity`.
-- `step_protocol`은 `PoolState.protocol_fees_token_{input_side}`에 누적되며 `CollectProtocolFee`로 회수됩니다.
-- `step_fund`는 `PoolState.fund_fees_token_{input_side}`에 누적되며 `CollectFundFee`로 회수됩니다.
+- `step_lp`는 현재 활성 유동성으로 스케일링되어 `fee_growth_global_{input_side}_x64`로 흘러들어갑니다: `fee_growth_global += step_lp × 2^64 / pool.liquidity`.
+- `step_protocol`은 `PoolState.protocol_fees_token_{input_side}`에 누적되며, `CollectProtocolFee`로 수금됩니다.
+- `step_fund`는 `PoolState.fund_fees_token_{input_side}`에 누적되며, `CollectFundFee`로 수금됩니다.
 
-CPMM과 마찬가지로, 프로토콜 및 펀드 부분은 볼트에 보관되지만 **커브의 유동성 뷰에서는 제외됩니다**: 스왑 수학 연산은 `pool.liquidity`를 읽으며, 이 값은 대기 중이지만 아직 회수되지 않은 수수료로 인해 부풀려지지 않습니다.
+CPMM과 마찬가지로, 프로토콜 및 펀드 금액은 볼트 안에 있지만 **커브의 유동성 뷰에서는 제외됩니다**: 스왑 수식은 `pool.liquidity`를 읽으며, 이는 대기 중이지만 아직 수금되지 않은 수수료로 인해 부풀려지지 않습니다.
 
-## 수수료가 사이드별로 구분되는 이유
+## 수수료가 양측으로 나뉘는 이유
 
-CPMM(스왑의 수수료가 항상 입력 토큰으로 청구되고 풀의 다른 쪽은 이 스왑에 대한 프로토콜/펀드 누적을 보지 못함)과 달리, CLMM에서는 동일한 규칙이 각 단계에 적용됩니다: **수수료는 해당 단계에서 입력 토큰인 토큰으로 누적됩니다**. 멀티틱 스왑은 일관된 방향을 가지므로 모든 단계에서 동일한 토큰으로 수수료를 청구합니다 — 따라서 실제로 특정 스왑의 수수료는 *한쪽* 사이드로만 이동합니다.
+CPMM에서는 스왑 수수료가 항상 입력 토큰으로 청구되고 반대편 풀은 해당 스왑의 프로토콜/펀드 누적을 보지 못하는 것과 달리, CLMM에서는 동일한 규칙이 각 단계에서 적용됩니다: **수수료는 해당 단계의 입력 토큰으로 누적됩니다**. 다중 틱 스왑은 일관된 방향을 가지므로 모든 단계에서 동일한 토큰에 수수료가 청구됩니다 — 따라서 실제로 특정 스왑의 수수료는 *한쪽*에만 귀속됩니다.
 
-사용자가 token0 → token1을 스왑하면 `fee_growth_global_0_x64`가 상승하고 `fee_growth_global_1_x64`는 변하지 않습니다. 포지션은 해당 스왑에서 token0으로 수수료를 획득합니다. 다음 스왑이 반대 방향으로 이루어지면 `fee_growth_global_1_x64`가 대신 증가합니다. 시간이 지남에 따라 균형 잡힌 풀은 양쪽 모두에서 누적됩니다.
+사용자가 token0 → token1을 스왑하면 `fee_growth_global_0_x64`가 증가하고, `fee_growth_global_1_x64`는 증가하지 않습니다. 해당 스왑에서 포지션은 token0로 수수료를 얻습니다. 다음 스왑은 반대 방향으로 진행되어 `fee_growth_global_1_x64`에 적립될 수 있습니다. 시간이 지남에 따라 균형 잡힌 풀은 양쪽 모두에 누적됩니다.
+
+## 단일 측 수수료 (`CollectFeeOn`)
+
+[`CreateCustomizablePool`](/ko/products/clmm/instructions)을 통해 생성된 풀은 기본값이 아닌 수수료 수집 모드를 선택할 수 있습니다. 이 모드는 풀 생성 시 고정되며 `PoolState.fee_on`에 저장됩니다.
+
+| `CollectFeeOn` 값 | `fee_on` 바이트 | 동작 |
+|---|---|---|
+| `FromInput` (기본값) | `0` | 클래식 Uniswap-V3 방식 — 수수료는 항상 각 스왑 단계의 입력 토큰에서 차감됩니다. 입력 토큰은 스왑 방향에 따라 바뀝니다. |
+| `Token0Only` | `1` | 수수료는 항상 token0으로 책정됩니다. 0→1 스왑의 경우 수수료는 입력 토큰입니다 (`FromInput`과 동일). 1→0 스왑의 경우 수수료는 스왑 출력(token0)에서 차감됩니다. |
+| `Token1Only` | `2` | `Token0Only`의 대칭형 — 수수료는 항상 token1로. |
+
+**풀이 `Token0Only` 또는 `Token1Only`를 선택하는 이유** — LP에게 단일하고 예측 가능한 수수료 통화를 제공하기 위해서입니다. 달러 기준으로 운용하는 LP가 있는 `MEMECOIN / USDC` 같은 페어는 `Token1Only`(수수료가 항상 USDC로 정산됨)를 사용하면 유리합니다. LP의 손익이 어느 방향의 거래가 지배적인지와 무관해집니다. 단점은, 수수료가 스왑 출력에서 차감되는 방향에서는 사용자가 `out − ε`이 아닌 `out − fee`를 받으므로, 쿼트 로직이 출력 측에서 수수료를 빼야 한다는 것입니다. SDK의 `computeAmountOut`은 `fee_on`으로부터 이 분기 처리를 담당합니다. `pool.fee_on`을 직접 읽는 클라이언트 코드는 `PoolState`의 헬퍼 함수를 그대로 구현해야 합니다:
+
+```rust
+pool.is_fee_on_input(zero_for_one: bool) -> bool   // true → fee is deducted from input
+pool.is_fee_on_token0(zero_for_one: bool) -> bool  // for telemetry / accounting
+```
+
+**LP 수준의 효과** — 수수료는 여전히 스왑 단계별로 표준 `fee_growth_global_{0,1}_x64` 누적기를 통해 라우팅되므로, 포지션은 여전히 동일한 `fee_growth_inside` 공식으로 수수료를 정산합니다. 비대칭성은 어느 쪽이 누적되느냐의 *방향*에만 있을 뿐, 수식 자체에는 없습니다.
+
+`fee_on`은 생성 후 **변경 불가**합니다. 레거시 `CreatePool`을 통해 생성된 풀은 영구적으로 `FromInput`입니다.
+
+## 동적 수수료
+
+`enable_dynamic_fee = true`로 생성된 풀은 `AmmConfig.trade_fee_rate` 위에 변동성 기반 추가 수수료를 적용합니다. 이 메커니즘은 Trader Joe / Meteora의 동적 수수료 설계를 간략하게 이식한 것입니다.
+
+### 상태
+
+`PoolState.dynamic_fee_info`는 여섯 가지 구성 파라미터(풀 생성 시 `DynamicFeeConfig`의 스냅샷)와 모든 스왑마다 업데이트되는 네 가지 상태 필드를 포함합니다. 바이트 레이아웃은 [`products/clmm/accounts`](/ko/products/clmm/accounts#dynamicfeeconfig-and-dynamicfeeinfo)를 참조하세요.
+
+### 스왑별 업데이트
+
+매 스왑 단계에서 프로그램은 세 가지 하위 단계를 실행합니다:
+
+1. **참조값 감쇠**. `now - last_update_timestamp > filter_period`이면 변동성 참조값이 감쇠합니다:
+
+    ```
+    if elapsed > decay_period:
+        volatility_reference = 0
+    elif elapsed > filter_period:
+        volatility_reference = volatility_accumulator * reduction_factor / 10_000
+    # else: hold the previous reference
+    ```
+
+2. **누적기 업데이트**. 새 누적기는 참조값에 이동한 절대 거리(`tick_spacing` 단위)에 세분화 스케일을 곱한 값을 더하고, 설정된 최대값으로 제한됩니다:
+
+    ```
+    delta_idx     = abs(tick_spacing_index_reference - current_tick_spacing_index)
+    accumulator   = volatility_reference + delta_idx * 10_000   // VOLATILITY_ACCUMULATOR_SCALE
+    accumulator   = min(accumulator, max_volatility_accumulator)
+    ```
+
+3. **추가 수수료 계산**. 추가 수수료는 누적기에 대해 이차함수적으로 증가하며(스왑의 "틱 거리"가 정규 공식에서 제곱됨), `dynamic_fee_control`로 이득 스케일링됩니다:
+
+    ```
+    fee_increment_rate = dynamic_fee_control * (accumulator * tick_spacing)^2
+                       / (100_000 * 10_000^2)
+    fee_rate           = AmmConfig.trade_fee_rate + fee_increment_rate
+    fee_rate           = min(fee_rate, 100_000)              // 10% cap
+    ```
+
+10% 상한(`MAX_FEE_RATE_NUMERATOR = 100_000`, `1e6` 단위)은 안전 장치로 하드코딩되어 있습니다. 실제로 잘 조정된 설정에서는 훨씬 아래에서 동작합니다.
+
+### 파라미터 선택
+
+파일럿 풀에서 검증된 기본 범위:
+
+| 파라미터 | 일반적인 범위 | 참고 |
+|---|---|---|
+| `filter_period` | 30 – 60 s | 마이크로 변동성을 통해 참조값 유지; 낮을수록 더 반응적 |
+| `decay_period` | 300 – 1800 s | 이 기간 동안 조용하면 수수료가 기본값으로 복귀 |
+| `reduction_factor` | 4_000 – 8_000 | `10_000` 기준. 높을수록 높은 수수료가 더 오래 유지됨 |
+| `dynamic_fee_control` | 1_000 – 50_000 | `100_000` 기준. 커브의 이득 |
+| `max_volatility_accumulator` | 100_000 – 10_000_000 | 추가 수수료가 오를 수 있는 최대값 포화 |
+
+과거 스왑 데이터를 공식에 대입하여 오프라인으로 재생하고, 목표값(예: 1σ 날에는 기본값의 1.5×, 3σ 날에는 5×)에 맞도록 `dynamic_fee_control`을 조정하여 보정하세요.
+
+### LP가 보는 것
+
+동적 수수료 수익은 기본 수수료와 동일한 누적기인 `fee_growth_global_{0,1}_x64`를 통해 흐릅니다. 별도의 "동적 수수료 성장" 필드는 없습니다. 변동성이 큰 풀의 LP는 변동성이 높은 기간에 더 높은 수수료를 단순히 더 얻게 되며, 추가 청구나 정산 명령이 필요하지 않습니다.
+
+### 통합자가 알아야 할 사항
+
+- 풀 준비금이 변하지 않았더라도 블록 N과 블록 N+1 사이에 쿼트가 반환하는 수수료가 달라질 수 있습니다 — 매 스왑마다 변동성 누적기가 이동합니다. Trade API 쿼트는 쿼트 시점 블록에서 유효하며, 반응형 풀이 쿼트와 실행 사이에 작동했다면 몇 bps 차이가 날 수 있습니다.
+- `volatility_accumulator`와 `last_update_timestamp`는 온체인에 공개되어 있으므로, 클라이언트는 오프라인 시뮬레이션을 위해 공식을 클라이언트 측에서 복제할 수 있습니다.
 
 ## 포지션별 수수료 회계
 
 각 포지션은 마지막 터치 시점에 다음을 저장합니다:
 
-- `fee_growth_inside_0_last_x64`와 `fee_growth_inside_1_last_x64` — 해당 스냅샷 시점의 범위별 수수료 성장.
+- `fee_growth_inside_0_last_x64` 및 `fee_growth_inside_1_last_x64` — 해당 스냅샷 시점의 범위별 수수료 성장값.
 
-이후의 모든 터치(`IncreaseLiquidity`, `DecreaseLiquidity`, 그리고 암묵적으로 틱 바운드 수수료 성장을 업데이트하는 상태 전환) 시:
+이후 매 터치 시(`IncreaseLiquidity`, `DecreaseLiquidity`, 그리고 틱 경계 수수료 성장을 업데이트하는 상태 전환 포함):
 
-1. 프로그램은 **글로벌** 수수료 성장과 두 엔드포인트 틱의 `fee_growth_outside_*`로부터 `fee_growth_inside_{0,1}_x64`를 재계산합니다.
-2. Δ는 포지션의 유동성에 가중하여 `tokens_fees_owed_{0,1}`에 추가됩니다:
+1. 프로그램이 **글로벌** 수수료 성장과 두 엔드포인트 틱의 `fee_growth_outside_*`로부터 `fee_growth_inside_{0,1}_x64`를 재계산합니다.
+2. Δ가 포지션의 유동성에 가중되어 `tokens_fees_owed_{0,1}`에 더해집니다:
 
    ```
    Δ_fee_growth_inside_0 = fee_growth_inside_now_0 - fee_growth_inside_last_0
@@ -63,15 +148,15 @@ CPMM(스왑의 수수료가 항상 입력 토큰으로 청구되고 풀의 다�
 
 3. `fee_growth_inside_{0,1}_last_x64`가 업데이트됩니다.
 
-토큰은 `DecreaseLiquidity` 또는 전용 `CollectFees` 경로에서만 실제로 이동합니다(Raydium의 현재 인스트럭션 세트에서는 수수료가 `DecreaseLiquidity`의 일부로 회수됩니다). `DecreaseLiquidity` 호출에서 `liquidity = 0`으로 설정하는 것이 "수수료만 수집"하는 표준적인 방법입니다.
+토큰은 `DecreaseLiquidity` 또는 전용 `CollectFees` 경로에서만 실제로 이동합니다(Raydium의 현재 명령 세트에서는 수수료가 `DecreaseLiquidity`의 일부로 수금됩니다). `DecreaseLiquidity` 호출에서 `liquidity = 0`으로 설정하는 것이 "수집만" 하는 표준적인 방법입니다.
 
-### 범위 밖 포지션은 아무것도 획득하지 못함
+### 범위 밖 포지션은 아무것도 얻지 못합니다
 
-포지션의 범위가 `tick_current`를 포함하지 않으면, 해당 포지션에 대해 계산된 `fee_growth_inside`는 **위쪽으로 제한**되어 가격이 범위 밖에 있는 동안에는 변하지 않습니다. 포지션은 가격이 범위 안으로 돌아올 때까지 수수료 누적을 중단합니다. 이는 버그가 아닌 기능입니다 — 집중 유동성이 자본뿐만 아니라 *수수료 수익률*도 집중시키는 방식입니다.
+포지션의 범위가 `tick_current`를 포함하지 않으면, 해당 포지션에 대해 계산된 `fee_growth_inside`는 **위에서 유계**되며 가격이 범위 밖에 있는 동안 변하지 않습니다. 가격이 범위로 돌아올 때까지 포지션은 수수료를 더 이상 누적하지 않습니다. 이것은 버그가 아니라 기능입니다 — 집중 유동성이 자본뿐만 아니라 *수수료 수익률*도 집중하는 방식입니다.
 
 ## 보상 스트림
 
-CLMM 풀은 최대 **3개**의 보상 스트림을 동시에 활성화할 수 있습니다. 각 스트림은 `PoolState.reward_infos[i]`에 저장된 (보상 민트, 배출 비율, 시작 시간, 종료 시간) 튜플입니다.
+CLMM 풀은 최대 **세 개**의 보상 스트림을 동시에 활성화할 수 있습니다. 각 스트림은 (보상 민트, 발행 비율, 시작 시간, 종료 시간) 튜플로 `PoolState.reward_infos[i]`에 저장됩니다.
 
 ```rust
 pub struct RewardInfo {
@@ -91,7 +176,7 @@ pub struct RewardInfo {
 
 ### 정산 루프
 
-유동성에 접촉하는 모든 인스트럭션(그리고 독립 실행형으로서의 `UpdateRewardInfos`)은 모든 활성 스트림을 `now`로 진행시킵니다:
+모든 유동성 관련 명령(및 독립 실행형 `UpdateRewardInfos`)은 모든 활성 스트림을 `now`까지 진행시킵니다:
 
 ```
 for each reward_info with state in {Open, Ended within grace}:
@@ -102,11 +187,11 @@ for each reward_info with state in {Open, Ended within grace}:
     last_update_time = min(now, end_time)
 ```
 
-일부 구간에서 `pool.liquidity == 0`이면, 해당 구간의 배출량은 **분배되지 않습니다**(분배할 수 없습니다; 지불할 범위 내 유동성이 없습니다). 남은 예산은 보상 볼트에 보관됩니다. 민트 후 관리를 하지 않는 프로토콜은 `SetRewardParams`를 통해 스트림을 보충하거나 종료할 수 있습니다.
+특정 구간에서 `pool.liquidity == 0`이면, 해당 구간의 발행량은 **분배되지 않습니다** (분배할 범위 내 유동성이 없기 때문). 남은 예산은 보상 볼트에 남아 있습니다. 민트 후 방치하는 프로토콜은 `SetRewardParams`를 통해 스트림을 충전하거나 종료할 수 있습니다.
 
 ### 포지션별 보상 누적
 
-수수료와 정확히 동일하며, 스트림별로 추가적인 차원이 있습니다:
+수수료와 완전히 동일하게, 스트림별로 추가 차원이 있습니다:
 
 ```
 for each stream i:
@@ -116,37 +201,37 @@ for each stream i:
     personal_position.reward_infos[i].growth_inside_last_x64 = reward_growth_inside_now_i
 ```
 
-사용자는 `CollectReward`를 통해 청구하며, 이는 스트림의 볼트에서 사용자에게 `reward_amount_owed`를 전송하고 카운터를 0으로 초기화합니다.
+사용자는 `CollectReward`를 통해 청구하며, 이는 스트림의 볼트에서 사용자에게 `reward_amount_owed`를 전송하고 카운터를 초기화합니다.
 
-### 범위 내 포지션만 보상 획득
+### 범위 내 포지션만 보상을 받습니다
 
-`reward_growth_inside`는 `fee_growth_inside`와 동일한 공식을 사용합니다 — 틱 외부 누산기를 통해 — 따라서 현재 가격 범위 밖의 포지션은 보상을 누적하지 않습니다. 이는 Uniswap v3의 "인센티브는 활성 유동성으로" 설계 선택을 반영하며, LP 이해관계를 현물 가격 커버리지와 일치시킵니다.
+`reward_growth_inside`는 `fee_growth_inside`와 동일한 공식을 사용합니다 — 틱 외부 누적기를 통해 — 따라서 현재 가격 범위 밖의 포지션은 보상을 누적하지 않습니다. 이는 Uniswap v3의 "인센티브는 활성 유동성에 지급된다"는 설계 원칙을 반영하며, LP의 이익을 현물 가격 커버리지와 일치시킵니다.
 
-### 스트림 펀딩 및 종료
+### 스트림 자금 조달 및 종료
 
-스트림은 `InitializeReward`를 통해 생성되며, 이는 총 예산(`emissions_per_second × (end_time − open_time)`)을 스트림의 보상 볼트에 선불로 예치합니다. 펀더의 잔액이 부족하면 프로그램은 `InitializeReward`를 거부합니다. `SetRewardParams`는 `end_time`을 연장하거나 배출 비율을 높일 수 있습니다; 이미 LP에게 약속된 배출량을 빼앗는 행위를 방지하기 위해 축소는 차단됩니다.
+스트림은 `InitializeReward`를 통해 생성되며, 총 예산(`emissions_per_second × (end_time − open_time)`)이 스트림의 보상 볼트에 선불로 입금됩니다. 자금 제공자의 잔액이 부족하면 프로그램이 `InitializeReward`를 거부합니다. `SetRewardParams`는 `end_time`을 연장하거나 발행 비율을 높일 수 있습니다. 이미 LP에게 약속된 발행량을 빼앗는 것을 방지하기 위해 둘 중 하나를 줄이는 것은 차단됩니다.
 
-`now > end_time`이면 스트림은 `Ended` 상태로 전환되지만 `reward_growth_global_x64`는 계속 읽힙니다 — 배출이 중단된 후에도 LP는 역사적으로 획득한 금액에 대해 `CollectReward`를 사용할 수 있습니다.
+`now > end_time`이 되면 스트림은 `Ended` 상태로 전환되지만, `reward_growth_global_x64`는 계속 읽힙니다 — LP는 발행이 중단된 후에도 오래전에 획득한 금액에 대해 `CollectReward`를 호출할 수 있습니다.
 
-## 관리자 수집
+## 관리자 수금
 
-| 서명자 | 인스트럭션 | 효과 |
+| 서명자 | 명령 | 효과 |
 |--------|-------------|--------|
-| `amm_config.owner` | `CollectProtocolFee` | `protocol_fees_token_{0,1}`을 수령자에게 전송. |
-| `amm_config.fund_owner` | `CollectFundFee` | `fund_fees_token_{0,1}`을 수령자에게 전송. |
+| `amm_config.owner` | `CollectProtocolFee` | `protocol_fees_token_{0,1}`을 수신자에게 전송. |
+| `amm_config.fund_owner` | `CollectFundFee` | `fund_fees_token_{0,1}`을 수신자에게 전송. |
 
-둘 다 커브를 변경하지 않습니다 — 누적된 금액은 이미 `pool.liquidity` 밖에 있습니다. 메인넷에서 이 서명자를 보유하는 주체에 대해서는 [`security/admin-and-multisig`](/ko/security/admin-and-multisig)를 참조하세요.
+어느 것도 커브를 이동시키지 않습니다 — 누적 금액은 이미 `pool.liquidity` 외부에 있습니다. 메인넷에서 이 서명자를 보유한 주체는 [`security/admin-and-multisig`](/ko/security/admin-and-multisig)를 참조하세요.
 
 ## Token-2022 상호작용
 
-수수료와 보상은 모두 풀 또는 스트림의 토큰 중 하나로 표시됩니다. Token-2022 확장은 CPMM에서와 동일하게 작동합니다:
+수수료와 보상은 모두 풀 또는 스트림 토큰 중 하나로 책정됩니다. Token-2022 확장은 CPMM에서와 동일하게 동작합니다:
 
-- **스왑 입력 민트의 전송 수수료.** 풀은 `amount_in − mint_transfer_fee`를 수령합니다. CLMM 프로그램의 단계 입력은 순수 금액을 기준으로 계산되므로, 풀의 수수료 누산기는 실제로 볼트에 있는 토큰을 반영합니다.
-- **출력 민트의 전송 수수료.** 풀은 `amount_out`을 전송하고 사용자는 `amount_out − mint_transfer_fee`를 수령합니다. 슬리피지 확인은 사용자 수령 금액을 기준으로 해야 합니다.
-- **보상 민트의 전송 수수료.** 배출량은 `InitializeReward` 시점에 "볼트로 들어오는" 단위로 표시됩니다(펀더가 민트 전송 수수료를 볼트에 납부). `CollectReward` 시 인출에는 또 다른 민트 전송 수수료가 발생합니다; LP는 전송 수수료가 있는 보상 토큰에서 약간의 삭감을 예상해야 합니다.
-- **양도 불가 / 기밀 / 그룹 멤버 민트.** `CreatePool` / `InitializeReward`에서 거부됩니다.
+- **스왑 입력 민트의 전송 수수료.** 풀은 `amount_in − mint_transfer_fee`를 받습니다. CLMM 프로그램의 단계 입력은 순 금액으로 계산되므로, 풀의 수수료 누적기는 볼트에 실제로 있는 토큰을 반영합니다.
+- **출력 민트의 전송 수수료.** 풀은 `amount_out`을 보내고, 사용자는 `amount_out − mint_transfer_fee`를 받습니다. 슬리피지 확인은 사용자 수취 금액을 기준으로 해야 합니다.
+- **보상 민트의 전송 수수료.** 발행량은 `InitializeReward` 시점에 "볼트 입금" 단위로 책정됩니다(자금 제공자가 볼트에 민트 전송 수수료를 납부). `CollectReward` 시 인출 시 또 다른 민트 전송 수수료가 발생합니다. LP는 전송 수수료가 있는 보상 토큰에서 약간의 헤어컷을 예상해야 합니다.
+- **양도 불가 / 기밀 / 그룹 멤버 민트.** `CreatePool` / `InitializeReward` 시점에 거부됩니다.
 
-멀티홉 전송 수수료 스왑에 대한 복합 효과는 상당할 수 있습니다. 이를 무시하는 견적기는 과장된 약속을 제공합니다; 참조 계산은 [`algorithms/token-2022-transfer-fees`](/ko/algorithms/token-2022-transfer-fees)를 참조하세요.
+다중 홉 전송 수수료 스왑에서의 복합 효과는 상당할 수 있습니다. 이를 무시하는 쿼터는 과도하게 약속할 것입니다. 참조 계산은 [`algorithms/token-2022-transfer-fees`](/ko/algorithms/token-2022-transfer-fees)를 참조하세요.
 
 ## 오프체인에서 수수료 및 보상 읽기
 
@@ -166,14 +251,14 @@ for (const p of position) {
 }
 ```
 
-`tokenFeesOwed*`와 `rewardAmountOwed`는 포지션이 마지막으로 터치된 시점의 스냅샷입니다. **현재** 값(그 이후의 성장을 반영한)을 보려면, 시뮬레이션에서 유동성 0으로 `IncreaseLiquidity`를 호출하거나, 글로벌 `fee_growth_*`와 두 틱 외부 스냅샷을 사용하여 직접 재계산하세요.
+`tokenFeesOwed*`와 `rewardAmountOwed`는 포지션이 마지막으로 터치된 시점의 스냅샷입니다. **현재** 값(그 이후의 성장을 반영한)을 확인하려면, 시뮬레이션에서 유동성 0으로 `IncreaseLiquidity`를 호출하거나, 글로벌 `fee_growth_*`와 두 틱 외부 스냅샷을 사용하여 직접 재계산하면 됩니다.
 
-## 다음으로 이동
+## 다음으로 볼 것
 
 - [`products/clmm/math`](/ko/products/clmm/math) — `fee_growth_inside`의 전체 유도.
 - [`products/clmm/instructions`](/ko/products/clmm/instructions) — `CollectReward`, `InitializeReward`, `SetRewardParams` 계정 목록.
-- [`algorithms/token-2022-transfer-fees`](/ko/algorithms/token-2022-transfer-fees) — 전송 수수료 민트로 견적 산출.
-- [`reference/fee-comparison`](/ko/reference/fee-comparison) — CLMM/CPMM/AMM-v4 수수료 행렬 비교.
+- [`algorithms/token-2022-transfer-fees`](/ko/algorithms/token-2022-transfer-fees) — 전송 수수료 민트를 포함한 쿼팅.
+- [`reference/fee-comparison`](/ko/reference/fee-comparison) — CLMM/CPMM/AMM-v4 수수료 매트릭스 비교.
 
 출처:
 

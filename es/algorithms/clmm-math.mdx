@@ -1,6 +1,6 @@
 ---
 title: "Matemáticas de liquidez concentrada"
-description: "Representación en sqrt-price, fórmulas de liquidez-a-cantidad, pasos de swap en un tick y en múltiples ticks, contabilidad de crecimiento de comisiones — las matemáticas detrás de Raydium CLMM."
+description: "Representación de sqrt-price, fórmulas de liquidez a cantidad, pasos de swap de un tick y multi-tick, contabilidad de crecimiento de comisiones — las matemáticas detrás del CLMM de Raydium."
 ---
 
 <Info>
@@ -10,12 +10,12 @@ description: "Representación en sqrt-price, fórmulas de liquidez-a-cantidad, p
 </Info>
 
 <Info>
-  Esta página consolida las derivaciones detrás del CLMM. Para la implementación on-chain, consulta [`products/clmm/math`](/es/products/clmm/math) (que cita esta página) y [`products/clmm/ticks-and-positions`](/es/products/clmm/ticks-and-positions) (que motiva la retícula de ticks).
+  Esta página consolida las derivaciones del CLMM. Para la implementación on-chain, consulta [`products/clmm/math`](/es/products/clmm/math) (que cita esta página) y [`products/clmm/ticks-and-positions`](/es/products/clmm/ticks-and-positions) (que motiva la cuadrícula de ticks).
 </Info>
 
 ## Por qué sqrt-price y no price
 
-Los CLMMs de la familia Uniswap-v3 representan el precio como su raíz cuadrada, almacenada en un punto fijo `Q64.64`:
+Los CLMMs de la familia Uniswap-v3 representan el precio como su raíz cuadrada, almacenada en punto fijo `Q64.64`:
 
 ```
 sqrt_price_x64 = floor(sqrt(price) · 2^64)
@@ -24,12 +24,12 @@ sqrt_price_x64 = floor(sqrt(price) · 2^64)
 Tres razones:
 
 1. **Matemáticas de liquidez lineales.** La cantidad de token0 o token1 en un rango de precios resulta ser una función lineal de `sqrt_price`, no de `price`. Almacenar `sqrt_price` permite que el paso de swap evalúe esas fórmulas lineales sin calcular una raíz cuadrada.
-2. **Control de desbordamiento.** `sqrt_price · L` cabe en `u256` para todos los parámetros razonables; `price · L` puede desbordar mucho antes.
-3. **Las matemáticas de ticks son uniformes.** Dado que los ticks se definen como `1.0001^i`, `sqrt(price) = 1.00005^i` es también una potencia exacta de la escala 1.00005. Cada cruce de tick se traduce en una pequeña multiplicación en el espacio `sqrt_price_x64`.
+2. **Control de desbordamiento.** `sqrt_price · L` cabe en `u256` para todos los parámetros razonables; `price · L` puede desbordarse mucho antes.
+3. **Las matemáticas de ticks son uniformes.** Como los ticks se definen como `1.0001^i`, `sqrt(price) = 1.00005^i` también es una potencia exacta de la escala 1.00005. Cada cruce de tick se traduce en una pequeña multiplicación en el espacio `sqrt_price_x64`.
 
-El precio y el sqrt-price tienen una correspondencia uno a uno; la conversión es `price = (sqrt_price_x64 / 2^64)^2`.
+El precio y el sqrt-price son biyectivos; la conversión es `price = (sqrt_price_x64 / 2^64)^2`.
 
-## Retícula de ticks
+## Cuadrícula de ticks
 
 Los precios se discretizan en una cuadrícula:
 
@@ -37,23 +37,23 @@ Los precios se discretizan en una cuadrícula:
 price(tick_i) = 1.0001^i
 ```
 
-`tick_i` es un `i32`. El rango activo es `[MIN_TICK, MAX_TICK] = [−443636, 443636]`, lo que da un rango de precios de aproximadamente `[2^−128, 2^128]`. El `tick_spacing` de cada pool lo determina su nivel de comisión: espaciados más pequeños para pares estables (p. ej., el nivel 0.01% para stablecoins usa spacing 1), espaciados más grandes para pares volátiles (el nivel 0.25% usa 60, el nivel 1% usa 200).
+`tick_i` es un `i32`. El rango activo es `[MIN_TICK, MAX_TICK] = [−443636, 443636]`, dando un rango de precios de aproximadamente `[2^−128, 2^128]`. El `tick_spacing` de cada pool lo fija su nivel de comisión: espaciados más pequeños para pares estrechos (p. ej., el nivel 0.01% para stablecoins usa spacing 1), espaciados mayores para pares volátiles (el nivel 0.25% usa 60, el nivel 1% usa 200).
 
 Las posiciones deben tener `tick_lower` y `tick_upper` alineados con `tick_spacing`. Los ticks activos de un pool (aquellos donde comienza o termina liquidez) son los únicos que le importan al paso de swap.
 
 ## Liquidez a cantidad
 
-Para una posición con liquidez `L` y rango de precios `[sqrt_lo, sqrt_hi]` (todos valores de `sqrt_price`):
+Para una posición con liquidez `L` y rango de precios `[sqrt_lo, sqrt_hi]` (todos valores `sqrt_price`):
 
 | Estado del pool | Cantidad de token0 | Cantidad de token1 |
-|-----------------|---------------------|---------------------|
+|----------------|-------------------|-------------------|
 | Precio por encima del rango (`sqrt_p ≥ sqrt_hi`) | 0 | `L · (sqrt_hi − sqrt_lo)` |
-| Precio en rango | `L · (sqrt_hi − sqrt_p) / (sqrt_p · sqrt_hi)` | `L · (sqrt_p − sqrt_lo)` |
+| Precio dentro del rango | `L · (sqrt_hi − sqrt_p) / (sqrt_p · sqrt_hi)` | `L · (sqrt_p − sqrt_lo)` |
 | Precio por debajo del rango (`sqrt_p ≤ sqrt_lo`) | `L · (sqrt_hi − sqrt_lo) / (sqrt_lo · sqrt_hi)` | 0 |
 
-Derivación: diferencia el invariante CPMM localmente. Dentro de cualquier rango de un solo tick, la posición se comporta como un CPMM con reservas virtuales `(x_v, y_v)` elegidas de modo que el `(sqrt_p, L)` actual del pool sea consistente con `L = sqrt(x_v · y_v)`. Integrar desde `sqrt_p` hasta el límite del rango produce las cantidades anteriores.
+Derivación: diferenciar localmente el invariante CPMM. Dentro de cualquier rango de un único tick, la posición se comporta como un CPMM con reservas virtuales `(x_v, y_v)` elegidas de modo que el `(sqrt_p, L)` actual del pool sea consistente con `L = sqrt(x_v · y_v)`. Integrar desde `sqrt_p` hasta el límite del rango produce las cantidades anteriores.
 
-**Fórmulas inversas** (usadas al crear una posición para un `amount0` o `amount1` dado):
+**Fórmulas inversas** (usadas al crear (mint) una posición dado `amount0` o `amount1`):
 
 ```
 L_from_amount0(amount0, sqrt_lo, sqrt_hi, sqrt_p) =
@@ -66,16 +66,16 @@ L_from_amount1(amount1, sqrt_lo, sqrt_hi, sqrt_p) =
 L = min(L_from_amount0, L_from_amount1)
 ```
 
-## Paso de swap en un solo tick
+## Paso de swap de un único tick
 
-Dentro de un rango de un solo tick el pool se comporta como un CPMM. Dado el `sqrt_p` actual y el `sqrt_target` objetivo:
+Dentro de un único rango de tick, el pool se comporta como un CPMM. Dado `sqrt_p` actual y `sqrt_target` objetivo:
 
 ```
-Δamount0_step = L · (sqrt_target − sqrt_p) / (sqrt_p · sqrt_target)     // si se intercambia por token0
-Δamount1_step = L · (sqrt_target − sqrt_p)                              // si se intercambia por token1
+Δamount0_step = L · (sqrt_target − sqrt_p) / (sqrt_p · sqrt_target)     // al hacer swap por token0
+Δamount1_step = L · (sqrt_target − sqrt_p)                              // al hacer swap por token1
 ```
 
-### Paso con entrada exacta
+### Paso de entrada exacta
 
 Dado `Δin_remaining`:
 
@@ -96,15 +96,15 @@ else:
     Δout            = L · (sqrt_p − sqrt_p')                          // proporcional a Δsqrt
 ```
 
-El swap `0→1` reduce `sqrt_p` (el precio cae al vender token0). Un swap `1→0` lo eleva. Las fórmulas son simétricas con `sqrt_p` y `sqrt_target` intercambiados.
+El swap `0→1` reduce `sqrt_p` (el precio baja al vender token0). Un swap `1→0` lo eleva. Las fórmulas son simétricas con `sqrt_p` y `sqrt_target` intercambiados.
 
-### Paso con salida exacta
+### Paso de salida exacta
 
-Misma estructura, resolviendo para `Δin` en lugar de `Δout`.
+Misma estructura, resolviendo para `Δin` en su lugar.
 
-## Bucle de swap con múltiples ticks
+## Bucle de swap multi-tick
 
-Un swap itera sobre ticks hasta que se agota la entrada o se alcanza el límite de precio:
+Un swap itera sobre ticks hasta que la entrada se agota o se alcanza el límite de precio:
 
 ```
 while Δin_remaining > 0 and sqrt_p != sqrt_price_limit:
@@ -120,22 +120,25 @@ while Δin_remaining > 0 and sqrt_p != sqrt_price_limit:
         // cruzando el tick
         L += next_tick.liquidity_net * direction_sign
         flip_fee_growth_outside(next_tick)
+        match_limit_orders_at_tick(next_tick, ...)        // ver products/clmm/math
         pool.tick_current = next_tick.tick_index
     sqrt_p = sqrt_p'
 ```
 
-Cada `single_step` usa el `L` actual del pool. `L` cambia **solo** al cruzar un tick inicializado. La liquidez entre ticks es constante, lo que hace que las matemáticas del paso sean de forma cerrada.
+Cada `single_step` usa la `L` actual del pool. `L` cambia **solo** al cruzar un tick inicializado. La liquidez entre ticks es constante, que es lo que hace que las matemáticas del paso sean de forma cerrada.
 
-`liquidity_net` en un tick es la suma con signo de las liquididades de posiciones que comienzan en ese tick menos las que terminan allí. Cruzar hacia arriba suma `liquidity_net`; cruzar hacia abajo lo resta.
+`liquidity_net` en un tick es la suma con signo de las liquideces de posiciones que comienzan en ese tick menos las que terminan ahí. Cruzar hacia arriba suma `liquidity_net`; cruzar hacia abajo lo resta.
+
+Cuando el pool tiene órdenes límite abiertas en un tick, el paso de cruce de tick también consume oportunistamente parte de la entrada del swap para llenar esas órdenes (FIFO entre cohortes). El algoritmo de emparejamiento y el recargo de comisión dinámica que puede aplicarse sobre el paso base están documentados en [`products/clmm/math`](/es/products/clmm/math); no cambian las fórmulas de forma cerrada del paso único anteriores.
 
 ## Acumuladores de crecimiento de comisiones
 
-El CLMM rastrea las comisiones por unidad de liquidez activa, por lado, globalmente y por tick:
+El CLMM rastrea comisiones por unidad de liquidez activa, por lado, globalmente y por tick:
 
 ```
-fee_growth_global_0_x64     // Q64.64, monótono
+fee_growth_global_0_x64     // Q64.64, monotone
 fee_growth_global_1_x64
-tick.fee_growth_outside_0_x64   // "comisiones acumuladas mientras este tick estuvo fuera del rango activo"
+tick.fee_growth_outside_0_x64   // "comisiones acumuladas mientras este tick estaba fuera del rango activo"
 tick.fee_growth_outside_1_x64
 ```
 
@@ -146,16 +149,16 @@ step_lp_fee = (Δin · fee_rate) · (1 − protocol_fraction − fund_fraction)
 fee_growth_global += step_lp_fee · 2^64 / L     // solo para el lado de entrada
 ```
 
-(El `fee_growth_global` del otro lado no se mueve en este paso, ya que ningún token de ese lado se pagó como entrada.)
+(El `fee_growth_global` del otro lado no se mueve en este paso, ya que no se pagó ningún token de ese lado como entrada.)
 
-Al cruzar un tick, el programa **voltea** `fee_growth_outside`:
+Al cruzar un tick, el programa **invierte** `fee_growth_outside`:
 
 ```
 tick.fee_growth_outside_0_x64 = fee_growth_global_0_x64 − tick.fee_growth_outside_0_x64
 tick.fee_growth_outside_1_x64 = fee_growth_global_1_x64 − tick.fee_growth_outside_1_x64
 ```
 
-"Outside" (exterior) es relativo a `tick_current`. Cuando `tick_current` está por encima del tick, exterior significa "por debajo". Cuando `tick_current` está por debajo, exterior significa "por encima". El volteo intercambia la interpretación.
+"Outside" es relativo a `tick_current`. Cuando `tick_current` está por encima del tick, outside significa "debajo". Cuando `tick_current` está por debajo, outside significa "encima". La inversión intercambia la interpretación.
 
 ### `fee_growth_inside` para una posición
 
@@ -172,7 +175,7 @@ else:     // la posición está en rango
            − tick_upper.fee_growth_outside
 ```
 
-Las comisiones no cobradas de una posición para el lado `s` del token son:
+Las comisiones no cobradas de una posición para el lado `s` de token son:
 
 ```
 tokens_owed_s += L · (fee_growth_inside_s − fee_growth_inside_last_s) / 2^64
@@ -181,7 +184,7 @@ fee_growth_inside_last_s = fee_growth_inside_s
 
 Esta actualización se ejecuta en cada interacción con la posición (`IncreaseLiquidity`, `DecreaseLiquidity`, `CollectFees`).
 
-## Ejemplo práctico — cruzando un tick
+## Ejemplo práctico — cruzar un tick
 
 Pool (simplificado):
 
@@ -202,19 +205,19 @@ amount_in_to_target = L · (1/sqrt_target − 1/sqrt_p)
                     ≈ 3_009
 ```
 
-3.009 < 10.000, por lo que completamos este paso por completo:
+3,009 < 10,000, así que llenamos este paso completamente:
 
 ```
 Δin_step  = 3_009 / (1 − 0.0025)  = 3_017    // bruto de comisión
 Δout_step = L · (sqrt_p − sqrt_target) ≈ 1_000_000 · 0.00299 ≈ 2_990
 sqrt_p    = 0.99700 · 2^64
 tick_current = −60
-L         = 1_000_000 + (−400_000)  = 600_000         // se cruzó el tick
-fee_growth_outside en tick −60 se voltea
+L         = 1_000_000 + (−400_000)  = 600_000         // cruzamos el tick
+fee_growth_outside en tick −60 se invierte
 Δin_remaining = 10_000 − 3_017 = 6_983
 ```
 
-**Paso 2 — con nuevo `L = 600_000`**:
+**Paso 2 — con nueva `L = 600_000`**:
 
 El siguiente tick inicializado (digamos `tick = −120`) está en `sqrt = 0.99402`. Recalcular `amount_in_to_target`:
 
@@ -226,7 +229,7 @@ amount_in_to_target = 600_000 · (1/0.99402 − 1/0.99700)
 
 Aún menor que `Δin_remaining`. Cruzar de nuevo. Continuar hasta que `Δin_remaining` llegue a cero.
 
-La secuencia completa de `Δout` se acumula en la salida final del swap.
+La secuencia completa de `Δout` se acumula hasta la salida final del swap.
 
 ## Inicialización y guardas de desbordamiento
 
@@ -234,17 +237,17 @@ La secuencia completa de `Δout` se acumula en la salida final del swap.
 - El parámetro `sqrt_price_limit` del usuario debe estar en el mismo intervalo; el programa lo verifica.
 - Los productos de `L · Δsqrt` se calculan en `u256` y luego se desplazan de vuelta a `u128` para evitar desbordamiento.
 
-## Diferencias con Uniswap v3
+## Diferencias respecto a Uniswap v3
 
-- **Oracle.** El `ObservationState` de Raydium almacena un búfer circular `(block_timestamp, tick_cumulative, seconds_per_liquidity_cumulative)`; formato de cable ligeramente diferente al de Uniswap pero con las mismas matemáticas TWAP.
-- **Token-2022.** El CLMM de Raydium soporta mints Token-2022; la variante de comisión de transferencia requiere ajustes adicionales de cantidad pre/post-swap. Ver [`algorithms/token-2022-transfer-fees`](/es/algorithms/token-2022-transfer-fees).
-- **Bitmap de ticks.** Raydium empaqueta el bitmap de ticks inicializados en `[u64; 16]` por pool para un `find_next_initialized_tick` rápido; Uniswap usa un mapeo on-chain por palabra. El tradeoff es entre renta y costo de búsqueda.
-- **Slots de recompensa.** Raydium soporta 3 flujos de recompensas por pool con contadores separados `reward_growth_global_x64`; misma estructura que el acumulador de crecimiento de comisiones.
+- **Oracle.** El `ObservationState` de Raydium almacena un buffer circular `(block_timestamp, tick_cumulative, seconds_per_liquidity_cumulative)`; formato de wire ligeramente distinto al de Uniswap, pero las mismas matemáticas TWAP.
+- **Token-2022.** El CLMM de Raydium soporta mints Token-2022; la variante con transfer-fee requiere ajustes adicionales de cantidad pre/post-swap. Ver [`algorithms/token-2022-transfer-fees`](/es/algorithms/token-2022-transfer-fees).
+- **Bitmap de ticks.** Raydium empaqueta el bitmap de ticks inicializados en `[u64; 16]` por pool para un `find_next_initialized_tick` rápido; Uniswap usa un mapping on-chain por word. La compensación es coste de renta vs coste de búsqueda.
+- **Slots de recompensas.** Raydium soporta 3 flujos de recompensas por pool con contadores `reward_growth_global_x64` separados; misma estructura que el acumulador de crecimiento de comisiones.
 
 ## Referencias
 
-- [`products/clmm/math`](/es/products/clmm/math) — la implementación on-chain y un ejemplo práctico con los campos reales de la estructura CLMM.
-- [`products/clmm/ticks-and-positions`](/es/products/clmm/ticks-and-positions) — retícula de ticks, `liquidity_net`/`gross`, semántica de rango activo.
+- [`products/clmm/math`](/es/products/clmm/math) — la implementación on-chain y ejemplo práctico con los campos reales de los structs del CLMM.
+- [`products/clmm/ticks-and-positions`](/es/products/clmm/ticks-and-positions) — cuadrícula de ticks, `liquidity_net`/`gross`, semántica de rango activo.
 - [`products/clmm/fees`](/es/products/clmm/fees) — el acumulador de crecimiento de comisiones en acción.
 
 Fuentes:

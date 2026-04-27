@@ -1,6 +1,6 @@
 ---
 title: "集中流動性の数学"
-description: "sqrt-price 表現、流動性から数量への変換式、単一ティック・複数ティックのスワップステップ、手数料成長の会計処理 — Raydium CLMM の数学的基盤。"
+description: "sqrt-price 表現、流動性から金額への変換式、単一ティックおよび複数ティックのスワップステップ、手数料成長の集計 — Raydium CLMM の背後にある数学。"
 ---
 
 <Info>
@@ -10,50 +10,50 @@ description: "sqrt-price 表現、流動性から数量への変換式、単一�
 </Info>
 
 <Info>
-  このページは CLMM の導出をまとめたものです。オンチェーン実装については [`products/clmm/math`](/ja/products/clmm/math)（このページを参照）、および [`products/clmm/ticks-and-positions`](/ja/products/clmm/ticks-and-positions)（ティックラティスの動機を説明）を参照してください。
+  このページは CLMM の導出をまとめたものです。オンチェーンの実装については [`products/clmm/math`](/ja/products/clmm/math)（このページを参照）および [`products/clmm/ticks-and-positions`](/ja/products/clmm/ticks-and-positions)（ティック格子の動機付け）を参照してください。
 </Info>
 
 ## なぜ price ではなく sqrt-price なのか
 
-Uniswap v3 系の CLMM では、価格をその平方根として表現し、固定小数点 `Q64.64` 形式で保存します：
+Uniswap v3 系の CLMM は価格をその平方根で表現し、固定小数点 `Q64.64` に格納します:
 
 ```
 sqrt_price_x64 = floor(sqrt(price) · 2^64)
 ```
 
-3 つの理由：
+3つの理由があります:
 
-1. **線形な流動性計算。** ある価格範囲における token0 または token1 の量は、`price` ではなく `sqrt_price` の線形関数となります。`sqrt_price` を保存することで、スワップステップが平方根を計算せずに線形式を評価できます。
-2. **オーバーフロー制御。** `sqrt_price · L` は合理的なパラメータすべてにおいて `u256` に収まりますが、`price · L` はずっと早くオーバーフローする可能性があります。
-3. **ティック計算が均一。** ティックは `1.0001^i` で定義されているため、`sqrt(price) = 1.00005^i` も厳密に 1.00005 の累乗のラダーとなります。各ティッククロスは `sqrt_price_x64` 空間での小さな乗算に対応します。
+1. **線形な流動性の数学。** ある価格範囲内のトークン0またはトークン1の量は、`price` ではなく `sqrt_price` の線形関数になります。`sqrt_price` を格納することで、スワップステップは平方根を計算せずにこれらの線形式を評価できます。
+2. **オーバーフロー制御。** `sqrt_price · L` は合理的なすべてのパラメータで `u256` に収まります。一方、`price · L`ははるかに早くオーバーフローする可能性があります。
+3. **ティック演算が均一。** ティックは `1.0001^i` として定義されるため、`sqrt(price) = 1.00005^i` も 1.00005 の累乗の格子上にあります。各ティック越えは `sqrt_price_x64` 空間での小さな乗算に変換されます。
 
-price と sqrt-price は一対一対応であり、変換式は `price = (sqrt_price_x64 / 2^64)^2` です。
+price と sqrt-price は一対一対応しており、変換式は `price = (sqrt_price_x64 / 2^64)^2` です。
 
-## ティックラティス
+## ティック格子
 
-価格はグリッド上に離散化されます：
+価格はグリッド上に離散化されます:
 
 ```
 price(tick_i) = 1.0001^i
 ```
 
-`tick_i` は `i32` 型です。使用可能な範囲は `[MIN_TICK, MAX_TICK] = [−443636, 443636]` で、価格範囲はおよそ `[2^−128, 2^128]` です。各プールの `tick_spacing` は手数料ティアによって決まります：タイトなペア（例：ステーブルコイン 0.01% ティアはスペーシング 1）には小さなスペーシング、ボラティリティの高いペア（0.25% ティアはスペーシング 60、1% ティアはスペーシング 200）には大きなスペーシングが使われます。
+`tick_i` は `i32` です。有効範囲は `[MIN_TICK, MAX_TICK] = [−443636, 443636]` で、おおよそ `[2^−128, 2^128]` の価格範囲を与えます。各プールの `tick_spacing` はその手数料ティアによって設定されます: タイトなペア向けには小さいスペーシング（例: ステーブルコイン 0.01% ティアはスペーシング 1）、ボラティリティの高いペアには大きいスペーシング（0.25% ティアは 60、1% ティアは 200）。
 
-ポジションの `tick_lower` と `tick_upper` は `tick_spacing` に揃えられている必要があります。プールのアクティブティック（そこで流動性が開始または終了するティック）のみが、スワップステップで考慮されます。
+ポジションは `tick_lower` と `tick_upper` が `tick_spacing` に整列している必要があります。プールのアクティブなティック（流動性がそこで開始または終了するティック）のみが、スワップステップが考慮するティックです。
 
-## 流動性から数量への変換
+## 流動性から金額への変換
 
-流動性 `L` と価格範囲 `[sqrt_lo, sqrt_hi]`（すべて `sqrt_price` の値）を持つポジションについて：
+流動性 `L`、価格範囲 `[sqrt_lo, sqrt_hi]`（すべて `sqrt_price` の値）を持つポジションについて:
 
-| プール状態 | token0 の量 | token1 の量 |
-|------------|-------------|-------------|
-| 価格が範囲外（上）`sqrt_p ≥ sqrt_hi` | 0 | `L · (sqrt_hi − sqrt_lo)` |
+| プールの状態 | トークン0の量 | トークン1の量 |
+|------------|----------------|----------------|
+| 価格が範囲より上 (`sqrt_p ≥ sqrt_hi`) | 0 | `L · (sqrt_hi − sqrt_lo)` |
 | 価格が範囲内 | `L · (sqrt_hi − sqrt_p) / (sqrt_p · sqrt_hi)` | `L · (sqrt_p − sqrt_lo)` |
-| 価格が範囲外（下）`sqrt_p ≤ sqrt_lo` | `L · (sqrt_hi − sqrt_lo) / (sqrt_lo · sqrt_hi)` | 0 |
+| 価格が範囲より下 (`sqrt_p ≤ sqrt_lo`) | `L · (sqrt_hi − sqrt_lo) / (sqrt_lo · sqrt_hi)` | 0 |
 
-導出：CPMM の不変式をローカルで微分します。単一のティック範囲内では、ポジションは仮想リザーブ `(x_v, y_v)` を持つ CPMM として振る舞い、プールの現在の `(sqrt_p, L)` が `L = sqrt(x_v · y_v)` と整合するように選ばれます。`sqrt_p` から範囲境界まで積分すると、上記の量が得られます。
+導出: CPMM 不変量をローカルで微分します。単一のティック範囲内では、ポジションは仮想リザーブ `(x_v, y_v)` を持つ CPMM として振る舞います。これらは、プールの現在の `(sqrt_p, L)` が `L = sqrt(x_v · y_v)` と整合するように選ばれます。`sqrt_p` から範囲境界まで積分すると、上記の金額が得られます。
 
-**逆変換式**（特定の `amount0` または `amount1` に対してポジションをミントする際に使用）：
+**逆算式**（与えられた `amount0` または `amount1` に対してポジションをミントする際に使用）:
 
 ```
 L_from_amount0(amount0, sqrt_lo, sqrt_hi, sqrt_p) =
@@ -62,25 +62,25 @@ L_from_amount0(amount0, sqrt_lo, sqrt_hi, sqrt_p) =
 L_from_amount1(amount1, sqrt_lo, sqrt_hi, sqrt_p) =
     amount1 / (sqrt_p − sqrt_lo)
 
-// レンジ内ポジションへの対称的な預け入れには、最小値を取る。
+// 範囲内ポジションへの対称的な入金の場合、最小値を取る。
 L = min(L_from_amount0, L_from_amount1)
 ```
 
 ## 単一ティックスワップステップ
 
-単一のティック範囲内では、プールは CPMM として振る舞います。現在の `sqrt_p` とターゲット `sqrt_target` が与えられた場合：
+単一のティック範囲内では、プールは CPMM として振る舞います。現在の `sqrt_p` とターゲット `sqrt_target` が与えられると:
 
 ```
-Δamount0_step = L · (sqrt_target − sqrt_p) / (sqrt_p · sqrt_target)     // token0 にスワップする場合
-Δamount1_step = L · (sqrt_target − sqrt_p)                              // token1 にスワップする場合
+Δamount0_step = L · (sqrt_target − sqrt_p) / (sqrt_p · sqrt_target)     // トークン0を受け取るスワップの場合
+Δamount1_step = L · (sqrt_target − sqrt_p)                              // トークン1を受け取るスワップの場合
 ```
 
-### 厳密入力ステップ
+### 正確な入力ステップ
 
-`Δin_remaining` が与えられた場合：
+`Δin_remaining` が与えられると:
 
 ```
-// ティック境界まで埋めた場合の候補となる新しい sqrt_p：
+// ティック境界まで全部埋めた場合の候補新 sqrt_p:
 sqrt_after_full = sqrt_target
 amount_to_full  = Δamount_in_to_reach(sqrt_p → sqrt_target)
 
@@ -90,21 +90,21 @@ if Δin_remaining ≥ amount_to_full:
     Δin_consumed    = amount_to_full
     Δout            = amount_out_at_boundary
 else:
-    // 境界を越えない；終端の sqrt_p を求める
+    // 越えない; 終端 sqrt_p を解く
     sqrt_p'         = L · sqrt_p / (L + Δin_remaining · sqrt_p)      // 0→1 スワップの場合
     Δin_consumed    = Δin_remaining
     Δout            = L · (sqrt_p − sqrt_p')                          // Δsqrt に比例
 ```
 
-`0→1` スワップは `sqrt_p` を下げます（token0 を売ると価格が下落）。`1→0` スワップは上げます。`sqrt_p` と `sqrt_target` を入れ替えると、式は対称になります。
+`0→1` スワップは `sqrt_p` を下げます（トークン0を売り込むにつれて価格が下落）。`1→0` スワップは上げます。式は `sqrt_p` と `sqrt_target` を入れ替えると対称です。
 
-### 厳密出力ステップ
+### 正確な出力ステップ
 
-同じ構造で、`Δin` を代わりに求めます。
+同じ構造で、代わりに `Δin` を解きます。
 
 ## 複数ティックスワップループ
 
-スワップは、入力が枯渇するか価格制限に達するまでティックを繰り返します：
+スワップは入力が尽きるか価格制限に達するまでティックを繰り返します:
 
 ```
 while Δin_remaining > 0 and sqrt_p != sqrt_price_limit:
@@ -117,83 +117,86 @@ while Δin_remaining > 0 and sqrt_p != sqrt_price_limit:
     accumulated_out += Δout
 
     if sqrt_p' == next_tick.sqrt_price:
-        // ティックをクロスする
+        // ティックを越える
         L += next_tick.liquidity_net * direction_sign
         flip_fee_growth_outside(next_tick)
+        match_limit_orders_at_tick(next_tick, ...)        // products/clmm/math を参照
         pool.tick_current = next_tick.tick_index
     sqrt_p = sqrt_p'
 ```
 
-各 `single_step` はプールの現在の `L` を使用します。`L` は初期化済みのティックをクロスする**場合のみ**変化します。ティック間の流動性は一定であり、それがステップ計算を閉形式にする理由です。
+各 `single_step` はプールの現在の `L` を使用します。`L` は初期化済みティックを越えたときにのみ変化します。ティック間の流動性は一定であり、これによりステップ演算が閉形式になります。
 
-あるティックにおける `liquidity_net` は、そのティックで始まるポジションの流動性の合計から、そこで終わるポジションの流動性を引いた符号付きの値です。上方クロスは `liquidity_net` を加算し、下方クロスは減算します。
+ティックの `liquidity_net` は、そのティックで始まるポジション流動性の合計からそこで終わるものを引いた符号付きの値です。上向きの越えは `liquidity_net` を加算し、下向きの越えは減算します。
+
+プールがティックでオープンな指値注文を持つ場合、クロスティックステップはスワップ入力の一部を機会的に消費して注文を埋めます（コホート全体で FIFO）。マッチングアルゴリズムと基本ステップに加えて適用される可能性のある動的手数料加算は [`products/clmm/math`](/ja/products/clmm/math) に記載されており、上記の閉形式単一ステップ式は変更されません。
 
 ## 手数料成長アキュムレータ
 
-CLMM は、アクティブな流動性の単位あたり、各サイドについて、グローバルおよびティックごとに手数料を追跡します：
+CLMM はアクティブな流動性単位あたり、サイドごとに、グローバルおよびティックごとに手数料を追跡します:
 
 ```
-fee_growth_global_0_x64     // Q64.64、単調増加
+fee_growth_global_0_x64     // Q64.64, 単調増加
 fee_growth_global_1_x64
-tick.fee_growth_outside_0_x64   // "このティックがアクティブレンジ外にある間に発生した手数料"
+tick.fee_growth_outside_0_x64   // "このティックがアクティブ範囲の外側にあった間に発生した手数料"
 tick.fee_growth_outside_1_x64
 ```
 
-各 `single_step` で：
+各 `single_step` で:
 
 ```
 step_lp_fee = (Δin · fee_rate) · (1 − protocol_fraction − fund_fraction)
 fee_growth_global += step_lp_fee · 2^64 / L     // 入力側のみ
 ```
 
-（もう一方のサイドの `fee_growth_global` は、そのサイドのトークンが入力として支払われていないため、このステップでは変化しません。）
+（このステップでは他側の `fee_growth_global` は動きません。その側のトークンは入力として支払われていないため。）
 
-ティックをクロスする際、プログラムは `fee_growth_outside` を**反転**させます：
+ティックを越えるとき、プログラムは `fee_growth_outside` を**反転**させます:
 
 ```
 tick.fee_growth_outside_0_x64 = fee_growth_global_0_x64 − tick.fee_growth_outside_0_x64
 tick.fee_growth_outside_1_x64 = fee_growth_global_1_x64 − tick.fee_growth_outside_1_x64
 ```
 
-「outside（外側）」は `tick_current` を基準とします。`tick_current` がそのティックより上にある場合、outside は「下側」を意味します。`tick_current` が下にある場合、outside は「上側」を意味します。反転はその解釈を入れ替えます。
+「外側」は `tick_current` に対する相対的な概念です。`tick_current` がティックより上にある場合、外側は「下」を意味します。`tick_current` がティックより下にある場合、外側は「上」を意味します。反転によって解釈が入れ替わります。
 
 ### ポジションの `fee_growth_inside`
 
-ポジション `[tick_lower, tick_upper]` と現在の `tick_current` が与えられた場合：
+ポジション `[tick_lower, tick_upper]` と現在の `tick_current` が与えられると:
 
 ```
 if tick_current >= tick_upper:
     inside = tick_lower.fee_growth_outside − tick_upper.fee_growth_outside
 else if tick_current < tick_lower:
     inside = tick_upper.fee_growth_outside − tick_lower.fee_growth_outside
-else:     // ポジションがレンジ内
+else:     // ポジションが範囲内
     inside = fee_growth_global
            − tick_lower.fee_growth_outside
            − tick_upper.fee_growth_outside
 ```
 
-トークンサイド `s` に対するポジションの未回収手数料は：
+トークンサイド `s` に対するポジションの未収手数料は:
 
 ```
 tokens_owed_s += L · (fee_growth_inside_s − fee_growth_inside_last_s) / 2^64
 fee_growth_inside_last_s = fee_growth_inside_s
 ```
 
-この更新はポジションへのすべてのインタラクション（`IncreaseLiquidity`、`DecreaseLiquidity`、`CollectFees`）で実行されます。
+この更新はポジションへのすべての操作（`IncreaseLiquidity`、`DecreaseLiquidity`、`CollectFees`）で実行されます。
 
-## 計算例 — 1 つのティックをクロスする場合
+## 計算例 — 1つのティックを越える
 
-プール（簡略化）：
+プール（簡略化）:
 
 - `sqrt_p_x64 = 2^64 · 1.0 = 2^64`（price = 1.0）
 - `L = 1_000_000`
 - `tick_current = 0`
-- 直下の初期化済みティック：`tick = −60`、`sqrt_price = 1.0001^(−30) ≈ 0.99700`、`liquidity_net = −400_000`（このティックはポジションを終端するため、下方クロスで 400k を除去）
-- 手数料率：0.25%
+- 下方の次の初期化済みティック: `tick = −60`、`sqrt_price = 1.0001^(−30) ≈ 0.99700`、`liquidity_net = −400_000`（このティックはポジションを終了するため、下向きの越えで 400k を削除）
+- 手数料率: 0.25%
 
-スワップ：`Δin = 10_000` token0、方向 = 0→1。
+スワップ: `Δin = 10_000` トークン0、方向 = 0→1。
 
-**ステップ 1 — `sqrt_target = 0.99700 · 2^64` まで**：
+**ステップ1 — `sqrt_target = 0.99700 · 2^64` まで**:
 
 ```
 amount_in_to_target = L · (1/sqrt_target − 1/sqrt_p)
@@ -202,21 +205,21 @@ amount_in_to_target = L · (1/sqrt_target − 1/sqrt_p)
                     ≈ 3_009
 ```
 
-3,009 < 10,000 なので、このステップを完全に埋めます：
+3,009 < 10,000 なので、このステップを完全に埋めます:
 
 ```
 Δin_step  = 3_009 / (1 − 0.0025)  = 3_017    // 手数料込みのグロス
 Δout_step = L · (sqrt_p − sqrt_target) ≈ 1_000_000 · 0.00299 ≈ 2_990
 sqrt_p    = 0.99700 · 2^64
 tick_current = −60
-L         = 1_000_000 + (−400_000)  = 600_000         // ティックをクロス
-tick −60 の fee_growth_outside を反転
+L         = 1_000_000 + (−400_000)  = 600_000         // ティックを越えた
+tick −60 の fee_growth_outside が反転される
 Δin_remaining = 10_000 − 3_017 = 6_983
 ```
 
-**ステップ 2 — 新しい `L = 600_000` で**：
+**ステップ2 — 新しい `L = 600_000` で**:
 
-次の初期化済みティック（例：`tick = −120`）は `sqrt = 0.99402` にあります。`amount_in_to_target` を再計算：
+次の初期化済みティック（例: `tick = −120`）は `sqrt = 0.99402` にあります。`amount_in_to_target` を再計算します:
 
 ```
 amount_in_to_target = 600_000 · (1/0.99402 − 1/0.99700)
@@ -224,30 +227,30 @@ amount_in_to_target = 600_000 · (1/0.99402 − 1/0.99700)
                     ≈ 1_806
 ```
 
-それでも `Δin_remaining` より小さいので、再びクロスします。`Δin_remaining` がゼロになるまで続けます。
+まだ `Δin_remaining` より小さいです。再び越えます。`Δin_remaining` がゼロになるまで続けます。
 
-`Δout` の全シーケンスが累積されて最終的なスワップ出力となります。
+`Δout` の全シーケンスを累積すると最終スワップ出力になります。
 
-## 初期化とオーバーフロー対策
+## 初期化とオーバーフローガード
 
-- `MIN_SQRT_PRICE_X64` と `MAX_SQRT_PRICE_X64` は `tick = ±443636` に対応します。`sqrt_p` がこの範囲外に押し出されるようなスワップはリバートします。
-- ユーザーの `sqrt_price_limit` パラメータは同じ区間内に収まっている必要があり、プログラムが確認します。
+- `MIN_SQRT_PRICE_X64` と `MAX_SQRT_PRICE_X64` は `tick = ±443636` に対応します。`sqrt_p` をこの範囲外に押し出すスワップはリバートします。
+- ユーザーの `sqrt_price_limit` パラメータは同じ区間内にある必要があります。プログラムはこれをチェックします。
 - `L · Δsqrt` の積は `u256` で計算され、オーバーフローを避けるために `u128` にシフトバックされます。
 
 ## Uniswap v3 との違い
 
-- **オラクル。** Raydium の `ObservationState` は `(block_timestamp, tick_cumulative, seconds_per_liquidity_cumulative)` のリングバッファを保存します。Uniswap とはワイヤーフォーマットが若干異なりますが、TWAP の計算は同じです。
-- **Token-2022。** Raydium CLMM は Token-2022 のミントをサポートします。転送手数料バリアントでは、追加のスワップ前後の金額調整が必要です。[`algorithms/token-2022-transfer-fees`](/ja/algorithms/token-2022-transfer-fees) を参照してください。
-- **ティックビットマップ。** Raydium は初期化済みティックのビットマップをプールごとに `[u64; 16]` にパックし、高速な `find_next_initialized_tick` を実現します。Uniswap はワードごとのオンチェーンマッピングを使用します。トレードオフはレント（家賃）対ルックアップコストです。
-- **リワードスロット。** Raydium はプールごとに 3 つのリワードストリームをサポートし、それぞれに `reward_growth_global_x64` カウンターがあります。手数料成長アキュムレータと同じ構造です。
+- **Oracle。** Raydium の `ObservationState` は `(block_timestamp, tick_cumulative, seconds_per_liquidity_cumulative)` のリングバッファを格納します。Uniswap とはワイヤーフォーマットがわずかに異なりますが、TWAP の数学は同じです。
+- **Token-2022。** Raydium CLMM は Token-2022 ミントをサポートします。転送手数料のバリアントでは、スワップ前後の追加的な金額調整が必要です。[`algorithms/token-2022-transfer-fees`](/ja/algorithms/token-2022-transfer-fees) を参照してください。
+- **ティックビットマップ。** Raydium は初期化済みティックビットマップをプールごとに `[u64; 16]` にパックして `find_next_initialized_tick` を高速化します。Uniswap はワードごとのオンチェーンマッピングを使用します。トレードオフはレント対ルックアップコストです。
+- **報酬スロット。** Raydium はプールごとに 3 つの報酬ストリームをサポートし、個別の `reward_growth_global_x64` カウンターを持ちます。構造は手数料成長アキュムレータと同じです。
 
-## 参考リンク
+## 関連リンク
 
 - [`products/clmm/math`](/ja/products/clmm/math) — オンチェーン実装と実際の CLMM 構造体フィールドを使った計算例。
-- [`products/clmm/ticks-and-positions`](/ja/products/clmm/ticks-and-positions) — ティックラティス、`liquidity_net`/`gross`、アクティブレンジのセマンティクス。
-- [`products/clmm/fees`](/ja/products/clmm/fees) — 手数料成長アキュムレータの実際の動作。
+- [`products/clmm/ticks-and-positions`](/ja/products/clmm/ticks-and-positions) — ティック格子、`liquidity_net`/`gross`、アクティブ範囲のセマンティクス。
+- [`products/clmm/fees`](/ja/products/clmm/fees) — 実際の手数料成長アキュムレータ。
 
-出典：
+参考資料:
 
-- Uniswap v3 ホワイトペーパー（sqrt-price 数学の正規導出）。
+- Uniswap v3 ホワイトペーパー（sqrt-price 数学の標準的な導出）。
 - Raydium CLMM プログラムソース。

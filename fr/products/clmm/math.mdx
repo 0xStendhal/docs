@@ -1,6 +1,6 @@
 ---
 title: "Mathématiques du CLMM"
-description: "Représentation sqrt-price, liquidité ↔ montants de tokens, étape de swap sur un tick, itération multi-tick et comptabilisation des frais."
+description: "Représentation sqrt-price, conversions liquidité ↔ montants de tokens, étape de swap sur un tick unique, itération multi-ticks et comptabilité de la croissance des frais."
 ---
 
 <Info>
@@ -10,18 +10,18 @@ description: "Représentation sqrt-price, liquidité ↔ montants de tokens, ét
 </Info>
 
 <Info>
-  Cette page est opérationnelle : elle donne les formules, les conventions en virgule fixe et le déroulement utilisés par le programme CLMM. Pour comprendre le raisonnement derrière la courbe de liquidité concentrée elle-même — pourquoi `L = sqrt(x · y)` est important — consultez [`algorithms/clmm-math`](/fr/algorithms/clmm-math). Cette page suppose que vous avez lu ce document.
+  Cette page est opérationnelle : elle donne les formules, les conventions à virgule fixe et le déroulement pas à pas utilisés par le programme CLMM. Pour le raisonnement sous-jacent à la courbe de liquidité concentrée elle-même — pourquoi `L = sqrt(x · y)` est important — voir [`algorithms/clmm-math`](/fr/algorithms/clmm-math). Cette page suppose que vous avez lu ce document.
 </Info>
 
 ## Représentation sqrt-price
 
-Le CLMM stocke le prix sous la forme `sqrt_price_x64` — la racine carrée du prix token1-par-token0, en tant que nombre en virgule fixe Q64.64 :
+Le CLMM stocke le prix sous la forme `sqrt_price_x64` — la racine carrée du prix token1-par-token0, en tant que nombre à virgule fixe Q64.64 :
 
 $$
 \text{sqrt\_price\_x64} = \lfloor \sqrt{p} \cdot 2^{64} \rfloor
 $$
 
-où `p = token1_amount / token0_amount`. Travailler en `sqrt` plutôt qu'en `p` linéarise les calculs du swap (les deltas de montants de tokens deviennent linéaires en `Δsqrt_price`), et la virgule fixe `x64` préserve la précision à travers des swaps sur de nombreux ticks.
+où `p = token1_amount / token0_amount`. Travailler en `sqrt` plutôt qu'en `p` linéarise le calcul du swap (les deltas de montants de tokens deviennent linéaires en `Δsqrt_price`), et la virgule fixe `x64` préserve la précision sur des swaps couvrant de nombreux ticks.
 
 La conversion tick ↔ sqrt-price est précalculée via une approximation logarithmique `bit-by-bit` :
 
@@ -29,21 +29,21 @@ $$
 \text{sqrt\_price\_x64}(t) \approx 2^{64} \cdot (1.0001)^{t/2}
 $$
 
-implémentée sous forme d'exponentiation par table de recherche dans `tick_math::get_sqrt_price_at_tick`.
+implémentée sous forme d'exponentiation par table de correspondance dans `tick_math::get_sqrt_price_at_tick`.
 
 ## La liquidité comme unité canonique
 
 Dans un intervalle `[sqrt_a, sqrt_b]` (avec `sqrt_a < sqrt_b`), une position de **liquidité `L`** correspond aux montants de tokens suivants. Soit `sqrt_c = sqrt_price_x64` le prix actuel du pool.
 
 | Cas | `amount0` | `amount1` |
-|-----|-----------|-----------|
-| `sqrt_c <= sqrt_a` (prix du pool en dessous de l'intervalle) | `L · (sqrt_b - sqrt_a) / (sqrt_a · sqrt_b)` | `0` |
-| `sqrt_a < sqrt_c < sqrt_b` (dans l'intervalle) | `L · (sqrt_b - sqrt_c) / (sqrt_c · sqrt_b)` | `L · (sqrt_c - sqrt_a)` |
-| `sqrt_c >= sqrt_b` (prix du pool au-dessus de l'intervalle) | `0` | `L · (sqrt_b - sqrt_a)` |
+|------|-----------|-----------|
+| `sqrt_c <= sqrt_a` (prix du pool sous la plage) | `L · (sqrt_b - sqrt_a) / (sqrt_a · sqrt_b)` | `0` |
+| `sqrt_a < sqrt_c < sqrt_b` (dans la plage) | `L · (sqrt_b - sqrt_c) / (sqrt_c · sqrt_b)` | `L · (sqrt_c - sqrt_a)` |
+| `sqrt_c >= sqrt_b` (prix du pool au-dessus de la plage) | `0` | `L · (sqrt_b - sqrt_a)` |
 
-Ces trois identités découlent de l'invariant `x = L / sqrt_p`, `y = L · sqrt_p` que satisfait la liquidité concentrée à l'intérieur d'un intervalle.
+Les trois identités découlent de l'invariant `x = L / sqrt_p`, `y = L · sqrt_p` que satisfait la liquidité concentrée à l'intérieur d'une plage.
 
-Les intégrateurs ont généralement besoin de l'inverse : étant donné un dépôt de `amount0` / `amount1`, calculer la `L` maximale qui tient dans l'intervalle. La méthode `LiquidityMath.getLiquidityFromTokenAmounts` du SDK effectue ce calcul. La formule pour le cas dans l'intervalle :
+Les intégrateurs ont généralement besoin de l'inverse : étant donné un dépôt de `amount0` / `amount1`, calculer la valeur maximale de `L` qui tient dans la plage. La méthode `LiquidityMath.getLiquidityFromTokenAmounts` du SDK effectue ce calcul. La formule pour le cas dans la plage :
 
 $$
 L_0 = \text{amount0} \cdot \frac{\text{sqrt\_c} \cdot \text{sqrt\_b}}{\text{sqrt\_b} - \text{sqrt\_c}},
@@ -53,11 +53,11 @@ L_1 = \frac{\text{amount1}}{\text{sqrt\_c} - \text{sqrt\_a}},
 L = \min(L_0, L_1)
 $$
 
-Le côté contraignant détermine le ratio réellement consommé ; l'autre côté peut avoir un reliquat.
+Le côté qui est contraignant détermine le ratio effectivement consommé ; l'autre côté peut avoir un reliquat.
 
-## Étape de swap sur un tick
+## Étape de swap sur un tick unique
 
-Un swap se déroule en **étapes**. Chaque étape soit (a) consomme toute l'entrée disponible dans l'intervalle de tick courant sans franchir un tick, soit (b) déplace le prix exactement jusqu'au prochain tick initialisé.
+Un swap se déroule en **étapes**. Chaque étape soit (a) consomme toute l'entrée disponible dans la plage du tick courant sans franchir de tick, soit (b) déplace le prix exactement jusqu'au prochain tick initialisé.
 
 Étant donné l'état courant `(sqrt_c, L)` et un swap **vers le haut** (token0 en entrée, token1 en sortie, `sqrt_price` augmente), la distance jusqu'au prochain tick initialisé est `sqrt_t`. Dans ce micro-intervalle, la relation entre l'entrée et le prix est :
 
@@ -72,9 +72,9 @@ $$
 \Delta\text{amount1} = L \cdot (\text{sqrt\_t} - \text{sqrt\_c})
 $$
 
-Le programme effectue l'une de deux choses :
+Le programme effectue l'une des deux actions suivantes :
 
-- **L'intégralité de l'entrée tient-elle ?** Si l'entrée restante (après frais) est inférieure à `Δamount0` pour atteindre `sqrt_t`, résoudre exactement pour le nouveau `sqrt_c'` :
+- **L'entrée entière tient-elle ?** Si l'entrée restante (après frais) est inférieure à `Δamount0` pour atteindre `sqrt_t`, résoudre pour le nouveau `sqrt_c'` de manière exacte :
 
   $$
   \text{sqrt\_c}' = \frac{L \cdot \text{sqrt\_c}}{L + \Delta\text{input} \cdot \text{sqrt\_c}}
@@ -84,9 +84,9 @@ Le programme effectue l'une de deux choses :
 
 - **L'entrée dépasse `Δamount0` ?** Poser `sqrt_c' = sqrt_t`, franchir le tick (appliquer `liquidity_net`), décrémenter l'entrée restante de `Δamount0`, incrémenter la sortie de `Δamount1`, et répéter.
 
-Pour la direction opposée (`token1 → token0`, prix descendant), les formules ont `sqrt_c` et `sqrt_t` échangés et l'inversion dans l'autre slot.
+Pour la direction opposée (`token1 → token0`, prix qui descend), les formules ont `sqrt_c` et `sqrt_t` échangés et l'inversion dans l'autre slot.
 
-L'implémentation Rust complète se trouve dans `raydium-clmm/programs/amm/src/libraries/swap_math.rs`. La logique correspond point par point à `SwapMath.computeSwapStep` d'Uniswap v3.
+L'implémentation Rust complète se trouve dans `raydium-clmm/programs/amm/src/libraries/swap_math.rs`. La logique correspond exactement à `SwapMath.computeSwapStep` de Uniswap v3.
 
 ## Frais à chaque étape
 
@@ -100,19 +100,19 @@ fund_portion     = floor(step_fee_amount * fund_fee_rate     / 1_000_000)
 lp_portion       = step_fee_amount - protocol_portion - fund_portion
 ```
 
-La part LP est répartie sur la liquidité actuellement dans l'intervalle en mettant à jour l'accumulateur global de croissance des frais :
+La part des LP est répartie entre la liquidité actuellement dans la plage en mettant à jour l'accumulateur global de croissance des frais :
 
 $$
 \text{fee\_growth\_global}_{\text{in}} \mathrel{+}= \text{lp\_portion} \cdot \frac{2^{64}}{L}
 $$
 
-— c'est-à-dire qu'il est exprimé en *frais par unité de liquidité*, Q64.64, de sorte qu'une position de taille `L_i` qui est restée dans l'intervalle pendant ce swap lira ultérieurement `L_i · Δfee_growth_global / 2^{64}` tokens dus.
+— c'est-à-dire qu'il est exprimé en *frais par unité de liquidité*, Q64.64, de sorte qu'une position de taille `L_i` qui est restée dans la plage pendant ce swap lira ensuite `L_i · Δfee_growth_global / 2^{64}` de tokens dus.
 
-Les parts du protocole et du fonds s'accumulent respectivement dans `PoolState.protocol_fees_token_{0,1}` et `PoolState.fund_fees_token_{0,1}`, identique au CPMM. Elles sont collectées par `CollectProtocolFee` / `CollectFundFee`.
+Les parts du protocole et du fonds s'accumulent respectivement dans `PoolState.protocol_fees_token_{0,1}` et `PoolState.fund_fees_token_{0,1}`, de manière identique au CPMM. Elles sont collectées par `CollectProtocolFee` / `CollectFundFee`.
 
 ## Croissance des frais à l'extérieur et à l'intérieur
 
-La partie délicate de la comptabilisation des frais du CLMM : une position perçoit des frais uniquement lorsque le prix du pool est **à l'intérieur** de son intervalle. Le pool suit les frais cumulés globalement ; la position doit connaître les frais cumulés *pendant qu'elle est dans son intervalle spécifique*.
+La partie délicate de la comptabilité des frais du CLMM : une position ne gagne des frais que lorsque le prix du pool est **à l'intérieur** de sa plage. Le pool suit les frais cumulés globalement ; la position doit connaître les frais cumulés *pendant qu'elle se trouve dans sa plage spécifique*.
 
 La solution est un accumulateur **basé sur les ticks**. Chaque tick stocke :
 
@@ -123,7 +123,7 @@ fee_growth_outside_1_x64
 
 Au moment de l'initialisation du tick :
 
-- Si le prix du pool est **au-dessus** de ce tick (`tick_current >= this_tick`), `fee_growth_outside = fee_growth_global`. (Tout ce qui a été perçu jusqu'ici est « à l'extérieur » — c'est-à-dire en dessous — de ce tick, par rapport au prix courant.)
+- Si le prix du pool est **au-dessus** de ce tick (`tick_current >= this_tick`), `fee_growth_outside = fee_growth_global`. (Tout ce qui a été gagné jusqu'à présent est « en dehors » — c'est-à-dire en dessous — de ce tick, par rapport au prix courant.)
 - Sinon `fee_growth_outside = 0`.
 
 Lorsque le prix franchit un tick, le programme **inverse** le `fee_growth_outside` de ce tick :
@@ -132,9 +132,9 @@ $$
 \text{fee\_growth\_outside} \gets \text{fee\_growth\_global} - \text{fee\_growth\_outside}
 $$
 
-L'invariant préservé : pour tout tick `t`, `fee_growth_outside(t)` est égal aux frais qui ont été perçus lorsque `tick_current` se trouvait de l'autre côté de `t`.
+L'invariant préservé : pour tout tick `t`, `fee_growth_outside(t)` est égal aux frais accumulés pendant que `tick_current` était de l'autre côté de `t`.
 
-**La croissance des frais à l'intérieur d'un intervalle `[tick_lower, tick_upper]`** est ensuite calculée ainsi :
+**La croissance des frais à l'intérieur d'une plage `[tick_lower, tick_upper]`** est ensuite dérivée :
 
 ```
 if tick_current >= tick_upper:
@@ -152,28 +152,28 @@ fee_growth_inside = fee_growth_global - fee_growth_below - fee_growth_above
 
 Il s'agit de la formule de croissance des frais d'Uniswap v3, inchangée.
 
-## Ce qu'une position stocke et ce qu'elle lit
+## Ce que stocke une position et ce qu'elle lit
 
-Un `PersonalPositionState` stocke `fee_growth_inside_0_last_x64` et `fee_growth_inside_1_last_x64` : les valeurs de `fee_growth_inside` lors du dernier accès à la position.
+Un `PersonalPositionState` stocke `fee_growth_inside_0_last_x64` et `fee_growth_inside_1_last_x64` : les valeurs de `fee_growth_inside` à la dernière interaction avec la position.
 
-À chaque accès ultérieur (augmentation, diminution, collecte), le programme :
+À chaque interaction ultérieure (augmentation, diminution, collecte), le programme :
 
 1. Calcule le `fee_growth_inside_{0,1}_x64` courant en utilisant la formule ci-dessus.
 2. Calcule `Δ = fee_growth_inside_now − fee_growth_inside_last` (soustraction modulaire sur u128).
 3. Ajoute `Δ × position.liquidity / 2^{64}` à `tokens_fees_owed_{0,1}`.
 4. Met à jour `fee_growth_inside_last` avec la nouvelle valeur.
 
-Les tokens ne sortent réellement des coffres que lors de `CollectFees` / `DecreaseLiquidity`, contre `tokens_fees_owed`.
+Les tokens sortent effectivement des vaults uniquement lors d'un `CollectFees` / `DecreaseLiquidity`, en débitant `tokens_fees_owed`.
 
 ## Récompenses
 
-Chacun des 3 flux de récompenses du pool (au maximum) utilise le même mécanisme de croissance à l'intérieur, dans son propre accumulateur `reward_growth_global_x64`. Au moment de l'émission :
+Chacun des jusqu'à 3 flux de récompenses du pool utilise le même mécanisme de croissance à l'intérieur, dans son propre accumulateur `reward_growth_global_x64`. Au moment de l'émission :
 
 $$
 \text{reward\_growth\_global} \mathrel{+}= \text{emission\_per\_second} \cdot \Delta t \cdot \frac{2^{64}}{L}
 $$
 
-— les émissions évoluent inversement à la liquidité active : un pool plus dense paie à chaque position proportionnellement moins par seconde, mais sur plus de positions au total. La récompense due par position est :
+— les émissions sont inversement proportionnelles à la liquidité active, donc un pool plus dense paie proportionnellement moins à chaque position par seconde, mais sur davantage de positions au total. La récompense due par position est :
 
 $$
 \text{reward\_owed} = (\text{reward\_growth\_inside}_{\text{now}} - \text{reward\_growth\_inside}_{\text{last}}) \cdot L / 2^{64}
@@ -181,15 +181,15 @@ $$
 
 et est réclamée via `CollectReward`. Voir [`products/clmm/fees`](/fr/products/clmm/fees).
 
-## Exemple concret : swap exact-input
+## Exemple illustré : swap exact-input
 
 Supposons :
 
 - `tick_spacing = 60`
-- `sqrt_price_x64 = 1 × 2^{64}` — prix = 1,0, donc `tick_current = 0`.
+- `sqrt_price_x64 = 1 × 2^{64}` — prix = 1.0, donc `tick_current = 0`.
 - Liquidité active `L = 1_000_000 × 2^{64}`.
 - Prochain tick initialisé au-dessus : `t = 60` (sqrt_price_b ≈ `1.003004 × 2^{64}`).
-- Taux de frais de transaction : 500 (0,05 %).
+- Taux de frais de transaction : 500 (0.05%).
 
 Utilisateur : `SwapBaseInput` exact-input 1 000 token0.
 
@@ -200,7 +200,7 @@ trade_fee       = ceil(1000 * 500 / 1_000_000)  = 1
 step_net_input  = 999
 ```
 
-Étape 2 — 999 tient-il dans l'intervalle de tick courant ?
+Étape 2 — est-ce que 999 tient dans la plage du tick courant ?
 
 ```
 Δ jusqu'au prochain tick (amount0) :
@@ -219,7 +219,7 @@ sqrt_c' = L · sqrt_c / (L + Δin · sqrt_c)
         ≈ 0.999001
 ```
 
-c'est-à-dire que `sqrt_c'` est légèrement en dessous de `sqrt_c`. Notez que la formule ci-dessus est pour un swap `token1 → token0`. L'exemple ici est `token0 → token1`, ce qui pousse le prix **vers le haut**, pas vers le bas — on utilise donc la forme correspondante pour `token0` en entrée :
+c'est-à-dire que `sqrt_c'` est légèrement en dessous de `sqrt_c`. Notez que la formule ci-dessus correspond à un swap `token1 → token0`. L'exemple ici est `token0 → token1`, ce qui fait monter le prix — nous utilisons donc la forme correspondante pour `token0 en entrée` :
 
 ```
 sqrt_c' = sqrt_c + Δin / L
@@ -237,20 +237,135 @@ sqrt_c' = sqrt_c + Δin / L
             = 999.00
 ```
 
-Après arrondi, l'utilisateur reçoit ≈ 999 token1. Les frais (1 token0) sont répartis entre LP, protocole et fonds selon `trade_fee_rate × protocol_fee_rate / 1e6` (et de même pour le fonds) ; la part LP est versée dans `fee_growth_global_0_x64`.
+Après arrondi, l'utilisateur reçoit ≈ 999 token1. Le frais (1 token0) est réparti entre LP, protocole et fonds selon `trade_fee_rate × protocol_fee_rate / 1e6` (et de même pour le fonds) ; la part LP alimente `fee_growth_global_0_x64`.
+
+## Correspondance des ordres à cours limité lors d'un swap
+
+Lorsqu'une étape de swap franchit un tick contenant des ordres à cours limité ouverts, ces ordres consomment l'entrée du swap **avant** la courbe LP, au prix exact du tick. La correspondance est FIFO à l'intérieur du tick par cohorte `order_phase`.
+
+### État par cohorte sur `TickState`
+
+```
+order_phase                  : u64    identifiant de cohorte monotone
+orders_amount                : u64    total en token d'entrée dans la cohorte courante (la plus récente)
+part_filled_orders_remaining : u64    entrée restante de la cohorte en cours de remplissage par le swap
+unfilled_ratio_x64           : u128   ratio de remplissage Q64.64 pour la cohorte partiellement remplie
+```
+
+La disposition à deux cohortes existe parce que de nouveaux ordres peuvent être ouverts sur un tick *pendant* qu'une cohorte plus ancienne est encore en cours de remplissage. Les ordres nouvellement ouverts rejoignent `orders_amount` et héritent du prochain `order_phase` ; ils ne peuvent pas être remplis avant que la cohorte précédente soit entièrement consommée.
+
+### Étape de correspondance
+
+Pseudo-code pour la correspondance qui se produit à chaque franchissement de tick lors d'un swap :
+
+```
+fn match_limit_orders_at_tick(tick, swap_input_remaining, sqrt_p):
+    # 1. Essayer d'abord de remplir la cohorte partiellement remplie.
+    if tick.part_filled_orders_remaining > 0:
+        consume = min(tick.part_filled_orders_remaining, swap_input_remaining)
+        # Mettre à jour le ratio non rempli pour cette cohorte.
+        tick.unfilled_ratio_x64 *= (1 - consume / tick.part_filled_orders_remaining)
+        tick.part_filled_orders_remaining -= consume
+        swap_input_remaining -= consume
+        if tick.part_filled_orders_remaining == 0:
+            tick.unfilled_ratio_x64 = 0
+        if swap_input_remaining == 0: return
+
+    # 2. Promouvoir la cohorte active.
+    if tick.orders_amount > 0:
+        tick.part_filled_orders_remaining = tick.orders_amount
+        tick.orders_amount = 0
+        tick.order_phase += 1
+        tick.unfilled_ratio_x64 = ONE_X64
+        # Récursion avec la cohorte nouvellement promue.
+        return match_limit_orders_at_tick(tick, swap_input_remaining, sqrt_p)
+
+    return  # le tick n'a plus d'ordres à cours limité
+```
+
+Les tokens sortants destinés aux détenteurs d'ordres à cours limité ne sont **pas** transférés par swap. Ils sont virtuellement stockés dans le vault de sortie du pool jusqu'à ce que le propriétaire de l'ordre appelle `SettleLimitOrder` (ou `DecreaseLimitOrder`). Le pool suit simplement quelle part de la cohorte est maintenant remplie via `unfilled_ratio_x64`. Chaque `LimitOrderState` stocke son propre instantané `(order_phase, unfilled_ratio_x64)` au moment de l'ouverture, donc le règlement se résume à :
+
+```
+filled_amount  = total_amount × (1 − tick_now.unfilled_ratio_x64 / order.unfilled_ratio_x64)
+                if tick_now.order_phase > order.order_phase
+                else 0
+output_amount  = price_at(tick_index) × filled_amount   # ajusté selon la direction
+```
+
+Ce règlement en O(1) est tout l'intérêt de la conception par cohortes — un tick peut remplir un nombre arbitraire d'ordres sans frais de gas par ordre.
+
+### Interaction avec la courbe LP
+
+Dans une étape de swap, la correspondance des ordres à cours limité se produit **au** tick (sans `Δsqrt_price`) ; la consommation par la courbe LP se produit **entre** les ticks. L'ordre est donc :
+
+1. Franchir le tick `t_cross` (appliquer d'abord le changement LP `liquidity_net`, conformément à la convention Uniswap-V3).
+2. Remplir les ordres à cours limité présents sur `t_cross`.
+3. Continuer le long de la courbe LP jusqu'au prochain tick initialisé ou jusqu'à l'épuisement de `swap_input`.
+
+Les ordres à cours limité offrent ainsi aux traders une liquidité effective *supérieure* exactement au prix du tick de l'ordre (effet d'amélioration du prix), au détriment des LP qui ne perçoivent pas de frais sur cette portion du volume de swap — la portion d'ordre à cours limité de la transaction est sans frais pour le swapper, car le poseur d'ordre à cours limité agit comme teneur de marché. La majoration de frais dynamique (si activée) s'applique toujours à la portion LP du même swap.
+
+## Dérivation des frais dynamiques
+
+`PoolState.dynamic_fee_info` porte l'état de volatilité. Chaque étape de swap calcule le taux de frais par étape comme suit :
+
+$$
+\text{fee\_rate}_{\text{total}} = \text{trade\_fee\_rate}_{\text{config}} +
+\underbrace{\frac{\text{dynamic\_fee\_control} \cdot (\text{vol\_acc} \cdot \text{tick\_spacing})^2}
+{D_{\text{ctrl}} \cdot S_{\text{vol}}^2}}_{\text{majoration dynamique}}
+$$
+
+où :
+
+- $D_{\text{ctrl}} = 100{,}000$ — `DYNAMIC_FEE_CONTROL_DENOMINATOR`
+- $S_{\text{vol}} = 10{,}000$ — `VOLATILITY_ACCUMULATOR_SCALE`
+- `vol_acc` est l'accumulateur par swap après la règle de mise à jour ci-dessous
+- `tick_spacing` provient de `PoolState.tick_spacing`
+
+Le résultat est plafonné à $100{,}000 / 10^6 = 10\%$.
+
+### Mise à jour de l'accumulateur
+
+Deux règles sont appliquées à chaque swap, dans l'ordre :
+
+**Décroissance.** Le plancher de référence décroît en fonction du temps écoulé depuis la dernière mise à jour :
+
+$$
+\text{vol\_ref} = \begin{cases}
+0 & \text{si } \Delta t > \text{decay\_period} \\
+\text{vol\_acc}_{\text{prev}} \cdot \dfrac{\text{reduction\_factor}}{10{,}000} & \text{si } \text{filter\_period} < \Delta t \le \text{decay\_period} \\
+\text{vol\_ref}_{\text{prev}} & \text{si } \Delta t \le \text{filter\_period}
+\end{cases}
+$$
+
+**Accumulation.** Le nouvel accumulateur est la référence plus la distance en ticks parcourue depuis l'indice de référence précédent :
+
+$$
+\text{vol\_acc} = \min\left(
+    \text{vol\_ref} + \left| t_{\text{ref}} - t_{\text{now}} \right| \cdot S_{\text{vol}},
+    \text{max\_vol\_acc}
+\right)
+$$
+
+`tick_spacing_index_reference` ($t_{\text{ref}}$) est en unités d'espacement de ticks, pas en ticks bruts : $t_{\text{ref}} = \lfloor \text{tick\_current} / \text{tick\_spacing} \rfloor$.
+
+### Pourquoi parabolique en distance de ticks
+
+Mettre au carré l'accumulateur signifie que les frais augmentent comme le *carré* de la distance parcourue par le prix depuis son point de référence. Empiriquement, cela correspond à la mise à l'échelle de la variance du prix sous une pression de marche aléatoire : une excursion de 2× en ticks implique 4× la volatilité implicite, donc 4× la majoration. Le paramètre `dynamic_fee_control` calibre le niveau absolu.
+
+La fenêtre `filter_period` empêche les petites oscillations sub-seconde (par exemple, les bots MEV en sandwich) de gonfler l'accumulateur. La fenêtre `decay_period` empêche un seul pic passé de facturer des frais indéfiniment après que le marché s'est calmé.
 
 ## Robustesse numérique
 
-- Tous les produits intermédiaires passent par une arithmétique de forme `u128` ou `u256`. Le CLMM utilise des helpers `U128Sqrt` et des patterns `FullMath::mulDiv` directement portés depuis Uniswap v3.
-- L'arrondi des divisions est choisi à chaque étape pour appliquer localement l'invariant `k' ≥ k`. `SwapBaseInput` arrondit la sortie **vers le bas** ; `SwapBaseOutput` arrondit l'entrée **vers le haut**.
-- Les franchissements de ticks qui amènent `PoolState.liquidity` à zéro sont autorisés (le prix peut traverser un « trou de liquidité »), mais le swap avance simplement jusqu'au prochain tick initialisé sans consommer d'entrée ni facturer de frais.
-- Protection contre le dépassement : `sqrt_price_x64` est maintenu dans l'intervalle inclusif `[MIN_SQRT_PRICE_X64, MAX_SQRT_PRICE_X64]` correspondant à `[MIN_TICK, MAX_TICK]`. Un swap qui pousserait au-delà de l'une ou l'autre borne échoue avec `SqrtPriceLimitOverflow`.
+- Tous les produits intermédiaires passent par une arithmétique de forme `u128` ou `u256`. Le CLMM utilise des helpers `U128Sqrt` et des schémas `FullMath::mulDiv` directement portés depuis Uniswap v3.
+- L'arrondi de division est choisi étape par étape pour faire respecter l'invariant `k' ≥ k` localement. `SwapBaseInput` arrondit la sortie **vers le bas** ; `SwapBaseOutput` arrondit l'entrée **vers le haut**.
+- Les franchissements de ticks qui font tomber `PoolState.liquidity` à zéro sont autorisés (le prix peut traverser un « trou de liquidité »), mais le swap avance simplement jusqu'au prochain tick initialisé sans consommer d'entrée ni facturer de frais.
+- Protection contre les débordements : `sqrt_price_x64` est maintenu dans l'intervalle inclusif `[MIN_SQRT_PRICE_X64, MAX_SQRT_PRICE_X64]` correspondant à `[MIN_TICK, MAX_TICK]`. Un swap qui dépasserait l'une ou l'autre borne revient en erreur avec `SqrtPriceLimitOverflow`.
 
-## Où aller ensuite
+## Pour aller plus loin
 
-- [`products/clmm/ticks-and-positions`](/fr/products/clmm/ticks-and-positions) pour comprendre comment la carte de ticks participe au parcours.
+- [`products/clmm/ticks-and-positions`](/fr/products/clmm/ticks-and-positions) pour savoir comment la carte des ticks participe au parcours.
 - [`products/clmm/fees`](/fr/products/clmm/fees) pour le détail mathématique des frais et récompenses.
-- [`algorithms/clmm-math`](/fr/algorithms/clmm-math) pour les dérivations derrière `L = sqrt(x · y)` et les formules intervalle-liquidité.
+- [`algorithms/clmm-math`](/fr/algorithms/clmm-math) pour les dérivations derrière `L = sqrt(x · y)` et les formules plage-vs-liquidité.
 
 Sources :
 

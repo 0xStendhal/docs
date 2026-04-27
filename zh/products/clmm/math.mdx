@@ -1,6 +1,6 @@
 ---
 title: "CLMM 数学原理"
-description: "Sqrt-price 表示、流动性 ↔ 代币数量、单个 tick 的 swap 步骤、多 tick 迭代及手续费增长核算。"
+description: "Sqrt-price 表示、流动性 ↔ 代币数量、单 tick 交换步骤、多 tick 迭代及手续费增长记账。"
 ---
 
 <Info>
@@ -10,20 +10,20 @@ description: "Sqrt-price 表示、流动性 ↔ 代币数量、单个 tick 的 s
 </Info>
 
 <Info>
-  本页为操作性文档：提供 CLMM 程序所使用的公式、定点数约定及逐步执行流程。关于集中流动性曲线本身的原理推导——即为何 `L = sqrt(x · y)` 重要——请参阅 [`algorithms/clmm-math`](/zh/algorithms/clmm-math)。本页假设你已阅读过该内容。
+  本页为操作性说明：给出 CLMM 程序所使用的公式、定点惯例和步骤。关于集中流动性曲线本身的推导逻辑——为何 `L = sqrt(x · y)` 至关重要——请参阅 [`algorithms/clmm-math`](/zh/algorithms/clmm-math)。本页假设你已阅读过该内容。
 </Info>
 
 ## Sqrt-price 表示
 
-CLMM 将价格存储为 `sqrt_price_x64`——token1-per-token0 价格的平方根，以 Q64.64 定点数表示：
+CLMM 将价格存储为 `sqrt_price_x64`——token1 per token0 价格的平方根，以 Q64.64 定点数表示：
 
 $$
 \text{sqrt\_price\_x64} = \lfloor \sqrt{p} \cdot 2^{64} \rfloor
 $$
 
-其中 `p = token1_amount / token0_amount`。使用 `sqrt` 而非 `p` 能使 swap 数学线性化（代币数量变化量对 `Δsqrt_price` 呈线性关系），而 `x64` 定点数在跨越多个 tick 的 swap 中保持精度。
+其中 `p = token1_amount / token0_amount`。使用 `sqrt` 而非 `p` 可使交换数学线性化（代币数量变化量在 `Δsqrt_price` 上呈线性），而 `x64` 定点格式在多 tick 交换中保持精度。
 
-Tick ↔ sqrt-price 的转换通过逐位对数近似预计算：
+Tick ↔ sqrt-price 的转换通过 `逐位` 对数近似预计算：
 
 $$
 \text{sqrt\_price\_x64}(t) \approx 2^{64} \cdot (1.0001)^{t/2}
@@ -31,19 +31,19 @@ $$
 
 在 `tick_math::get_sqrt_price_at_tick` 中以基于查找表的指数运算实现。
 
-## 流动性作为规范单位
+## 流动性作为标准单位
 
-在区间 `[sqrt_a, sqrt_b]`（其中 `sqrt_a < sqrt_b`）内，**流动性 `L`** 对应的代币数量如下。设 `sqrt_c = sqrt_price_x64` 为池子当前价格。
+在区间 `[sqrt_a, sqrt_b]`（其中 `sqrt_a < sqrt_b`）内，**流动性 `L`** 对应的代币数量如下。设 `sqrt_c = sqrt_price_x64` 为池当前价格。
 
-| 情况 | `amount0` | `amount1` |
+| 情形 | `amount0` | `amount1` |
 |------|-----------|-----------|
-| `sqrt_c <= sqrt_a`（池子价格低于区间） | `L · (sqrt_b - sqrt_a) / (sqrt_a · sqrt_b)` | `0` |
-| `sqrt_a < sqrt_c < sqrt_b`（价格在区间内） | `L · (sqrt_b - sqrt_c) / (sqrt_c · sqrt_b)` | `L · (sqrt_c - sqrt_a)` |
-| `sqrt_c >= sqrt_b`（池子价格高于区间） | `0` | `L · (sqrt_b - sqrt_a)` |
+| `sqrt_c <= sqrt_a`（池价格低于区间） | `L · (sqrt_b - sqrt_a) / (sqrt_a · sqrt_b)` | `0` |
+| `sqrt_a < sqrt_c < sqrt_b`（在区间内） | `L · (sqrt_b - sqrt_c) / (sqrt_c · sqrt_b)` | `L · (sqrt_c - sqrt_a)` |
+| `sqrt_c >= sqrt_b`（池价格高于区间） | `0` | `L · (sqrt_b - sqrt_a)` |
 
-这三个恒等式均来自集中流动性在区间内满足的不变量 `x = L / sqrt_p`、`y = L · sqrt_p`。
+这三个等式均来自集中流动性在区间内满足的不变量 `x = L / sqrt_p`、`y = L · sqrt_p`。
 
-集成方通常需要反向计算：给定存入的 `amount0` / `amount1`，计算区间内能容纳的最大 `L`。SDK 的 `LiquidityMath.getLiquidityFromTokenAmounts` 完成此操作。区间内情况的公式为：
+集成方通常需要反向计算：给定存入的 `amount0` / `amount1`，计算该区间内能容纳的最大 `L`。SDK 的 `LiquidityMath.getLiquidityFromTokenAmounts` 完成此计算。在区间内的公式为：
 
 $$
 L_0 = \text{amount0} \cdot \frac{\text{sqrt\_c} \cdot \text{sqrt\_b}}{\text{sqrt\_b} - \text{sqrt\_c}},
@@ -53,13 +53,13 @@ L_1 = \frac{\text{amount1}}{\text{sqrt\_c} - \text{sqrt\_a}},
 L = \min(L_0, L_1)
 $$
 
-哪一侧成为约束条件，就决定了实际消耗的比例；另一侧可能有剩余。
+哪一侧绑定决定实际消耗的比例；另一侧可能有剩余。
 
-## 单个 tick 的 swap 步骤
+## 单 tick 交换步骤
 
-一次 swap 分多个**步骤**执行。每个步骤要么 (a) 在不跨越 tick 的情况下消耗当前 tick 区间内所有可用输入，要么 (b) 将价格精确移动到下一个已初始化的 tick。
+交换以**步骤**进行。每个步骤要么 (a) 在当前 tick 区间内消耗全部可用输入而不跨越 tick，要么 (b) 将价格移动到下一个已初始化 tick。
 
-给定当前状态 `(sqrt_c, L)` 及向上 swap（token0 输入，token1 输出，`sqrt_price` 上升），到下一个已初始化 tick 的距离为 `sqrt_t`。在此微小区间内，输入量与价格的关系为：
+给定当前状态 `(sqrt_c, L)` 及**向上**交换（token0 输入，token1 输出，`sqrt_price` 增加），到下一个已初始化 tick 的距离为 `sqrt_t`。在此微区间内，输入与价格的关系为：
 
 $$
 \Delta\text{amount0} = L \cdot \left( \frac{1}{\text{sqrt\_c}} - \frac{1}{\text{sqrt\_t}} \right)
@@ -74,23 +74,23 @@ $$
 
 程序执行以下两种操作之一：
 
-- **全部输入是否适合当前步骤？** 若扣除手续费后的剩余输入小于到达 `sqrt_t` 所需的 `Δamount0`，则精确求解新的 `sqrt_c'`：
+- **全部输入是否在当前步骤内完成？** 若剩余输入（扣费后）小于到达 `sqrt_t` 所需的 `Δamount0`，则精确求解新的 `sqrt_c'`：
 
   $$
   \text{sqrt\_c}' = \frac{L \cdot \text{sqrt\_c}}{L + \Delta\text{input} \cdot \text{sqrt\_c}}
   $$
 
-  （用于精确输入的 `token0 → token1` swap）。该步骤内 swap 完成，不跨越 tick。
+  （对于精确输入的 `token0 → token1` 交换）。该步骤内交换完成，不跨越 tick。
 
-- **输入超过 `Δamount0`？** 设 `sqrt_c' = sqrt_t`，跨越该 tick（应用 `liquidity_net`），将剩余输入减去 `Δamount0`，将输出增加 `Δamount1`，然后重复。
+- **输入超过 `Δamount0`？** 设 `sqrt_c' = sqrt_t`，跨越 tick（应用 `liquidity_net`），将剩余输入减去 `Δamount0`，将输出增加 `Δamount1`，然后重复。
 
-对于相反方向（`token1 → token0`，价格下降），公式中 `sqrt_c` 和 `sqrt_t` 互换，取倒数在另一项中。
+对于反方向（`token1 → token0`，价格下降），公式中 `sqrt_c` 和 `sqrt_t` 互换，取倒数的位置也相应变化。
 
-完整的 Rust 实现位于 `raydium-clmm/programs/amm/src/libraries/swap_math.rs`。其中逻辑与 Uniswap v3 的 `SwapMath.computeSwapStep` 完全一致。
+完整的 Rust 实现位于 `raydium-clmm/programs/amm/src/libraries/swap_math.rs`，其逻辑与 Uniswap v3 的 `SwapMath.computeSwapStep` 完全一致。
 
-## 每个步骤的手续费
+## 每步手续费
 
-交易手续费从每个步骤的**输入**金额中扣除，与 CPMM 约定相同：
+交易手续费从每步的**输入**金额中扣除，与 CPMM 惯例相同：
 
 ```
 step_fee_amount  = ceil(step_input * trade_fee_rate / 1_000_000)
@@ -100,41 +100,41 @@ fund_portion     = floor(step_fee_amount * fund_fee_rate     / 1_000_000)
 lp_portion       = step_fee_amount - protocol_portion - fund_portion
 ```
 
-LP 部分通过更新全局手续费增长累加器，分配给当前在区间内的流动性：
+LP 部分通过更新全局手续费增长累加器，分摊至当前在区间内的流动性：
 
 $$
 \text{fee\_growth\_global}_{\text{in}} \mathrel{+}= \text{lp\_portion} \cdot \frac{2^{64}}{L}
 $$
 
-——即以*每单位流动性的手续费*计价，Q64.64 格式，这样在此次 swap 中始终在区间内的规模为 `L_i` 的仓位，之后可读取欠付代币量为 `L_i · Δfee_growth_global / 2^{64}`。
+即以*每单位流动性的手续费*（Q64.64）计量，因此在此次交换期间持续在区间内的大小为 `L_i` 的仓位，随后将读取到 `L_i · Δfee_growth_global / 2^{64}` 的应收代币。
 
-协议和基金部分分别累计到 `PoolState.protocol_fees_token_{0,1}` 和 `PoolState.fund_fees_token_{0,1}`，与 CPMM 完全相同。它们通过 `CollectProtocolFee` / `CollectFundFee` 归集。
+协议和基金部分分别计入 `PoolState.protocol_fees_token_{0,1}` 和 `PoolState.fund_fees_token_{0,1}`，与 CPMM 完全相同，由 `CollectProtocolFee` / `CollectFundFee` 提取。
 
-## 区间外与区间内的手续费增长
+## 手续费在 tick 外部和内部的增长
 
-CLMM 手续费核算的关键难点：仓位只有在池子价格**处于**其区间内时才赚取手续费。池子追踪全局累计手续费；仓位需要知道*其特定区间内*的累计手续费。
+CLMM 手续费记账的难点：仓位仅在池价格**位于**其区间内时才积累手续费。池全局跟踪累计手续费；仓位需要知道*在其特定区间内*的累计手续费。
 
-解决方案是**基于 tick** 的累加器。每个 tick 存储：
+解决方案是基于 **tick 的**累加器。每个 tick 存储：
 
 ```
 fee_growth_outside_0_x64
 fee_growth_outside_1_x64
 ```
 
-在 tick 初始化时：
+tick 初始化时：
 
-- 如果池子价格**高于**此 tick（`tick_current >= this_tick`），`fee_growth_outside = fee_growth_global`。（截至目前赚取的所有手续费相对于当前价格都在此 tick "外部"，即下方。）
+- 若池价格**高于**该 tick（`tick_current >= this_tick`），则 `fee_growth_outside = fee_growth_global`。（迄今为止积累的一切都在该 tick "外部"——即相对于当前价格在其下方。）
 - 否则 `fee_growth_outside = 0`。
 
-当价格跨越某个 tick 时，程序**翻转**该 tick 的 `fee_growth_outside`：
+当价格跨越某 tick 时，程序**翻转**该 tick 的 `fee_growth_outside`：
 
 $$
 \text{fee\_growth\_outside} \gets \text{fee\_growth\_global} - \text{fee\_growth\_outside}
 $$
 
-此操作维护的不变量为：对于任意 tick `t`，`fee_growth_outside(t)` 等于 `tick_current` 位于 `t` 另一侧时累计的手续费。
+该操作维护的不变量：对于任意 tick `t`，`fee_growth_outside(t)` 等于 `tick_current` 位于 `t` 对侧时积累的手续费。
 
-**区间 `[tick_lower, tick_upper]` 内的手续费增长**由此推导：
+**区间 `[tick_lower, tick_upper]` 内的手续费增长**推导如下：
 
 ```
 if tick_current >= tick_upper:
@@ -150,68 +150,68 @@ else:
 fee_growth_inside = fee_growth_global - fee_growth_below - fee_growth_above
 ```
 
-这是 Uniswap v3 的手续费增长公式，原封不动。
+这是 Uniswap v3 的手续费增长公式，未作任何修改。
 
-## 仓位存储什么，读取什么
+## 仓位存储的内容及其读取方式
 
-`PersonalPositionState` 存储 `fee_growth_inside_0_last_x64` 和 `fee_growth_inside_1_last_x64`：上次操作该仓位时的 `fee_growth_inside` 值。
+`PersonalPositionState` 存储 `fee_growth_inside_0_last_x64` 和 `fee_growth_inside_1_last_x64`：即仓位最后一次被触及时的 `fee_growth_inside` 值。
 
-在后续任何操作（增加、减少、归集）时，程序：
+每次后续触及（增加、减少、收取）时，程序：
 
 1. 使用上述公式计算当前 `fee_growth_inside_{0,1}_x64`。
-2. 计算 `Δ = fee_growth_inside_now − fee_growth_inside_last`（对 u128 进行模减法）。
-3. 将 `Δ × position.liquidity / 2^{64}` 加到 `tokens_fees_owed_{0,1}`。
+2. 计算 `Δ = fee_growth_inside_now − fee_growth_inside_last`（u128 上的模减法）。
+3. 将 `Δ × position.liquidity / 2^{64}` 加入 `tokens_fees_owed_{0,1}`。
 4. 将 `fee_growth_inside_last` 更新为新值。
 
-代币实际从 vault 转出仅在 `CollectFees` / `DecreaseLiquidity` 时发生，依据 `tokens_fees_owed`。
+代币实际从金库转出仅在 `CollectFees` / `DecreaseLiquidity` 时发生，对应 `tokens_fees_owed`。
 
 ## 奖励
 
-池子最多 3 个奖励流中的每一个都使用相同的区间内增长机制，各自拥有 `reward_growth_global_x64` 累加器。在发放时：
+池的最多 3 个奖励流各自使用相同的区间内增长机制，在各自的 `reward_growth_global_x64` 累加器中。发放时：
 
 $$
 \text{reward\_growth\_global} \mathrel{+}= \text{emission\_per\_second} \cdot \Delta t \cdot \frac{2^{64}}{L}
 $$
 
-——发放量与活跃流动性成反比，因此流动性更密集的池子每个仓位每秒获得的比例更少，但总仓位数更多。每个仓位应得的奖励为：
+——排放量与活跃流动性成反比，因此流动性更密集的池对每个仓位每秒支付的奖励按比例减少，但覆盖更多仓位总量。每个仓位的应得奖励为
 
 $$
 \text{reward\_owed} = (\text{reward\_growth\_inside}_{\text{now}} - \text{reward\_growth\_inside}_{\text{last}}) \cdot L / 2^{64}
 $$
 
-通过 `CollectReward` 领取。请参阅 [`products/clmm/fees`](/zh/products/clmm/fees)。
+通过 `CollectReward` 领取。详见 [`products/clmm/fees`](/zh/products/clmm/fees)。
 
-## 操作示例：精确输入 swap
+## 实例演示：精确输入交换
 
 假设：
 
 - `tick_spacing = 60`
-- `sqrt_price_x64 = 1 × 2^{64}`——价格 = 1.0，因此 `tick_current = 0`。
-- 活跃流动性 `L = 1_000_000 × 2^{64}`。
-- 上方下一个已初始化 tick：`t = 60`（sqrt_price_b ≈ `1.003004 × 2^{64}`）。
-- 交易手续费率：500（0.05%）。
+- `sqrt_price_x64 = 1 × 2^{64}` — 价格 = 1.0，因此 `tick_current = 0`
+- 活跃流动性 `L = 1_000_000 × 2^{64}`
+- 上方下一个已初始化 tick：`t = 60`（sqrt_price_b ≈ `1.003004 × 2^{64}`）
+- 交易手续费率：500（0.05%）
 
 用户：`SwapBaseInput` 精确输入 1,000 token0。
 
-步骤 1——手续费：
+步骤 1 — 手续费：
 
 ```
 trade_fee       = ceil(1000 * 500 / 1_000_000)  = 1
 step_net_input  = 999
 ```
 
-步骤 2——999 是否在当前 tick 区间内？
+步骤 2 — 999 是否在当前 tick 区间内完成？
 
 ```
-Δ 到下一个 tick（amount0）：
+Δ 到下一 tick（amount0）：
   L · (sqrt_t - sqrt_c) / (sqrt_c * sqrt_t)
   ≈ 1_000_000 · (1.003004 − 1) / (1 · 1.003004)
   ≈ 2995.5 token0
 ```
 
-`999 < 2995.5`，因此全部输入可在不跨越 tick 的情况下完成。
+`999 < 2995.5`，因此全部输入无需跨越 tick 即可完成。
 
-步骤 3——新价格：
+步骤 3 — 新价格：
 
 ```
 sqrt_c' = L · sqrt_c / (L + Δin · sqrt_c)
@@ -219,7 +219,7 @@ sqrt_c' = L · sqrt_c / (L + Δin · sqrt_c)
         ≈ 0.999001
 ```
 
-即 `sqrt_c'` 略低于 `sqrt_c`。注意上述公式适用于 `token1 → token0` swap。本例为 `token0 → token1`，价格**上升**而非下降——因此使用对应的 `token0` 输入形式：
+即 `sqrt_c'` 略低于 `sqrt_c`。注意上述公式适用于 `token1 → token0` 交换。本例为 `token0 → token1`，价格**上升**而非下降——因此使用 `token0 输入`对应的形式：
 
 ```
 sqrt_c' = sqrt_c + Δin / L
@@ -227,9 +227,9 @@ sqrt_c' = sqrt_c + Δin / L
         = 1.000999
 ```
 
-（这符合 `token0 → token1` 的预期 swap 方向：`sqrt_c` 随价格上升。）
+（这符合 `token0 → token1` 的预期交换方向：`sqrt_c` 随价格上升。）
 
-步骤 4——输出数量：
+步骤 4 — 输出数量：
 
 ```
 Δout token1 = L · (sqrt_c' − sqrt_c)
@@ -237,22 +237,137 @@ sqrt_c' = sqrt_c + Δin / L
             = 999.00
 ```
 
-考虑舍入后，用户获得约 999 token1。手续费（1 token0）按 `trade_fee_rate × protocol_fee_rate / 1e6`（基金部分类似）在 LP、协议和基金之间分配；LP 部分流入 `fee_growth_global_0_x64`。
+经过舍入后，用户收到约 999 token1。手续费（1 token0）按 `trade_fee_rate × protocol_fee_rate / 1e6`（基金同理）分配给 LP、协议和基金；LP 部分流入 `fee_growth_global_0_x64`。
+
+## 交换过程中的限价单匹配
+
+当交换步骤跨越持有未成交限价单的 tick 时，这些订单**先于** LP 曲线以该 tick 的精确价格消耗交换输入。同一 tick 内按 `order_phase` 批次 FIFO 匹配。
+
+### `TickState` 上的每批次状态
+
+```
+order_phase                  : u64    单调批次 ID
+orders_amount                : u64    当前（最新）批次的输入代币总量
+part_filled_orders_remaining : u64    交换当前正在填充的批次剩余输入
+unfilled_ratio_x64           : u128   部分填充批次的 Q64.64 填充比例
+```
+
+两批次布局的存在原因：当旧批次仍在被填充时，新订单可能在同一 tick 上被创建。新开订单加入 `orders_amount` 并继承下一个 `order_phase`；在前一批次完全消耗之前不会被填充。
+
+### 匹配步骤
+
+交换过程中每次跨越 tick 时发生的匹配伪代码：
+
+```
+fn match_limit_orders_at_tick(tick, swap_input_remaining, sqrt_p):
+    # 1. 优先尝试填充部分已填充的批次。
+    if tick.part_filled_orders_remaining > 0:
+        consume = min(tick.part_filled_orders_remaining, swap_input_remaining)
+        # 更新该批次的未填充比例。
+        tick.unfilled_ratio_x64 *= (1 - consume / tick.part_filled_orders_remaining)
+        tick.part_filled_orders_remaining -= consume
+        swap_input_remaining -= consume
+        if tick.part_filled_orders_remaining == 0:
+            tick.unfilled_ratio_x64 = 0
+        if swap_input_remaining == 0: return
+
+    # 2. 激活当前批次。
+    if tick.orders_amount > 0:
+        tick.part_filled_orders_remaining = tick.orders_amount
+        tick.orders_amount = 0
+        tick.order_phase += 1
+        tick.unfilled_ratio_x64 = ONE_X64
+        # 对新激活的批次递归处理。
+        return match_limit_orders_at_tick(tick, swap_input_remaining, sqrt_p)
+
+    return  # tick 没有更多限价单
+```
+
+流向限价单持有人的输出代币**不会**在每次交换时转账，而是虚拟存放在池的输出金库中，直到订单持有人调用 `SettleLimitOrder`（或 `DecreaseLimitOrder`）。池仅通过 `unfilled_ratio_x64` 跟踪该批次已填充的数量。每个 `LimitOrderState` 在创建时存储其自身的 `(order_phase, unfilled_ratio_x64)` 快照，因此结算简化为：
+
+```
+filled_amount  = total_amount × (1 − tick_now.unfilled_ratio_x64 / order.unfilled_ratio_x64)
+                if tick_now.order_phase > order.order_phase
+                else 0
+output_amount  = price_at(tick_index) × filled_amount   # 根据方向调整
+```
+
+这种 O(1) 结算正是批次设计的核心——一个 tick 可以填充任意数量的订单，而无需按订单计算 gas。
+
+### 与 LP 曲线的交互
+
+在交换步骤中，限价单匹配发生**在** tick 处（`Δsqrt_price` 为零）；LP 曲线消耗发生在 **tick 之间**。因此顺序为：
+
+1. 跨越 tick `t_cross`（首先应用 LP `liquidity_net` 变化，与 Uniswap V3 处理方式一致）。
+2. 填充位于 `t_cross` 的所有限价单。
+3. 沿 LP 曲线继续到下一个已初始化 tick 或 `swap_input` 耗尽。
+
+限价单因此在订单对应 tick 价格处为交易者提供*更多*有效流动性（价格改善效果），代价是 LP 不从该部分交换量中获得手续费——对做市商而言，限价单部分的交易对交换者免手续费。动态手续费附加费（若已启用）仍适用于同一交换的 LP 部分。
+
+## 动态手续费推导
+
+`PoolState.dynamic_fee_info` 承载波动率状态。每个交换步骤按以下公式计算每步手续费率：
+
+$$
+\text{fee\_rate}_{\text{total}} = \text{trade\_fee\_rate}_{\text{config}} +
+\underbrace{\frac{\text{dynamic\_fee\_control} \cdot (\text{vol\_acc} \cdot \text{tick\_spacing})^2}
+{D_{\text{ctrl}} \cdot S_{\text{vol}}^2}}_{\text{动态附加费}}
+$$
+
+其中：
+
+- $D_{\text{ctrl}} = 100{,}000$ — `DYNAMIC_FEE_CONTROL_DENOMINATOR`
+- $S_{\text{vol}} = 10{,}000$ — `VOLATILITY_ACCUMULATOR_SCALE`
+- `vol_acc` 是应用下述更新规则后的每次交换累加器
+- `tick_spacing` 来自 `PoolState.tick_spacing`
+
+结果被限制在 $100{,}000 / 10^6 = 10\%$。
+
+### 累加器更新
+
+每次交换依次应用两条规则：
+
+**衰减。** 参考底线根据距上次更新的时间衰减：
+
+$$
+\text{vol\_ref} = \begin{cases}
+0 & \text{若 } \Delta t > \text{decay\_period} \\
+\text{vol\_acc}_{\text{prev}} \cdot \dfrac{\text{reduction\_factor}}{10{,}000} & \text{若 } \text{filter\_period} < \Delta t \le \text{decay\_period} \\
+\text{vol\_ref}_{\text{prev}} & \text{若 } \Delta t \le \text{filter\_period}
+\end{cases}
+$$
+
+**累积。** 新累加器为参考值加上自前一参考索引以来遍历的 tick 距离：
+
+$$
+\text{vol\_acc} = \min\left(
+    \text{vol\_ref} + \left| t_{\text{ref}} - t_{\text{now}} \right| \cdot S_{\text{vol}},
+    \text{max\_vol\_acc}
+\right)
+$$
+
+`tick_spacing_index_reference`（$t_{\text{ref}}$）以 tick-spacing 为单位，而非原始 tick：$t_{\text{ref}} = \lfloor \text{tick\_current} / \text{tick\_spacing} \rfloor$。
+
+### 为何与 tick 距离呈抛物线关系
+
+对累加器取平方意味着手续费随价格偏离参考点距离的*平方*上升。从经验上看，这与随机游走压力下价格方差的缩放相匹配：2 倍的 tick 偏移意味着 4 倍的隐含波动率，因此收取 4 倍的附加费。`dynamic_fee_control` 参数校准绝对水平。
+
+`filter_period` 窗口防止微小的亚秒级震荡（如 MEV 机器人夹单）膨胀累加器。`decay_period` 窗口防止单次历史峰值在市场平静后仍持续收取手续费。
 
 ## 数值鲁棒性
 
-- 所有中间乘积均通过 `u128` 或 `u256` 形式的算术进行。CLMM 使用 `U128Sqrt` 辅助函数和直接从 Uniswap v3 移植的 `FullMath::mulDiv` 模式。
-- 每步的除法舍入方向经过选择，以在局部强制不变量 `k' ≥ k`。`SwapBaseInput` 将输出向**下**舍入；`SwapBaseOutput` 将输入向**上**舍入。
-- 允许 tick 跨越使 `PoolState.liquidity` 降至零（价格可以穿越"流动性空洞"），但 swap 仅推进到下一个已初始化 tick 而不消耗输入，也不收取手续费。
-- 溢出保护：`sqrt_price_x64` 保持在对应于 `[MIN_TICK, MAX_TICK]` 的闭区间 `[MIN_SQRT_PRICE_X64, MAX_SQRT_PRICE_X64]` 内。若 swap 将超过任一边界，则以 `SqrtPriceLimitOverflow` 回滚。
+- 所有中间乘积通过 `u128` 或 `u256` 形状的算术处理。CLMM 使用直接从 Uniswap v3 移植的 `U128Sqrt` 辅助函数和 `FullMath::mulDiv` 模式。
+- 每步的除法舍入选择旨在局部强制执行不变量 `k' ≥ k`。`SwapBaseInput` 将输出向**下**舍入；`SwapBaseOutput` 将输入向**上**舍入。
+- 跨越 tick 导致 `PoolState.liquidity` 降至零的情况是允许的（价格可以穿越"流动性空洞"），但交换仅前进到下一个已初始化 tick 而不消耗输入，也不收取手续费。
+- 溢出保护：`sqrt_price_x64` 保持在对应 `[MIN_TICK, MAX_TICK]` 的包含范围 `[MIN_SQRT_PRICE_X64, MAX_SQRT_PRICE_X64]` 内。推动价格超出任一边界的交换将以 `SqrtPriceLimitOverflow` 回滚。
 
 ## 下一步
 
-- [`products/clmm/ticks-and-positions`](/zh/products/clmm/ticks-and-positions)——了解 tick 映射如何参与遍历过程。
-- [`products/clmm/fees`](/zh/products/clmm/fees)——详细了解数学中的手续费/奖励部分。
-- [`algorithms/clmm-math`](/zh/algorithms/clmm-math)——了解 `L = sqrt(x · y)` 及区间与流动性公式背后的推导。
+- [`products/clmm/ticks-and-positions`](/zh/products/clmm/ticks-and-positions)：了解 tick 映射如何参与遍历。
+- [`products/clmm/fees`](/zh/products/clmm/fees)：详细了解数学中的手续费/奖励部分。
+- [`algorithms/clmm-math`](/zh/algorithms/clmm-math)：了解 `L = sqrt(x · y)` 及区间-流动性公式背后的推导。
 
-来源：
+资料来源：
 
 - [`raydium-io/raydium-clmm` — `libraries/swap_math.rs`, `libraries/tick_math.rs`](https://github.com/raydium-io/raydium-clmm)
 - "Uniswap v3 Core" 白皮书，§6–7

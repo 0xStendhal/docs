@@ -1,6 +1,6 @@
 ---
 title: "Démos de code CLMM"
-description: "Exemples TypeScript de bout en bout : créer un pool CLMM, ouvrir une position dans une plage de prix choisie, ajuster la liquidité, effectuer un swap, et collecter les frais et récompenses."
+description: "Exemples TypeScript de bout en bout : créer un pool CLMM, ouvrir une position dans une fourchette de prix choisie, ajuster la liquidité, effectuer un swap, et collecter les frais et récompenses."
 ---
 
 <Info>
@@ -10,7 +10,7 @@ description: "Exemples TypeScript de bout en bout : créer un pool CLMM, ouvrir 
 </Info>
 
 <Info>
-  **Bannière de version.** Toutes les démos ciblent `@raydium-io/raydium-sdk-v2@0.2.41-alpha` sur Solana mainnet-beta, vérifiées en avril 2026. Les identifiants de programme proviennent de [`reference/program-addresses`](/fr/reference/program-addresses) via le SDK.
+  **Bannière de version.** Toutes les démos ciblent `@raydium-io/raydium-sdk-v2@0.2.41-alpha` sur le mainnet-beta de Solana, vérifiées en 2026-04. Les identifiants de programme proviennent de [`reference/program-addresses`](/fr/reference/program-addresses) via le SDK.
 </Info>
 
 ## Configuration
@@ -19,7 +19,7 @@ description: "Exemples TypeScript de bout en bout : créer un pool CLMM, ouvrir 
 npm install @raydium-io/raydium-sdk-v2 @solana/web3.js @solana/spl-token bn.js decimal.js
 ```
 
-Initialisation standard :
+Bootstrap standard :
 
 ```ts
 import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
@@ -71,7 +71,7 @@ Le SDK :
 - Crée les comptes `observation` et `tick_array_bitmap_extension`.
 - Paie les frais de création de pool définis par `ammConfig`.
 
-## Ouvrir une position dans une plage choisie
+## Ouvrir une position dans une fourchette choisie
 
 ```ts
 import { PoolUtils, TickUtils } from "@raydium-io/raydium-sdk-v2";
@@ -79,12 +79,12 @@ import { PoolUtils, TickUtils } from "@raydium-io/raydium-sdk-v2";
 const poolId = new PublicKey("<POOL_ID>");
 const { poolInfo, poolKeys, rpcData } = await raydium.clmm.getPoolInfoFromRpc(poolId);
 
-// Choisir une plage de prix. Ici : ±10% du prix actuel.
+// Choisir une fourchette de prix. Ici : ±10% du prix actuel.
 const currentPrice = new Decimal(poolInfo.price);
 const lowerPrice   = currentPrice.mul(0.9);
 const upperPrice   = currentPrice.mul(1.1);
 
-// Aligner sur des ticks valides pour le tick_spacing de ce pool.
+// Aligner sur les ticks valides pour le tick_spacing de ce pool.
 const { tick: tickLower } = TickUtils.getPriceAndTick({
   poolInfo, price: lowerPrice, baseIn: true,
 });
@@ -124,9 +124,9 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Position ouverte, tx:", txId);
 ```
 
-Le SDK calcule automatiquement quels tableaux de ticks la plage touche et regroupe les instructions `InitTickArray` si certaines ne sont pas initialisées.
+Le SDK calcule automatiquement quels tableaux de ticks la fourchette touche et regroupe les instructions `InitTickArray` si certains ne sont pas initialisés.
 
-## Augmenter la liquidité d'une position existante
+## Augmenter la liquidité sur une position existante
 
 ```ts
 const positionNftMint = new PublicKey("<POSITION_NFT_MINT>");
@@ -155,7 +155,7 @@ const { execute } = await raydium.clmm.decreaseLiquidity({
   poolInfo,
   poolKeys,
   ownerPosition: positionAccount,
-  liquidity: positionAccount.liquidity.divn(2),   // réduire de moitié
+  liquidity: positionAccount.liquidity.divn(2),   // diviser par deux
   amountMinA: new BN(0),
   amountMinB: new BN(0),
   closePosition: false,
@@ -165,9 +165,9 @@ const { execute } = await raydium.clmm.decreaseLiquidity({
 await execute({ sendAndConfirm: true });
 ```
 
-Pour **collecter uniquement les frais**, appelez `decreaseLiquidity` avec `liquidity = new BN(0)`. L'effet secondaire de l'instruction est de régler `tokens_fees_owed_{0,1}` et de les transférer.
+Pour **collecter uniquement les frais**, appelez `decreaseLiquidity` avec `liquidity = new BN(0)`. L'effet secondaire de l'instruction est de solder `tokens_fees_owed_{0,1}` et de les transférer.
 
-Pour fermer entièrement la position après avoir annulé la liquidité et les frais, passez `closePosition: true` lors du dernier appel à `decreaseLiquidity`. Le SDK ajoute `ClosePosition` et brûle le NFT.
+Pour fermer entièrement la position après avoir mis la liquidité et les frais à zéro, passez `closePosition: true` lors du dernier appel à `decreaseLiquidity`. Le SDK ajoute `ClosePosition` et brûle le NFT.
 
 ## Collecter les récompenses
 
@@ -182,7 +182,7 @@ const { execute } = await raydium.clmm.harvestAllRewards({
 await execute({ sendAndConfirm: true });
 ```
 
-`harvestAllRewards` parcourt chaque position sur chaque pool fourni, regroupe les instructions `CollectReward` (et tout `UpdateRewardInfos`), et les répartit sur plusieurs transactions si nécessaire.
+`harvestAllRewards` parcourt chaque position sur chaque pool passé en paramètre, regroupe les instructions `CollectReward` (et les éventuels `UpdateRewardInfos`), et les répartit sur plusieurs transactions si nécessaire.
 
 ## Swap
 
@@ -220,12 +220,124 @@ await execute({ sendAndConfirm: true });
 `computeAmountOutFormat` parcourt la carte des ticks hors chaîne en utilisant la même logique que le programme on-chain et retourne :
 
 - le montant de sortie attendu,
-- le montant de sortie minimal après slippage,
-- la liste des comptes de tableaux de ticks que le swap effectif touchera (`remainingAccounts`).
+- le montant de sortie minimum après slippage,
+- la liste des comptes de tableaux de ticks que le swap réel touchera (`remainingAccounts`).
 
-Passez toujours les `remainingAccounts` retournés par la simulation : si vous en passez trop peu, le swap échoue en cours d'exécution avec `TickArrayNotFound` ; si vous en passez des obsolètes, vous gaspillez du calcul.
+Passez toujours les `remainingAccounts` retournés par la simulation : si vous en passez trop peu, le swap échoue en cours de parcours avec `TickArrayNotFound` ; si vous en passez de périmés, vous gaspillez du compute.
 
-## Squelette CPI en Rust
+## Créer un pool CLMM personnalisable
+
+`createCustomizablePool` est le nouveau point d'entrée qui expose les options de frais dynamiques et de frais unilatéraux au moment de la création du pool. Sa signature est identique à celle de `createPool`, avec trois paramètres supplémentaires :
+
+```ts
+import { CLMM_PROGRAM_ID, CollectFeeOn } from "@raydium-io/raydium-sdk-v2";
+
+const dynamicFeeConfigs = await raydium.api.getClmmDynamicConfigs();    // GET /main/clmm-dynamic-config
+const dynamicFeeConfig  = dynamicFeeConfigs.find((c) => c.index === 0); // choisir un palier de calibrage
+
+const { execute, extInfo } = await raydium.clmm.createCustomizablePool({
+  programId: CLMM_PROGRAM_ID,
+  mint1:     mintA,
+  mint2:     mintB,
+  ammConfig,
+  initialPrice,
+  startTime: new BN(0),
+  // Nouveaux champs :
+  collectFeeOn:        CollectFeeOn.Token1Only,   // 0 = FromInput, 1 = Token0Only, 2 = Token1Only
+  enableDynamicFee:    true,
+  dynamicFeeConfigId:  dynamicFeeConfig?.id,      // omettre si enableDynamicFee est false
+  txVersion: TxVersion.V0,
+});
+
+await execute({ sendAndConfirm: true });
+console.log("Pool personnalisable :", extInfo.address.id.toBase58());
+```
+
+`createPool` continue de fonctionner pour le chemin sans frais dynamiques, sans order book ni frais personnalisés. Utilisez `createCustomizablePool` dès que vous avez besoin de l'un des trois nouveaux paramètres. Consultez [`products/clmm/instructions`](/fr/products/clmm/instructions) pour la liste des comptes on-chain.
+
+## Ordres limites
+
+Un ordre limite place l'entrée de l'utilisateur à un tick unique et est exécuté en FIFO lorsqu'un swap franchit ce tick. Les sorties sont envoyées vers l'ATA du propriétaire au moment du règlement ; le propriétaire n'a pas besoin d'être en ligne pour être exécuté.
+
+### Ouvrir un ordre limite
+
+```ts
+import { TickUtils } from "@raydium-io/raydium-sdk-v2";
+
+const limitConfigs = await raydium.api.getClmmLimitOrderConfigs(); // GET /main/clmm-limit-order-config
+const limitConfig  = limitConfigs.find((c) => c.poolId === poolInfo.id);
+
+// Le prix limite DOIT être quantifié au tick_spacing.
+const targetPrice = new Decimal(180);                              // vendre SOL à 180 USDC
+const { tick: limitTick } = TickUtils.getPriceAndTick({
+  poolInfo, price: targetPrice, baseIn: true,
+});
+
+const { execute } = await raydium.clmm.openLimitOrder({
+  poolInfo,
+  poolKeys,
+  limitOrderConfig: limitConfig,
+  inputMint: poolInfo.mintA.address,         // vente de SOL
+  inputAmount: new BN(50_000_000),           // 0.05 SOL
+  tick: limitTick,
+  txVersion: TxVersion.V0,
+});
+
+const { txId } = await execute({ sendAndConfirm: true });
+console.log("Ordre limite ouvert, tx:", txId);
+```
+
+Le SDK dérive le PDA `LimitOrderState` à partir de `(pool, owner, tick, nonce)`, incrémente le `LimitOrderNonce` par (pool, owner), et insère l'ordre dans la cohorte FIFO à ce tick.
+
+### Augmenter / diminuer un ordre ouvert
+
+```ts
+await raydium.clmm.increaseLimitOrder({
+  poolInfo,
+  poolKeys,
+  limitOrderId: <LIMIT_ORDER_PUBKEY>,
+  addAmount: new BN(20_000_000),
+  txVersion: TxVersion.V0,
+}).then((b) => b.execute({ sendAndConfirm: true }));
+
+await raydium.clmm.decreaseLimitOrder({
+  poolInfo,
+  poolKeys,
+  limitOrderId: <LIMIT_ORDER_PUBKEY>,
+  removeAmount: new BN(10_000_000),
+  txVersion: TxVersion.V0,
+}).then((b) => b.execute({ sendAndConfirm: true }));
+```
+
+`decreaseLimitOrder` ne peut retirer que la portion **non exécutée** de l'ordre ; la portion exécutée est verrouillée jusqu'au règlement. Les deux instructions échouent avec `InvalidOrderPhase` si l'ordre a déjà été entièrement exécuté.
+
+### Régler un ordre exécuté
+
+```ts
+await raydium.clmm.settleLimitOrder({
+  poolInfo,
+  poolKeys,
+  limitOrderId: <LIMIT_ORDER_PUBKEY>,
+  txVersion: TxVersion.V0,
+}).then((b) => b.execute({ sendAndConfirm: true }));
+```
+
+`settleLimitOrder` lit le `unfilled_ratio_x64` de l'ordre par rapport au tracker de la cohorte, calcule la sortie exécutée, et la transfère vers l'ATA du propriétaire. Le propriétaire peut l'appeler lui-même ; `limit_order_admin` (un keeper opérationnel hors chaîne) peut également l'appeler au nom du propriétaire — la sortie va toujours vers le propriétaire.
+
+Pour fermer les ordres entièrement réglés afin de récupérer le loyer, utilisez `closeLimitOrder` (individuel) ou `closeAllLimitOrder` (en lot). Pour régler plusieurs ordres à la fois, `settleAllLimitOrder` empaquète autant d'appels `SettleLimitOrder` que possible dans une transaction v0.
+
+### Lister les ordres ouverts d'un portefeuille (hors chaîne)
+
+```ts
+// Assistant API. Voir api-reference/temp-api-v1.
+const open = await fetch(
+  `https://temp-api-v1.raydium.io/clmm/limit-orders/open?wallet=<your-wallet-pubkey>`,
+).then((r) => r.json());
+```
+
+Les endpoints complémentaires `…/filled` et `…/closed` couvrent les deux autres phases. La pagination est basée sur un `cursor`.
+
+## Squelette CPI Rust
 
 ```rust
 use anchor_lang::prelude::*;
@@ -305,23 +417,26 @@ Ordre des comptes restants pour `SwapV2` :
 [tick_array_bitmap_extension?, tick_array_0, tick_array_1, …]
 ```
 
-Si le swap n'a pas besoin de l'extension, omettez-la ; sinon, c'est le premier compte restant.
+Si le swap n'a jamais besoin de l'extension, omettez-la ; sinon, elle est le premier compte restant.
 
-## Pièges courants
+## Erreurs courantes
 
 - **Endpoints de ticks hors espacement** → `InvalidTickIndex`. Alignez toujours via `TickUtils.getPriceAndTick`.
 - **Pas assez de tableaux de ticks fournis dans `SwapV2`** → `TickArrayNotFound`. Utilisez `computeAmountOutFormat` pour obtenir la liste complète.
-- **Position pleine plage sans l'extension bitmap** → le PDA d'extension doit être accessible en écriture ; le SDK gère cela automatiquement.
-- **Confondre `sqrt_price_x64` avec `price`** → une confusion d'un facteur 2 ici est particulièrement problématique. En cas de doute, laissez le SDK le calculer à partir d'un prix lisible.
-- **Collecter les récompenses trop fréquemment** → chaque collecte coûte une transaction. Regroupez via `harvestAllRewards` sur de nombreuses positions.
-- **Brûler le NFT alors que le loyer est encore dû pour le mint** → `ClosePosition` ferme également le mint NFT et l'ATA ; ne les fermez pas séparément ou le programme annulera.
+- **Position full-range sans l'extension bitmap** → le PDA d'extension doit être accessible en écriture ; le SDK le gère automatiquement.
+- **Confusion entre `sqrt_price_x64` et `price`** → une confusion d'un facteur 2 ici est particulièrement douloureuse. En cas de doute, laissez le SDK le calculer à partir d'un prix lisible par un humain.
+- **Collecte des récompenses trop fréquente** → chaque collecte coûte une transaction. Regroupez via `harvestAllRewards` sur de nombreuses positions.
+- **Brûler le NFT alors qu'un loyer est encore dû au mint** → `ClosePosition` ferme également le mint NFT et l'ATA ; ne les fermez pas séparément ou le programme échouera.
+- **Ouvrir un ordre limite à un tick non espacé** → `InvalidTickIndex`. Quantifiez toujours via `TickUtils.getPriceAndTick`.
+- **Appeler `decreaseLimitOrder` sur un ordre entièrement exécuté** → `InvalidOrderPhase`. Utilisez plutôt `settleLimitOrder` puis `closeLimitOrder`.
+- **Oublier `dynamicFeeConfigId` tout en passant `enableDynamicFee: true`** → le revert de `CreateCustomizablePool` est `InvalidDynamicFeeConfigParams`. Désactivez les frais dynamiques, ou choisissez une configuration depuis `/main/clmm-dynamic-config`.
 
-## Prochaines étapes
+## Où aller ensuite
 
 - [`sdk-api/typescript-sdk`](/fr/sdk-api/typescript-sdk) — surface complète du SDK.
-- [`sdk-api/rest-api`](/fr/sdk-api/rest-api) — endpoints de cotation et de métadonnées de pool.
-- [`user-flows/create-clmm-pool`](/fr/user-flows/create-clmm-pool) — présentation sans code.
-- [`integration-guides/aggregator`](/fr/integration-guides/aggregator) — routage du CLMM dans le cadre d'un chemin.
+- [`sdk-api/rest-api`](/fr/sdk-api/rest-api) — endpoints de devis et de métadonnées de pool.
+- [`user-flows/create-clmm-pool`](/fr/user-flows/create-clmm-pool) — guide pas à pas sans code.
+- [`integration-guides/aggregator`](/fr/integration-guides/aggregator) — routage CLMM dans le cadre d'un chemin.
 
 Sources :
 

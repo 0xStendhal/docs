@@ -1,6 +1,6 @@
 ---
 title: "CLMM 概述"
-description: "Raydium 的 CLMM 是什么，集中流动性与恒定乘积池的区别，以及何时选择它而非 CPMM 或 AMM v4。"
+description: "Raydium 的 CLMM 是什么，集中流动性与恒定乘积池的区别，以及何时选择 CLMM 而非 CPMM 或 AMM v4。"
 ---
 
 <Info>
@@ -9,98 +9,108 @@ description: "Raydium 的 CLMM 是什么，集中流动性与恒定乘积池的�
   [查看英文版 →](/products/clmm/overview)
 </Info>
 
-## 一段话概述
+## 一段话总结
 
-CLMM — **C**oncentrated **L**iquidity **M**arket **M**aker（集中流动性做市商）— 是 Raydium 的 Uniswap-v3 风格 AMM。与将流动性提供者的存款分散到整条价格曲线不同，CLMM 允许 LP 将资金存入**特定价格区间**。在该区间内，每一美元的存款效率远高于 CPMM 池；在区间之外，存款不产生任何收益，仅以单边余额的形式存在。该程序按**tick**（离散化价格单元）跟踪流动性，用以 Q64.64 定点数编码的价格平方根（`sqrt_price_x64`）表示池状态，并为每个 LP 头寸铸造一个 **NFT**，而非可替代的 LP 代币。
+CLMM — **C**oncentrated **L**iquidity **M**arket **M**aker（集中流动性做市商）— 是 Raydium 的 Uniswap-v3 风格 AMM。与将流动性提供者的存款分散在整条价格曲线上不同，CLMM 允许 LP 将存款集中在**特定价格区间**内。在该区间内，每一美元的存款效率比 CPMM 池高出数倍；在区间外，存款不产生任何收益，仅作为单侧余额存在。该程序按**tick**（离散化的价格桶）追踪流动性，以 Q64.64 定点数形式（`sqrt_price_x64`）编码价格的平方根来表示池状态，并为每个 LP 头寸铸造一个 **NFT**，而非可分割的 LP 代币。
 
-## CLMM 为你带来什么
+## 新增功能
 
-- **资本效率。** 将流动性集中在平价附近 ±0.1% 区间的稳定币-稳定币 LP，每美元 TVL 的手续费收益可达相同交易对 CPMM 池的 100 倍以上。
-- **头寸级手续费记账。** 手续费按头寸累积，而非按 LP mint 累积。同一池中的两个头寸，根据其区间和价格走势，可获得不同数额的手续费。
-- **每对交易对支持多个手续费档位。** 一对交易对可拥有多个 CLMM 池，每个池绑定不同的 `AmmConfig`，各有独立的交易手续费率和 tick 间距。Web UI 和路由器会优先展示当前价格附近流动性最深的档位。
-- **可直接在池上激励。** 最多三个奖励代币流可附加到一个池上；头寸根据其贡献的秒数 × 在区间内的流动性按比例获得奖励。详见 [`products/clmm/fees`](/zh/products/clmm/fees)。
-- **NFT 头寸。** 每个头寸是一个不可替代代币，其 mint 等于一个确定性 PDA。转移 NFT 即转移头寸；钱包和 UI 可像展示收藏品一样展示头寸。
-- **Token-2022 支持**，交易对两侧均可，扩展限制与 CPMM 相同。
+最新的 CLMM 版本在 Uniswap-v3 风格核心基础上新增了三项功能。这些功能在创建池时可选择启用，并与现有池和头寸向后兼容：
 
-## CLMM 不是什么
+- **限价订单。** LP 现在可以在特定价格处设置单一 tick 订单，当 swap 穿越该 tick 时按 FIFO 顺序填单。订单以限价结算到持有者的 ATA；链下守护程序（`limit_order_admin`）可在持有者不在线时扫除已成交的订单。详见 [指令 → OpenLimitOrder / SettleLimitOrder](/zh/products/clmm/instructions) 和 [数学 → swap 期间的限价单撮合](/zh/products/clmm/math)。
+- **单侧手续费（`CollectFeeOn`）。** 池可配置为从输入侧收取 swap 手续费（传统行为，模式 `0`），或始终从 `token_0`（`1`）收取，或始终从 `token_1`（`2`）收取。当交易对的一侧为标准计价代币（如 USDC）时非常有用。详见 [手续费 → 单侧手续费](/zh/products/clmm/fees)。
+- **动态手续费。** 池可选择启用波动率追踪手续费附加费，随 tick 快速移动而上升，随时间衰减。由每档位的 `DynamicFeeConfig` 和每个池的 `DynamicFeeInfo` 校准。详见 [手续费 → 动态手续费](/zh/products/clmm/fees) 和 [数学 → 动态手续费推导](/zh/products/clmm/math)。
 
-- **不是一劳永逸。** 在 SOL 价格为 \$160 时设置的区间，若 SOL 跌至 \$80 则不会产生任何收益，除非主动调整。CLMM 奖励积极管理的 LP；被动 LP 应选择 CPMM。
-- **开仓并非零成本。** 头寸跨越的每个新 tick 数组都需要初始化，产生租金费用。区间越宽越便宜；区间越窄则反之。
-- **不是 CLOB。** 与 AMM v4 不同，CLMM 不依赖 OpenBook。所有流动性都在 tick 映射上。
-- **不是 CPMM 的超集。** 跨越最大范围 `[tick_min, tick_max]` 的 CLMM 头寸在行为上*类似于* CPMM，但 gas 费用不同、手续费记账模型不同，且没有可替代的 LP 代币。如果你需要简单的可替代 LP 池，请使用 CPMM。
+新指令 `CreateCustomizablePool` 在创建池时开放上述三个选项。经典的 `CreatePool` 继续适用于无限价订单或动态手续费的默认手续费池。现有池的 `PoolState` 已重构以腾出空间：按方向的交易量计数器和生命周期手续费计数器已退入填充字段，`fee_on` 和内嵌的 `DynamicFeeInfo` 取而代之 — 在索引器中依赖这些字段之前，请参阅 [账户 → PoolState](/zh/products/clmm/accounts) 中的迁移警告。
+
+## CLMM 的优势
+
+- **资本效率。** 将流动性集中在平价附近 ±0.1% 区间内的稳定币-稳定币 LP，与相同交易对的 CPMM 池相比，每美元 TVL 可获得高达 100× 以上的手续费收益。
+- **头寸级别的手续费核算。** 手续费按头寸累计，而非按 LP mint 累计。同一池中两个不同区间的头寸，根据其区间和价格走过的路径，获得不同的手续费收入。
+- **同一交易对支持多个手续费档位。** 一个交易对可以拥有多个 CLMM 池，每个池绑定不同的 `AmmConfig`，具有各自的交易手续费率和 tick 间距。Web UI 和路由器会优先展示当前价格处流动性最多的档位。
+- **直接在池上激励。** 最多可为一个池挂载三条奖励代币流；头寸按其贡献的 秒数 × 在区间内的流动性 比例领取奖励。详见 [`products/clmm/fees`](/zh/products/clmm/fees)。
+- **NFT 头寸。** 每个头寸是一个非同质化代币，mint 等于一个确定性 PDA。转移 NFT 即转移头寸；钱包和 UI 可以像展示收藏品一样展示头寸。
+- **Token-2022 支持**，支持交易对两侧，与 CPMM 具有相同的扩展限制。
+
+## CLMM 的局限性
+
+- **不是一劳永逸的方案。** 在 SOL 价格为 $160 时设置的区间，如果 SOL 跌至 $80，将不会产生任何收益，除非主动调整。CLMM 奖励活跃的 LP；被动 LP 应选择 CPMM。
+- **开仓并非零成本。** 头寸跨越的每一个新 tick 数组都需要初始化，需支付租金。宽区间成本较低；窄区间则不然。
+- **不是中央限价订单簿（CLOB）。** 与 AMM v4 不同，CLMM 不依赖 OpenBook。所有流动性均位于 tick 图上。
+- **不是 CPMM 的超集。** 跨越 `[tick_min, tick_max]` 最大区间的 CLMM 头寸与 CPMM 表现*类似*，但 gas 成本不同、手续费核算模型不同，且没有可分割的 LP 代币。如果您需要简单的可分割 LP 池，请使用 CPMM。
 
 ## CLMM 与 CPMM 和 AMM v4 的区别
 
 | 维度 | AMM v4 | CPMM | CLMM |
-|-----------|--------|------|------|
-| 曲线 | 恒定乘积 | 恒定乘积 | 集中（基于 tick） |
-| LP 份额 | 可替代 LP mint | 可替代 LP mint | 每头寸 NFT |
-| 流动性分布 | 覆盖所有价格 | 覆盖所有价格 | 用户自选区间 |
-| 手续费档位 | 固定 0.25% | 按 `AmmConfig`（如 0.25%、1%） | 按 `AmmConfig` × tick 间距 |
-| 主动管理 | 不适用 | 不适用 | **必须** |
-| 手续费记账 | 池级别 | 池级别 | 头寸级别 |
-| 奖励农场 | 独立 Farm 程序 | 独立 Farm 程序 | 内置（最多 3 种奖励） |
+|------|--------|------|------|
+| 曲线 | 恒定乘积 | 恒定乘积 | 集中型（基于 tick） |
+| LP 份额 | 可分割 LP mint | 可分割 LP mint | 每头寸 NFT |
+| 流动性分布 | 覆盖所有价格 | 覆盖所有价格 | 在用户选择的区间内 |
+| 手续费档位 | 固定 0.25% | 每个 `AmmConfig`（如 0.25%、1%） | 每个 `AmmConfig` × tick 间距 |
+| 主动管理 | 不适用 | 不适用 | **必需** |
+| 手续费核算 | 池级别 | 池级别 | 每头寸 |
+| 奖励农场 | 独立 Farm 程序 | 独立 Farm 程序 | 内置（最多 3 个奖励） |
 | Token-2022 | 否 | 是 | 是 |
-| 链上预言机 | 否 | `observation` 环形缓冲 | 每池 `observation` 数组 |
+| 链上预言机 | 否 | `observation` 环 | 每池 `observation` 数组 |
 
-## 概念模型
+## 心智模型
 
-将 CLMM 池理解为三个叠加的数据结构：
+将 CLMM 池看作三种叠加的数据结构：
 
-1. **`sqrt_price` 空间中的连续曲线。** 池的价格表示为 `sqrt_price_x64`，即 Q64.64 定点数。Swap 沿此曲线行进；在 tick 边界内，数学运算为标准集中流动性 AMM 数学（见 [`algorithms/clmm-math`](/zh/algorithms/clmm-math)）。
-2. **离散 tick 映射。** 价格被量化为 tick — `1.0001` 的整数次幂。每个 tick 有一个已知的 `sqrt_price`。头寸以整数 tick 索引引用其端点。Tick 索引被分组为固定大小的 **tick 数组**存储。
-3. **每头寸手续费和奖励记账。** 每个头寸在上次更新时存储全局 `fee_growth_inside`。当 LP 操作头寸（开仓、平仓、调整、收集）时，程序用当前全局值减去存储值来计算应付金额。这是 Uniswap-v3 的 `feeGrowthInside0X128 / feeGrowthInside1X128` 模式。
+1. **`sqrt_price` 空间中的连续曲线。** 池的价格以 `sqrt_price_x64`（Q64.64 定点数）表示。Swap 沿该曲线行进；在 tick 边界内，数学原理与标准集中流动性 AMM 数学相同（详见 [`algorithms/clmm-math`](/zh/algorithms/clmm-math)）。
+2. **离散 tick 图。** 价格被量化为 tick — `1.0001` 的整数幂。每个 tick 对应一个已知的 `sqrt_price`。头寸以整数 tick 索引作为端点引用。Tick 索引按固定大小的 **tick 数组**分组存储。
+3. **每头寸手续费和奖励记账。** 每个头寸存储上次更新时的全局 `fee_growth_inside`。当 LP 操作头寸（开仓、平仓、调整、领取）时，程序将当前全局值减去存储值，计算应付金额。这是 Uniswap-v3 的 `feeGrowthInside0X128 / feeGrowthInside1X128` 模式。
 
-每个用户操作都分解为这三个结构上的状态转换：
+每一个用户操作都可分解为对这三种结构的状态转换：
 
-- **开仓：** 选择 tick 区间，存入代币，铸造 NFT，在区间内将流动性插入 tick 映射，初始化任何之前为空的 tick 数组。
-- **增加/减少流动性：** 调整 NFT 关联头寸账户和 tick 映射中存储的数量；同时收集累积的手续费。
-- **Swap：** 从当前 `sqrt_price_x64` 沿交易方向行进，消耗活跃流动性，直到输入耗尽或到达下一个已初始化的 tick；跨越 tick 并在新的一侧增加或移除流动性。
-- **收集手续费/奖励：** 对每一侧和每个奖励流计算 `fee_growth_inside_now − fee_growth_inside_last` × `position_liquidity`；转出。
+- **开仓：** 选择 tick 区间，存入代币，铸造 NFT，将流动性插入区间内的 tick 图，初始化所有此前为空的 tick 数组。
+- **增加/减少流动性：** 调整 NFT 关联头寸账户及 tick 图中存储的数量；同时领取已累计的手续费。
+- **Swap：** 从当前 `sqrt_price_x64` 沿交易方向行进，消耗活跃流动性，直到输入耗尽或到达下一个已初始化的 tick；穿越 tick 并在新的一侧拾取或释放流动性。
+- **领取手续费/奖励：** 对每一侧和每条奖励流，计算 `fee_growth_inside_now − fee_growth_inside_last` × `position_liquidity`；转出。
 
-池本身对哪些头寸处于开仓状态无感知。同一区间内的两个 LP 经历相同的手续费增长路径，按各自的 `liquidity` 数量缩放。
+池本身对哪些头寸处于开仓状态不关心。处于相同区间的两个 LP 看到相同的手续费增长路径，按各自的 `liquidity` 数量进行缩放。
 
 ## 何时选择 CLMM
 
 在以下情况下选择 CLMM：
 
-- 你在为**稳定或均值回归交易对**（USDC/USDT、jitoSOL/SOL、wBTC/BTC）提供流动性，并希望集中在平价附近。
-- 你是**做市商**，愿意监控价格并进行再平衡。
-- 你特别需要**每池激励释放**，而不想单独部署 farm。
-- 你需要为自己的 LP 产品（金库、结构化产品等）进行**头寸级记账**。
+- 您正在为**稳定或均值回归的交易对**（USDC/USDT、jitoSOL/SOL、wBTC/BTC）提供流动性，并希望集中在平价附近。
+- 您是**做市商**，愿意监控价格并进行再平衡。
+- 您特别需要**每池激励排放**，而不想单独部署农场。
+- 您需要为自己的 LP 产品（金库、结构化产品等）进行**每头寸核算**。
 
 在以下情况下优先选择 [CPMM](/zh/products/cpmm)：
 
-- 你正在为价格尚未发现的新代币提供流动性。
-- 你需要单一可替代的 LP 代币，用于质押、锁定或组合。
-- 你希望被动提供流动性。
+- 您正在为价格尚未发现的新代币提供流动性。
+- 您希望获得单一可分割 LP 代币，以便质押、锁定或组合使用。
+- 您希望获得被动 LP 体验。
 
 在以下情况下优先选择 [AMM v4](/zh/products/amm-v4)：
 
-- 你特别需要 AMM v4 在 OpenBook 上的混合 CLOB 深度。
-- 你在迁移现有 AMM v4 集成，且不打算开设新头寸。
+- 您特别需要 AMM v4 在 OpenBook 上提供的混合 CLOB 深度。
+- 您正在迁移现有的 AMM v4 集成，且不开设新头寸。
 
 ## 头寸即 NFT
 
 CLMM 头寸在链上由三个账户表示：
 
-- 供应量为 1 的**头寸 NFT mint**。
-- 以 NFT mint 为键的**个人头寸状态**账户，存储头寸的 tick、流动性和最后观察的手续费增长值。
-- 位于池的 `(tick_lower, tick_upper)` 桶的**协议头寸状态**账户，存储该区间的聚合流动性及手续费/奖励增长快照。
+- **头寸 NFT mint**，供应量为 1。
+- **个人头寸状态**账户，以 NFT mint 为键，存储头寸的 tick、流动性及上次观察到的手续费增长值。
+- **协议头寸状态**账户，位于池的 `(tick_lower, tick_upper)` 桶，存储该区间的聚合流动性及手续费/奖励增长快照。
 
-转移 NFT 即转移头寸 — 个人头寸账户的权限归属于 NFT 持有者。这与 Uniswap v3 开创的模式相同，在 Solana 账户模型中实现。详细说明见 [`products/clmm/ticks-and-positions`](/zh/products/clmm/ticks-and-positions)。
+转移 NFT 即转移头寸 — 个人头寸账户的权限属于 NFT 持有者。这与 Uniswap v3 首创的模式相同，在 Solana 的账户模型中实现。详细说明见 [`products/clmm/ticks-and-positions`](/zh/products/clmm/ticks-and-positions)。
 
 ## 下一步
 
 - [账户](/zh/products/clmm/accounts) — 池、配置、tick 数组和头寸账户布局。
-- [Tick 与头寸](/zh/products/clmm/ticks-and-positions) — tick 映射、tick 间距、tick 数组大小、基于 NFT 的头寸。
-- [数学](/zh/products/clmm/math) — `sqrt_price_x64`、swap 逐步执行、`fee_growth_inside` 推导。
-- [指令](/zh/products/clmm/instructions) — `OpenPosition`、`IncreaseLiquidity`、`Swap`、`CollectRewards` 等。
-- [手续费与奖励](/zh/products/clmm/fees) — 头寸级手续费模型及三个奖励槽位。
-- [代码示例](/zh/products/clmm/code-demos) — 用 TypeScript 实现开仓/调整/swap/收集。
+- [Tick 与头寸](/zh/products/clmm/ticks-and-positions) — tick 图、tick 间距、tick 数组大小、基于 NFT 的头寸。
+- [数学](/zh/products/clmm/math) — `sqrt_price_x64`、swap 逐步推演、`fee_growth_inside` 推导。
+- [指令](/zh/products/clmm/instructions) — `OpenPosition`、`IncreaseLiquidity`、`Swap`、`CollectRewards`、限价单系列和 `CreateCustomizablePool`。
+- [手续费与奖励](/zh/products/clmm/fees) — 每头寸手续费模型、单侧手续费模式、动态手续费和三个奖励槽位。
+- [代码示例](/zh/products/clmm/code-demos) — TypeScript 编写的开仓/调整/swap/领取/限价单/可定制池操作演练。
 
-来源：
+参考资料：
 
 - [Raydium CLMM 源码 — `raydium-io/raydium-clmm`](https://github.com/raydium-io/raydium-clmm)
-- Uniswap v3 白皮书（"Uniswap v3 Core"），CLMM 直接继承其数学模型
-- [`reference/program-addresses`](/zh/reference/program-addresses) 获取规范程序 ID
+- Uniswap v3 白皮书（"Uniswap v3 Core"），CLMM 直接继承其数学原理
+- [`reference/program-addresses`](/zh/reference/program-addresses) — 规范程序 ID

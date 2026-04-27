@@ -1,6 +1,6 @@
 ---
-title: "CLMM 概要"
-description: "Raydium の CLMM とは何か、集中流動性が定積プールとどう異なるか、CPMM や AMM v4 よりも選ぶべき場面はいつか。"
+title: "CLMM概要"
+description: "RaydiumのCLMMとは何か、集中流動性が定積プールとどう異なるか、CPMM・AMM v4よりもCLMMを選ぶべき状況について。"
 ---
 
 <Info>
@@ -11,96 +11,106 @@ description: "Raydium の CLMM とは何か、集中流動性が定積プール�
 
 ## 一段落まとめ
 
-CLMM — **C**oncentrated **L**iquidity **M**arket **M**aker — は Raydium の Uniswap v3 スタイルの AMM です。LP の預け入れを価格曲線全体に分散させる代わりに、CLMM では LP が**特定の価格レンジ**に預け入れを行えます。そのレンジ内では、預け入れの 1 ドルあたりの生産性が CPMM プールよりも何倍も高くなります。レンジ外では預け入れは何も稼がず、片側残高として置かれます。プログラムは**ティック**（離散化された価格バケツ）ごとに流動性を追跡し、価格を Q64.64 固定小数点数（`sqrt_price_x64`）としてエンコードされた価格の平方根でプールステートを表現し、ファンジブルな LP トークンではなく各 LP ポジションに対して **NFT** をミントします。
+CLMM — **C**oncentrated **L**iquidity **M**arket **M**aker — は、RaydiumのUniswap v3スタイルのAMMです。流動性プロバイダーの預け入れを価格曲線全体に分散させるのではなく、CLMMではLPが**特定の価格レンジ**に預け入れることができます。そのレンジ内では、1ドルの預け入れがCPMMプールの何倍もの効率を発揮します。レンジ外では預け入れは何も稼がず、片側残高としてそのまま残ります。プログラムは流動性を**tick**（離散化された価格バケット）ごとに追跡し、プール状態の価格をQ64.64固定小数点数（`sqrt_price_x64`）でエンコードされた価格の平方根で表し、ファンジブルなLPトークンではなく各LP positionに**NFT**をmintします。
 
-## CLMM が提供するもの
+## 新機能
 
-- **資本効率。** USDC/USDT ペアの LP が同価格の ±0.1% バンドに流動性を集中させると、同じペアの CPMM プールと比べて TVL 1 ドルあたり 100 倍以上の手数料を得られる場合があります。
-- **ポジションレベルの手数料計算。** 手数料は LP ミントごとではなく、ポジションごとに積算されます。同じプールの 2 つのポジションは、レンジと価格の推移によって異なる手数料額を得ます。
-- **ペアごとの複数の手数料ティア。** 1 つのペアに複数の CLMM プールを持つことができ、それぞれ異なる `AmmConfig`（独自の取引手数料率とティック間隔）に紐付けられます。Web UI やルーターは現在の価格で最も流動性が高いティアを表示します。
-- **プール上で直接インセンティブ付与が可能。** プールに最大 3 つの報酬トークンストリームを付与でき、ポジションは自身が貢献した秒数 × レンジ内流動性に比例して報酬を受け取ります。[`products/clmm/fees`](/ja/products/clmm/fees) を参照してください。
-- **NFT ポジション。** 各ポジションは決定論的な PDA をミントとする非代替性トークンです。NFT を転送するとポジションも転送されます。ウォレットや UI はコレクティブルと同じ方法でポジションを表示できます。
-- **Token-2022 サポート。** CPMM と同じ拡張制限のもと、ペアの両側で対応しています。
+最新のCLMMリリースでは、Uniswap v3スタイルのコアに加えて3つの機能が追加されています。これらはプール作成時にオプトインでき、既存のプールやpositionとの後方互換性があります。
 
-## CLMM でないもの
+- **指値注文（Limit orders）。** LPは特定の価格に単一tickの注文を設置でき、swapがそのtickを通過する際にFIFO順で約定されます。注文はオーナーのATAに指値価格で決済されます。オフチェーンのkeeper（`limit_order_admin`）は、オーナーがオンラインでなくても約定済みの注文を回収できます。[Instructions → OpenLimitOrder / SettleLimitOrder](/ja/products/clmm/instructions) および [Math → Limit-order matching during swap](/ja/products/clmm/math) を参照してください。
+- **片側手数料（`CollectFeeOn`）。** プールは、swap手数料をインプット側から徴収する（従来の動作、モード`0`）、常に`token_0`から徴収する（`1`）、または常に`token_1`から徴収する（`2`）ように設定できます。ペアの一方がUSDCなど正規の会計トークンである場合に有用です。[Fees → Single-sided fee](/ja/products/clmm/fees) を参照してください。
+- **ダイナミック手数料（Dynamic fee）。** プールはボラティリティ追跡型の手数料サーチャージにオプトインでき、tickの急速な移動に応じて上昇し、時間とともに減衰します。ティアごとの`DynamicFeeConfig`とプールごとの`DynamicFeeInfo`で調整されます。[Fees → Dynamic fee](/ja/products/clmm/fees) および [Math → Dynamic fee derivation](/ja/products/clmm/math) を参照してください。
 
-- **設定して放置できるものではありません。** SOL が \$160 のときに設定したレンジは、SOL が \$80 に動くと能動的に調整しない限り何も稼ぎません。CLMM はアクティブな LP に報いるものであり、パッシブな LP は CPMM を利用すべきです。
-- **開設コストがゼロではありません。** ポジションが横断する新しいティック配列はそれぞれ初期化が必要で、レントが発生します。広いレンジは安く、狭いレンジはそうではありません。
-- **CLOB ではありません。** AMM v4 とは異なり、CLMM に OpenBook への依存関係はありません。すべての流動性はティックマップ上にあります。
-- **CPMM のスーパーセットではありません。** `[tick_min, tick_max]` の最大レンジにまたがる CLMM ポジションは CPMM と*似たような*動作をしますが、ガスコスト、手数料計算モデル、ファンジブルな LP トークンがない点が異なります。シンプルなファンジブル LP プールを求めるなら CPMM を使用してください。
+新しいinstruction `CreateCustomizablePool` は、プール作成時にこれら3つの設定をすべて公開します。従来の`CreatePool`は、指値注文やダイナミック手数料のないデフォルト手数料プールに引き続き使用できます。既存プールの`PoolState`はスペース確保のために再構成されました。方向別ボリュームカウンターと生涯手数料カウンターはパディングに移行され、`fee_on`と埋め込みの`DynamicFeeInfo`がその代わりに配置されています。インデクサーでそれらのフィールドに依存している場合は、[Accounts → PoolState](/ja/products/clmm/accounts) の移行に関する警告を確認してください。
 
-## CLMM と CPMM・AMM v4 の違い
+## CLMMのメリット
+
+- **資本効率。** ±0.1%のバンドに流動性を集中させたステーブルコイン-ステーブルコインLPは、同じペアのCPMMプールと比べて1ドルのTVLあたり100倍以上の手数料を稼ぐことができます。
+- **Position単位の手数料会計。** 手数料はLPミントごとではなく、position単位で発生します。同じプール上の2つのpositionは、それぞれのレンジと価格が辿ったパスに基づいて異なる手数料を稼ぎます。
+- **ペアごとに複数の手数料ティア。** 1つのペアに複数のCLMMプールを持つことができ、それぞれ異なる`AmmConfig`（独自の取引手数料率とtick-spacing付き）に紐づけられます。WebUIとルーターは現在の価格で最も流動性の高いティアを表示します。
+- **プール上で直接インセンティブ付与が可能。** 最大3つの報酬トークンストリームをプールに付加でき、positionはcontributeした秒数×レンジ内流動性に基づいてプロラタで報酬を受け取ります。[`products/clmm/fees`](/ja/products/clmm/fees) を参照してください。
+- **NFT positions。** 各positionは、mintが決定論的なPDAと等しい非代替可能トークンです。NFTを転送するとpositionが転送されます。ウォレットやUIはpositionをコレクタブルと同様に表示できます。
+- **Token-2022サポート。** CPMMと同じ拡張制限のもと、ペアの両側でサポートされます。
+
+## CLMMの限界
+
+- **放置できない。** SOLが\$160のときに設定したレンジは、積極的に調整しない限りSOLが\$80に動いた際には何も稼ぎません。CLMMは能動的なLPに報います。受動的なLPはCPMMを使い続けるべきです。
+- **開設コストがゼロではない。** positionが通過する新しいtick-arrayは初期化が必要で、レントがかかります。広いレンジは安く、狭いレンジはそうではありません。
+- **CLOBではない。** AMM v4とは異なり、CLMMにはOpenBookの依存関係がありません。すべての流動性はtickマップ上に存在します。
+- **CPMMのスーパーセットではない。** 最大レンジで`[tick_min, tick_max]`にまたがるCLMM positionはCPMMと*似た*動作をしますが、ガスコスト、手数料会計モデル、ファンジブルなLPトークンがない点で異なります。シンプルなファンジブルLPプールが必要な場合はCPMMを使用してください。
+
+## CLMMとCPMM・AMM v4の違い
 
 | 項目 | AMM v4 | CPMM | CLMM |
 |-----------|--------|------|------|
-| カーブ | 定積 | 定積 | 集中型（ティックベース） |
-| LP シェア | ファンジブル LP ミント | ファンジブル LP ミント | ポジションごとの NFT |
-| 流動性の所在 | 全価格帯 | 全価格帯 | ユーザー指定レンジ内 |
-| 手数料ティア | 固定 0.25% | `AmmConfig` ごと（例: 0.25%、1%） | `AmmConfig` × ティック間隔 |
-| アクティブ管理 | 不要 | 不要 | **必須** |
-| 手数料計算 | プールレベル | プールレベル | ポジションごと |
-| 報酬ファーム | 別途 Farm プログラム | 別途 Farm プログラム | 組み込み（最大 3 報酬） |
+| カーブ | 定積 | 定積 | 集中（tickベース） |
+| LPシェア | ファンジブルLPミント | ファンジブルLPミント | Position単位のNFT |
+| 流動性の存在場所 | 全価格帯 | 全価格帯 | ユーザー指定レンジ内 |
+| 手数料ティア | 固定0.25% | `AmmConfig`ごと（例：0.25%、1%） | `AmmConfig` × tick-spacing |
+| アクティブ管理 | 不要 | 不要 | **必要** |
+| 手数料会計 | プールレベル | プールレベル | Position単位 |
+| 報酬ファーム | 別途Farmプログラム | 別途Farmプログラム | 組み込み（最大3報酬） |
 | Token-2022 | 非対応 | 対応 | 対応 |
-| オンチェーンオラクル | 非対応 | `observation` リング | プールごとの `observation` 配列 |
+| オンチェーンオラクル | なし | `observation`リング | プールごとの`observation`配列 |
 
-## 概念モデル
+## メンタルモデル
 
-CLMM プールは 3 つのデータ構造が重なったものとして考えてください。
+CLMMプールは3つの重なり合ったデータ構造として考えると分かりやすいです。
 
-1. **`sqrt_price` 空間の連続曲線。** プールの価格は Q64.64 固定小数点数 `sqrt_price_x64` として表されます。スワップはこの曲線に沿って進みます。ティック境界内の計算は標準的な集中流動性 AMM の数学です（[`algorithms/clmm-math`](/ja/algorithms/clmm-math) 参照）。
-2. **離散ティックマップ。** 価格は `1.0001` の整数乗であるティックに量子化されます。各ティックには既知の `sqrt_price` があります。ポジションはエンドポイントを整数ティックインデックスとして参照します。ティックインデックスは、ストレージのために固定サイズの**ティック配列**にグループ化されます。
-3. **ポジションごとの手数料・報酬の帳簿管理。** 各ポジションは最後の更新時点でのグローバルな `fee_growth_inside` を保存します。LP がポジションに触れる（開設、クローズ、調整、回収）際、プログラムは保存された値を現在のグローバル値から差し引いて未払い分を計算します。これは Uniswap v3 の `feeGrowthInside0X128 / feeGrowthInside1X128` パターンです。
+1. **`sqrt_price`空間における連続曲線。** プールの価格は`sqrt_price_x64`（Q64.64固定小数点）で表されます。swapはこの曲線に沿って進み、tick境界内では標準的な集中流動性AMMの数式が適用されます（[`algorithms/clmm-math`](/ja/algorithms/clmm-math)を参照）。
+2. **離散的なtickマップ。** 価格はtick（`1.0001`の整数べき乗）に量子化されます。各tickは既知の`sqrt_price`を持ちます。positionはエンドポイントを整数のtickインデックスとして参照します。tickインデックスはストレージのために固定サイズの**tick arrays**にグループ化されます。
+3. **Position単位の手数料・報酬記帳。** 各positionは最後の更新時点でのグローバルな`fee_growth_inside`を保存します。LP がpositionを操作（開設、閉鎖、調整、回収）すると、プログラムは保存された値を現在のグローバル値から差し引いて未払い分を計算します。これはUniswap v3の`feeGrowthInside0X128 / feeGrowthInside1X128`パターンです。
 
-すべてのユーザーアクションはこれらの 3 つの構造に対するステート遷移に分解されます。
+すべてのユーザーアクションは、これら3つの構造に対する状態遷移に分解されます。
 
-- **ポジション開設:** ティックレンジを選択し、トークンを預け入れ、NFT をミントし、レンジ内のティックマップに流動性を挿入し、未初期化のティック配列があれば初期化する。
-- **流動性の増減:** NFT に関連するポジションアカウントとティックマップに保存された量を調整し、同時に積算された手数料を回収する。
-- **スワップ:** 入力が尽きるか次の初期化済みティックに到達するまで、現在の `sqrt_price_x64` から取引方向にアクティブな流動性を消費しながら進む。ティックを越えて新しい側で流動性を拾うか落とす。
-- **手数料・報酬の回収:** 各側と各報酬ストリームに対して `fee_growth_inside_now − fee_growth_inside_last` × `position_liquidity` を計算し、送金する。
+- **Positionのオープン：** tickレンジを選び、トークンを預け入れ、NFTをmintし、レンジ内のtickマップに流動性を挿入し、未初期化のtick-arraysを初期化する。
+- **流動性の増減：** NFTに関連するpositionアカウントとtickマップに保存された量を調整し、同時に蓄積された手数料を回収する。
+- **Swap：** 取引方向に現在の`sqrt_price_x64`から進み、インプットが使い果たされるか次の初期化済みtickに到達するまでアクティブ流動性を消費する。tickを越えて新しい側で流動性を付け加えるか取り除く。
+- **手数料・報酬の回収：** 各サイドと各報酬ストリームについて`fee_growth_inside_now − fee_growth_inside_last` × `position_liquidity`を計算して送金する。
 
-プール自体はどのポジションが開設されているかについては無関心です。同じレンジの 2 人の LP は同じ手数料成長パスを見ますが、それぞれの個別の `liquidity` 量によってスケールされます。
+プールは他の点ではどのpositionがオープンされているかに関知しません。同じレンジ内の2つのLPは、それぞれの個別の`liquidity`量でスケールされた同一の手数料成長パスを見ます。
 
-## CLMM を選ぶべき場合
+## CLMMを選ぶべき状況
 
-以下の場合に CLMM を選んでください。
+以下の場合にCLMMを選んでください：
 
-- **安定型または平均回帰型のペア**（USDC/USDT、jitoSOL/SOL、wBTC/BTC）に流動性を提供し、同価格付近に集中させたい場合。
-- 価格を監視してリバランスを行う意思のある**マーケットメーカー**の場合。
-- 別途ファームを立ち上げずに**プールごとのインセンティブ排出**が必要な場合。
-- 独自の LP プロダクト（ボールト、ストラクチャードプロダクト等）に**ポジションごとの会計**が必要な場合。
+- **安定した、または平均回帰するペア**（USDC/USDT、jitoSOL/SOL、wBTC/BTC）に流動性を提供し、パリティ付近に集中させたい場合。
+- **マーケットメーカー**として価格を監視しリバランスする意欲がある場合。
+- 別途ファームを立ち上げることなく、**プールごとのインセンティブエミッション**が必要な場合。
+- 独自のLP製品（ボルト、ストラクチャードプロダクトなど）のために**Position単位の会計**が必要な場合。
 
-以下の場合は [CPMM](/ja/products/cpmm) を選んでください。
+以下の場合は[CPMM](/ja/products/cpmm)を選んでください：
 
 - 価格発見が未知の新しいトークンをローンチする場合。
-- ステーク、ロック、またはコンポーズできる単一のファンジブル LP トークンが必要な場合。
-- パッシブな LP 体験を望む場合。
+- ステーク、ロック、またはコンポーズできる単一のファンジブルLPトークンが必要な場合。
+- 受動的なLP体験を望む場合。
 
-以下の場合は [AMM v4](/ja/products/amm-v4) を選んでください。
+以下の場合は[AMM v4](/ja/products/amm-v4)を選んでください：
 
-- AMM v4 が OpenBook に置く CLOB ハイブリッドの深度が特に必要な場合。
-- 既存の AMM v4 インテグレーションを移行しており、新しいポジションを開設しない場合。
+- AMM v4がOpenBook上に置くハイブリッドCLOBの深度が特に必要な場合。
+- 既存のAMM v4インテグレーションを移行中で、新しいpositionを開設しない場合。
 
-## ポジションは NFT
+## PositionはNFTです
 
-CLMM ポジションはオンチェーンで 3 つのアカウントによって表されます。
+CLMMのpositionはオンチェーンで3つのアカウントによって表されます：
 
-- 供給量が 1 の**ポジション NFT ミント**。
-- NFT ミントをキーとする**パーソナルポジションステート**アカウント。ポジションのティック、流動性、最後に観測された手数料成長値を保持します。
-- プールの `(tick_lower, tick_upper)` バケツにある**プロトコルポジションステート**アカウント。レンジの集計された流動性と手数料・報酬成長スナップショットを保持します。
+- 供給量1の**position NFTミント**。
+- NFTミントに紐づけられた**パーソナルpositionステート**アカウント。positionのtick、流動性、最後に観測された手数料成長値を保持します。
+- プールの`(tick_lower, tick_upper)`バケットにある**プロトコルpositionステート**アカウント。そのレンジの集計された流動性と手数料/報酬成長スナップショットを保持します。
 
-NFT を転送するとポジションが転送されます。パーソナルポジションアカウントの権限は NFT オーナーです。これは Uniswap v3 が先駆けたパターンを Solana のアカウントモデルで実装したものです。詳しくは [`products/clmm/ticks-and-positions`](/ja/products/clmm/ticks-and-positions) を参照してください。
+NFTを転送するとpositionが転送されます。パーソナルpositionアカウントの権限はNFTオーナーです。これはUniswap v3が先駆けたパターンをSolanaのアカウントモデルで実装したものです。詳細は[`products/clmm/ticks-and-positions`](/ja/products/clmm/ticks-and-positions)にあります。
 
-## 次のステップ
+## 次に読むべきページ
 
-- [アカウント](/ja/products/clmm/accounts) — プール、コンフィグ、ティック配列、ポジションアカウントのレイアウト。
-- [ティックとポジション](/ja/products/clmm/ticks-and-positions) — ティックマップ、ティック間隔、ティック配列サイズ、NFT ベースのポジション。
-- [数学](/ja/products/clmm/math) — `sqrt_price_x64`、スワップのステップスルー、`fee_growth_inside` の導出。
-- [インストラクション](/ja/products/clmm/instructions) — `OpenPosition`、`IncreaseLiquidity`、`Swap`、`CollectRewards` など。
-- [手数料と報酬](/ja/products/clmm/fees) — ポジションごとの手数料モデルと 3 つの報酬スロット。
-- [コードデモ](/ja/products/clmm/code-demos) — TypeScript でのポジション開設・調整・スワップ・回収。
+- [Accounts](/ja/products/clmm/accounts) — プール、config、tick-array、positionアカウントのレイアウト。
+- [Ticks and positions](/ja/products/clmm/ticks-and-positions) — tickマップ、tick-spacing、tick-arrayのサイジング、NFTベースのposition。
+- [Math](/ja/products/clmm/math) — `sqrt_price_x64`、swapのステップスルー、`fee_growth_inside`の導出。
+- [Instructions](/ja/products/clmm/instructions) — `OpenPosition`、`IncreaseLiquidity`、`Swap`、`CollectRewards`、指値注文ファミリー、`CreateCustomizablePool`。
+- [Fees and rewards](/ja/products/clmm/fees) — Position単位の手数料モデル、片側手数料モード、ダイナミック手数料、3つの報酬スロット。
+- [Code demos](/ja/products/clmm/code-demos) — オープン/調整/swap/回収/指値注文/カスタマイズ可能プールのTypeScriptウォークスルー。
 
-出典:
+ソース：
 
-- [Raydium CLMM ソース — `raydium-io/raydium-clmm`](https://github.com/raydium-io/raydium-clmm)
-- Uniswap v3 ホワイトペーパー（"Uniswap v3 Core"）— CLMM が直接継承する数学について
-- [`reference/program-addresses`](/ja/reference/program-addresses) — 正規のプログラム ID
+- [Raydium CLMMソース — `raydium-io/raydium-clmm`](https://github.com/raydium-io/raydium-clmm)
+- CLMMが直接継承する数式についてはUniswap v3ホワイトペーパー（"Uniswap v3 Core"）
+- 正規のプログラムIDについては[`reference/program-addresses`](/ja/reference/program-addresses)

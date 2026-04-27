@@ -1,6 +1,6 @@
 ---
 title: "CLMM 수학"
-description: "Sqrt-price 표현, 유동성 ↔ 토큰 수량, 단일 틱 스왑 단계, 다중 틱 순회, 수수료 증가 회계."
+description: "Sqrt-price 표현, 유동성 ↔ 토큰 수량, 단일 틱 스왑 단계, 다중 틱 반복, 수수료 성장 회계."
 ---
 
 <Info>
@@ -10,18 +10,18 @@ description: "Sqrt-price 표현, 유동성 ↔ 토큰 수량, 단일 틱 스왑 
 </Info>
 
 <Info>
-  이 페이지는 실용적인 내용을 다룹니다: CLMM 프로그램에서 사용하는 공식, 고정소수점 규칙, 단계별 처리 방법을 제공합니다. 집중 유동성 커브 자체의 원리 — `L = sqrt(x · y)`가 중요한 이유 — 는 [`algorithms/clmm-math`](/ko/algorithms/clmm-math)를 참고하세요. 이 페이지는 해당 내용을 읽었다고 가정합니다.
+  이 페이지는 실제 운용 내용을 다룹니다: CLMM 프로그램에서 사용하는 공식, 고정소수점 관례, 단계별 처리를 제공합니다. 집중 유동성 곡선 자체의 배경 — `L = sqrt(x · y)`가 중요한 이유 — 은 [`algorithms/clmm-math`](/ko/algorithms/clmm-math)를 참조하세요. 이 페이지는 해당 내용을 읽은 것을 전제로 합니다.
 </Info>
 
 ## Sqrt-price 표현
 
-CLMM은 가격을 `sqrt_price_x64`로 저장합니다 — token1-per-token0 가격의 제곱근을 Q64.64 고정소수점 수로 표현한 값입니다:
+CLMM은 가격을 `sqrt_price_x64`로 저장합니다 — token1-per-token0 가격의 제곱근을 Q64.64 고정소수점 숫자로 표현한 것입니다:
 
 $$
 \text{sqrt\_price\_x64} = \lfloor \sqrt{p} \cdot 2^{64} \rfloor
 $$
 
-여기서 `p = token1_amount / token0_amount`입니다. `p` 대신 `sqrt`로 작업하면 스왑 수학이 선형화되고(토큰 수량 변화가 `Δsqrt_price`에 대해 선형이 됨), `x64` 고정소수점은 다중 틱 스왑에서도 정밀도를 유지합니다.
+여기서 `p = token1_amount / token0_amount`입니다. `p` 대신 `sqrt`로 작업하면 스왑 수학이 선형화되며 (토큰 수량 델타가 `Δsqrt_price`에 대해 선형이 됨), `x64` 고정소수점은 다중 틱 스왑 전반에 걸쳐 정밀도를 유지합니다.
 
 틱 ↔ sqrt-price 변환은 `bit-by-bit` 로그 근사를 통해 사전 계산됩니다:
 
@@ -29,21 +29,21 @@ $$
 \text{sqrt\_price\_x64}(t) \approx 2^{64} \cdot (1.0001)^{t/2}
 $$
 
-이는 `tick_math::get_sqrt_price_at_tick`에서 룩업 기반 지수 계산으로 구현됩니다.
+`tick_math::get_sqrt_price_at_tick`에서 조회 기반 지수 연산으로 구현됩니다.
 
 ## 표준 단위로서의 유동성
 
-범위 `[sqrt_a, sqrt_b]` (`sqrt_a < sqrt_b`) 내에서 **유동성 `L`**을 가진 포지션은 다음과 같이 토큰 수량에 매핑됩니다. `sqrt_c = sqrt_price_x64`를 풀의 현재 가격이라 하면:
+범위 `[sqrt_a, sqrt_b]` 내에서 (`sqrt_a < sqrt_b`), **유동성 `L`**을 가진 포지션은 토큰 수량에 다음과 같이 매핑됩니다. `sqrt_c = sqrt_price_x64`를 풀의 현재 가격이라 할 때:
 
-| 경우 | `amount0` | `amount1` |
+| 케이스 | `amount0` | `amount1` |
 |------|-----------|-----------|
 | `sqrt_c <= sqrt_a` (풀 가격이 범위 아래) | `L · (sqrt_b - sqrt_a) / (sqrt_a · sqrt_b)` | `0` |
 | `sqrt_a < sqrt_c < sqrt_b` (범위 내) | `L · (sqrt_b - sqrt_c) / (sqrt_c · sqrt_b)` | `L · (sqrt_c - sqrt_a)` |
 | `sqrt_c >= sqrt_b` (풀 가격이 범위 위) | `0` | `L · (sqrt_b - sqrt_a)` |
 
-세 가지 항등식 모두 집중 유동성이 범위 내에서 만족하는 불변식 `x = L / sqrt_p`, `y = L · sqrt_p`에서 도출됩니다.
+세 가지 항등식 모두 집중 유동성이 범위 내에서 만족하는 불변량 `x = L / sqrt_p`, `y = L · sqrt_p`에서 도출됩니다.
 
-통합자는 보통 역함수가 필요합니다: `amount0` / `amount1` 예치 금액이 주어졌을 때 범위에 맞는 최대 `L`을 계산합니다. SDK의 `LiquidityMath.getLiquidityFromTokenAmounts`가 이를 수행합니다. 범위 내 경우의 공식:
+통합자들은 일반적으로 역함수를 원합니다: `amount0` / `amount1` 예치금이 주어졌을 때 범위에 맞는 최대 `L`을 계산하는 것. SDK의 `LiquidityMath.getLiquidityFromTokenAmounts`가 이를 수행합니다. 범위 내 케이스의 공식:
 
 $$
 L_0 = \text{amount0} \cdot \frac{\text{sqrt\_c} \cdot \text{sqrt\_b}}{\text{sqrt\_b} - \text{sqrt\_c}},
@@ -53,13 +53,13 @@ L_1 = \frac{\text{amount1}}{\text{sqrt\_c} - \text{sqrt\_a}},
 L = \min(L_0, L_1)
 $$
 
-어느 쪽이 제약이 되는지에 따라 실제로 소비되는 비율이 결정되며, 나머지 한 쪽에는 잔액이 남을 수 있습니다.
+어느 쪽이 제한 요인이 되느냐에 따라 실제 소비되는 비율이 결정됩니다; 나머지 한쪽은 잔여분이 생길 수 있습니다.
 
 ## 단일 틱 스왑 단계
 
-스왑은 **단계**로 진행됩니다. 각 단계는 (a) 틱을 넘지 않고 현재 틱 범위 내에서 가용한 모든 입력을 소비하거나, (b) 가격을 정확히 다음 초기화된 틱까지 이동시킵니다.
+스왑은 **단계**로 진행됩니다. 각 단계는 (a) 틱을 교차하지 않고 현재 틱 범위 내에서 가용한 모든 입력을 소비하거나, (b) 가격을 정확히 다음 초기화된 틱으로 이동시킵니다.
 
-현재 상태 `(sqrt_c, L)`과 **상향** 스왑(token0 입력, token1 출력, `sqrt_price` 증가)이 주어졌을 때, 다음 초기화된 틱까지의 거리는 `sqrt_t`입니다. 이 미세 구간 내에서 입력과 가격의 관계는:
+현재 상태 `(sqrt_c, L)`과 **상향** 스왑 (token0 입력, token1 출력, `sqrt_price` 증가)이 주어졌을 때, 다음 초기화된 틱까지의 거리는 `sqrt_t`입니다. 이 미세 구간 내에서 입력과 가격의 관계는:
 
 $$
 \Delta\text{amount0} = L \cdot \left( \frac{1}{\text{sqrt\_c}} - \frac{1}{\text{sqrt\_t}} \right)
@@ -74,23 +74,23 @@ $$
 
 프로그램은 두 가지 중 하나를 수행합니다:
 
-- **전체 입력이 범위 내에 맞는가?** 남은 입력(수수료 차감 후)이 `sqrt_t`에 도달하기 위한 `Δamount0`보다 작으면, 새로운 `sqrt_c'`를 정확히 계산합니다:
+- **전체 입력이 맞는가?** 남은 입력 (수수료 차감 후)이 `sqrt_t`에 도달하는 `Δamount0`보다 적다면, 새로운 `sqrt_c'`를 정확히 계산합니다:
 
   $$
   \text{sqrt\_c}' = \frac{L \cdot \text{sqrt\_c}}{L + \Delta\text{input} \cdot \text{sqrt\_c}}
   $$
 
-  (정확한 입력 `token0 → token1` 스왑의 경우). 스왑은 틱을 넘지 않고 이 단계에서 완료됩니다.
+  (정확한 입력 `token0 → token1` 스왑의 경우). 스왑은 틱을 교차하지 않고 이 단계에서 완료됩니다.
 
-- **입력이 `Δamount0`를 초과하는가?** `sqrt_c' = sqrt_t`로 설정하고, 틱을 넘어(`liquidity_net` 적용), 남은 입력을 `Δamount0`만큼 감소시키고, 출력을 `Δamount1`만큼 증가시킨 후 반복합니다.
+- **입력이 `Δamount0`를 초과하는가?** `sqrt_c' = sqrt_t`로 설정하고, 틱을 교차하여 (`liquidity_net` 적용), 남은 입력에서 `Δamount0`를 차감하고, 출력에 `Δamount1`을 더하고, 반복합니다.
 
-반대 방향(`token1 → token0`, 가격 하락)의 경우, 공식에서 `sqrt_c`와 `sqrt_t`가 교환되고 역수가 다른 슬롯에 위치합니다.
+반대 방향 (`token1 → token0`, 가격 하락)의 경우, 공식에서 `sqrt_c`와 `sqrt_t`가 교체되고 역수가 다른 슬롯에 들어갑니다.
 
 전체 Rust 구현은 `raydium-clmm/programs/amm/src/libraries/swap_math.rs`에 있습니다. 해당 로직은 Uniswap v3의 `SwapMath.computeSwapStep`과 일대일로 일치합니다.
 
 ## 각 단계의 수수료
 
-거래 수수료는 CPMM과 동일한 방식으로 각 단계의 **입력** 금액에서 차감됩니다:
+거래 수수료는 CPMM과 동일한 관례로 각 단계의 **입력** 수량에서 차감됩니다:
 
 ```
 step_fee_amount  = ceil(step_input * trade_fee_rate / 1_000_000)
@@ -100,41 +100,41 @@ fund_portion     = floor(step_fee_amount * fund_fee_rate     / 1_000_000)
 lp_portion       = step_fee_amount - protocol_portion - fund_portion
 ```
 
-LP 몫은 전역 수수료 증가 어큐뮬레이터를 업데이트하여 현재 범위 내 유동성 전체에 분배됩니다:
+LP 몫은 전역 수수료 성장 누산기를 업데이트하여 현재 범위 내 유동성 전체에 분배됩니다:
 
 $$
 \text{fee\_growth\_global}_{\text{in}} \mathrel{+}= \text{lp\_portion} \cdot \frac{2^{64}}{L}
 $$
 
-— 즉, *유동성 단위당 수수료*로 표시되며 Q64.64 형식이므로, 이 스왑에서 범위 내에 있었던 크기 `L_i`의 포지션은 나중에 `L_i · Δfee_growth_global / 2^{64}` 토큰을 받을 수 있습니다.
+— 즉, *유동성 단위당 수수료*, Q64.64로 표시되므로, 이 스왑 전반에 걸쳐 범위 내에 있었던 크기 `L_i`의 포지션은 나중에 `L_i · Δfee_growth_global / 2^{64}`만큼의 토큰을 돌려받게 됩니다.
 
-프로토콜과 펀드 몫은 각각 `PoolState.protocol_fees_token_{0,1}`과 `PoolState.fund_fees_token_{0,1}`에 누적되며, CPMM과 동일합니다. `CollectProtocolFee` / `CollectFundFee`로 인출됩니다.
+프로토콜 및 펀드 몫은 각각 `PoolState.protocol_fees_token_{0,1}`과 `PoolState.fund_fees_token_{0,1}`에 누적되며, CPMM과 동일합니다. `CollectProtocolFee` / `CollectFundFee`로 수집됩니다.
 
-## 외부 및 내부 수수료 증가
+## 외부 및 내부 수수료 성장
 
-CLMM 수수료 회계의 까다로운 부분: 포지션은 풀의 가격이 **해당 범위 내**에 있는 동안만 수수료를 얻습니다. 풀은 전역적으로 누적 수수료를 추적하지만, 포지션은 *특정 범위 내에 있는 동안*의 누적 수수료를 알아야 합니다.
+CLMM 수수료 회계의 까다로운 부분: 포지션은 풀의 가격이 **범위 내에** 있는 동안에만 수수료를 획득합니다. 풀은 전역적으로 누적 수수료를 추적하며, 포지션은 *특정 범위 내에서* 누적된 수수료를 알아야 합니다.
 
-해결책은 **틱 기반** 어큐뮬레이터입니다. 각 틱은 다음을 저장합니다:
+해결책은 **틱 기반** 누산기입니다. 각 틱은 다음을 저장합니다:
 
 ```
 fee_growth_outside_0_x64
 fee_growth_outside_1_x64
 ```
 
-틱 초기화 시:
+틱 초기화 시점에:
 
-- 풀의 가격이 이 틱 **위**에 있으면(`tick_current >= this_tick`), `fee_growth_outside = fee_growth_global`입니다. (지금까지 획득한 모든 것이 현재 가격 기준으로 이 틱의 "외부" — 즉, 아래 — 에 있습니다.)
-- 그렇지 않으면 `fee_growth_outside = 0`입니다.
+- 풀의 가격이 이 틱 **위**에 있으면 (`tick_current >= this_tick`), `fee_growth_outside = fee_growth_global`. (지금까지 획득한 모든 것이 현재 가격 기준으로 이 틱의 "외부" — 즉, 아래 — 에 있습니다.)
+- 그렇지 않으면 `fee_growth_outside = 0`.
 
-가격이 틱을 넘을 때, 프로그램은 해당 틱의 `fee_growth_outside`를 **뒤집습니다**:
+가격이 틱을 교차하면, 프로그램은 해당 틱의 `fee_growth_outside`를 **반전**시킵니다:
 
 $$
 \text{fee\_growth\_outside} \gets \text{fee\_growth\_global} - \text{fee\_growth\_outside}
 $$
 
-이것이 유지하는 불변식: 임의의 틱 `t`에 대해 `fee_growth_outside(t)`는 `tick_current`가 `t`의 반대편에 있는 동안 누적된 수수료와 같습니다.
+이 불변량이 보존하는 것: 임의의 틱 `t`에 대해, `fee_growth_outside(t)`는 `tick_current`가 `t`의 반대편에 있는 동안 발생한 수수료와 같습니다.
 
-**범위 `[tick_lower, tick_upper]` 내부의 수수료 증가**는 다음과 같이 도출됩니다:
+**범위 `[tick_lower, tick_upper]` 내부의 수수료 성장**은 다음과 같이 도출됩니다:
 
 ```
 if tick_current >= tick_upper:
@@ -150,38 +150,38 @@ else:
 fee_growth_inside = fee_growth_global - fee_growth_below - fee_growth_above
 ```
 
-이것은 변경되지 않은 Uniswap v3 수수료 증가 공식입니다.
+이것은 변경되지 않은 Uniswap v3 수수료 성장 공식입니다.
 
 ## 포지션이 저장하는 것과 읽는 것
 
-`PersonalPositionState`는 `fee_growth_inside_0_last_x64`와 `fee_growth_inside_1_last_x64`를 저장합니다: 포지션이 마지막으로 터치된 시점의 `fee_growth_inside` 값입니다.
+`PersonalPositionState`는 `fee_growth_inside_0_last_x64`와 `fee_growth_inside_1_last_x64`를 저장합니다: 포지션이 마지막으로 접촉되었을 때의 `fee_growth_inside` 값들.
 
-이후 터치(증가, 감소, 수집)가 발생할 때마다 프로그램은:
+이후 접촉 시마다 (증가, 감소, 수집), 프로그램은:
 
 1. 위의 공식을 사용하여 현재 `fee_growth_inside_{0,1}_x64`를 계산합니다.
-2. `Δ = fee_growth_inside_now − fee_growth_inside_last`를 계산합니다(u128에서 모듈러 뺄셈).
-3. `Δ × position.liquidity / 2^{64}`를 `tokens_fees_owed_{0,1}`에 더합니다.
+2. `Δ = fee_growth_inside_now − fee_growth_inside_last`를 계산합니다 (u128에서 모듈러 뺄셈).
+3. `Δ × position.liquidity / 2^{64}`를 `tokens_fees_owed_{0,1}`에 추가합니다.
 4. `fee_growth_inside_last`를 새 값으로 업데이트합니다.
 
-토큰은 `CollectFees` / `DecreaseLiquidity` 시에만 `tokens_fees_owed`를 기준으로 볼트에서 실제로 이동합니다.
+토큰은 `CollectFees` / `DecreaseLiquidity` 시에만 `tokens_fees_owed`에 대해 vault에서 실제로 이동합니다.
 
-## 리워드
+## 보상
 
-풀의 최대 3개 리워드 스트림 각각은 동일한 growth-inside 방식을 사용하며, 각자의 `reward_growth_global_x64` 어큐뮬레이터를 갖습니다. 발행 시:
+풀의 최대 3개 보상 스트림 각각은 자체 `reward_growth_global_x64` 누산기에서 동일한 growth-inside 메커니즘을 사용합니다. 배출 시:
 
 $$
 \text{reward\_growth\_global} \mathrel{+}= \text{emission\_per\_second} \cdot \Delta t \cdot \frac{2^{64}}{L}
 $$
 
-— 발행량은 활성 유동성에 반비례하므로, 더 조밀한 풀은 각 포지션에 초당 비례적으로 적게 지급하지만 전체적으로는 더 많은 포지션에 분배됩니다. 포지션당 리워드 잔액은:
+— 배출량은 활성 유동성에 반비례하여 규모가 조정되므로, 더 조밀한 풀은 각 포지션에 초당 비례적으로 적게 지불하지만 전체 포지션 수는 더 많습니다. 포지션당 지불 보상은:
 
 $$
 \text{reward\_owed} = (\text{reward\_growth\_inside}_{\text{now}} - \text{reward\_growth\_inside}_{\text{last}}) \cdot L / 2^{64}
 $$
 
-이며 `CollectReward`를 통해 수령합니다. [`products/clmm/fees`](/ko/products/clmm/fees)를 참고하세요.
+이며 `CollectReward`를 통해 청구됩니다. [`products/clmm/fees`](/ko/products/clmm/fees)를 참조하세요.
 
-## 실제 예시: 정확한 입력 스왑
+## 작동 예시: 정확한 입력 스왑
 
 가정:
 
@@ -209,7 +209,7 @@ step_net_input  = 999
   ≈ 2995.5 token0
 ```
 
-`999 < 2995.5`이므로 전체 입력이 틱을 넘지 않고 맞습니다.
+`999 < 2995.5`이므로, 전체 입력이 틱을 교차하지 않고 맞습니다.
 
 단계 3 — 새 가격:
 
@@ -219,7 +219,7 @@ sqrt_c' = L · sqrt_c / (L + Δin · sqrt_c)
         ≈ 0.999001
 ```
 
-즉, `sqrt_c'`가 `sqrt_c`보다 약간 낮습니다. 위의 공식은 `token1 → token0` 스왑을 위한 것입니다. 여기의 예시는 `token0 → token1`으로, 가격을 아래가 아닌 **위**로 이동시킵니다 — 따라서 `token0 in`에 해당하는 형식을 사용합니다:
+즉, `sqrt_c'`가 `sqrt_c`보다 약간 낮습니다. 위의 공식은 `token1 → token0` 스왑을 위한 것입니다. 여기 예시는 `token0 → token1`이며, 가격을 **상승**시키지 하락시키지 않습니다 — 따라서 `token0 in`에 해당하는 형식을 사용합니다:
 
 ```
 sqrt_c' = sqrt_c + Δin / L
@@ -227,7 +227,7 @@ sqrt_c' = sqrt_c + Δin / L
         = 1.000999
 ```
 
-(이는 `token0 → token1`의 예상 스왑 방향과 일치합니다: 가격과 함께 `sqrt_c`가 상승합니다.)
+(이는 `token0 → token1`에 대한 예상 스왑 방향과 일치합니다: `sqrt_c`가 가격과 함께 상승합니다.)
 
 단계 4 — 출력 수량:
 
@@ -237,22 +237,137 @@ sqrt_c' = sqrt_c + Δin / L
             = 999.00
 ```
 
-반올림을 고려하면 사용자는 약 999 token1을 받습니다. 수수료(1 token0)는 `trade_fee_rate × protocol_fee_rate / 1e6`(펀드도 유사)에 따라 LP, 프로토콜, 펀드 간에 분배되며, LP 몫은 `fee_growth_global_0_x64`로 흘러들어갑니다.
+반올림을 고려하면, 사용자는 ≈ 999 token1을 받습니다. 수수료 (1 token0)는 `trade_fee_rate × protocol_fee_rate / 1e6`에 의해 LP, 프로토콜, 펀드 간에 분배되며 (펀드도 유사하게); LP 몫은 `fee_growth_global_0_x64`로 흘러들어갑니다.
+
+## 스왑 중 지정가 주문 매칭
+
+스왑 단계가 미결 지정가 주문을 가진 틱을 교차할 때, 해당 주문들은 LP 곡선보다 **먼저** 틱의 정확한 가격에서 스왑 입력을 소비합니다. 매칭은 틱 내에서 `order_phase` 코호트 기준으로 FIFO 방식으로 이루어집니다.
+
+### `TickState`의 코호트별 상태
+
+```
+order_phase                  : u64    monotonic cohort id
+orders_amount                : u64    input-token total in the current (newest) cohort
+part_filled_orders_remaining : u64    remaining input of the cohort that swap is currently filling
+unfilled_ratio_x64           : u128   Q64.64 fill ratio for the partially-filled cohort
+```
+
+2코호트 레이아웃은 이전 코호트가 여전히 채워지는 동안 틱에 새 주문이 열릴 수 있기 때문에 존재합니다. 새로 열린 주문은 `orders_amount`에 합류하고 다음 `order_phase`를 상속받으며, 이전 코호트가 완전히 소비될 때까지 채워질 수 없습니다.
+
+### 매칭 단계
+
+스왑 중 각 틱 교차에서 발생하는 매칭의 의사 코드:
+
+```
+fn match_limit_orders_at_tick(tick, swap_input_remaining, sqrt_p):
+    # 1. Try to fill the partially-filled cohort first.
+    if tick.part_filled_orders_remaining > 0:
+        consume = min(tick.part_filled_orders_remaining, swap_input_remaining)
+        # Update the unfilled-ratio for that cohort.
+        tick.unfilled_ratio_x64 *= (1 - consume / tick.part_filled_orders_remaining)
+        tick.part_filled_orders_remaining -= consume
+        swap_input_remaining -= consume
+        if tick.part_filled_orders_remaining == 0:
+            tick.unfilled_ratio_x64 = 0
+        if swap_input_remaining == 0: return
+
+    # 2. Promote the active cohort.
+    if tick.orders_amount > 0:
+        tick.part_filled_orders_remaining = tick.orders_amount
+        tick.orders_amount = 0
+        tick.order_phase += 1
+        tick.unfilled_ratio_x64 = ONE_X64
+        # Recurse with the freshly-promoted cohort.
+        return match_limit_orders_at_tick(tick, swap_input_remaining, sqrt_p)
+
+    return  # tick has no more limit orders
+```
+
+지정가 주문 소유자에게 가는 출력 토큰은 스왑당 이전되지 **않습니다**. 주문 소유자가 `SettleLimitOrder` (또는 `DecreaseLimitOrder`)를 호출할 때까지 풀의 출력 vault에 가상으로 머뭅니다. 풀은 단순히 `unfilled_ratio_x64`를 통해 코호트의 얼마나 채워졌는지를 추적합니다. 각 `LimitOrderState`는 개설 시점의 자체 `(order_phase, unfilled_ratio_x64)` 스냅샷을 저장하므로, 정산은 다음으로 축약됩니다:
+
+```
+filled_amount  = total_amount × (1 − tick_now.unfilled_ratio_x64 / order.unfilled_ratio_x64)
+                if tick_now.order_phase > order.order_phase
+                else 0
+output_amount  = price_at(tick_index) × filled_amount   # adjusted for direction
+```
+
+이 O(1) 정산이 코호트 설계의 핵심입니다 — 틱은 주문당 가스 없이 임의로 많은 주문을 채울 수 있습니다.
+
+### LP 곡선과의 상호작용
+
+스왑 단계에서, 지정가 주문 매칭은 틱 **에서** (`Δsqrt_price`가 0) 발생하고, LP 곡선 소비는 틱 **사이에서** 발생합니다. 따라서 순서는:
+
+1. 틱 `t_cross`를 교차합니다 (먼저 LP `liquidity_net` 변경을 적용합니다 — Uniswap-V3가 이렇게 하기 때문입니다).
+2. `t_cross`에 있는 지정가 주문을 채웁니다.
+3. 다음 초기화된 틱 또는 `swap_input` 소진까지 LP 곡선을 따라 계속합니다.
+
+따라서 지정가 주문은 트레이더에게 정확히 주문의 틱 가격에서 *더 많은* 효과적인 유동성을 제공하며 (가격 개선 효과), 이는 LP가 해당 스왑 볼륨의 해당 부분에 대한 수수료를 획득하지 못하는 비용을 수반합니다 — 지정가 주문 배치자가 메이커 역할을 하므로 스왑 거래자에게 지정가 주문 부분은 수수료가 없습니다. 동적 수수료 할증 (활성화된 경우)은 동일한 스왑의 LP 부분에 여전히 적용됩니다.
+
+## 동적 수수료 도출
+
+`PoolState.dynamic_fee_info`는 변동성 상태를 저장합니다. 각 스왑 단계는 단계별 수수료율을 다음과 같이 계산합니다:
+
+$$
+\text{fee\_rate}_{\text{total}} = \text{trade\_fee\_rate}_{\text{config}} +
+\underbrace{\frac{\text{dynamic\_fee\_control} \cdot (\text{vol\_acc} \cdot \text{tick\_spacing})^2}
+{D_{\text{ctrl}} \cdot S_{\text{vol}}^2}}_{\text{동적 할증}}
+$$
+
+여기서:
+
+- $D_{\text{ctrl}} = 100{,}000$ — `DYNAMIC_FEE_CONTROL_DENOMINATOR`
+- $S_{\text{vol}} = 10{,}000$ — `VOLATILITY_ACCUMULATOR_SCALE`
+- `vol_acc`는 아래 업데이트 규칙 이후의 스왑별 누산기
+- `tick_spacing`은 `PoolState.tick_spacing`에서 가져옴
+
+결과는 $100{,}000 / 10^6 = 10\%$에서 클램핑됩니다.
+
+### 누산기 업데이트
+
+두 가지 규칙이 각 스왑에 순서대로 적용됩니다:
+
+**감쇠.** 참조 하한선은 마지막 업데이트 이후 시간에 따라 감쇠합니다:
+
+$$
+\text{vol\_ref} = \begin{cases}
+0 & \text{if } \Delta t > \text{decay\_period} \\
+\text{vol\_acc}_{\text{prev}} \cdot \dfrac{\text{reduction\_factor}}{10{,}000} & \text{if } \text{filter\_period} < \Delta t \le \text{decay\_period} \\
+\text{vol\_ref}_{\text{prev}} & \text{if } \Delta t \le \text{filter\_period}
+\end{cases}
+$$
+
+**누적.** 새 누산기는 이전 참조 인덱스 이후 순회한 틱 거리를 더한 참조값입니다:
+
+$$
+\text{vol\_acc} = \min\left(
+    \text{vol\_ref} + \left| t_{\text{ref}} - t_{\text{now}} \right| \cdot S_{\text{vol}},
+    \text{max\_vol\_acc}
+\right)
+$$
+
+`tick_spacing_index_reference` ($t_{\text{ref}}$)는 원시 틱이 아닌 틱 간격 단위입니다: $t_{\text{ref}} = \lfloor \text{tick\_current} / \text{tick\_spacing} \rfloor$.
+
+### 틱 거리에 대해 이차함수인 이유
+
+누산기를 제곱하면 수수료가 가격이 참조점에서 이동한 거리의 *제곱*으로 상승합니다. 경험적으로 이는 랜덤 워크 압력 하에서 가격의 분산 스케일링과 일치합니다: 틱 이탈이 2배이면 암묵적 변동성이 4배를 의미하므로 할증이 4배 부과됩니다. `dynamic_fee_control` 매개변수는 절대 수준을 보정합니다.
+
+`filter_period` 창은 미세한 초 단위 이하 진동 (예: MEV 봇 샌드위칭)이 누산기를 부풀리지 않도록 방지합니다. `decay_period` 창은 시장이 안정된 후에도 과거의 단일 급등이 수수료를 무기한 부과하지 않도록 방지합니다.
 
 ## 수치적 견고성
 
-- 모든 중간 곱셈은 `u128` 또는 `u256` 형태의 산술을 통해 처리됩니다. CLMM은 Uniswap v3에서 직접 포팅된 `U128Sqrt` 헬퍼와 `FullMath::mulDiv` 패턴을 사용합니다.
-- 나눗셈 반올림은 국소적으로 `k' ≥ k` 불변식을 강제하도록 단계별로 선택됩니다. `SwapBaseInput`은 출력을 **내림**하고, `SwapBaseOutput`은 입력을 **올림**합니다.
-- `PoolState.liquidity`를 0으로 떨어뜨리는 틱 크로싱은 허용됩니다(가격이 "유동성 없는 구간"을 통과할 수 있음). 단, 스왑은 입력을 소비하거나 수수료를 부과하지 않고 단순히 다음 초기화된 틱으로 이동합니다.
-- 오버플로우 방지: `sqrt_price_x64`는 `[MIN_TICK, MAX_TICK]`에 대응하는 포함 범위 `[MIN_SQRT_PRICE_X64, MAX_SQRT_PRICE_X64]` 내에 유지됩니다. 어느 한계를 넘어서는 스왑은 `SqrtPriceLimitOverflow`로 되돌아갑니다.
+- 모든 중간 곱셈은 `u128` 또는 `u256` 형태의 산술을 거칩니다. CLMM은 Uniswap v3에서 직접 포팅한 `U128Sqrt` 헬퍼와 `FullMath::mulDiv` 패턴을 사용합니다.
+- 나눗셈 반올림은 `k' ≥ k` 불변량을 로컬에서 적용하도록 단계별로 선택됩니다. `SwapBaseInput`은 출력을 **내림**하고, `SwapBaseOutput`은 입력을 **올림**합니다.
+- `PoolState.liquidity`를 0으로 떨어뜨리는 틱 교차는 허용됩니다 ("유동성 홀"을 통과하는 가격), 하지만 스왑은 단순히 입력을 소비하지 않고 수수료 없이 다음 초기화된 틱으로 전진합니다.
+- 오버플로우 가드: `sqrt_price_x64`는 `[MIN_TICK, MAX_TICK]`에 해당하는 포함 범위 `[MIN_SQRT_PRICE_X64, MAX_SQRT_PRICE_X64]` 내에 유지됩니다. 어느 한계를 넘어가려는 스왑은 `SqrtPriceLimitOverflow`로 되돌아갑니다.
 
-## 다음으로 읽을 내용
+## 다음 단계
 
 - [`products/clmm/ticks-and-positions`](/ko/products/clmm/ticks-and-positions) — 틱 맵이 순회에 어떻게 참여하는지.
-- [`products/clmm/fees`](/ko/products/clmm/fees) — 수학의 수수료/리워드 측면 상세 설명.
-- [`algorithms/clmm-math`](/ko/algorithms/clmm-math) — `L = sqrt(x · y)`와 범위-유동성 공식의 도출 과정.
+- [`products/clmm/fees`](/ko/products/clmm/fees) — 수학의 수수료/보상 측면 상세 내용.
+- [`algorithms/clmm-math`](/ko/algorithms/clmm-math) — `L = sqrt(x · y)` 및 범위 대 유동성 공식의 유도.
 
-참고 자료:
+출처:
 
 - [`raydium-io/raydium-clmm` — `libraries/swap_math.rs`, `libraries/tick_math.rs`](https://github.com/raydium-io/raydium-clmm)
 - "Uniswap v3 Core" 백서, §6–7

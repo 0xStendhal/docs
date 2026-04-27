@@ -1,6 +1,6 @@
 ---
 title: "管理員金鑰與多簽"
-description: "Raydium 各程式的權限範圍——每位管理員可執行哪些操作、多簽的架構為何，以及如何在鏈上驗證目前持有各角色的人員。"
+description: "Raydium 各程式的權限架構——每位管理員可執行的操作、多簽的組成方式，以及如何在鏈上驗證當前各角色的持有者。"
 ---
 
 <Info>
@@ -10,115 +10,124 @@ description: "Raydium 各程式的權限範圍——每位管理員可執行哪�
 </Info>
 
 <Info>
-  每個 Raydium 程式都至少擁有一個特權角色——可用於升級程式、建立新設定，或提領協議費用的金鑰。盡量限縮這些角色的權限（並透過附有時間鎖的多簽進行把關），是防範管理員遭到入侵的主要防線。本頁整理了各角色及其實際的安全保障方式。
+  每個 Raydium 程式至少有一個特權角色——一個可以升級程式、建立新設定檔，或提取協議費用的金鑰。盡量限制這些角色的操作範圍（並以帶有時間鎖的多簽進行把關），是防範管理員金鑰遭入侵的主要防線。本頁列出各角色及其實際的安全保護措施。
 </Info>
 
 ## 各程式的角色
 
 ### AMM v4
 
-| 角色 | 權限地址 | 可執行操作 |
+| 角色 | 授權地址 | 可執行操作 |
 |------|-----------|------------|
-| 程式升級 | Squads 多簽 (3/4) | 部署新的程式位元碼 |
-| Pool 管理員 | Treasury 多簽 (3/5) | 切換 pool 狀態、更新現有 pool 的費用 |
+| 程式升級 | Squads 多簽 (3/4) | 部署新程式位元碼 |
+| Pool 管理員 | 國庫多簽 (3/5) | 切換池狀態、更新現有池的費用 |
 
 ### CPMM
 
-| 角色 | 權限地址 | 可執行操作 |
+| 角色 | 授權地址 | 可執行操作 |
 |------|-----------|------------|
-| 程式升級 | Squads 多簽 (3/4) | 部署新的程式位元碼 |
-| AmmConfig 管理員 | Treasury 多簽 (3/5) | 建立新的 AmmConfig（費用等級）；切換現有設定 |
-| 建立 pool 費用接收方 | Treasury 多簽 (3/5) | 接收一次性的建立 pool 費用 |
+| 程式升級 | Squads 多簽 (3/4) | 部署新程式位元碼 |
+| AmmConfig 管理員 | 國庫多簽 (3/5) | 建立新的 AmmConfig（費用等級）；切換現有設定 |
+| 建立池費用接收者 | 國庫多簽 (3/5) | 接收一次性建立池費用 |
 
 ### CLMM
 
-| 角色 | 權限地址 | 可執行操作 |
+| 角色 | 授權地址 | 可執行操作 |
 |------|-----------|------------|
-| 程式升級 | Squads 多簽 (3/4) | 部署新的程式位元碼 |
-| AmmConfig 管理員 | Treasury 多簽 (3/5) | 建立／修改 AmmConfig |
+| 程式升級 | Squads 多簽 (3/4) | 部署新程式位元碼 |
+| AmmConfig 管理員 | 國庫多簽 (3/5) | 建立／修改 AmmConfig |
+| DynamicFeeConfig 管理員 | 國庫多簽 (3/5) | `CreateDynamicFeeConfig` / `UpdateDynamicFeeConfig` — 校準 `CreateCustomizablePool` 呼叫可選擇採用的動態費用等級 |
+| `limit_order_admin`（每個池） | **鏈下操作熱錢包，非多簽** | 代表訂單擁有者結算並關閉限價訂單。輸出始終轉入原始擁有者的 ATA；守護者無法重定向資金、修改訂單或新開訂單 |
+
+`limit_order_admin` 是一個刻意設計為極窄範圍的操作角色。其存在目的是讓鏈下守護者可以在訂單擁有者不在線的情況下清理已成交訂單。守護者金鑰為熱金鑰（存放於守護者 VM 上），且獨立於上述多簽進行輪換。具體而言，守護者授權僅限於：
+
+- `SettleLimitOrder` — 依訂單限價將已成交訂單的輸出推送至**擁有者**的 ATA。
+- `CloseLimitOrder` — 關閉已完全結算訂單的帳戶以回收租金（租金歸訂單擁有者所有）。
+
+它無法呼叫 `OpenLimitOrder`、`IncreaseLimitOrder`、`DecreaseLimitOrder`、修改任何池欄位，或為其他任何指令簽名——這些檢查由指令 `Accounts` 結構中的 seed 與 `has_one` 約束在鏈上強制執行。遭入侵的守護者最多只能造成服務不可用（訂單暫停，直到擁有者自行結算），或將可合法成交的訂單不按順序結算／關閉；它無法將用戶資金移動到擁有者已授權目的地以外的任何地方。
 
 ### Farm v6
 
-| 角色 | 權限地址 | 可執行操作 |
+| 角色 | 授權地址 | 可執行操作 |
 |------|-----------|------------|
-| 程式升級 | Squads 多簽 (3/4) | 部署新的程式位元碼 |
-| Farm 建立者（每個 farm） | Farm 的建立者錢包 | 為獎勵金庫注資、延長排程、取回未使用的獎勵 |
+| 程式升級 | Squads 多簽 (3/4) | 部署新程式位元碼 |
+| Farm 建立者（每個 farm） | Farm 的建立者錢包 | 注資獎勵金庫、延長排程、取回未使用的獎勵 |
 
-個別 farm 沒有協議管理員——每個 farm 的建立者只能控制自己的 farm，且建立者的權限有所限制（無法沒收使用者的質押，也無法更改質押 mint）。
+個別 farm 沒有協議管理員——每個 farm 的建立者只能控制自己的 farm，且建立者的權限受到限制（無法沒收用戶質押，無法更改質押 mint）。
 
 ### LaunchLab
 
-| 角色 | 權限地址 | 可執行操作 |
+| 角色 | 授權地址 | 可執行操作 |
 |------|-----------|------------|
-| 程式升級 | Squads 多簽 (3/4) | 部署新的程式位元碼 |
-| Launch 建立者（每個 launch） | Launch 的建立者錢包 | 畢業後收取建立者費用；提領未畢業曲線的剩餘資金 |
+| 程式升級 | Squads 多簽 (3/4) | 部署新程式位元碼 |
+| 發行建立者（每次發行） | 發行的建立者錢包 | 畢業後收取建立者費用；提取未畢業的曲線剩餘資金 |
 
-Launch 沒有可以更改曲線或沒收募集資金的協議管理員。
+發行項目沒有可更改曲線或沒收已籌資金的協議管理員。
 
-## 程式升級權限
+## 程式升級授權
 
-Raydium 的程式使用標準 Solana **BPF Loader v3** 升級機制。所有程式的升級權限均由 3/4 Squads 多簽持有。
+Raydium 的程式使用標準 Solana **BPF Loader v3** 升級機制。所有程式的升級授權由 3/4 Squads 多簽持有。
 
-採用 3/4 的理由：簽名人數足以使單一入侵無法得逞，同時又少到可以順利協調合法升級。四位簽名者皆為核心團隊成員，使用獨立、氣隔離冷裝置持有私鑰。循序簽名防止在同一筆交易上進行平行核准；交易附有固定的到期時間視窗。多簽操作會定期與 **Solana 的 STRIDE 計畫（Asymmetric Research）** 合作進行審查。
+為何選擇 3/4：足夠多的簽名者使得單一金鑰遭入侵不足以通過；數量又少到可以順利協調合法升級。四位授權者均為獨立的、網路隔離冷裝置簽名者，由核心團隊成員持有。依序簽名可防止對同一交易進行平行審批；交易帶有固定的過期視窗。多簽操作定期與 **Solana 的 STRIDE 計畫（Asymmetric Research）** 共同審查。
 
-### 移除升級權限
+### 移除升級授權
 
-Raydium 尚未將任何程式的升級權限設為 null。協議的原則是程式必須保持可升級狀態（以便修補漏洞、新增 Token-2022 等擴充功能、修復整合漂移）。代價是：使用者須信任 3/4 多簽只會部署經過嚴格審查的升級。
+Raydium 尚未將任何程式的升級授權設為 null。協議的基本原則是程式需要可升級（以修補漏洞、新增 Token-2022 等擴充功能、修正整合偏移）。取捨之處：用戶信任 3/4 多簽只會部署經過充分審查的升級。
 
-對於希望使用不可變替代方案的使用者，舊版 AMM v4 程式自上次稽核後一直保持穩定；18 個月內零次升級。即使權限仍然存在，該程式碼路徑實際上已凍結。
+對於希望使用不可變替代方案的用戶，較舊的 AMM v4 程式自上次審計以來已保持穩定；18 個月內零次升級。即使授權仍然存在，該程式碼路徑實際上已凍結。
 
-## AmmConfig 權限
+## AmmConfig 授權
 
-每次建立新的 AmmConfig 都需要授權——3/5 treasury 多簽負責批准新的費用等級和刻度間距。現有 pool 透過 PDA 引用其 AmmConfig；pool 的費用等級由 AmmConfig 決定。
+每次新建 AmmConfig 均須獲得許可——由 3/5 國庫多簽授權新的費用等級和 tick spacing。現有池通過 PDA 引用其 AmmConfig；池的費用等級以 AmmConfig 所定義的為準。
 
-**管理員可以更改現有的 AmmConfig 嗎？** 技術上可以。`updateAmmConfig` 可由管理員呼叫。但實際上，我們會避免修改已部署的 AmmConfig，因為這會靜默地改變所有使用該設定的 pool 的經濟條件。協議政策是對任何變更建立新的 AmmConfig 並進行遷移。
+**管理員可以更改現有的 AmmConfig 嗎？** 技術上可以。`updateAmmConfig` 可由管理員呼叫。實際上，我們會避免修改已部署的 AmmConfig，因為這會無聲地改變使用該設定的所有池的經濟參數。協議政策是針對任何變更建立新的 AmmConfig 並進行遷移。
 
-**管理員能否透過設定竊取協議費用？** 不行——AmmConfig 包含費用參數，但不包含協議費用接收地址；後者是每個 pool 獨立的不可變地址。
+**管理員可以通過設定竊取協議費用嗎？** 不行——AmmConfig 包含費用參數，但不包含協議費用接收者；接收者是每個池單獨的不可變地址。
 
-## 協議費用提領
+## 協議費用領取
 
-部分 swap 費用（通常為 25 bps swap 費用中的 3–12 bps，視設定而定）會累積至協議費用金庫。多簽可以提領這些累積費用。使用者不會看到自己的 LP 餘額因此變動——這是協議預先分配的份額，不是 LP 的資金。
+掉期費用的一部分（通常為 25 bps 掉期費用中的 3–12 bps，視設定而定）累積到協議費用金庫中。多簽可以提取這些累積費用。用戶的 LP 餘額不會因此改變——這是協議預先分配的份額，而非 LP 資金。
 
-## Farm 建立者權限
+## Farm 建立者授權
 
 Farm v6 賦予建立者以下權力：
 
-- 為獎勵金庫注資（新增更多代幣）。
-- 延長排程（將結束時間往後推）。
-- 在結束時間後呼叫 `withdrawReward` 以取回金庫中未使用的餘額。
+- 注資獎勵金庫（新增更多代幣）。
+- 延長排程（將結束時間推後）。
+- 在結束時間後呼叫 `withdrawReward` 以取回未使用的金庫餘額。
 
 Farm 建立者**不能**：
 
-- 提領使用者質押的 LP。
+- 提取用戶質押的 LP。
 - 更改質押 mint。
-- 回溯更改排放率（只能透過 `setRewards` 前瞻性調整）。
-- 凍結使用者的收穫。
+- 追溯更改排放率（只能透過 `setRewards` 向前調整）。
+- 凍結用戶的收穫。
 
-惡意的 farm 建立者最多只能讓金庫資金不足，導致 farm 中途耗盡；使用者的本金質押始終是安全的。
+惡意的 farm 建立者最多只能讓金庫資金不足，使 farm 提前耗盡；用戶的本金質押始終是安全的。
 
-## Squads 多簽設定
+## Squads 多簽配置
 
-Raydium 為不同的風險面向分別運作兩個獨立的 Squads 多簽。兩者都可透過 [Squads Protocol](https://app.squads.so) 介面在鏈上查閱。
+Raydium 為不同的風險面向運營兩個獨立的 Squads 多簽。兩者都可以通過 [Squads Protocol](https://app.squads.so) UI 在鏈上查閱。
 
 | 多簽 | 門檻 | 時間鎖 | 範圍 |
 |------|------|--------|------|
-| **程式升級** | **3/4** | **24 小時** | 負責為 AMM v4、CPMM、CLMM、LaunchLab、Lock、AMM Routing、Stable Swap 以及舊版 Farm/Staking 程式部署新程式位元碼的唯一權限。查看：[`app.squads.so/.../FytDr…ceZQK`](https://app.squads.so/squads/FytDrVzDybM1TwFQPGb8qaxZR7dBCzNeqT3vtQsceZQK/home)。 |
-| **Treasury** | **3/5** | 無 | Treasury 資產、協議收入、營運費用。目前也持有 Raydium 有限的程式管理員權限（建立 AmmConfig、歸集協議費用、設定 pool 參數）。查看：[`v3.squads.so/dashboard/RVha…dHdtYz09`](https://v3.squads.so/dashboard/RVhaWTdGUGNjTnVFdmdIWk1DTXB3dzJGZW44b0xXQlNKemRnQ3NYM0Rqd20=)。 |
+| **程式升級** | **3/4** | **24 小時** | 為 AMM v4、CPMM、CLMM、LaunchLab、Lock、AMM Routing、Stable Swap 及舊版 Farm/Staking 程式部署新程式位元碼的唯一授權。在 [`app.squads.so/.../FytDr…ceZQK`](https://app.squads.so/squads/FytDrVzDybM1TwFQPGb8qaxZR7dBCzNeqT3vtQsceZQK/home) 查看。 |
+| **國庫** | **3/5** | 無 | 國庫資產、協議收入、營運支出。目前亦持有 Raydium 有限的程式管理員授權（建立 AmmConfig、清掃協議費用、配置池參數）。在 [`v3.squads.so/dashboard/RVha…dHdtYz09`](https://v3.squads.so/dashboard/RVhaWTdGUGNjTnVFdmdIWk1DTXB3dzJGZW44b0xXQlNKemRnQ3NYM0Rqd20=) 查看。 |
 
-升級多簽的操作特性：
+升級多簽的操作屬性：
 
-- **24 小時時間鎖**，適用於任何交易。今日核准的升級最早於 24 小時後執行，讓使用者有時間應對。
-- **氣隔離冷裝置簽名。** 冷裝置已實體移除網路卡；僅連接至硬體錢包，並透過 QR Code 從另一台熱裝置讀取交易資料。
-- **循序簽名。** 只有在一台冷裝置生成並簽署交易後，下一台冷裝置才能開始其簽署流程——防止在同一筆交易上產生衝突或平行簽名。
-- **交易到期。** 每筆交易均附有固定到期時間視窗，過期交易會自動失效。
-- **TOTP + 實體金鑰驗證**，適用於用於提案發起和鏈上廣播的熱裝置。
-- **公開提案佇列。** 任何人都可以在 Squads 介面上監控待處理的升級。
+- 任何交易均有 **24 小時時間鎖**。今日批准的升級最早在 24 小時後才能執行，給予用戶回應時間。
+- **網路隔離冷裝置簽名。** 冷裝置已物理移除網卡；僅連接硬體錢包，並通過另一台熱裝置以 QR 碼讀取交易資料。
+- **依序簽名。** 只有在一台冷裝置產生並簽署交易後，下一台冷裝置才能開始其簽名流程——防止對同一交易進行衝突或平行簽名。
+- **交易過期。** 每筆交易帶有固定的過期視窗，確保過期交易自動失效。
+- **TOTP + 實體金鑰強制執行**，適用於用於提案發起和鏈上廣播的熱裝置。
+- **公開提案隊列。** 任何人都可以在 Squads UI 上監控待處理的升級。
 
-Treasury 多簽沒有時間鎖——其範圍較窄，且日常操作（建立 AmmConfig、歸集費用）需要當天完成。Treasury 多簽也持有上方各程式表格中列出的有限程式管理員權限；這是一種過渡安排，並定期與專案的安全合作夥伴進行審查。
+國庫多簽沒有時間鎖——其範圍更窄，且常規操作（建立 AmmConfig、清掃費用）需要當日完成。國庫多簽還持有上述各程式表格中列出的有限程式管理員授權；這是一項過渡安排，並定期與項目的安全合作夥伴共同審查。
 
-## 在鏈上驗證權限
+## 在鏈上驗證授權
 
-驗證程式目前升級權限的最簡單方式：
+驗證程式當前升級授權的最簡單方式：
 
 ```bash
 solana program show <PROGRAM_ID>
@@ -135,9 +144,9 @@ Last Deployed In Slot: <slot>
 Data Length: <n> bytes
 ```
 
-如果 `Authority` 不是預期的 Squads 多簽地址，則表示有異常。Raydium 在 [`reference/program-addresses`](/zh-Hant/reference/program-addresses) 上公佈預期的權限地址。
+如果 `Authority` 不是預期的 Squads 多簽地址，則表示有問題。Raydium 在 [`reference/program-addresses`](/zh-Hant/reference/program-addresses) 上公布預期的授權地址。
 
-若要查詢 AmmConfig／pool 管理員角色，請取得鏈上帳戶並解碼：
+要獲取 AmmConfig／池管理員角色，請在鏈上讀取帳戶並解碼：
 
 ```ts
 const config = await raydium.cpmm.getAmmConfig(configPda);
@@ -145,46 +154,46 @@ console.log("AmmConfig admin:", config.admin.toBase58());
 // Expected: 3/5 treasury multisig.
 ```
 
-## 歷史權限變更
+## 歷史授權變更
 
 | 日期 | 程式 | 變更 |
 |------|------|------|
-| 2022-12 | AMM v4 | 事件後升級權限從單簽遷移至 3/4 多簽 |
-| 2023-02 | 所有程式 | 所有操作角色統一於 3/5 treasury 多簽之下 |
-| 2023-11 | CLMM | 新增第二個多簽用於純獎勵操作，以降低風險敞口 |
-| 2024-05 | CPMM | 從第一天起即以多簽權限進行初始部署 |
+| 2022-12 | AMM v4 | 事件後升級授權從單簽遷移至 3/4 多簽 |
+| 2023-02 | 所有程式 | 所有操作角色統一由 3/5 國庫多簽管理 |
+| 2023-11 | CLMM | 新增僅限獎勵操作的第二個多簽以降低風險敞口 |
+| 2024-05 | CPMM | 從第一天起即以多簽授權進行初始部署 |
 
-## 使用者注意事項
+## 用戶端注意事項
 
-作為使用者／LP／整合者，您應該怎麼做？
+作為用戶／LP／整合者，您應該：
 
-1. **在大額配置前檢查升級權限。** 確認其與已記錄的多簽一致。
-2. **監控多簽活動。** [Squads 介面](https://v4.squads.so)會顯示待處理的提案；已排程的升級讓您有 24 小時的時間，若不認同該變更可以撤出。
-3. **時間鎖感知的贖回策略。** 如果您在執行自動複利器，請確保您的撤出路徑不依賴正在變更的指令。
-4. **不要假設程式不可變。** 所有 Raydium 程式均可升級；請為此做好規劃。
+1. **在大額分配前檢查升級授權。** 確認其與已記錄的多簽一致。
+2. **監控多簽活動。** [Squads UI](https://v4.squads.so) 顯示待處理提案；已排定的升級給您 24 小時來解除倉位（如果您不認同該變更）。
+3. **具備時間鎖意識的贖回策略。** 如果您正在運行自動複利策略，確保您的解倉路徑不需要正在被更改的指令。
+4. **不要假設程式不可變。** 每個 Raydium 程式都可以升級；請為此做好規劃。
 
-## 整合者常見陷阱
+## 整合者的常見陷阱
 
-### 1. 快取權限地址
+### 1. 快取授權地址
 
-如果您在程式碼中硬編碼升級權限或管理員多簽地址，日後若發生輪換，您的驗證將會失敗。請在執行時從 [`reference/program-addresses`](/zh-Hant/reference/program-addresses) 取得，或定期刷新。
+如果您將升級授權或管理員多簽地址硬編碼到程式碼中，而後來它被輪換，您的驗證將會失敗。請在執行時從 [`reference/program-addresses`](/zh-Hant/reference/program-addresses) 獲取，或定期刷新。
 
-### 2. 假設 AmmConfig 是穩定的
+### 2. 假設 AmmConfig 保持穩定
 
-隨時都可能建立新的 AmmConfig。您的聚合器／路由器應定期（每小時一次即可）重新獲取完整的設定清單。
+新的 AmmConfig 可以隨時建立。您的聚合器／路由器應定期重新獲取完整的設定列表（每小時一次即可）。
 
-### 3. Farm 建立者的惡意操作向量
+### 3. Farm 建立者的惡意行為向量
 
-如果您正在存入低信譽 farm，建立者可能會提前結束 farm 並取回獎勵金庫（假設尚無使用者質押）。一旦使用者已質押，按比例的權益由程式強制執行；取回只能得到合理結束後的剩餘部分。
+如果您正在存入低聲譽 farm，建立者可能提前結束 farm 並取回獎勵金庫（假設尚無用戶質押）。一旦有用戶質押，按比例分配的權利即由程式強制執行；取回只能獲得合理結束後的剩餘部分。
 
-## 相關連結
+## 參考連結
 
-- [`reference/program-addresses`](/zh-Hant/reference/program-addresses) — 正式的權限地址。
-- [`security/attack-vectors`](/zh-Hant/security/attack-vectors) — 管理員遭入侵的表現方式。
+- [`reference/program-addresses`](/zh-Hant/reference/program-addresses) — 規範授權地址。
+- [`security/attack-vectors`](/zh-Hant/security/attack-vectors) — 管理員遭入侵的表現形式。
 - [`operations/dao-and-ray`](/zh-Hant/operations/dao-and-ray) — 治理簽名者架構。
 - [`security/disclosure`](/zh-Hant/security/disclosure) — 回報疑似管理員問題。
 
 資料來源：
 
-- [Squads Protocol](https://v4.squads.so) — 多簽介面。
+- [Squads Protocol](https://v4.squads.so) — 多簽 UI。
 - [Solana BPF Loader 文件](https://docs.solana.com/developing/runtime-facilities/programs#bpf-loader) — 升級機制。

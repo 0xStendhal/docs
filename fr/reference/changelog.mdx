@@ -1,6 +1,6 @@
 ---
 title: "Changelog"
-description: "Enregistrement daté des mises à jour de cette documentation. Les entrées indiquent quels chapitres ont changé, pourquoi, et quand le contenu a été vérifié par rapport à l'état on-chain et au code source du programme."
+description: "Historique daté des mises à jour de cette documentation. Les entrées consignent les chapitres modifiés, les raisons des modifications et la date de vérification du contenu par rapport à l'état on-chain et au code source du programme."
 ---
 
 <Info>
@@ -10,26 +10,148 @@ description: "Enregistrement daté des mises à jour de cette documentation. Les
 </Info>
 
 <Info>
-  Ceci est le changelog de la documentation — l'enregistrement des mises à jour de ces pages depuis la mise en ligne du projet. Pour la chronologie historique du protocole lui-même (lancements de programmes, RIPs, dépréciations), voir [`introduction/history-and-milestones`](/fr/introduction/history-and-milestones). Chaque entrée ici comporte une date, une liste de chapitres concernés, le déclencheur (changement de protocole, changement de code source, audit, gouvernance, clarification), ainsi qu'une date de vérification indiquant quand l'état on-chain et le code source du programme ont été dernièrement recoupés avec le contenu écrit.
+  Ceci est le changelog de la documentation — l'historique des mises à jour de ces pages depuis la mise en ligne du projet. Pour la chronologie historique du protocole lui-même (lancements de programmes, RIPs, dépréciations), voir [`introduction/history-and-milestones`](/fr/introduction/history-and-milestones). Chaque entrée contient une date, la liste des chapitres concernés, le déclencheur (modification du protocole, changement de code source, audit, gouvernance, clarification), ainsi qu'une date de vérification indiquant quand l'état on-chain et le code source du programme ont été comparés pour la dernière fois au contenu écrit.
 </Info>
+
+## Non publié — CLMM : ordres limites, frais unilatéraux, frais dynamiques
+
+La prochaine version du CLMM ajoute trois fonctionnalités au niveau du pool. Elles sont optionnelles à la création du pool et rétrocompatibles avec les pools et positions existants.
+
+### Résumé pour les intégrateurs
+
+- **Les ordres limites** sont désormais des primitives CLMM de première classe. Les LPs peuvent ouvrir un ordre à tick unique sur un pool qui les prend en charge ; l'ordre est exécuté en FIFO lorsqu'un swap franchit le tick, et un keeper off-chain (`limit_order_admin`) peut régler la sortie exécutée sans que le propriétaire soit en ligne. Sept nouvelles méthodes SDK (`openLimitOrder`, `increaseLimitOrder`, `decreaseLimitOrder`, `settleLimitOrder`, `closeLimitOrder`, `closeAllLimitOrder`, `settleAllLimitOrder`) et trois nouveaux endpoints Temp API (`/clmm/limit-orders/{open,filled,closed}`) couvrent l'intégralité du flux.
+- **Les frais unilatéraux (`CollectFeeOn`)** permettent à un pool de collecter les frais de swap du côté de l'entrée (comportement historique, mode `0`), ou toujours depuis `token_0` (mode `1`), ou toujours depuis `token_1` (mode `2`). Utile lorsqu'un côté de la paire est le token de référence comptable.
+- **Les frais dynamiques** permettent à un pool d'opter pour une surtaxe de suivi de volatilité qui augmente avec les mouvements rapides de tick et décroît au fil du temps, calibrée par une `DynamicFeeConfig` par tier et une `DynamicFeeInfo` par pool. Le nouvel endpoint `/main/clmm-dynamic-config` expose la liste des tiers.
+- Une nouvelle instruction, `CreateCustomizablePool`, expose les trois paramètres à la création du pool. Le `CreatePool` classique continue de fonctionner pour les pools à frais par défaut sans ordres limites.
+- **Changement cassant pour les indexeurs** : les compteurs de volume par direction (`swap_in_amount_token_{0,1}`, `swap_out_amount_token_{0,1}`) et les compteurs de frais à vie (`total_fees_token_{0,1}`, `total_fees_claimed_token_{0,1}`) sur `PoolState` ont été déplacés dans le padding pour laisser place à `fee_on` et `dynamic_fee_info`. Les indexeurs qui lisent ces champs directement doivent migrer vers le ring `Observation` on-chain ou l'API.
+
+### Pourquoi c'est important (pour les traders, les LPs et les intégrateurs)
+
+- **Les traders** obtiennent des cotations plus précises sur les paires long-tail et event-driven : les frais dynamiques permettent au pool d'absorber les surtaxes de volatilité côté taker sans que les LPs aient à élargir activement leurs plages, et les échelles d'ordres limites approfondissent la liquidité on-chain à des prix précis sans mobiliser du capital sur toute la plage.
+- **Les LPs** disposent d'une troisième stratégie aux côtés des plages concentrées et des positions pleine plage : déposer des ordres à prix exact, être exécutés quand le prix y passe, régler en token de cotation. Aucun rééquilibrage actif requis pour la portion exécutée.
+- **Les intégrateurs** peuvent modéliser les pools à frais dynamiques de façon déterministe — l'algorithme et les paramètres sont entièrement on-chain, les tiers de calibration sont interrogeables, et le chemin de swap est inchangé dans sa forme (seuls les frais par étape varient).
+
+### Ce qui a changé dans le programme
+
+#### Nouveaux comptes
+
+- **`DynamicFeeConfig`** — enregistrement de calibration par tier (période de filtre, période de décroissance, facteur de réduction, numérateur de frais maximum, contrôle des frais dynamiques). Créé par `CreateDynamicFeeConfig` (admin), référencé par `CreateCustomizablePool` lorsque les frais dynamiques sont activés.
+- **`LimitOrderState`** — compte par (pool, owner, tick, nonce) contenant le montant d'entrée d'un ordre, le ratio non exécuté, la phase et les snapshots de suivi. Cycle de vie : `Open → Filled → Settled → Closed`.
+- **`LimitOrderNonce`** — compteur à incrémentation monotone par (pool, owner) qui alimente les seeds PDA des ordres limites.
+
+Voir [Comptes → DynamicFeeConfig et DynamicFeeInfo](/fr/products/clmm/accounts) et [Comptes → LimitOrderState](/fr/products/clmm/accounts).
+
+#### Restructuration de `PoolState`
+
+| Groupe de champs | Ancienne disposition | Nouvelle disposition |
+|------------------|----------------------|----------------------|
+| Compteurs de volume par direction | `swap_in_amount_token_0`, `swap_out_amount_token_0`, `swap_in_amount_token_1`, `swap_out_amount_token_1` | Intégrés dans `padding5: [u128; 4]` |
+| Compteurs de frais à vie | `total_fees_token_0`, `total_fees_claimed_token_0`, `total_fees_token_1`, `total_fees_claimed_token_1` | Intégrés dans `padding6: [u64; 4]` |
+| Frais unilatéraux | — | `fee_on: u8` (0 = FromInput, 1 = Token0Only, 2 = Token1Only) |
+| Frais dynamiques | — | `dynamic_fee_info: DynamicFeeInfo` (intégré) |
+| Queue réservée | `padding1: [u64; ?]` | `padding1: [u64; 14]` |
+
+La taille totale du compte est inchangée. **Indexeurs** : abandonnez le suivi de volume depuis `PoolState` et migrez vers le ring `Observation` ou l'API. Les compteurs retirés ne sont pas mis à zéro sur les pools existants (ils conservent leurs dernières valeurs), donc les relire après la mise à jour retournera des données obsolètes.
+
+#### Ajouts à `TickState` (sans changement cassant)
+
+Quatre nouveaux champs sont ajoutés à la fin de `TickState`, remplaçant une partie de son padding de queue :
+
+- `order_phase: u64` — compteur qui distingue les cohortes d'ordres limites à ce tick.
+- `orders_amount: u64` — entrée totale engagée par tous les ordres ouverts à ce tick (dont tous ne sont pas entièrement non exécutés).
+- `part_filled_orders_remaining: u64` — entrée encore non exécutée dans la cohorte en cours de consommation par les swaps.
+- `unfilled_ratio_x64: u128` — ratio Q64.64 utilisé pour calculer la part d'exécution de chaque ordre.
+
+La disposition des tableaux de ticks, le dimensionnement et les seeds PDA sont inchangés.
+
+#### Nouvelles instructions
+
+- **`CreateDynamicFeeConfig` (admin)** — crée un tier `DynamicFeeConfig` calibré. Autorité : même multisig treasury que `CreateAmmConfig`.
+- **`UpdateDynamicFeeConfig` (admin)** — met à jour les paramètres d'un tier existant.
+- **`CreateCustomizablePool`** — point d'entrée de création de pool qui expose `collect_fee_on`, `enable_dynamic_fee` et `dynamic_fee_config`. Coexiste avec `CreatePool` ; nous recommandons `CreateCustomizablePool` pour tout nouveau pool nécessitant les nouveaux paramètres.
+- **`OpenLimitOrder`** — ouvre un ordre limite à tick unique. Incrémente `LimitOrderNonce`, alloue `LimitOrderState`, insère l'ordre dans la cohorte FIFO au tick.
+- **`IncreaseLimitOrder` / `DecreaseLimitOrder`** — ajuste la portion non exécutée d'un ordre. Renvoie `InvalidOrderPhase` sur un ordre entièrement exécuté.
+- **`SettleLimitOrder`** — transfère la sortie exécutée vers l'ATA du propriétaire. L'appelant peut être le propriétaire ou le keeper `limit_order_admin` du pool.
+- **`CloseLimitOrder`** — ferme un ordre entièrement réglé pour récupérer le loyer.
+
+#### Changements de comportement de `SwapV2`
+
+Le chemin de swap est inchangé dans sa forme, mais trois choses se produisent désormais en cours de route :
+
+1. **Frais dynamiques** (lorsqu'activés) : la `DynamicFeeInfo` du pool est mise à jour à chaque étape (décroissance → accumulation → plafonnement), et la surtaxe résultante s'ajoute aux frais de base pour cette étape.
+2. **Correspondance des ordres limites** (lorsque l'étape franchit un tick initialisé ayant des ordres ouverts) : une partie de l'entrée du swap est consommée en FIFO pour exécuter la cohorte à ce tick, avec `unfilled_ratio_x64` mis à jour de façon atomique.
+3. **Routage des frais unilatéraux** (lorsque `fee_on != 0`) : les frais sont prélevés depuis `token_0` ou `token_1` quelle que soit la direction du swap, au lieu d'être toujours prélevés du côté de l'entrée.
+
+Chacun de ces éléments est une no-op lorsque le pool a été créé avec les valeurs par défaut historiques. Voir [Instructions → SwapV2](/fr/products/clmm/instructions) pour la matrice d'état mise à jour.
+
+#### Nouveaux codes d'erreur
+
+`6045` `InvalidDynamicFeeConfigParams`, `6046` `InvalidFeeOn`, `6047` `OrderAlreadyFilled`, `6048` `InvalidOrderPhase`, `6049` `InvalidLimitOrderAmount`, `6050` `OrderPhaseSaturated`. Chaînes complètes dans [Codes d'erreur](/fr/reference/error-codes).
+
+### Ce qui a changé dans le SDK (`@raydium-io/raydium-sdk-v2`, branche `clmm-dynamic-fee-and-limit-order`)
+
+- **Nouvelles méthodes sur `raydium.clmm`** : `createCustomizablePool`, `openLimitOrder`, `increaseLimitOrder`, `decreaseLimitOrder`, `settleLimitOrder`, `settleAllLimitOrder`, `closeLimitOrder`, `closeAllLimitOrder`.
+- **Nouveaux helpers REST sur `raydium.api`** : `getClmmDynamicConfigs`, `getClmmLimitOrderConfigs`.
+- **Nouveaux types** : enum `CollectFeeOn`, `DynamicFeeConfig`, `DynamicFeeInfo`, `LimitOrderState`, `LimitOrderConfig`.
+- **Réorganisation interne** : `utils/` déplacé vers `libraries/`. Le barrel du package est inchangé ; seuls les imports profonds sous `@raydium-io/raydium-sdk-v2/utils/...` doivent être mis à jour vers `…/libraries/...`.
+
+Des exemples TypeScript de bout en bout sont disponibles dans [`products/clmm/code-demos`](/fr/products/clmm/code-demos).
+
+### Ce qui a changé dans les APIs
+
+- `api-v3` — deux nouveaux endpoints sous `/main/` :
+  - `GET /main/clmm-dynamic-config` — liste des tiers `DynamicFeeConfig`.
+  - `GET /main/clmm-limit-order-config` — configuration des ordres limites par pool.
+- `temp-api-v1` — trois nouveaux endpoints sous `/clmm/` :
+  - `GET /clmm/limit-orders/open?wallet=…` — ordres ouverts (pas encore exécutés) d'un wallet.
+  - `GET /clmm/limit-orders/filled?wallet=…` — ordres exécutés en attente de règlement.
+  - `GET /clmm/limit-orders/closed?wallet=…` — historique des ordres réglés et fermés.
+
+Les cinq endpoints sont documentés dans l'onglet Référence API.
+
+### Surface d'autorité
+
+Le `limit_order_admin` est un keeper opérationnel off-chain, **pas un multisig**. Il peut uniquement appeler `SettleLimitOrder` et `CloseLimitOrder` sur des ordres existants, et la sortie d'un règlement atterrit toujours dans l'ATA du **propriétaire**. Il ne peut pas modifier les champs du pool, ouvrir ou modifier des ordres, ni signer pour quoi que ce soit d'autre. Voir [Clés admin et multisig → CLMM](/fr/security/admin-and-multisig).
+
+### Pages mises à jour
+
+- `products/clmm/overview` — nouvelle section "Nouveautés" et pointeurs d'étapes suivantes mis à jour.
+- `products/clmm/accounts` — trois nouveaux comptes, restructuration de `PoolState` avec avertissement de migration, ajouts à `TickState`, nouveaux helpers PDA.
+- `products/clmm/instructions` — sept nouvelles instructions, addendum de comportement `SwapV2`, matrice d'état mise à jour.
+- `products/clmm/fees` — section frais unilatéraux, section frais dynamiques avec tableau de paramètres.
+- `products/clmm/math` — pseudo-code de correspondance des ordres limites, dérivation des frais dynamiques.
+- `products/clmm/code-demos` — démo `createCustomizablePool`, walkthrough complet des ordres limites, nouveaux pièges.
+- `algorithms/clmm-math` — référence croisée vers la correspondance des ordres limites et les frais dynamiques dans la boucle de swap multi-tick.
+- `sdk-api/typescript-sdk` — section des ajouts au module CLMM, note de migration `utils/` → `libraries/`.
+- `api-reference/openapi/api-v3.yaml` — deux nouveaux endpoints avec schémas de réponse.
+- `api-reference/openapi/temp-api-v1.yaml` — trois nouveaux endpoints d'ordres limites avec schémas `LimitOrderItem` / `LimitOrderPageResponse`.
+- `api-reference/api-v3/overview` — note sur les nouveaux endpoints de configuration CLMM.
+- `api-reference/temp-api-v1/overview` — note sur les nouveaux endpoints d'ordres limites scopés par wallet.
+- `reference/error-codes` — six nouveaux codes d'erreur CLMM (6045–6050).
+- `security/admin-and-multisig` — nouvelle ligne admin `DynamicFeeConfig` et ligne keeper `limit_order_admin`, avec explication des autorités bornées.
+
+**Vérifié contre** :
+- Branche `raydium-clmm` `feat_limitorder_dynamicfee`.
+- Branche `@raydium-io/raydium-sdk-v2` `clmm-dynamic-fee-and-limit-order`.
+- `api-v3` et `temp-api-v1` `main` (les nouveaux endpoints sont déjà fusionnés sur main).
 
 ## 2026-04-26 — Publication initiale
 
 Première version publique de la documentation Raydium.
 
 **Vérifié contre** :
-- Les déploiements de programmes actifs sur Solana mainnet-beta.
+- Déploiements de programmes live sur Solana mainnet-beta.
 - `@raydium-io/raydium-sdk-v2@0.2.41-alpha`.
-- Les enregistrements de gouvernance du forum jusqu'en avril 2026.
+- Enregistrements de gouvernance du forum jusqu'en avril 2026.
 
-À partir de maintenant, chaque mise à jour du protocole, audit, vote de gouvernance ou révision de la documentation est consignée comme une nouvelle entrée dans ce fichier.
+À l'avenir, chaque mise à niveau du protocole, audit, vote de gouvernance ou révision de documentation donnera lieu à une nouvelle entrée dans ce fichier.
 
 ## Conventions de documentation
 
-- **Versionnage** : cette documentation utilise un versionnage basé sur le calendrier (AAAA-MM-JJ). Chaque mise à jour crée une nouvelle entrée en haut du fichier.
-- **Date de vérification** : chaque entrée enregistre la dernière date à laquelle le contenu a été recoupé avec l'état on-chain / API et le code source du programme. En l'absence de précision, considérez la date principale de l'entrée.
-- **Changements majeurs** : signalés par un avertissement encadré sur les pages concernées et référencés dans l'entrée ci-dessous.
-- **Couverture** : ce changelog couvre uniquement la documentation. La chronologie historique du protocole — lancements de programmes, dépréciations, RIPs — se trouve dans [`introduction/history-and-milestones`](/fr/introduction/history-and-milestones) et constitue la référence officielle pour « quand X s'est produit sur Raydium ».
+- **Versionnage** : cette documentation utilise le versionnage basé sur le calendrier (YYYY-MM-DD). Chaque mise à jour crée une nouvelle entrée en haut du fichier.
+- **Date de vérification** : chaque entrée enregistre quand le contenu a été dernièrement comparé à l'état on-chain / API et au code source du programme. Si non indiqué, supposer la date principale de l'entrée.
+- **Changements cassants** : signalés dans un avertissement encadré sur les pages concernées et étiquetés dans l'entrée ci-dessous.
+- **Périmètre** : ce changelog couvre la documentation elle-même. La chronologie historique du protocole — lancements de programmes, dépréciations, RIPs — se trouve dans [`introduction/history-and-milestones`](/fr/introduction/history-and-milestones) et fait autorité pour « quand X s'est-il produit sur Raydium ».
 
 ## Corrections
 
@@ -40,4 +162,4 @@ Si vous trouvez une erreur dans cette documentation, veuillez ouvrir une issue o
 - [`introduction/history-and-milestones`](/fr/introduction/history-and-milestones) — la chronologie du protocole.
 - [`security/audits`](/fr/security/audits) — historique des audits.
 - [`operations/fee-parameters`](/fr/operations/fee-parameters) — journal des modifications de frais.
-- [`reference/program-addresses`](/fr/reference/program-addresses) — source officielle des identifiants de programme.
+- [`reference/program-addresses`](/fr/reference/program-addresses) — source de vérité des IDs de programme.

@@ -1,6 +1,6 @@
 ---
-title: "Admin-Keys und Multisig"
-description: "Die Berechtigungsoberfläche der Raydium-Programme – was jeder Admin tun kann, wie das Multisig strukturiert ist und wie man on-chain überprüft, wer aktuell welche Rolle innehat."
+title: "Admin-Schlüssel und Multisig"
+description: "Die Berechtigungsfläche über alle Raydium-Programme hinweg — was jeder Admin tun kann, wie das Multisig strukturiert ist und wie man on-chain überprüft, wer derzeit welche Rolle innehat."
 ---
 
 <Info>
@@ -10,115 +10,124 @@ description: "Die Berechtigungsoberfläche der Raydium-Programme – was jeder A
 </Info>
 
 <Info>
-  Jedes Raydium-Programm hat mindestens eine privilegierte Rolle – einen Key, der das Programm aktualisieren, neue Configs erstellen oder Protokollgebühren abheben kann. Die Minimierung dieser Befugnisse (und deren Absicherung hinter Multisigs mit Zeitverzögerungen) ist die primäre Verteidigung gegen einen kompromittierten Admin. Diese Seite listet die Rollen und ihre praktische Absicherung auf.
+  Jedes Raydium-Programm hat mindestens eine privilegierte Rolle — einen Schlüssel, der das Programm upgraden, neue Konfigurationen erstellen oder Protokollgebühren abheben kann. Die Minimierung der Möglichkeiten dieser Rollen (und ihre Absicherung hinter Multisigs mit Zeitverzögerungen) ist die primäre Verteidigung gegen einen kompromittierten Admin. Diese Seite katalogisiert die Rollen und wie sie in der Praxis gesichert sind.
 </Info>
 
 ## Rollen nach Programm
 
 ### AMM v4
 
-| Rolle | Authority-Adresse | Befugnisse |
+| Rolle | Autoritätsadresse | Was sie tun kann |
 |------|-------------------|----------------|
-| Programm-Upgrade | Squads Multisig (3/4) | Neuen Programm-Bytecode deployen |
+| Programm-Upgrade | Squads Multisig (3/4) | Neue Programm-Bytecodes deployen |
 | Pool-Admin | Treasury Multisig (3/5) | Pool-Status umschalten, Gebühren auf bestehenden Pools aktualisieren |
 
 ### CPMM
 
-| Rolle | Authority-Adresse | Befugnisse |
+| Rolle | Autoritätsadresse | Was sie tun kann |
 |------|-------------------|----------------|
-| Programm-Upgrade | Squads Multisig (3/4) | Neuen Programm-Bytecode deployen |
-| AmmConfig-Admin | Treasury Multisig (3/5) | Neue AmmConfigs (Fee-Tiers) erstellen; bestehende umschalten |
-| Create-Pool-Fee-Empfänger | Treasury Multisig (3/5) | Die einmalige Pool-Erstellungsgebühr empfangen |
+| Programm-Upgrade | Squads Multisig (3/4) | Neue Programm-Bytecodes deployen |
+| AmmConfig-Admin | Treasury Multisig (3/5) | Neue AmmConfigs (Gebührenstufen) erstellen; bestehende umschalten |
+| Pool-Erstellungsgebühren-Empfänger | Treasury Multisig (3/5) | Die einmalige Pool-Erstellungsgebühr empfangen |
 
 ### CLMM
 
-| Rolle | Authority-Adresse | Befugnisse |
+| Rolle | Autoritätsadresse | Was sie tun kann |
 |------|-------------------|----------------|
-| Programm-Upgrade | Squads Multisig (3/4) | Neuen Programm-Bytecode deployen |
+| Programm-Upgrade | Squads Multisig (3/4) | Neue Programm-Bytecodes deployen |
 | AmmConfig-Admin | Treasury Multisig (3/5) | AmmConfigs erstellen/ändern |
+| DynamicFeeConfig-Admin | Treasury Multisig (3/5) | `CreateDynamicFeeConfig` / `UpdateDynamicFeeConfig` — dynamische Gebührenstufen kalibrieren, in die ein `CreateCustomizablePool`-Aufruf optieren kann |
+| `limit_order_admin` (pro Pool) | **Off-Chain-operatives Hot-Wallet, kein Multisig** | Limit-Orders im Namen ihrer Eigentümer abwickeln und schließen. Die Ausgabe landet immer in der ATA des ursprünglichen Eigentümers; der Keeper kann Gelder nicht umleiten, Orders nicht ändern oder neue eröffnen |
+
+Die `limit_order_admin`-Rolle ist eine bewusst eng definierte operative Rolle. Sie existiert, damit ein Off-Chain-Keeper abgewickelte Orders einschwemmen kann, ohne dass der Eigentümer der Order online sein muss. Der Keeper-Schlüssel ist hot (lebt auf der Keeper-VM) und wird unabhängig von den oben genannten Multisigs rotiert. Konkret ist die Keeper-Autorität beschränkt auf:
+
+- `SettleLimitOrder` — die abgewickelte Ausgabe einer Order zur **Eigentümer**-ATA zum Limitpreis der Order übertragen.
+- `CloseLimitOrder` — das Konto einer vollständig abgewickelten Order schließen, um Rent zurückzugewinnen (Rent geht an den Order-Eigentümer).
+
+Es kann weder `OpenLimitOrder`, `IncreaseLimitOrder`, `DecreaseLimitOrder` aufrufen, noch Pool-Felder verändern oder für andere Instructions signieren — diese Prüfungen werden on-chain durch die Seed- und `has_one`-Constraints im `Accounts`-Struct der Instruction durchgesetzt. Ein kompromittierter Keeper kann im schlimmsten Fall nicht verfügbar sein (Orders bleiben geparkt, bis der Eigentümer sie selbst abwickelt) oder legitim-abwickelbare Orders außer der Reihe abwickeln/schließen; er kann Nutzerfonds nicht an einen anderen Ort bewegen als dorthin, wohin der Eigentümer sie bereits autorisiert hat.
 
 ### Farm v6
 
-| Rolle | Authority-Adresse | Befugnisse |
+| Rolle | Autoritätsadresse | Was sie tun kann |
 |------|-------------------|----------------|
-| Programm-Upgrade | Squads Multisig (3/4) | Neuen Programm-Bytecode deployen |
-| Farm-Ersteller (pro Farm) | Das Wallet des Farm-Erstellers | Reward-Vaults befüllen, Zeitpläne verlängern, ungenutzte Rewards zurückfordern |
+| Programm-Upgrade | Squads Multisig (3/4) | Neue Programm-Bytecodes deployen |
+| Farm-Ersteller (pro Farm) | Die Ersteller-Wallet der Farm | Reward-Vaults finanzieren, Zeitpläne verlängern, ungenutzte Rewards zurückfordern |
 
-Einzelne Farms haben keinen Protokoll-Admin – der Ersteller jeder Farm kontrolliert nur seine eigene Farm, und die Befugnisse des Erstellers sind begrenzt (kann keine User-Stakes einziehen, kann den Staking Mint nicht ändern).
+Einzelne Farms haben keinen Protokoll-Admin — jeder Farm-Ersteller kontrolliert nur seine Farm, und die Befugnisse des Erstellers sind begrenzt (kann keine Nutzereinsätze beschlagnahmen, kann Staking-Mint nicht ändern).
 
 ### LaunchLab
 
-| Rolle | Authority-Adresse | Befugnisse |
+| Rolle | Autoritätsadresse | Was sie tun kann |
 |------|-------------------|----------------|
-| Programm-Upgrade | Squads Multisig (3/4) | Neuen Programm-Bytecode deployen |
-| Launch-Ersteller (pro Launch) | Das Wallet des Launch-Erstellers | Creator-Fees nach Graduation einsammeln; nicht abgeschlossene Kurvenreste abheben |
+| Programm-Upgrade | Squads Multisig (3/4) | Neue Programm-Bytecodes deployen |
+| Launch-Ersteller (pro Launch) | Die Ersteller-Wallet des Launches | Ersteller-Gebühren nach Graduation einsammeln; nicht-graduierten Kurvenrest abheben |
 
-Launches haben keinen Protokoll-Admin, der Kurven ändern oder gesammelte Mittel einziehen kann.
+Launches haben keinen Protokoll-Admin, der Kurven ändern oder eingesammelte Gelder beschlagnahmen kann.
 
-## Programm-Upgrade-Authority
+## Programm-Upgrade-Autorität
 
-Raydiums Programme verwenden den standardmäßigen Solana **BPF Loader v3**-Upgrade-Mechanismus. Die Upgrade-Authority für alle Programme ist das 3/4 Squads Multisig.
+Raydiums Programme nutzen den Standard-Solana-**BPF Loader v3**-Upgrade-Mechanismus. Die Upgrade-Autorität für alle Programme ist das 3/4-Squads-Multisig.
 
-Warum 3/4: Genug Unterzeichner, damit ein einzelner Kompromiss nicht ausreicht; wenige genug, damit ein legitimes Upgrade koordinierbar bleibt. Die vier Authorities sind unabhängige, air-gapped Cold-Device-Unterzeichner, die von Kernteammitgliedern gehalten werden. Sequenzielles Signing verhindert parallele Genehmigungen für dieselbe Transaktion; Transaktionen haben ein festes Ablaufzeitfenster. Multisig-Operationen werden regelmäßig in Partnerschaft mit **Solana's STRIDE Program (Asymmetric Research)** überprüft.
+Warum 3/4: Genug Unterzeichner, sodass eine einzelne Kompromittierung nicht ausreicht; wenige genug, dass die Koordination eines legitimen Upgrades machbar ist. Die vier Autoritäten sind unabhängige, air-gapped Cold-Device-Unterzeichner, die von Kernteammitgliedern gehalten werden. Sequenzielles Signing verhindert parallele Genehmigungen derselben Transaktion; Transaktionen tragen ein festes Ablaufzeitfenster. Multisig-Operationen werden regelmäßig in Partnerschaft mit dem **Solana STRIDE Program (Asymmetric Research)** überprüft.
 
-### Upgrade-Authority entfernen
+### Upgrade-Autorität entfernen
 
-Raydium hat für kein Programm die Upgrade-Authority auf null gesetzt. Das Protokoll folgt dem Grundsatz, dass Programme upgradebar sein müssen (um Bugs zu beheben, Erweiterungen wie Token-2022 hinzuzufügen, Integrationsdrift zu beheben). Kompromiss: Nutzer vertrauen darauf, dass das 3/4 Multisig nur sorgfältig geprüfte Upgrades deployed.
+Raydium hat die Upgrade-Autorität keines Programms auf null gesetzt. Das Protokoll operiert nach dem Grundsatz, dass Programme upgradebar sein müssen (um Bugs zu patchen, Erweiterungen wie Token-2022 hinzuzufügen, Integrationsdrift zu beheben). Kompromiss: Nutzer vertrauen darauf, dass das 3/4-Multisig nur gut geprüfte Upgrades deployt.
 
-Für Nutzer, die eine unveränderliche Alternative wünschen: Das ältere AMM v4-Programm ist seit seinem letzten Audit stabil; keine Upgrades in 18 Monaten. Dieser Code-Pfad ist faktisch eingefroren, auch wenn die Authority noch existiert.
+Für Nutzer, die eine unveränderliche Alternative wünschen: Das ältere AMM-v4-Programm ist seit seinem letzten Audit stabil; null Upgrades in 18 Monaten. Dieser Codepfad ist effektiv eingefroren, auch wenn die Autorität noch existiert.
 
-## AmmConfig-Authority
+## AmmConfig-Autorität
 
-Jede neue AmmConfig-Erstellung ist genehmigungspflichtig – das 3/5 Treasury Multisig autorisiert neue Fee-Tiers und Tick-Spacings. Bestehende Pools referenzieren ihre AmmConfig per PDA; der Fee-Tier des Pools entspricht dem, was die AmmConfig vorgibt.
+Jede neue AmmConfig-Erstellung ist genehmigungspflichtig — das 3/5-Treasury-Multisig autorisiert neue Gebührenstufen und Tick-Abstände. Bestehende Pools referenzieren ihre AmmConfig per PDA; die Gebührenstufe des Pools ist das, was die AmmConfig vorgibt.
 
-**Können Admins eine bestehende AmmConfig ändern?** Ja, technisch gesehen. `updateAmmConfig` kann vom Admin aufgerufen werden. In der Praxis werden Änderungen an deployed AmmConfigs vermieden, da dies die Wirtschaftlichkeit aller Pools, die diese Config verwenden, stillschweigend verändert. Die Protokollrichtlinie sieht vor, für jede Änderung eine neue AmmConfig zu erstellen und zu migrieren.
+**Können Admins eine bestehende AmmConfig ändern?** Ja, technisch gesehen. `updateAmmConfig` kann vom Admin aufgerufen werden. In der Praxis werden Änderungen an deployed AmmConfigs vermieden, weil sie die Wirtschaftlichkeit aller Pools, die diese Konfiguration verwenden, stillschweigend verändert. Die Protokollrichtlinie sieht vor, für jede Änderung eine neue AmmConfig zu erstellen und zu migrieren.
 
-**Können Admins Protokollgebühren über die Config stehlen?** Nein – die AmmConfig enthält Gebührenparameter, aber nicht den Protokollgebühren-Empfänger; das ist eine separate, unveränderliche Adresse pro Pool.
+**Können Admins Protokollgebühren über die Konfiguration stehlen?** Nein — die AmmConfig enthält Gebührenparameter, aber nicht den Protokollgebühren-Empfänger; das ist eine separate unveränderliche Adresse pro Pool.
 
 ## Protokollgebühren-Claim
 
-Ein Teil der Swap-Gebühren (typischerweise 3–12 bps von 25 bps Swap-Gebühr, abhängig von der Config) wird einem Protokollgebühren-Vault gutgeschrieben. Das Multisig kann diese aufgelaufenen Gebühren abheben. Nutzer sehen nie eine Änderung ihres LP-Guthabens davon – es ist der vorab zugewiesene Anteil des Protokolls, kein LP-Geld.
+Ein Teil der Swap-Gebühren (typischerweise 3–12 bps von 25 bps Swap-Gebühr, je nach Konfiguration) wird in einem Protokollgebühren-Vault angesammelt. Das Multisig kann diese angesammelten Gebühren abheben. Nutzer sehen nie eine Änderung ihres LP-Guthabens davon — es ist der vorab zugewiesene Anteil des Protokolls, kein LP-Geld.
 
-## Farm-Ersteller-Authority
+## Farm-Ersteller-Autorität
 
-Farms v6 geben dem Ersteller folgende Befugnisse:
+Farms v6 geben dem Ersteller die Möglichkeit:
 
-- Den Reward-Vault befüllen (weitere Token hinzufügen).
-- Den Zeitplan verlängern (Endzeit nach hinten verschieben).
-- `withdrawReward` nach der Endzeit aufrufen, um ungenutztes Vault-Guthaben zurückzufordern.
+- Den Reward-Vault zu finanzieren (mehr Token hinzufügen).
+- Den Zeitplan zu verlängern (Endzeit nach hinten verschieben).
+- `withdrawReward` nach der Endzeit aufzurufen, um ungenutztes Vault-Guthaben zurückzufordern.
 
 Farm-Ersteller **können nicht**:
 
-- Gestakete User-LP abheben.
-- Den Staking Mint ändern.
-- Emissionsraten rückwirkend ändern (nur zukunftsorientiert via `setRewards`).
-- User-Harvests einfrieren.
+- Gestaktes Nutzer-LP abheben.
+- Das Staking-Mint ändern.
+- Emissionsraten rückwirkend ändern (nur vorausschauend via `setRewards`).
+- Nutzer-Harvests einfrieren.
 
-Ein bösartiger Farm-Ersteller kann im schlimmsten Fall den Vault unterfinanzieren, sodass die Farm trockenläuft; der Hauptstake der Nutzer ist immer sicher.
+Ein böswilliger Farm-Ersteller kann im schlimmsten Fall den Vault unterfinanzieren, sodass die Farm versiegt; der Haupteinsatz der Nutzer ist immer sicher.
 
 ## Squads-Multisig-Konfiguration
 
-Raydium betreibt zwei separate Squads-Multisigs für unterschiedliche Risikobereiche. Beide können on-chain über die [Squads Protocol](https://app.squads.so)-Oberfläche eingesehen werden.
+Raydium betreibt zwei separate Squads-Multisigs für unterschiedliche Risikoflächen. Beide können on-chain über die [Squads Protocol](https://app.squads.so)-Benutzeroberfläche eingesehen werden.
 
-| Multisig | Schwellenwert | Timelock | Geltungsbereich |
+| Multisig | Schwellenwert | Timelock | Umfang |
 |----------|-----------|----------|-------|
-| **Programm-Upgrade** | **3/4** | **24 Stunden** | Alleinige Authority für das Deployen von neuem Programm-Bytecode für AMM v4, CPMM, CLMM, LaunchLab, Lock, AMM Routing, Stable Swap und die Legacy-Farm/Staking-Programme. Einsehbar unter [`app.squads.so/.../FytDr…ceZQK`](https://app.squads.so/squads/FytDrVzDybM1TwFQPGb8qaxZR7dBCzNeqT3vtQsceZQK/home). |
-| **Treasury** | **3/5** | keine | Treasury-Assets, Protokolleinnahmen, Betriebskosten. Hält vorübergehend auch Raydiums begrenzte Programm-Admin-Authority (AmmConfigs erstellen, Protokollgebühren einsammeln, Pool-Parameter konfigurieren). Einsehbar unter [`v3.squads.so/dashboard/RVha…dHdtYz09`](https://v3.squads.so/dashboard/RVhaWTdGUGNjTnVFdmdIWk1DTXB3dzJGZW44b0xXQlNKemRnQ3NYM0Rqd20=). |
+| **Programm-Upgrade** | **3/4** | **24 Stunden** | Alleinige Autorität für das Deployen neuer Programm-Bytecodes für AMM v4, CPMM, CLMM, LaunchLab, Lock, AMM Routing, Stable Swap und die Legacy-Farm/Staking-Programme. Einsehbar unter [`app.squads.so/.../FytDr…ceZQK`](https://app.squads.so/squads/FytDrVzDybM1TwFQPGb8qaxZR7dBCzNeqT3vtQsceZQK/home). |
+| **Treasury** | **3/5** | keiner | Treasury-Assets, Protokolleinnahmen, operative Ausgaben. Hält auch Raydiums begrenzte Programm-Admin-Autorität (Erstellen von AmmConfigs, Einsammeln von Protokollgebühren, Konfigurieren von Pool-Parametern) vorläufig. Einsehbar unter [`v3.squads.so/dashboard/RVha…dHdtYz09`](https://v3.squads.so/dashboard/RVhaWTdGUGNjTnVFdmdIWk1DTXB3dzJGZW44b0xXQlNKemRnQ3NYM0Rqd20=). |
 
-Betriebliche Eigenschaften des Upgrade-Multisigs:
+Operative Eigenschaften des Upgrade-Multisigs:
 
-- **24-Stunden-Timelock** für jede Transaktion. Ein heute genehmigtes Upgrade wird frühestens 24 Stunden später ausgeführt, was Nutzern Zeit gibt zu reagieren.
+- **24-Stunden-Timelock** für jede Transaktion. Ein heute genehmigtes Upgrade wird frühestens 24 Stunden später ausgeführt und gibt Nutzern Zeit zu reagieren.
 - **Air-gapped Cold-Device-Signing.** Cold Devices haben physisch entfernte Netzwerkkarten; sie verbinden sich nur mit einem Hardware-Wallet und lesen Transaktionsdaten per QR-Code von einem separaten Hot Device.
-- **Sequenzielles Signing.** Erst nachdem ein Cold Device eine Transaktion generiert und signiert hat, kann das nächste Cold Device seinen Signierprozess beginnen – dies verhindert widersprüchliche oder parallele Signaturen für dieselbe Transaktion.
-- **Transaktionsablauf.** Jede Transaktion hat ein festes Ablaufzeitfenster, sodass veraltete Transaktionen automatisch ungültig werden.
-- **TOTP + physische Key-Durchsetzung** auf den Hot Devices für Proposalinitiierung und On-Chain-Broadcast.
-- **Öffentliche Proposal-Warteschlange.** Jeder kann ausstehende Upgrades auf der Squads-Oberfläche überwachen.
+- **Sequenzielles Signing.** Erst nachdem ein Cold Device eine Transaktion generiert und signiert hat, kann das nächste Cold Device seinen Signing-Prozess beginnen — dies verhindert widersprüchliche oder parallele Signaturen auf derselben Transaktion.
+- **Transaktionsablauf.** Jede Transaktion trägt ein festes Ablaufzeitfenster, sodass veraltete Transaktionen automatisch ungültig werden.
+- **TOTP + physische Schlüsselerzwingung** auf den Hot Devices, die für Vorschlagsinitiierung und On-Chain-Broadcast verwendet werden.
+- **Öffentliche Vorschlagswarteschlange.** Jeder kann ausstehende Upgrades in der Squads-Benutzeroberfläche überwachen.
 
-Das Treasury Multisig hat keinen Timelock – sein Geltungsbereich ist enger und Routineoperationen (AmmConfigs erstellen, Gebühren einsammeln) müssen noch am selben Tag abgewickelt werden. Das Treasury Multisig hält auch die begrenzte Programm-Admin-Authority, die in den programmspezifischen Tabellen aufgeführt ist; dies ist eine Übergangslösung und wird regelmäßig mit den Sicherheitspartnern des Projekts überprüft.
+Das Treasury-Multisig hat keinen Timelock — sein Umfang ist enger und routinemäßige Operationen (Erstellen von AmmConfigs, Einsammeln von Gebühren) müssen am selben Tag abgewickelt werden. Das Treasury-Multisig hält auch die begrenzte Programm-Admin-Autorität, die in den programmspezifischen Tabellen oben aufgeführt ist; dies ist eine vorläufige Regelung, die regelmäßig mit den Sicherheitspartnern des Projekts überprüft wird.
 
-## Authority on-chain verifizieren
+## Autorität on-chain überprüfen
 
-Der einfachste Weg, die aktuelle Upgrade-Authority eines Programms zu verifizieren:
+Der einfachste Weg, die aktuelle Upgrade-Autorität eines Programms zu überprüfen:
 
 ```bash
 solana program show <PROGRAM_ID>
@@ -135,9 +144,9 @@ Last Deployed In Slot: <slot>
 Data Length: <n> bytes
 ```
 
-Wenn `Authority` nicht die erwartete Squads-Multisig-Adresse ist, stimmt etwas nicht. Raydium veröffentlicht die erwarteten Authority-Adressen unter [`reference/program-addresses`](/de/reference/program-addresses).
+Wenn `Authority` nicht die erwartete Squads-Multisig-Adresse ist, stimmt etwas nicht. Raydium veröffentlicht die erwarteten Autoritätsadressen unter [`reference/program-addresses`](/de/reference/program-addresses).
 
-Für AmmConfig- / Pool-Admin-Rollen, das On-Chain-Konto abrufen und dekodieren:
+Für AmmConfig- / Pool-Admin-Rollen das On-Chain-Konto abrufen und dekodieren:
 
 ```ts
 const config = await raydium.cpmm.getAmmConfig(configPda);
@@ -145,46 +154,46 @@ console.log("AmmConfig admin:", config.admin.toBase58());
 // Expected: 3/5 treasury multisig.
 ```
 
-## Historische Authority-Änderungen
+## Historische Autoritätsänderungen
 
 | Datum | Programm | Änderung |
 |------|---------|--------|
-| 2022-12 | AMM v4 | Upgrade-Authority nach einem Vorfall von Single-Sig auf 3/4 Multisig migriert |
-| 2023-02 | Alle Programme | Alle operativen Rollen unter dem 3/5 Treasury Multisig vereinheitlicht |
-| 2023-11 | CLMM | Zweites Multisig für Reward-only-Operationen hinzugefügt, um die Angriffsfläche zu reduzieren |
-| 2024-05 | CPMM | Initialer Deploy mit Multisig-Authority von Tag null |
+| 2022-12 | AMM v4 | Upgrade-Autorität nach Vorfall von Single-Sig auf 3/4-Multisig migriert |
+| 2023-02 | Alle Programme | Alle operativen Rollen unter 3/5-Treasury-Multisig vereinheitlicht |
+| 2023-11 | CLMM | Zweites Multisig für nur-Reward-Operationen hinzugefügt, um Exposition zu reduzieren |
+| 2024-05 | CPMM | Initiales Deploy mit Multisig-Autorität ab Tag null |
 
-## Überlegungen auf Nutzerseite
+## Überlegungen für Nutzer
 
-Was solltest du als Nutzer/LP/Integrator tun?
+Was sollten Sie als Nutzer/LP/Integrator tun?
 
-1. **Upgrade-Authority vor großen Allokationen prüfen.** Bestätige, dass sie mit dem dokumentierten Multisig übereinstimmt.
-2. **Multisig-Aktivität beobachten.** Die [Squads UI](https://v4.squads.so) zeigt ausstehende Proposals; ein geplantes Upgrade gibt dir 24 Stunden Zeit zum Ausstieg, falls du mit der Änderung nicht einverstanden bist.
-3. **Timelock-bewusste Rücknahmestrategien.** Wenn du einen Auto-Compounder betreibst, stelle sicher, dass dein Ausstiegspfad keine Instruction benötigt, die gerade geändert wird.
-4. **Keine Programm-Unveränderlichkeit voraussetzen.** Jedes Raydium-Programm kann upgegradет werden; plane dafür.
+1. **Upgrade-Autorität vor großen Allokationen prüfen.** Bestätigen Sie, dass sie mit dem dokumentierten Multisig übereinstimmt.
+2. **Multisig-Aktivität überwachen.** Die [Squads-Benutzeroberfläche](https://v4.squads.so) zeigt ausstehende Vorschläge; ein geplantes Upgrade gibt Ihnen 24 Stunden, um zu reagieren, falls Sie mit der Änderung nicht einverstanden sind.
+3. **Timelock-bewusste Rücknahmestrategien.** Wenn Sie einen Auto-Compounder betreiben, stellen Sie sicher, dass Ihr Ausstiegspfad keine Instruction erfordert, die gerade geändert wird.
+4. **Keine Programm-Unveränderlichkeit voraussetzen.** Jedes Raydium-Programm kann aktualisiert werden; planen Sie dafür.
 
 ## Fallstricke für Integratoren
 
-### 1. Authority-Adressen cachen
+### 1. Autoritätsadressen cachen
 
-Wenn du die Upgrade-Authority oder Admin-Multisig-Adresse in deinem Code hardcodierst und diese später rotiert wird, schlägt deine Verifikation fehl. Hole sie zur Laufzeit von [`reference/program-addresses`](/de/reference/program-addresses) oder aktualisiere sie regelmäßig.
+Wenn Sie die Upgrade-Autorität oder Admin-Multisig-Adresse in Ihrem Code hartcodieren und sie später rotiert, schlägt Ihre Verifikation fehl. Abrufen von [`reference/program-addresses`](/de/reference/program-addresses) zur Laufzeit oder regelmäßig aktualisieren.
 
-### 2. AmmConfigs als stabil annehmen
+### 2. Annahme, dass AmmConfigs stabil sind
 
-Eine neue AmmConfig kann jederzeit erstellt werden. Dein Aggregator/Router sollte die vollständige Config-Liste regelmäßig neu abrufen (stündlich ist ausreichend).
+Eine neue AmmConfig kann jederzeit erstellt werden. Ihr Aggregator/Router sollte die vollständige Konfigurationsliste regelmäßig neu abrufen (stündlich ist ausreichend).
 
 ### 3. Farm-Ersteller-Angriffsvektoren
 
-Wenn du in eine Farm mit geringer Reputation einzahlst, könnte der Ersteller die Farm vorzeitig beenden und den Reward-Vault zurückfordern (vorausgesetzt, noch kein User hat gestaked). Sobald Nutzer gestaked haben, werden anteilige Ansprüche durch das Programm durchgesetzt; die Rückforderung erhält nur den Restbetrag nach rationalem Ende.
+Wenn Sie in eine Farm mit niedriger Reputation einzahlen, könnte der Ersteller die Farm frühzeitig beenden und den Reward-Vault zurückfordern (vorausgesetzt, kein Nutzer hat noch gestaked). Sobald Nutzer gestaked haben, werden Pro-rata-Ansprüche durch das Programm durchgesetzt; die Rückforderung erhält nur den Rest nach rationalem Ende.
 
 ## Verweise
 
-- [`reference/program-addresses`](/de/reference/program-addresses) — kanonische Authority-Adressen.
-- [`security/attack-vectors`](/de/security/attack-vectors) — wie sich Admin-Kompromisse manifestieren.
+- [`reference/program-addresses`](/de/reference/program-addresses) — kanonische Autoritätsadressen.
+- [`security/attack-vectors`](/de/security/attack-vectors) — wie sich Admin-Kompromittierungen manifestieren.
 - [`operations/dao-and-ray`](/de/operations/dao-and-ray) — Governance-Unterzeichnerstruktur.
 - [`security/disclosure`](/de/security/disclosure) — Meldung vermuteter Admin-Probleme.
 
 Quellen:
 
-- [Squads Protocol](https://v4.squads.so) — Multisig-Oberfläche.
-- [Solana BPF Loader docs](https://docs.solana.com/developing/runtime-facilities/programs#bpf-loader) — Upgrade-Mechanismus.
+- [Squads Protocol](https://v4.squads.so) — Multisig-Benutzeroberfläche.
+- [Solana BPF Loader-Dokumentation](https://docs.solana.com/developing/runtime-facilities/programs#bpf-loader) — Upgrade-Mechanismus.

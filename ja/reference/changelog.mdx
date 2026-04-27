@@ -1,6 +1,6 @@
 ---
 title: "変更履歴"
-description: "このドキュメントセットの更新記録。各エントリには変更されたチャプター、変更理由、およびオンチェーンの状態とプログラムソースに対して内容が検証された日時が記録されています。"
+description: "本ドキュメントセットの更新記録。各エントリには変更されたチャプター、変更理由、およびコンテンツがオンチェーン状態とプログラムソースに対して検証された日時が記録されています。"
 ---
 
 <Info>
@@ -10,34 +10,156 @@ description: "このドキュメントセットの更新記録。各エントリ
 </Info>
 
 <Info>
-  これはドキュメントの変更履歴であり、プロジェクトの公開開始以降のページ更新記録です。プロトコル自体の歴史的なタイムライン（プログラムのローンチ、RIP、非推奨化）については、[`introduction/history-and-milestones`](/ja/introduction/history-and-milestones) をご参照ください。各エントリには日付、影響を受けたチャプターのリスト、トリガー（プロトコル変更、ソースコード変更、監査、ガバナンス、明確化）、およびオンチェーンの状態とプログラムソースが記載内容と最後に照合された日時を示す検証日が含まれています。
+  これはドキュメントの変更履歴です。プロジェクトの公開開始以降のページ更新記録です。プロトコル自体の歴史的なタイムライン（プログラムのローンチ、RIP、廃止予定）については、[`introduction/history-and-milestones`](/ja/introduction/history-and-milestones) を参照してください。各エントリには日付、影響を受けたチャプターのリスト、トリガー（プロトコル変更、ソースコード変更、監査、ガバナンス、明確化）、およびオンチェーン状態とプログラムソースが記述内容と最後に照合された日付が記載されています。
 </Info>
+
+## 未リリース — CLMM: 指値注文、片側手数料、ダイナミック手数料
+
+次の CLMM リリースでは、3つのプールレベルの機能が追加されます。これらはプール作成時にオプトインが必要であり、既存のプールやポジションとの後方互換性があります。
+
+### インテグレーター向け TL;DR
+
+- **指値注文**は CLMM のファーストクラスのプリミティブになりました。LP はサポートするプールに対してシングルティック注文を開くことができます。注文はスワップがティックを越えたときに FIFO で約定され、オフチェーンのキーパー（`limit_order_admin`）がオーナーがオンラインでなくても約定済みの出力を決済できます。7つの新しい SDK メソッド（`openLimitOrder`, `increaseLimitOrder`, `decreaseLimitOrder`, `settleLimitOrder`, `closeLimitOrder`, `closeAllLimitOrder`, `settleAllLimitOrder`）と3つの新しい Temp API エンドポイント（`/clmm/limit-orders/{open,filled,closed}`）がフロー全体をカバーします。
+- **片側手数料（`CollectFeeOn`）**では、プールが入力側からスワップ手数料を徴収する（レガシー、モード `0`）か、常に `token_0` から（モード `1`）、または常に `token_1` から（モード `2`）を選択できます。ペアの一方が正規の会計トークンである場合に便利です。
+- **ダイナミック手数料**では、プールがボラティリティ追跡のサーチャージにオプトインでき、急速なティック移動とともに上昇し時間とともに減衰します。ティアごとの `DynamicFeeConfig` とプールごとの `DynamicFeeInfo` によって調整されます。新しい `/main/clmm-dynamic-config` エンドポイントでティアリストを確認できます。
+- 新しいインストラクション `CreateCustomizablePool` により、プール作成時に3つのすべての設定を指定できます。クラシックな `CreatePool` は、デフォルト手数料・指値注文なしのプールに引き続き使用できます。
+- **インデクサーの破壊的変更**: `PoolState` の方向別ボリュームカウンター（`swap_in_amount_token_{0,1}`, `swap_out_amount_token_{0,1}`）および生涯手数料カウンター（`total_fees_token_{0,1}`, `total_fees_claimed_token_{0,1}`）は、`fee_on` と `dynamic_fee_info` のためのスペースを確保するためにパディングに移行されました。これらのフィールドを直接読み取るインデクサーは、オンチェーンの `Observation` リングまたは API に移行する必要があります。
+
+### これが重要な理由（トレーダー、LP、インテグレーター向け）
+
+- **トレーダー**は、ロングテールおよびイベント駆動型ペアでより厳密なクオートを得られます。ダイナミック手数料により、LP がアクティブにレンジを広げることなく、プールがテイカーからのボラティリティサーチャージを吸収できます。指値注文ラダーにより、レンジ全体の資本をコミットせずに特定の価格でのオンチェーン流動性が深まります。
+- **LP** は、集中レンジとフルレンジポジションに加えて3番目の戦略を得られます。正確な価格の注文を置き、価格が来たときに約定され、クオートトークンに決済されます。約定済みの部分についてはアクティブなリバランスは不要です。
+- **インテグレーター**はダイナミック手数料プールを確定的にモデル化できます。アルゴリズムとパラメータは完全にオンチェーンであり、調整ティアはクエリ可能で、スワップパスは形状が変わりません（ステップごとの手数料のみが変わります）。
+
+### プログラムの変更点
+
+#### 新しいアカウント
+
+- **`DynamicFeeConfig`** — ティアごとの調整レコード（フィルター期間、減衰期間、削減係数、最大手数料分子、ダイナミック手数料制御）。`CreateDynamicFeeConfig`（管理者）によって作成され、ダイナミック手数料が有効な場合に `CreateCustomizablePool` から参照されます。
+- **`LimitOrderState`** — (プール、オーナー、ティック、ノンス) ごとのアカウントで、注文の入力額、未約定比率、フェーズ、ブックキーピングのスナップショットを保持します。ライフサイクル: `Open → Filled → Settled → Closed`。
+- **`LimitOrderNonce`** — (プール、オーナー) ごとの単調増加カウンターで、指値注文の PDA シードを取得します。
+
+[Accounts → DynamicFeeConfig and DynamicFeeInfo](/ja/products/clmm/accounts) および [Accounts → LimitOrderState](/ja/products/clmm/accounts) を参照してください。
+
+#### `PoolState` の再構成
+
+| フィールドグループ | 旧レイアウト | 新レイアウト |
+|-------------|------------|------------|
+| 方向別ボリュームカウンター | `swap_in_amount_token_0`, `swap_out_amount_token_0`, `swap_in_amount_token_1`, `swap_out_amount_token_1` | `padding5: [u128; 4]` に統合 |
+| 生涯手数料カウンター | `total_fees_token_0`, `total_fees_claimed_token_0`, `total_fees_token_1`, `total_fees_claimed_token_1` | `padding6: [u64; 4]` に統合 |
+| 片側手数料 | — | `fee_on: u8` (0 = FromInput, 1 = Token0Only, 2 = Token1Only) |
+| ダイナミック手数料 | — | `dynamic_fee_info: DynamicFeeInfo`（埋め込み） |
+| 末尾の予約領域 | `padding1: [u64; ?]` | `padding1: [u64; 14]` |
+
+アカウントの合計サイズは変わりません。**インデクサー**: ボリューム追跡を `PoolState` から `Observation` リングまたは API に切り替えてください。廃止されたカウンターは既存のプールでゼロになりません（最後に保持していた値を保持します）。アップグレード後にそれらを再読み取りすると古いデータが返されます。
+
+#### `TickState` への追加（破壊的変更なし）
+
+`TickState` の末尾に4つの新しいフィールドが追加され、テールパディングの一部が置き換えられます：
+
+- `order_phase: u64` — このティックの指値注文コホートを区別するカウンター。
+- `orders_amount: u64` — このティックのすべての未決注文によってコミットされた合計入力（すべてが完全に未約定というわけではありません）。
+- `part_filled_orders_remaining: u64` — スワップによって現在消費されているコホートで未約定の入力。
+- `unfilled_ratio_x64: u128` — 各注文の約定シェアを計算するために使用される Q64.64 比率。
+
+ティック配列のレイアウト、サイズ、PDA シードは変更されません。
+
+#### 新しいインストラクション
+
+- **`CreateDynamicFeeConfig`（管理者）** — 調整済みの `DynamicFeeConfig` ティアを作成します。権限: `CreateAmmConfig` と同じトレジャリーマルチシグ。
+- **`UpdateDynamicFeeConfig`（管理者）** — 既存のティアのパラメータを更新します。
+- **`CreateCustomizablePool`** — `collect_fee_on`, `enable_dynamic_fee`, `dynamic_fee_config` を公開するプール作成エントリーポイント。`CreatePool` と共存します。新しい設定が必要な新しいプールには `CreateCustomizablePool` を推奨します。
+- **`OpenLimitOrder`** — シングルティック指値注文を開きます。`LimitOrderNonce` をインクリメントし、`LimitOrderState` を割り当て、ティックの FIFO コホートに注文をスロットします。
+- **`IncreaseLimitOrder` / `DecreaseLimitOrder`** — 注文の未約定部分を調整します。完全に約定された注文では `InvalidOrderPhase` でリバートします。
+- **`SettleLimitOrder`** — 約定済みの出力をオーナーの ATA にスイープします。呼び出し元はオーナーまたはプールの `limit_order_admin` キーパーが可能です。
+- **`CloseLimitOrder`** — 完全に決済された注文を閉じてレントを回収します。
+
+#### `SwapV2` の動作変更
+
+スワップパス自体の形状は変わりませんが、途中で3つのことが起きるようになります：
+
+1. **ダイナミック手数料**（有効な場合）: プールの `DynamicFeeInfo` が各ステップで更新され（減衰 → 蓄積 → 上限）、結果のサーチャージがそのステップのベース手数料に加算されます。
+2. **指値注文マッチング**（ステップが未決注文のある初期化済みティックを越える場合）: スワップ入力の一部が FIFO でそのティックのコホートを約定するために消費され、`unfilled_ratio_x64` がアトミックに更新されます。
+3. **片側手数料ルーティング**（`fee_on != 0` の場合）: スワップ方向に関わらず、手数料は常に入力側からではなく `token_0` または `token_1` から徴収されます。
+
+これらはそれぞれ、プールがレガシーデフォルトで作成された場合には何も行いません。更新されたステートチェンジマトリクスについては [Instructions → SwapV2](/ja/products/clmm/instructions) を参照してください。
+
+#### 新しいエラーコード
+
+`6045` `InvalidDynamicFeeConfigParams`, `6046` `InvalidFeeOn`, `6047` `OrderAlreadyFilled`, `6048` `InvalidOrderPhase`, `6049` `InvalidLimitOrderAmount`, `6050` `OrderPhaseSaturated`. 完全な文字列は [エラーコード](/ja/reference/error-codes) を参照してください。
+
+### SDK の変更点（`@raydium-io/raydium-sdk-v2`、ブランチ `clmm-dynamic-fee-and-limit-order`）
+
+- **`raydium.clmm` の新しいメソッド**: `createCustomizablePool`, `openLimitOrder`, `increaseLimitOrder`, `decreaseLimitOrder`, `settleLimitOrder`, `settleAllLimitOrder`, `closeLimitOrder`, `closeAllLimitOrder`。
+- **`raydium.api` の新しい REST ヘルパー**: `getClmmDynamicConfigs`, `getClmmLimitOrderConfigs`。
+- **新しい型**: `CollectFeeOn` enum, `DynamicFeeConfig`, `DynamicFeeInfo`, `LimitOrderState`, `LimitOrderConfig`。
+- **内部再構成**: `utils/` が `libraries/` に移動しました。パッケージバレルは変更なし。`@raydium-io/raydium-sdk-v2/utils/...` 配下のディープインポートのみ `…/libraries/...` に更新が必要です。
+
+エンドツーエンドの TypeScript チュートリアルは [`products/clmm/code-demos`](/ja/products/clmm/code-demos) にあります。
+
+### API の変更点
+
+- `api-v3` — `/main/` 配下に2つの新しいエンドポイント:
+  - `GET /main/clmm-dynamic-config` — `DynamicFeeConfig` ティアのリスト。
+  - `GET /main/clmm-limit-order-config` — プールごとの指値注文設定。
+- `temp-api-v1` — `/clmm/` 配下に3つの新しいエンドポイント:
+  - `GET /clmm/limit-orders/open?wallet=…` — ウォレットの未決（まだ約定されていない）注文。
+  - `GET /clmm/limit-orders/filled?wallet=…` — 約定済みだが決済待ちの注文。
+  - `GET /clmm/limit-orders/closed?wallet=…` — 決済・クローズ済みの履歴。
+
+5つすべては API リファレンスタブに記載されています。
+
+### 権限サーフェス
+
+`limit_order_admin` はオフチェーンの運用キーパーであり、**マルチシグではありません**。既存の注文に対して `SettleLimitOrder` と `CloseLimitOrder` のみを呼び出すことができ、決済の出力は常に**オーナーの** ATA に届きます。プールフィールドの変更、注文の開設や変更、その他への署名はできません。[管理キーとマルチシグ → CLMM](/ja/security/admin-and-multisig) を参照してください。
+
+### 更新されたページ
+
+- `products/clmm/overview` — 新しい「新機能」セクションと更新された次のステップへのポインター。
+- `products/clmm/accounts` — 3つの新しいアカウント、移行警告付きの `PoolState` 再構成、`TickState` への追加、新しい PDA ヘルパー。
+- `products/clmm/instructions` — 7つの新しいインストラクション、`SwapV2` 動作の補足、更新されたステートチェンジマトリクス。
+- `products/clmm/fees` — 片側手数料セクション、パラメータテーブル付きのダイナミック手数料セクション。
+- `products/clmm/math` — 指値注文マッチングの擬似コード、ダイナミック手数料の導出。
+- `products/clmm/code-demos` — `createCustomizablePool` デモ、指値注文の完全なウォークスルー、新しい注意点。
+- `algorithms/clmm-math` — マルチティックスワップループの指値注文マッチングとダイナミック手数料への相互参照。
+- `sdk-api/typescript-sdk` — CLMM モジュール追加セクション、`utils/` → `libraries/` 移行ノート。
+- `api-reference/openapi/api-v3.yaml` — レスポンススキーマ付きの2つの新しいエンドポイント。
+- `api-reference/openapi/temp-api-v1.yaml` — `LimitOrderItem` / `LimitOrderPageResponse` スキーマ付きの3つの新しい指値注文エンドポイント。
+- `api-reference/api-v3/overview` — 新しい CLMM 設定エンドポイントに関するノート。
+- `api-reference/temp-api-v1/overview` — 新しいウォレットスコープの指値注文エンドポイントに関するノート。
+- `reference/error-codes` — 6つの新しい CLMM エラーコード（6045–6050）。
+- `security/admin-and-multisig` — 新しい `DynamicFeeConfig` 管理者行と `limit_order_admin` キーパー行、権限範囲の説明付き。
+
+**検証対象**:
+- `raydium-clmm` ブランチ `feat_limitorder_dynamicfee`。
+- `@raydium-io/raydium-sdk-v2` ブランチ `clmm-dynamic-fee-and-limit-order`。
+- `api-v3` および `temp-api-v1` `main`（新しいエンドポイントはすでに main にマージ済み）。
 
 ## 2026-04-26 — 初回公開
 
-Raydiumドキュメントセットの初回公開リリース。
+Raydium ドキュメントセットの最初の公開リリース。
 
 **検証対象**:
-- Solana mainnet-beta 上のライブプログラムデプロイメント。
+- Solana mainnet-beta でのライブプログラムデプロイ。
 - `@raydium-io/raydium-sdk-v2@0.2.41-alpha`。
 - 2026年4月までのフォーラムガバナンス記録。
 
-今後は、プロトコルのアップグレード、監査、ガバナンス投票、またはドキュメントの修正のたびに、このファイルに新しいエントリが追加されます。
+今後、すべてのプロトコルアップグレード、監査、ガバナンス投票、またはドキュメント改訂は、このファイルに新しいエントリとして追加されます。
 
-## ドキュメントの規則
+## ドキュメントの規約
 
 - **バージョニング**: このドキュメントはカレンダーベースのバージョニング（YYYY-MM-DD）を使用しています。各更新はファイルの先頭に新しいエントリを作成します。
-- **検証日**: 各エントリには、オンチェーン／API の状態およびプログラムソースに対して内容が最後に照合された日時が記録されています。記載がない場合は、エントリの主要な日付を基準としてください。
-- **破壊的変更**: 影響を受けるページにボックス型の警告として表示され、以下のエントリにタグ付けされます。
-- **対象範囲**: この変更履歴はドキュメントセット自体を対象としています。プロトコル自体の歴史的なタイムライン（プログラムのローンチ、非推奨化、RIP）は [`introduction/history-and-milestones`](/ja/introduction/history-and-milestones) に記載されており、「Raydium で X がいつ起きたか」の信頼できる情報源となっています。
+- **検証日**: 各エントリには、コンテンツがオンチェーン / API 状態とプログラムソースに対して最後に照合された日時が記録されます。記載がない場合は、エントリのメイン日付を想定してください。
+- **破壊的変更**: 影響を受けるページのボックス警告で呼び出され、以下のエントリにタグ付けされます。
+- **対象範囲**: この変更履歴はドキュメントセット自体をカバーします。プロトコル自体の歴史的なタイムライン（プログラムのローンチ、廃止予定、RIP）は [`introduction/history-and-milestones`](/ja/introduction/history-and-milestones) にあり、「Raydium で X がいつ起きたか」の信頼できる情報源です。
 
-## 修正について
+## 訂正
 
-このドキュメントに誤りを見つけた場合は、ドキュメントリポジトリで Issue またはプルリクエストを開いてください。修正はこの変更履歴に記録されます。
+このドキュメントにエラーを見つけた場合は、ドキュメントリポジトリでイシューまたはプルリクエストを開いてください。訂正はこの変更履歴に記録されます。
 
 ## 関連リンク
 
 - [`introduction/history-and-milestones`](/ja/introduction/history-and-milestones) — プロトコル自体のタイムライン。
-- [`security/audits`](/ja/security/audits) — 監査の履歴。
+- [`security/audits`](/ja/security/audits) — 監査履歴。
 - [`operations/fee-parameters`](/ja/operations/fee-parameters) — 手数料変更ログ。
 - [`reference/program-addresses`](/ja/reference/program-addresses) — プログラム ID の信頼できる情報源。
