@@ -17,7 +17,7 @@ $$
 \text{price}(i) = 1.0001^{\,i}
 $$
 
-Un tick corresponde a un movimiento de precio del 0.01%, o ~1 punto base. La correspondencia es:
+Un tick corresponde a un movimiento de precio del 0.01%, o ~1 punto básico. El mapeo es:
 
 | Índice de tick `i` | Multiplicador de precio |
 |---|---|
@@ -28,13 +28,13 @@ Un tick corresponde a un movimiento de precio del 0.01%, o ~1 punto base. La cor
 | `MAX_TICK = 443636` | ≈ `1.84e19` |
 | `MIN_TICK = -443636` | ≈ `5.42e-20` |
 
-`MIN_TICK` y `MAX_TICK` se eligen de modo que `sqrt_price_x64` quepa en un `u128` en ambos extremos. Cada pool impone que `tick_lower >= MIN_TICK` y `tick_upper <= MAX_TICK`. En la práctica, la interfaz web limita el rango a algo mucho más estrecho para evitar que los usuarios bloqueen liquidez en ticks inalcanzables.
+`MIN_TICK` y `MAX_TICK` se eligen de modo que `sqrt_price_x64` cabe en un `u128` en ambos extremos. Cada pool exige que `tick_lower >= MIN_TICK` y `tick_upper <= MAX_TICK`. En la práctica, la UI web limita el rango a algo mucho más estrecho para evitar que los usuarios bloqueen liquidez en ticks inalcanzables.
 
 ## Tick spacing
 
-El `AmmConfig` de un pool fija un **tick spacing** — los únicos ticks que una posición puede usar como extremos. Si `tick_spacing = 60`, solo los ticks `…, −120, −60, 0, 60, 120, …` son válidos. Un intento de abrir una posición con el extremo `31` revierta con `InvalidTickIndex`.
+El `AmmConfig` de un pool fija un **tick spacing** — los únicos ticks que una posición puede usar como extremos. Si `tick_spacing = 60`, solo los ticks `…, −120, −60, 0, 60, 120, …` son válidos. Un intento de abrir una posición con el extremo `31` revierte con `InvalidTickIndex`.
 
-Spacings publicados habituales:
+Spacings publicados comunes:
 
 | Nivel de comisión | `trade_fee_rate` | Tick spacing | Paso de precio más grueso por posición de tick |
 |----------|------------------|--------------|---------------------------------------|
@@ -43,11 +43,11 @@ Spacings publicados habituales:
 | 0.25% | `2500` | 60 | 0.60% |
 | 1.00% | `10000` | 200 | 2.02% |
 
-Cuanto más grueso es el spacing, menos tick arrays hay que inicializar, más barato resulta abrir una posición amplia y más difusa es la frontera de precio. Los pares volátiles suelen vivir en niveles de spacing 200; los pares estables, en niveles de spacing 1.
+Cuanto más grueso es el spacing, menos tick arrays hay que inicializar, más barato es abrir una posición amplia y más difusa es la frontera de precio. Los pares volátiles suelen vivir en niveles de spacing 200; los stables viven en niveles de spacing 1.
 
 ## Tick arrays
 
-El pool no almacena el estado por tick en cuentas separadas. En cambio, `TICK_ARRAY_SIZE` ticks adyacentes (60 en el CLMM actual de Raydium) se empaquetan en un único `TickArrayState`. El primer tick del array es su `start_tick_index`, y cubre exactamente `TICK_ARRAY_SIZE * tick_spacing` unidades de tick enteras.
+El pool no almacena el estado por tick en cuentas separadas. En cambio, `TICK_ARRAY_SIZE` ticks adyacentes (60 en el CLMM actual de Raydium) se empaquetan en un único `TickArrayState`. El primer tick del array es su `start_tick_index`, y cubre exactamente `TICK_ARRAY_SIZE * tick_spacing` unidades de ticks enteros.
 
 Para `tick_spacing = 60` y `TICK_ARRAY_SIZE = 60`:
 
@@ -58,24 +58,24 @@ Un extremo de posición `t = 2040` con `tick_spacing = 60` vive en el tick array
 
 ### Cuándo se crea un array
 
-Un tick array es perezoso: la **primera** posición que referencia cualquier tick dentro de él inicializa el array, pagando el rent. Los swaps no inicializan tick arrays — los omiten usando el bitmap. El flujo de apertura de posición del SDK inspecciona el rango elegido, calcula la lista de tick arrays que toca y añade instrucciones `init_tick_array` en la misma transacción que `OpenPosition` si falta alguno.
+Un tick array es perezoso: la **primera** posición que referencia cualquier tick dentro de él inicializa el array, pagando el rent. Los swaps no inicializan tick arrays — saltan los arrays no inicializados usando el bitmap. El flujo de apertura de posición del SDK inspecciona el rango elegido, calcula la lista de tick arrays que toca y añade instrucciones `init_tick_array` en la misma transacción que `OpenPosition` si falta alguno.
 
-### Cuándo se cierra un array
+### Los tick arrays no se cierran
 
-Un array se puede cerrar cuando `initialized_tick_count == 0`. Al cerrarlo se devuelve el rent a la cuenta que lo cierra. Normalmente esto lo gestiona la acción de "limpieza" de la interfaz, no los usuarios directamente.
+Una vez inicializado un tick array, persiste durante la vida del pool. El programa **no** expone una ruta para cerrar un tick array, ni siquiera después de que `initialized_tick_count` vuelva a cero. No hay recuperación de rent para los tick arrays; el rent pagado por la primera posición que toca un array queda bloqueado en esa cuenta de forma permanente. Este es un intercambio deliberado: reutilizar un tick array existente es gratuito para cada posición posterior, por lo que un pool con mucho movimiento solo paga el coste del rent una vez por slot `(pool, start_tick_index)` independientemente de la rotación.
 
 ### El bitmap
 
-Encontrar "el siguiente tick inicializado a la izquierda/derecha del tick actual" tiene que ser rápido — un swap puede cruzar muchos ticks. El pool almacena un bitmap de 1 bit por tick-array directamente en `PoolState` para el rango ±1.024 arrays alrededor del tick 0. Fuera de ese rango (posiciones de rango completo, configuraciones exóticas), `TickArrayBitmapExtension` proporciona el desbordamiento.
+Encontrar "el siguiente tick inicializado a la izquierda/derecha del tick actual" tiene que ser rápido — un swap puede cruzar muchos ticks. El pool almacena un bitmap de 1 bit por tick array incrustado en `PoolState` para el rango de ±1,024 arrays alrededor del tick 0. Fuera de ese rango (posiciones de rango completo, configuraciones exóticas), `TickArrayBitmapExtension` proporciona el desbordamiento.
 
-Un swap recorre el bitmap: `lowest_set_bit_above(tick_current_array_index)` devuelve el siguiente array con un tick inicializado en el lado hacia el que se dirige el swap. Dentro de ese array, un escaneo de bits similar localiza el siguiente tick inicializado.
+Un swap recorre el bitmap: `lowest_set_bit_above(tick_current_array_index)` da el siguiente array con un tick inicializado en el lado hacia el que se dirige el swap. Dentro de ese array, un escaneo de bits similar localiza el siguiente tick inicializado.
 
 ## `liquidity_gross` y `liquidity_net`
 
 Cada tick **inicializado** almacena dos valores de liquidez:
 
-- **`liquidity_gross`** — la suma de `L` sobre todas las posiciones que referencian este tick como cualquiera de sus extremos. Cuando `liquidity_gross` llega a cero, el tick queda sin inicializar y puede eliminarse del bitmap.
-- **`liquidity_net`** — el cambio *con signo* en `liquidity` a nivel de pool cuando el precio cruza este tick **moviéndose hacia arriba** (de izquierda a derecha en el espacio de ticks). Si este tick es el límite inferior de una posición de tamaño `L`, contribuye con `+L`; si es el límite superior de esa posición, contribuye con `−L`.
+- **`liquidity_gross`** — la suma de `L` sobre todas las posiciones que referencian este tick como cualquiera de sus extremos. Cuando `liquidity_gross` llega a cero, el tick queda no inicializado y puede eliminarse del bitmap.
+- **`liquidity_net`** — el cambio *con signo* en la `liquidity` a nivel de pool cuando el precio cruza este tick **moviéndose hacia arriba** (de izquierda a derecha en el espacio de ticks). Si este tick es el límite inferior de una posición con tamaño `L`, contribuye con `+L`; si es el límite superior de esa posición, contribuye con `−L`.
 
 Ejemplo práctico: dos posiciones en el mismo pool.
 
@@ -91,66 +91,66 @@ Estado tick por tick:
 | `0` | A superior | 100 | −100 |
 | `60` | B superior | 50 | −50 |
 
-`liquidity` a nivel de pool para distintos valores de `tick_current`:
+`liquidity` a nivel de pool para diferentes valores de `tick_current`:
 
 - `tick_current = -180`: `liquidity = 0` (antes de cualquier posición)
-- `tick_current = -90`: `liquidity = 100` (dentro de A únicamente)
+- `tick_current = -90`: `liquidity = 100` (dentro de A solamente)
 - `tick_current = -30`: `liquidity = 150` (dentro de A y B)
-- `tick_current = 30`: `liquidity = 50` (dentro de B únicamente)
-- `tick_current = 90`: `liquidity = 0` (pasadas ambas)
+- `tick_current = 30`: `liquidity = 50` (dentro de B solamente)
+- `tick_current = 90`: `liquidity = 0` (más allá de ambas)
 
-En cada cruce de tick durante un swap, el programa añade `liquidity_net` (posiblemente negativo) a `PoolState.liquidity`. Este es exactamente el mecanismo de Uniswap v3.
+En cada cruce de tick durante un swap, el programa suma `liquidity_net` (posiblemente negativo) a `PoolState.liquidity`. Este es el mecanismo exacto de Uniswap v3.
 
 ## Posiciones como NFTs
 
-Una posición del CLMM de Raydium es un NFT. Al abrir una posición se acuña un mint completamente nuevo con supply 1 en la wallet del llamante, y la autoridad del mint es el programa CLMM. El programa vincula la propiedad de la posición a **quien tenga saldo en una ATA de ese mint** en el momento del CPI.
+Una posición CLMM de Raydium es un NFT. Abrir una posición acuña un mint completamente nuevo con supply 1 en la wallet del usuario, y la autoridad del mint es el programa CLMM. El programa vincula la propiedad de la posición a **quien tenga saldo en un ATA de ese mint** en el momento del CPI.
 
 Consecuencias:
 
-- **Las posiciones son transferibles.** Una wallet puede vender o airdroppear una posición transfiriendo el NFT. El nuevo titular puede entonces llamar a `CollectRewards`, `IncreaseLiquidity`, etc.
-- **Las posiciones son direccionables fuera del CLMM.** Los marketplaces y las wallets muestran las posiciones como otros NFTs. El SDK establece un `name`/`symbol` razonable en los metadatos del mint.
-- **El PDA de una posición se deriva del mint NFT.** Puedes encontrar el `PersonalPositionState` sin saber quién lo tiene actualmente.
+- **Las posiciones son transferibles.** Una wallet puede vender o hacer airdrop de una posición transfiriendo el NFT. El nuevo titular puede entonces llamar a `CollectRewards`, `IncreaseLiquidity`, etc.
+- **Las posiciones son direccionables fuera del CLMM.** Los marketplaces y wallets muestran las posiciones como otros NFTs. El SDK establece un `name`/`symbol` razonable en los metadatos del mint.
+- **La PDA de una posición se deriva del mint del NFT.** Puedes encontrar el `PersonalPositionState` sin saber quién lo tiene actualmente.
 
 ### Posiciones Token-2022
 
-Los pools CLMM más nuevos pueden acuñar posiciones bajo Token-2022 en lugar del SPL Token clásico. El programa expone dos instrucciones de apertura paralelas — `OpenPosition` y `OpenPositionWithToken22Nft` — con semántica idéntica más allá de qué programa de token es propietario del mint NFT. La compatibilidad con wallets y marketplaces difiere; la interfaz de Raydium hace seguimiento de ambas.
+Los pools CLMM más nuevos pueden acuñar posiciones bajo Token-2022 en lugar del SPL Token clásico. El programa expone dos instrucciones paralelas de apertura — `OpenPosition` y `OpenPositionWithToken22Nft` — con semántica idéntica más allá de qué programa de token posee el mint del NFT. La compatibilidad con wallets y marketplaces difiere; la UI de Raydium rastrea ambos.
 
 ## Reglas de rango permitido
 
-En el momento de `OpenPosition`, el programa comprueba:
+En el momento de `OpenPosition`, el programa verifica:
 
 1. `tick_lower < tick_upper`.
 2. `tick_lower % tick_spacing == 0` y `tick_upper % tick_spacing == 0`.
 3. `MIN_TICK <= tick_lower` y `tick_upper <= MAX_TICK`.
-4. El llamante ha proporcionado los tick arrays que contienen `tick_lower` y `tick_upper` — ya inicializados o mediante un `init_tick_array` en la misma transacción.
-5. La cuenta de extensión bitmap, si esta posición se extiende hacia el rango de extensión.
+4. El usuario ha proporcionado los tick arrays que contienen `tick_lower` y `tick_upper` — ya sea ya inicializados o mediante un `init_tick_array` en la misma transacción.
+5. La cuenta de extensión del bitmap, si esta posición se extiende al rango de extensión.
 
-Si alguna comprobación falla, la instrucción revierta con `InvalidTickIndex`, `NotApproved` o `InsufficientLiquidity` dependiendo de qué restricción. Consulta [`reference/error-codes`](/es/reference/error-codes).
+Si alguna verificación falla, la instrucción revierte con `InvalidTickIndex`, `NotApproved`, o `InsufficientLiquidity` dependiendo de qué restricción se incumpla. Consulta [`reference/error-codes`](/es/reference/error-codes).
 
 ## "Dentro del rango" vs "fuera del rango"
 
-Una posición está **dentro del rango** cuando `tick_lower <= tick_current < tick_upper`. Solo las posiciones dentro del rango contribuyen a `PoolState.liquidity` y por lo tanto solo ellas ganan comisiones de swap.
+Una posición está **dentro del rango** cuando `tick_lower <= tick_current < tick_upper`. Solo las posiciones dentro del rango contribuyen a `PoolState.liquidity` y, por tanto, solo ellas acumulan comisiones de swap.
 
 Una posición fuera del rango:
 
-- Contiene el 100% de *un* token (aquel cuyo rango ya ha sido superado por el precio). Concretamente, si `tick_current < tick_lower`, la posición contiene solo token1 (ya ha sido "vendida" por el precio al alejarse); si `tick_current >= tick_upper`, contiene solo token0.
-- **No** gana comisiones de swap.
-- **Sí** continúa acumulando recompensas si los flujos de recompensa del pool emiten a la liquidez fuera del rango — pero el comportamiento por defecto de Raydium es "emitir solo a los que están dentro del rango", siguiendo la convención de Uniswap v3. Consulta [`products/clmm/fees`](/es/products/clmm/fees).
+- Contiene el 100% de *un* token (el que su rango ha dejado atrás). Concretamente, si `tick_current < tick_lower`, la posición solo contiene token1 (ya ha sido "comprado" al moverse el precio en sentido contrario); si `tick_current >= tick_upper`, solo contiene token0.
+- **No** acumula comisiones de swap.
+- **Sí** continúa acumulando recompensas si los flujos de recompensa del pool emiten a la liquidez fuera del rango — pero el comportamiento predeterminado de Raydium es "emitir solo a los que están dentro del rango", siguiendo la convención de Uniswap v3. Consulta [`products/clmm/fees`](/es/products/clmm/fees).
 
-Los LPs que gestionan posiciones en CLMM dedican la mayor parte de su atención a mantener las posiciones dentro del rango a medida que el precio se mueve.
+Los LPs que gestionan posiciones CLMM dedican la mayor parte de su atención a mantener las posiciones dentro del rango a medida que el precio se mueve.
 
 ## Errores comunes de integración
 
-- **Extremos fuera del spacing.** El código que calcula un tick a partir de un precio objetivo debe ajustarlo al múltiplo de `tick_spacing` antes de pasarlo a `OpenPosition`. Los helpers del SDK (`TickUtils.getTickWithPriceAndTickspacing`) hacen esto; las matemáticas propias a menudo no.
-- **Tick arrays faltantes.** Abrir una posición amplia puede requerir inicializar varios tick arrays; olvidarse de pasarlos como cuentas con permiso de escritura causa reversión. El `openPositionFromBase` del SDK te devuelve la lista.
-- **Tick desactualizado tras un swap.** `tick_current` puede cruzar muchos ticks en un solo swap. Si tu interfaz muestra un "tick actual" de una llamada RPC y luego abre una posición en una posterior, la posición relativa respecto al precio en vivo puede diferir por decenas de ticks. Vuelve a obtener los datos justo antes de firmar.
-- **NFTs de posición con metadatos adicionales.** Si construyes una wallet que reconozca posiciones de Raydium, detéctalas por su autoridad de mint (= el PDA del programa CLMM), no por un campo de metadatos codificado.
+- **Extremos fuera del spacing.** El código que calcula un tick a partir de un precio objetivo debe ajustarlo al múltiplo más cercano de `tick_spacing` antes de pasarlo a `OpenPosition`. Los helpers del SDK (`TickUtils.getTickWithPriceAndTickspacing`) hacen esto; las matemáticas caseras a menudo no.
+- **Tick arrays faltantes.** Abrir una posición amplia puede requerir inicializar varios tick arrays; olvidar pasarlos como cuentas editables revierte. El `openPositionFromBase` del SDK te devuelve la lista.
+- **Tick desactualizado después de un swap.** `tick_current` puede cruzar muchos ticks en un solo swap. Si tu UX muestra un "tick actual" de una llamada RPC y luego abre una posición en una posterior, la posición relativa respecto al precio en vivo puede diferir en decenas de ticks. Vuelve a obtenerlo justo antes de firmar.
+- **NFTs de posición con metadatos adicionales.** Si construyes una wallet que reconoce posiciones de Raydium, detéctalas por su autoridad de mint (= la PDA del programa CLMM), no por un campo de metadatos codificado de forma fija.
 
-## Qué ver a continuación
+## Dónde ir a continuación
 
 - [Matemáticas](/es/products/clmm/math) — el paso a paso del swap y la derivación del crecimiento de comisiones en los que participan los límites de tick.
 - [Cuentas](/es/products/clmm/accounts) — los layouts de `TickArrayState` y `PositionState`.
-- [Comisiones y recompensas](/es/products/clmm/fees) — cómo el estar dentro del rango condiciona la acumulación de comisiones.
+- [Comisiones y recompensas](/es/products/clmm/fees) — cómo estar dentro del rango condiciona la acumulación de comisiones.
 - [`algorithms/clmm-math`](/es/algorithms/clmm-math) — la derivación compartida de las fórmulas de liquidez concentrada.
 
 Fuentes:

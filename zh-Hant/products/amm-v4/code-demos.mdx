@@ -1,6 +1,6 @@
 ---
 title: "AMM v4 程式碼範例"
-description: "TypeScript 範例：對現有 AMM v4 池進行 swap 及提供流動性。新池建立不在範圍內——請改用 CPMM。"
+description: "針對現有 AMM v4 池進行 swap 及提供流動性的 TypeScript 範例。新池建立不在此範圍內——請改用 CPMM。"
 ---
 
 <Info>
@@ -10,14 +10,16 @@ description: "TypeScript 範例：對現有 AMM v4 池進行 swap 及提供流�
 </Info>
 
 <Info>
-  **版本說明。** 所有範例以 `@raydium-io/raydium-sdk-v2@0.2.41-alpha` 為目標，對應 Solana mainnet-beta，驗證日期 2026-04。Program ID：`675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8`（參見 [`reference/program-addresses`](/zh-Hant/reference/program-addresses)）。
+  **版本說明。** 所有範例均針對 `@raydium-io/raydium-sdk-v2@0.2.41-alpha`，在 Solana mainnet-beta 上測試，驗證日期為 2026-04。Program ID：`675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8`（參見 [`reference/program-addresses`](/zh-Hant/reference/program-addresses)）。
 </Info>
 
 <Info>
-  **此處不涵蓋新池建立。** Raydium UI 已不再提供 AMM v4 建池功能——新交易對預設使用 [CPMM](/zh-Hant/products/cpmm/code-demos)。AMM v4 程式本身仍接受鏈上的 `Initialize2`，但這不是建議的路徑。以下範例涵蓋每位整合者仍需使用的上線池操作：swap、存入、提取。
+  **此處不包含新池建立範例。** Raydium UI 已不再提供 AMM v4 建池功能——新交易對預設使用 [CPMM](/zh-Hant/products/cpmm/code-demos)。AMM v4 程式本身仍接受鏈上的 `Initialize2`；只是不再是建議路徑。以下範例涵蓋每位整合者仍需使用的線上池操作：swap、存入、提取。
 </Info>
 
-## 環境設定
+## 設定
+
+本頁的每個範例均對應 [`raydium-sdk-V2-demo/src/amm`](https://github.com/raydium-io/raydium-sdk-V2-demo/tree/master/src/amm) 中的一個檔案；GitHub 連結位於各節旁邊。初始化設定遵循示範庫的 [`config.ts.template`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template)：
 
 ```ts
 import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
@@ -28,10 +30,19 @@ const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-
 const owner = Keypair.fromSecretKey(
   new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
 );
-const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
+});
+export const txVersion = TxVersion.V0;
 ```
 
-## 透過 id 查詢池
+## 依 ID 查詢池
+
+來源：[`src/amm/fetchRpcPoolInfo.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/amm/fetchRpcPoolInfo.ts)
 
 ```ts
 import { PublicKey } from "@solana/web3.js";
@@ -48,9 +59,11 @@ console.log("Version:", poolInfo.version);       // 4 for AMM v4
 console.log("Market:", poolKeys.marketId.toBase58());
 ```
 
-`poolKeys` 是指令建構器所使用的結構體，其中包含程式預期順序的所有 AMM v4 及 OpenBook 帳戶。
+`poolKeys` 是指令建構器所使用的結構體，其中包含程式所需順序的所有 AMM v4 和 OpenBook 帳號。
 
 ## Swap（base-in）
+
+來源：[`src/amm/swap.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/amm/swap.ts)
 
 ```ts
 import BN from "bn.js";
@@ -81,9 +94,11 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Swap tx:", txId);
 ```
 
-SDK 會自動加入所有 OpenBook 帳戶。請勿嘗試手動替換——程式會驗證每個插槽。
+SDK 會自動加入所有 OpenBook 帳號。請勿嘗試手動替換——程式會驗證每個插槽。
 
 ## Swap（base-out）
+
+來源：[`src/amm/swapBaseOut.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/amm/swapBaseOut.ts)
 
 ```ts
 const amountOut = new BN(1_000_000_000);       // 1 SOL (9-decimal base)
@@ -112,6 +127,8 @@ await execute({ sendAndConfirm: true });
 
 ## 新增流動性
 
+來源：[`src/amm/addLiquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/amm/addLiquidity.ts)
+
 ```ts
 const amountA = new BN(100_000_000);           // 0.1 SOL
 
@@ -134,9 +151,11 @@ const { execute } = await raydium.liquidity.addLiquidity({
 await execute({ sendAndConfirm: true });
 ```
 
-`fixedSide: "a"` 告訴 SDK 你提供了精確的 `amountInA`，而 `amountInB` 應最多為 `maxAnotherAmount`。池的掛單流動性會在按比例計算前先行結算，使存入比例符合最新的儲備量。
+`fixedSide: "a"` 告知 SDK 你提供的是精確的 `amountInA`，而 `amountInB` 最多為 `maxAnotherAmount`。池的掛單流動性會在按比例計算前先行結算，使存入比例與最新儲備相符。
 
 ## 移除流動性
+
+來源：[`src/amm/withdrawLiquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/amm/withdrawLiquidity.ts)
 
 ```ts
 const lpAmount = new BN(50_000);               // LP to burn
@@ -153,11 +172,11 @@ const { execute } = await raydium.liquidity.removeLiquidity({
 await execute({ sendAndConfirm: true });
 ```
 
-Slippage 最小值可防止池的狀態在你的預報價與交易上鏈之間發生偏移。
+滑點最小值可防止池的狀態在預報價與上鏈之間發生變動。
 
 ## 計算單元 / 優先費用調整
 
-AMM v4 的 swap 計算負擔較重，因為每筆指令都要驗證完整的 OpenBook 狀態。一般的 swap 會使用 180k–250k CU，視途中需要結算的掛單數量而定。請務必傳入計算單元限制：
+AMM v4 swap 在計算上較為繁重，因為每條指令都需驗證完整的 OpenBook 狀態。典型的 swap 使用 180k–250k CU，具體取決於途中需要結算的掛單數量。請務必傳入計算單元限制：
 
 ```ts
 import { ComputeBudgetProgram } from "@solana/web3.js";
@@ -171,11 +190,11 @@ const { execute, innerTransactions } = await raydium.liquidity.swap({
 });
 ```
 
-若省略 `computeBudgetConfig`，SDK 可能仍會使用其預設值；請檢查 `innerTransactions` 加以確認。參見 [`integration-guides/priority-fee-tuning`](/zh-Hant/integration-guides/priority-fee-tuning)。
+若省略 `computeBudgetConfig`，SDK 可能仍會使用自身的預設值；請檢查 `innerTransactions` 以確認。參見 [`integration-guides/priority-fee-tuning`](/zh-Hant/integration-guides/priority-fee-tuning)。
 
-## 直接使用 Rust CPI
+## 直接 Rust CPI
 
-如果你必須從自己的 Anchor 程式 CPI 呼叫 AMM v4，需要逐字建立 `SwapBaseIn` 的帳戶列表。以下為最簡略的示意：
+若你必須從自己的 Anchor 程式 CPI 呼叫 AMM v4，需要逐字模擬 `SwapBaseIn` 的帳號列表。以下是最簡示意：
 
 ```rust
 use anchor_lang::prelude::*;
@@ -262,20 +281,20 @@ pub fn proxy_swap(
 }
 ```
 
-AMM v4 未提供 Anchor crate 供 CPI 使用。上述示意採用手動建構的 `Instruction`。
+AMM v4 沒有提供 Anchor crate 用於 CPI。上述示意使用手動建構的 `Instruction`。
 
 ## 常見陷阱
 
-- **缺少 OpenBook 帳戶。** 每次 swap、存入及提取都需要全部 8 個 OpenBook 端帳戶；SDK 會處理這部分，但手動建構的指令常常遺漏。
-- **讀取原始 vault 餘額。** 這不會反映掛單託管金額或已累積的 PnL。請使用 SDK 的報價功能或 `api-v3.raydium.io/pools/info/ids`。
-- **OpenBook event queue 已滿。** 當市場的 event queue 需要 cranking 時，池可能會以 `SerumOrderError` 回退 swap。Cranking 是無需許可的（在市場 OpenBook 帳戶上執行 `MonitorStep`）。
+- **遺漏 OpenBook 帳號。** 每次 swap、存入和提取都需要全部 8 個 OpenBook 端帳號；SDK 會處理這部分，手動建構的指令通常不會。
+- **讀取原始 vault 餘額。** 這不會反映掛單中的託管金額或應計 PnL。請使用 SDK 的報價功能或 `api-v3.raydium.io/pools/info/ids`。
+- **OpenBook 事件佇列已滿。** 當市場的事件佇列需要 cranking 時，池可能會以 `SerumOrderError` 回退 swap。Cranking 是無需許可的（對市場的 OpenBook 帳號執行 `MonitorStep`）。
 - **Token-2022 mint。** 不支援。AMM v4 池無法針對 Token-2022 mint 建立；任何 Token-2022 交易對應使用 CPMM 或 CLMM。
 
 ## 下一步
 
-- [`products/amm-v4/instructions`](/zh-Hant/products/amm-v4/instructions) — 這些範例背後的指令層級介面。
+- [`products/amm-v4/instructions`](/zh-Hant/products/amm-v4/instructions) — 這些範例背後的指令層面介面。
 - [`user-flows/migrate-amm-v4-to-cpmm`](/zh-Hant/user-flows/migrate-amm-v4-to-cpmm) — 若你是正在考慮遷移的 LP。
-- [`integration-guides/priority-fee-tuning`](/zh-Hant/integration-guides/priority-fee-tuning) — AMM v4 重量 swap 的優先費用設定。
+- [`integration-guides/priority-fee-tuning`](/zh-Hant/integration-guides/priority-fee-tuning) — 針對繁重 AMM v4 swap 的優先費用設定。
 
 來源：
 

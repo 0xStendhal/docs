@@ -1,6 +1,6 @@
 ---
-title: "Демонстрации кода LaunchLab"
-description: "Полный цикл на TypeScript: создание запуска LaunchLab, покупка и продажа на bonding curve, выпускной в CPMM pool и сбор комиссий создателя."
+title: "LaunchLab: примеры кода"
+description: "Полный цикл на TypeScript: создание запуска в LaunchLab, покупка и продажа на бондинговой кривой, выход в пул CPMM и сбор вознаграждений создателя."
 ---
 
 <Info>
@@ -10,17 +10,19 @@ description: "Полный цикл на TypeScript: создание запус
 </Info>
 
 <Info>
-  **Баннер версии.**
+  **Версия баннера.**
 
   - SDK: `@raydium-io/raydium-sdk-v2@0.2.41-alpha`
   - Кластер: Solana `mainnet-beta`
   - Program ID: см. [`reference/program-addresses`](/ru/reference/program-addresses)
   - Последняя проверка: 2026-04
 
-  Зафиксируйте версию SDK в вашем `package.json`. Интерфейс bonding curve менялся между минорными релизами.
+  Зафиксируйте версию SDK в `package.json`. Интерфейс бондинговой кривой менялся между минорными релизами.
 </Info>
 
 ## Настройка
+
+Демо-файлы здесь соответствуют файлам в [`raydium-sdk-V2-demo/src/launchpad`](https://github.com/raydium-io/raydium-sdk-V2-demo/tree/master/src/launchpad). Инициализация повторяет [`config.ts.template`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template) из демо-репозитория:
 
 ```ts
 import { Connection, Keypair, clusterApiUrl, PublicKey } from "@solana/web3.js";
@@ -32,10 +34,19 @@ const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-
 const owner = Keypair.fromSecretKey(
   new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
 );
-const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
+});
+export const txVersion = TxVersion.V0;
 ```
 
 ## Создание запуска
+
+Источник: [`src/launchpad/createMint.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/createMint.ts) (и [`createBonkMintApi.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/createBonkMintApi.ts) для варианта Bonk через API)
 
 ```ts
 import { NATIVE_MINT } from "@solana/spl-token";
@@ -81,11 +92,11 @@ console.log("Base mint:", extInfo.baseMint.toBase58());
 console.log("Create tx:", txId);
 ```
 
-Примечания:
+Замечания:
 
-- `initialK` — масштабный коэффициент квадратичной кривой. Подбирайте его для достижения нужной начальной цены CPMM при выпускном. Подробнее о формулах — в [`products/launchlab/bonding-curve`](/ru/products/launchlab/bonding-curve).
-- SDK самостоятельно создаёт базовый mint, metadata PDA и оба vault в одной транзакции. При длинном URI метаданных транзакция может превысить 1232 байта — в этом случае SDK разбивает её на две.
-- После `Initialize` запуск недоступен для торговли до `openTime`. Устанавливайте `openTime` на минуту-две вперёд, чтобы снизить шансы front-runner'ов на первую покупку.
+- `initialK` — масштабный коэффициент квадратичной кривой. Подбирайте его, чтобы получить нужную начальную цену в CPMM при graduation. Вывод формул см. в [`products/launchlab/bonding-curve`](/ru/products/launchlab/bonding-curve).
+- SDK самостоятельно создаёт base mint, metadata PDA и оба vault в одной транзакции. Если URI метаданных длинный, транзакция может превысить 1232 байта — в этом случае SDK разбивает её на две.
+- После `Initialize` запуск не доступен для торговли до `openTime`. Устанавливайте `openTime` на одну-две минуты вперёд, чтобы снизить шансы фронт-раннеров на первую покупку.
 
 ## Получение состояния запуска
 
@@ -103,9 +114,11 @@ if (launch.status === 1) {
 }
 ```
 
-`getLaunchById` возвращает декодированный `LaunchState` плюс вычисленную долю «прогресса до выпускного» в виде `Decimal`.
+`getLaunchById` возвращает декодированный `LaunchState` и вычисленную долю прогресса к graduation в виде `Decimal`.
 
-## Покупка — фиксированный ввод quote
+## Покупка — точный вход в quote
+
+Источник: [`src/launchpad/buy.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/buy.ts)
 
 ```ts
 const quoteIn        = new BN(1).mul(new BN(10).pow(new BN(9)));  // 1 SOL
@@ -130,9 +143,9 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Buy tx:", txId);
 ```
 
-`computeBuyBase` воспроизводит on-chain решатель Ньютона (квадратичная кривая) или замкнутую формулу CPMM-инверсии (curve_type 1). Используйте его для заполнения поля «Вы получаете» в интерфейсе.
+`computeBuyBase` повторяет on-chain Newton-решатель (квадратичная кривая) или замкнутую формулу CPMM-inverse (curve_type 1). Используйте его, чтобы заполнять поле «Вы получаете» в интерфейсе.
 
-## Покупка — фиксированный вывод base
+## Покупка — точный выход в base
 
 ```ts
 const baseOut         = new BN(1_000_000).mul(new BN(10).pow(new BN(6)));  // 1M base
@@ -148,9 +161,11 @@ const { execute } = await raydium.launchpad.buyExactOut({
 await execute({ sendAndConfirm: true });
 ```
 
-Полезно для интерфейсов «купить ровно X токенов». Отклоняется с `ExceededSlippage`, если кривая сдвинулась настолько, что требуемая сумма quote превысила `maximumQuoteIn`.
+Удобно для интерфейсов «купить ровно X токенов». Отклоняет транзакцию с `ExceededSlippage`, если кривая сдвинулась настолько, что требуемый quote теперь превышает `maximumQuoteIn`.
 
 ## Продажа
+
+Источник: [`src/launchpad/sell.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/sell.ts)
 
 ```ts
 const baseIn           = new BN(500_000).mul(new BN(10).pow(new BN(6)));  // 0.5M base
@@ -166,11 +181,11 @@ const { execute } = await raydium.launchpad.sellExactIn({
 await execute({ sendAndConfirm: true });
 ```
 
-Путь продажи симметричен пути покупки: уменьшение `base_sold` на `baseIn` возвращает `quote_out`, равный интегральной площади под кривой между `base_sold − baseIn` и `base_sold`, за вычетом комиссии продажи.
+Путь продажи на кривой симметричен пути покупки: уменьшение `base_sold` на `baseIn` возвращает `quote_out`, равный площади под кривой между `base_sold − baseIn` и `base_sold`, за вычетом комиссии продажи.
 
-## Автоматический выпускной при пересечении порога покупкой
+## Автоматический graduation при пересечении порога покупкой
 
-SDK встраивает инструкцию `Graduate` прямо в транзакцию `buy*`, когда обнаруживает, что состояние после покупки пересечёт порог:
+SDK добавляет инструкцию `Graduate` внутрь транзакции `buy*`, когда обнаруживает, что состояние после покупки пересечёт порог:
 
 ```ts
 const { execute, willGraduate } = await raydium.launchpad.buyExactIn({
@@ -188,11 +203,11 @@ if (willGraduate) {
 const { txId } = await execute({ sendAndConfirm: true });
 ```
 
-Поскольку `Graduate` не требует разрешений, любой участник (включая MEV-бота) может первым выполнить `Graduate` после пересечения порога — обычно через несколько секунд, а не минут. Первый просто оплачивает rent для аккаунтов CPMM pool; никаких иных преимуществ он не получает.
+Поскольку `Graduate` не требует разрешений, любой (включая MEV-бота) может опередить вас после пересечения порога — как правило, через секунды, а не минуты. Первый, кто приземлит транзакцию, просто оплачивает rent за аккаунты пула CPMM и не получает никаких других преимуществ.
 
 ## Ручной `Graduate`
 
-Если `autoGraduate` был отключён или транзакция пересечения порога не прошла, выпускной можно запустить отдельно:
+Если `autoGraduate` был отключён или транзакция, пересёкшая порог, завершилась неудачей, вы можете запустить graduation отдельно:
 
 ```ts
 const { execute } = await raydium.launchpad.graduate({
@@ -203,9 +218,11 @@ const { execute } = await raydium.launchpad.graduate({
 await execute({ sendAndConfirm: true });
 ```
 
-Откатывается с `NotAtThreshold`, если в момент отправки `quote_reserve_real < quote_reserve_target`. Безопасно повторять — повторная попытка `Graduate` после успешного выпускного откатывается с `NotActive`.
+Откатывается с `NotAtThreshold`, если `quote_reserve_real < quote_reserve_target` на момент отправки. Идемпотентно при повторе — повторная попытка `Graduate` после успешного выполнения откатывается с `NotActive`.
 
-## Сбор комиссий создателя
+## Сбор вознаграждений создателя
+
+Источник: [`src/launchpad/claimCreatorFee.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/claimCreatorFee.ts) (один mint) и [`collectAllCreatorFees.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/collectAllCreatorFees.ts) (пакетный вариант)
 
 ```ts
 const { execute } = await raydium.launchpad.collectCreatorFees({
@@ -216,11 +233,11 @@ const { execute } = await raydium.launchpad.collectCreatorFees({
 await execute({ sendAndConfirm: true });
 ```
 
-Переводит накопленную сумму счётчика комиссий создателя на ATA создателя по quote mint. Вызывается до или после выпускного; используйте периодически, не дожидаясь накопления большого баланса.
+Переводит накопленную сумму вознаграждений создателя (в quote mint) на ATA создателя. Вызывается до или после graduation; используйте периодически, не дожидаясь накопления большого баланса.
 
 ## Мониторинг запуска на протяжении жизненного цикла
 
-Объединяя всё вместе, скрипт мониторинга может выглядеть так:
+Собирая всё вместе, скрипт мониторинга может выглядеть так:
 
 ```ts
 async function watch(launchId: PublicKey) {
@@ -247,20 +264,20 @@ async function watch(launchId: PublicKey) {
 
 ## Rust CPI
 
-Вызов LaunchLab из собственной Anchor-программы встречается редко (большинство интеграций — на стороне TypeScript). Если вам всё же нужно, программа поставляется с Anchor-крейтом `raydium_launchlab`, содержащим `cpi::accounts::Buy`, `cpi::accounts::Sell` и т.д. — паттерн аналогичен примерам CPI для CPMM / CLMM. Обобщённый шаблон — в [`sdk-api/rust-cpi`](/ru/sdk-api/rust-cpi) после наполнения этого раздела.
+Вызов LaunchLab из собственной Anchor-программы встречается редко (большинство интеграций запусков работают на стороне TS). Если всё же нужно, программа поставляется с Anchor-крейтом `raydium_launchlab`, содержащим `cpi::accounts::Buy`, `cpi::accounts::Sell` и т. д. — паттерн аналогичен примерам CPI для CPMM / CLMM. Обобщённый шаблон см. в [`sdk-api/rust-cpi`](/ru/sdk-api/rust-cpi), когда раздел будет заполнен.
 
-## Подводные камни
+## Типичные ошибки
 
-- **Ошибка на единицу в арифметике распределения комиссий.** Если `total_share` не равен точно `lp_share + creator_share + protocol_share`, `Initialize` откатится с `InvalidFeeShares`. Устанавливайте `totalShare` равным сумме слагаемых.
-- **Использование неразрешённого quote mint.** `launch_config.allowed_quote_mints` — фиксированный список; передача любого другого mint вызывает откат. Проверяйте через `raydium.launchpad.getConfig()` заблаговременно.
-- **Размер метаданных.** Длинные строки `uri` перегружают Metaplex CPI бюджет. Держите `uri` в пределах ~200 символов — большинство JSON-метаданных, размещённых на CDN, укладываются без проблем.
-- **Гонка при выпускном.** Автоматизированные боты следят за `quote_reserve_real` и опережают `Graduate` в течение слота-двух после пересечения порога. Это безвредно — им это только стоит rent — но означает, что ваш интерфейс должен воспринимать переходы `status` как быстрые события.
+- **Ошибка округления при делении комиссий.** Если `total_share` не равен точно `lp_share + creator_share + protocol_share`, `Initialize` откатится с `InvalidFeeShares`. Устанавливайте `totalShare` равным сумме слагаемых.
+- **Использование недопустимого quote mint.** `launch_config.allowed_quote_mints` — фиксированный список; передача любого другого mint вызовет откат. Проверяйте через `raydium.launchpad.getConfig()` заранее.
+- **Размер метаданных.** Длинные строки `uri` превышают бюджет Metaplex CPI. Держите `uri` короче ~200 символов — большинство JSON-метаданных на CDN вписывается легко.
+- **Гонка за graduation.** Автоматизированные боты отслеживают `quote_reserve_real` и фронт-ранят `Graduate` в течение слота-двух после пересечения порога. Это безвредно — обходится им лишь в rent — но означает, что ваш UI должен обрабатывать переходы `status` как мгновенные события.
 
 ## Что дальше
 
 - [`products/launchlab/bonding-curve`](/ru/products/launchlab/bonding-curve) — математика кривой.
-- [`products/cpmm/code-demos`](/ru/products/cpmm/code-demos) — что делать с полученным pool.
-- [`user-flows/launch-token-launchlab`](/ru/user-flows/launch-token-launchlab) — полное руководство по запуску токена, включая внеcетевые шаги.
+- [`products/cpmm/code-demos`](/ru/products/cpmm/code-demos) — что делать с полученным пулом.
+- [`user-flows/launch-token-launchlab`](/ru/user-flows/launch-token-launchlab) — полное руководство по запуску токена, включая off-chain шаги.
 
 Источники:
 

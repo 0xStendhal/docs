@@ -1,6 +1,6 @@
 ---
 title: "Einen CPMM-Pool deployen"
-description: "Ein sofort einsatzbereites Node-Skript, das einen neuen CPMM-Pool erstellt. Mints und Seed-Beträge werden über Umgebungsvariablen konfiguriert."
+description: "Einsatzbereites Node-Skript, das einen neuen CPMM-Pool erstellt. Mints und Seed-Beträge werden über Umgebungsvariablen konfiguriert."
 ---
 
 <Info>
@@ -10,18 +10,18 @@ description: "Ein sofort einsatzbereites Node-Skript, das einen neuen CPMM-Pool 
 </Info>
 
 <Info>
-  **Was dieses Skript tut.** Es erstellt einen brandneuen CPMM-Pool für zwei von dir angegebene Mints, wählt die 0,25%-Gebührenstufe, gibt dem Pool initiale Liquidität zum durch die Seed-Beträge implizierten Preis und gibt die neue Pool-ID sowie die Transaktionssignatur aus.
+  **Was dieses Skript tut.** Es erstellt einen brandneuen CPMM-Pool für zwei von dir angegebene Mints, wählt die 0,25%-Gebührenstufe, seeded die anfängliche Liquidität zum durch die Seed-Beträge implizierten Preis und gibt die neue Pool-ID sowie die Transaktionssignatur aus.
 </Info>
 
-## Einrichtung
+## Setup
 
 Stelle sicher, dass du die [Quick-Start-Voraussetzungen](/de/quick-start) gelesen hast und `RPC_URL`, `KEYPAIR` sowie die Abhängigkeiten installiert sind.
 
-Du musst außerdem **die Wallet mit den Seed-Beträgen** beider Mints auffüllen, zuzüglich genug SOL für die einmalige Pool-Erstellungsgebühr (~0,15 SOL auf Mainnet, aktuellen Wert siehe [`reference/program-addresses`](/de/reference/program-addresses)).
+Du musst außerdem **die Wallet mit den Seed-Beträgen** beider Mints ausstatten, plus genug SOL, um die einmalige Pool-Erstellungsgebühr zu decken (~0,15 SOL auf Mainnet, siehe [`reference/program-addresses`](/de/reference/program-addresses) für den aktuellen Wert).
 
 ## Das Skript
 
-Speichern als `create-cpmm.mjs`:
+Speichere es als `create-cpmm.mjs`:
 
 ```ts
 // create-cpmm.mjs
@@ -57,7 +57,7 @@ const raydium = await Raydium.load({
   owner,
   connection,
   cluster: "mainnet",
-  disableFeatureCheck: false,
+  disableFeatureCheck: true,
   blockhashCommitment: "finalized",
 });
 
@@ -100,7 +100,7 @@ console.log(`Tx:       https://solscan.io/tx/${txId}`);
 
 ## Ausführen
 
-Beispiel: Einen SOL/USDC-Pool mit 1 SOL und 160 USDC als Seed erstellen:
+Beispiel: Einen SOL/USDC-Pool mit 1 SOL und 160 USDC Seed erstellen:
 
 ```bash
 export MINT_A="So11111111111111111111111111111111111111112"   # wSOL
@@ -123,29 +123,29 @@ Tx:       https://solscan.io/tx/5dQ...
 
 ## Was gerade passiert ist
 
-1. **`getCpmmConfigs`** hat die aktuelle Liste der Gebührenstufen von `api-v3.raydium.io` abgerufen und Index 0 gewählt (die 0,25%-Stufe — den vollständigen Überblick gibt es unter [`reference/fee-comparison`](/de/reference/fee-comparison)).
-2. **`getTokenInfo`** hat die Metadaten jedes Mints aufgelöst, einschließlich des Token-Programms, das ihn verwaltet. CPMM akzeptiert sowohl SPL Token- als auch Token-2022-Mints; das SDK leitet automatisch weiter.
-3. **`createPool`** hat eine Transaktion erstellt, die:
+1. **`getCpmmConfigs`** hat die aktuelle Liste der Gebührenstufen von `api-v3.raydium.io` abgerufen und Index 0 gewählt (die 0,25%-Stufe — siehe [`reference/fee-comparison`](/de/reference/fee-comparison) für den vollständigen Überblick).
+2. **`getTokenInfo`** hat die Metadaten jedes Mints aufgelöst, einschließlich des zugehörigen Token-Programms. CPMM akzeptiert sowohl SPL Token als auch Token-2022-Mints; das SDK routet automatisch.
+3. **`createPool`** hat eine einzige Transaktion erstellt, die:
    - die Mints in kanonische Reihenfolge sortiert,
-   - die Pool-PDA, Vaults, den LP-Mint und die Autorität ableitet,
+   - die Pool-PDA, Vaults, LP-Mint und Authority ableitet,
    - die einmalige `create_pool_fee` an `CREATE_CPMM_POOL_FEE_ACC` zahlt,
-   - die ATAs des Aufrufers anlegt, falls sie fehlen,
+   - die ATAs des Aufrufers erstellt, falls sie fehlen,
    - die Vaults mit `AMOUNT_A` und `AMOUNT_B` befüllt.
-4. Der **Anfangspreis** wird durch das Seed-Verhältnis bestimmt: `price = AMOUNT_B / AMOUNT_A` nach Dezimalanpassung. Wähle diesen Wert sorgfältig — Bots arbitragieren jede Fehlbepreisung innerhalb von Sekunden nach Pool-Öffnung.
-5. **`startTime: new BN(0)`** öffnet den Handel sofort. Um Liquidität bereitzustellen, bevor der Pool öffentlich zugänglich ist, setze einen zukünftigen Unix-Zeitstempel.
+4. Der **Anfangspreis** wird durch das Seed-Verhältnis festgelegt: `price = AMOUNT_B / AMOUNT_A` nach Dezimalanpassung. Wähle diesen sorgfältig — Bots werden jede Fehlbepreisung innerhalb von Sekunden nach Pool-Öffnung arbitrieren.
+5. **`startTime: new BN(0)`** öffnet den Handel sofort. Um Liquidität vor der öffentlichen Öffnung bereitzustellen, setze einen zukünftigen Unix-Timestamp.
 
 ## Häufige Fehler
 
-- **`pool already exists`** — Für dieses Mint-Paar bei dieser Gebührenstufe existiert bereits ein Pool. Suche ihn heraus, bevor du ihn neu erstellst.
+- **`pool already exists`** — Für dieses Mint-Paar auf dieser Gebührenstufe existiert bereits ein Pool. Prüfe das vor der Erstellung.
 - **`insufficient funds`** — Deine Wallet hat nicht genug von `MINT_A`, `MINT_B` oder SOL (für die Pool-Erstellungsgebühr + Rent).
 - **`Token-2022 extension not supported`** — Einer deiner Mints verwendet eine Extension, die CPMM nicht unterstützt. Siehe [`reference/token-2022-support`](/de/reference/token-2022-support).
 
 ## Nach dem Deploy
 
-Du kannst sofort gegen den neuen Pool swappen — das [Swap-Skript für die CLI](/de/quick-start/swap-from-cli) akzeptiert deine neue `POOL_ID` direkt. Aggregatoren (Jupiter usw.) werden den neuen Pool innerhalb weniger Minuten indexieren.
+Du kannst sofort gegen den neuen Pool swappen — das [Swap from CLI](/de/quick-start/swap-from-cli)-Skript akzeptiert deine neue `POOL_ID` direkt. Aggregatoren (Jupiter etc.) werden den neuen Pool innerhalb weniger Minuten indexieren.
 
-## Nächste Schritte
+## Weiter
 
-- [`products/cpmm/overview`](/de/products/cpmm/overview) — was CPMM ist und wann man es wählen sollte.
+- [`products/cpmm/overview`](/de/products/cpmm/overview) — was CPMM ist und wann du es verwenden solltest.
 - [`user-flows/create-cpmm-pool`](/de/user-flows/create-cpmm-pool) — der gleiche Ablauf mit Screenshots über die Raydium-UI.
-- [`user-flows/choosing-a-pool-type`](/de/user-flows/choosing-a-pool-type) — Hätte man stattdessen CLMM verwenden sollen?
+- [`user-flows/choosing-a-pool-type`](/de/user-flows/choosing-a-pool-type) — hättest du stattdessen CLMM verwenden sollen?

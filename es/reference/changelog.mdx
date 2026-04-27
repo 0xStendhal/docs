@@ -1,6 +1,6 @@
 ---
-title: "Registro de Cambios"
-description: "Registro con fecha de las actualizaciones de este conjunto de documentación. Las entradas registran qué capítulos cambiaron, por qué, y cuándo el contenido fue verificado contra el estado on-chain y el código fuente del programa."
+title: "Registro de cambios"
+description: "Registro fechado de actualizaciones a esta documentación. Las entradas registran qué capítulos cambiaron, por qué, y cuándo el contenido fue verificado contra el estado on-chain y el código fuente del programa."
 ---
 
 <Info>
@@ -10,130 +10,126 @@ description: "Registro con fecha de las actualizaciones de este conjunto de docu
 </Info>
 
 <Info>
-  Este es el registro de cambios de la documentación — el historial de actualizaciones de estas páginas desde el lanzamiento del proyecto. Para la línea de tiempo histórica propia del protocolo (lanzamientos de programas, RIPs, deprecaciones), consulta [`introduction/history-and-milestones`](/es/introduction/history-and-milestones). Cada entrada aquí tiene una fecha, una lista de capítulos afectados, el disparador (cambio de protocolo, cambio de código fuente, auditoría, gobernanza, aclaración) y una fecha de verificación que indica cuándo el estado on-chain y el código fuente del programa fueron cotejados por última vez contra el contenido escrito.
+  Este es el registro de cambios de la documentación — el historial de actualizaciones a estas páginas desde el lanzamiento del proyecto. Para la línea de tiempo histórica del propio protocolo (lanzamientos de programas, RIPs, deprecaciones), consulta [`introduction/history-and-milestones`](/es/introduction/history-and-milestones). Cada entrada aquí tiene una fecha, una lista de capítulos afectados, el detonante (cambio de protocolo, cambio en el código fuente, auditoría, gobernanza, aclaración), y una fecha de verificación que indica cuándo el estado on-chain y el código fuente del programa fueron revisados por última vez contra el contenido escrito.
 </Info>
 
-## Sin publicar — CLMM: órdenes límite, comisión unilateral, comisión dinámica
+## Sin publicar — CLMM: limit orders, single-sided fee, dynamic fee
 
-La próxima versión de CLMM añade tres capacidades a nivel de pool. Son opcionales en el momento de creación del pool y son retrocompatibles con los pools y posiciones existentes.
+La próxima versión del CLMM añade tres capacidades a nivel de pool. Son opcionales al momento de crear el pool y son retrocompatibles con los pools y posiciones existentes.
 
-### Resumen para integradores
+### TL;DR para integradores
 
-- Las **órdenes límite** son ahora primitivas de primer nivel en CLMM. Los LPs pueden abrir una orden de un solo tick en un pool que las soporte; la orden se ejecuta FIFO cuando un swap cruza el tick, y un keeper off-chain (`limit_order_admin`) puede liquidar la salida ejecutada sin que el propietario esté en línea. Siete nuevos métodos del SDK (`openLimitOrder`, `increaseLimitOrder`, `decreaseLimitOrder`, `settleLimitOrder`, `closeLimitOrder`, `closeAllLimitOrder`, `settleAllLimitOrder`) y tres nuevos endpoints de la API temporal (`/clmm/limit-orders/{open,filled,closed}`) cubren el flujo completo.
-- **Comisión unilateral (`CollectFeeOn`)** permite que un pool recaude comisiones de swap del lado de entrada (legacy, modo `0`), siempre de `token_0` (modo `1`), o siempre de `token_1` (modo `2`). Útil cuando uno de los lados del par es el token de contabilidad canónico.
-- **Comisión dinámica** permite que un pool opte por un recargo de seguimiento de volatilidad que aumenta con el movimiento rápido de ticks y decae con el tiempo, calibrado por un `DynamicFeeConfig` por nivel y un `DynamicFeeInfo` por pool. El nuevo endpoint `/main/clmm-dynamic-config` muestra la lista de niveles.
-- Una nueva instrucción, `CreateCustomizablePool`, expone los tres controles en el momento de creación del pool. El `CreatePool` clásico sigue funcionando para pools con comisión predeterminada y sin órdenes límite.
-- **Cambio disruptivo para indexadores**: los contadores de volumen por dirección (`swap_in_amount_token_{0,1}`, `swap_out_amount_token_{0,1}`) y los contadores de comisiones acumuladas (`total_fees_token_{0,1}`, `total_fees_claimed_token_{0,1}`) en `PoolState` fueron retirados a padding para dar espacio a `fee_on` y `dynamic_fee_info`. Los indexadores que leen esos campos directamente deben migrar al anillo `Observation` on-chain o a la API.
+- **Las limit orders** son ahora primitivas de primera clase en el CLMM. Los LPs pueden abrir una orden de tick único en un pool que las admita; la orden se llena con FIFO cuando un swap cruza el tick, y un keeper off-chain (`limit_order_admin`) puede liquidar la salida llenada sin que el propietario esté en línea. Siete nuevos métodos del SDK (`openLimitOrder`, `increaseLimitOrder`, `decreaseLimitOrder`, `settleLimitOrder`, `closeLimitOrder`, `closeAllLimitOrder`, `settleAllLimitOrder`) y tres nuevos endpoints de la Temp API (`/clmm/limit-orders/{open,filled,closed}`) cubren el flujo completo.
+- **Single-sided fee (`CollectFeeOn`)** permite que un pool cobre las comisiones del swap desde el lado de entrada (modo heredado, modo `0`), o siempre desde `token_0` (modo `1`), o siempre desde `token_1` (modo `2`). Útil cuando uno de los lados del par es el token de contabilidad canónico.
+- **Dynamic fee** permite que un pool opte por un recargo de seguimiento de volatilidad que sube con el movimiento rápido de ticks y decae con el tiempo, calibrado por un `DynamicFeeConfig` por nivel y un `DynamicFeeInfo` por pool. El nuevo endpoint `/main/clmm-dynamic-config` expone la lista de niveles.
+- Una nueva instrucción, `CreateCustomizablePool`, expone las tres opciones en el momento de creación del pool. El `CreatePool` clásico continúa funcionando para pools con comisiones predeterminadas y sin limit orders.
 
 ### Por qué esto importa (para traders, LPs e integradores)
 
-- Los **traders** obtienen cotizaciones más precisas en pares de cola larga y basados en eventos: la comisión dinámica permite que el pool absorba recargos de volatilidad del tomador sin que los LPs tengan que ampliar activamente los rangos, y las escaleras de órdenes límite profundizan la liquidez on-chain en precios específicos sin comprometer capital a lo largo de todo el rango.
-- Los **LPs** obtienen una tercera estrategia junto a los rangos concentrados y las posiciones de rango completo: colocar órdenes a precio exacto, ejecutarse cuando el precio llega, liquidar en el token de cotización. No se requiere rebalanceo activo para la porción ejecutada.
-- Los **integradores** pueden modelar pools de comisión dinámica de forma determinista — el algoritmo y los parámetros están completamente on-chain, los niveles de calibración son consultables, y la ruta del swap no cambia en su forma (solo varía la comisión por paso).
+- **Los traders** obtienen cotizaciones más ajustadas en pares de larga cola y basados en eventos: el dynamic fee permite que el pool absorba recargos de volatilidad del tomador sin que los LPs tengan que ampliar activamente los rangos, y las escaleras de limit orders profundizan la liquidez on-chain en precios específicos sin comprometer capital de rango completo.
+- **Los LPs** obtienen una tercera estrategia junto a los rangos concentrados y las posiciones de rango completo: colocar órdenes a precio exacto, que se llenen cuando el precio las visite y liquidar en el token de cotización. No se requiere rebalanceo activo para la porción llenada.
+- **Los integradores** pueden modelar los pools de dynamic fee de forma determinista — el algoritmo y los parámetros están totalmente on-chain, los niveles de calibración son consultables y la ruta del swap no cambia en forma (solo varía la comisión por paso).
 
 ### Qué cambió en el programa
 
 #### Nuevas cuentas
 
-- **`DynamicFeeConfig`** — registro de calibración por nivel (período de filtro, período de decaimiento, factor de reducción, numerador máximo de comisión, control de comisión dinámica). Creado por `CreateDynamicFeeConfig` (admin), referenciado por `CreateCustomizablePool` cuando la comisión dinámica está habilitada.
-- **`LimitOrderState`** — cuenta por (pool, propietario, tick, nonce) que contiene el monto de entrada de una orden, la proporción no ejecutada, la fase y las instantáneas de contabilidad. Ciclo de vida: `Open → Filled → Settled → Closed`.
-- **`LimitOrderNonce`** — contador de incremento monotónico por (pool, propietario) que obtiene las semillas del PDA de la orden límite.
+- **`DynamicFeeConfig`** — registro de calibración por nivel (período de filtro, período de decaimiento, factor de reducción, numerador de comisión máxima, control de dynamic fee). Creado por `CreateDynamicFeeConfig` (admin), referenciado por `CreateCustomizablePool` cuando el dynamic fee está habilitado.
+- **`LimitOrderState`** — cuenta por (pool, propietario, tick, nonce) que contiene el monto de entrada de una orden, la proporción no llenada, la fase y las instantáneas de contabilidad. Ciclo de vida: `Open → Filled → Settled → Closed`.
+- **`LimitOrderNonce`** — contador de incremento monotónico por (pool, propietario) que obtiene las semillas del PDA de la limit order.
 
-Consulta [Cuentas → DynamicFeeConfig y DynamicFeeInfo](/es/products/clmm/accounts) y [Cuentas → LimitOrderState](/es/products/clmm/accounts).
+Ver [Cuentas → DynamicFeeConfig and DynamicFeeInfo](/es/products/clmm/accounts) y [Cuentas → LimitOrderState](/es/products/clmm/accounts).
 
-#### Reorganización de `PoolState`
+#### Adiciones a `PoolState`
 
-| Grupo de campos | Layout anterior | Nuevo layout |
-|----------------|-----------------|--------------|
-| Contadores de volumen por dirección | `swap_in_amount_token_0`, `swap_out_amount_token_0`, `swap_in_amount_token_1`, `swap_out_amount_token_1` | Integrado en `padding5: [u128; 4]` |
-| Contadores de comisiones acumuladas | `total_fees_token_0`, `total_fees_claimed_token_0`, `total_fees_token_1`, `total_fees_claimed_token_1` | Integrado en `padding6: [u64; 4]` |
-| Comisión unilateral | — | `fee_on: u8` (0 = FromInput, 1 = Token0Only, 2 = Token1Only) |
-| Comisión dinámica | — | `dynamic_fee_info: DynamicFeeInfo` (integrado) |
-| Cola reservada | `padding1: [u64; ?]` | `padding1: [u64; 14]` |
+| Grupo de campos | Nuevo campo |
+|-------------|-----------|
+| Single-sided fee | `fee_on: u8` (0 = FromInput, 1 = Token0Only, 2 = Token1Only) |
+| Dynamic fee | `dynamic_fee_info: DynamicFeeInfo` (embebido) |
 
-El tamaño total de la cuenta no cambia. **Indexadores**: cambia el seguimiento de volumen de `PoolState` al anillo `Observation` o a la API. Los contadores retirados no se ponen a cero en los pools existentes (conservan lo que tenían), por lo que releerlos tras la actualización devolverá datos desactualizados.
+El tamaño total de la cuenta no cambia.
 
-#### Adiciones a `TickState` (sin cambios disruptivos)
+#### Adiciones a `TickState` (sin cambios incompatibles)
 
-Se añaden cuatro nuevos campos al final de `TickState`, reemplazando parte de su padding final:
+Se agregan cuatro nuevos campos al final de `TickState`, reemplazando parte de su relleno final:
 
-- `order_phase: u64` — contador que desambigua las cohortes de órdenes límite en este tick.
-- `orders_amount: u64` — entrada total comprometida por todas las órdenes abiertas en este tick (no todas completamente sin ejecutar).
-- `part_filled_orders_remaining: u64` — entrada aún sin ejecutar en la cohorte que los swaps están consumiendo actualmente.
-- `unfilled_ratio_x64: u128` — proporción Q64.64 usada para calcular la parte de ejecución de cada orden.
+- `order_phase: u64` — contador que desambigua cohortes de limit orders en este tick.
+- `orders_amount: u64` — entrada total comprometida por todas las órdenes abiertas en este tick (no todas están completamente sin llenar).
+- `part_filled_orders_remaining: u64` — entrada aún no llenada en la cohorte que está siendo consumida actualmente por swaps.
+- `unfilled_ratio_x64: u128` — ratio Q64.64 utilizado para calcular la parte de llenado de cada orden.
 
-El layout, el tamaño y las semillas del PDA del tick-array no cambian.
+El diseño, tamaño y semillas PDA del tick array no cambian.
 
 #### Nuevas instrucciones
 
-- **`CreateDynamicFeeConfig` (admin)** — crea un nivel `DynamicFeeConfig` calibrado. Autoridad: el mismo multisig de tesorería que `CreateAmmConfig`.
-- **`UpdateDynamicFeeConfig` (admin)** — actualiza los parámetros de un nivel existente.
-- **`CreateCustomizablePool`** — punto de entrada de creación de pool que expone `collect_fee_on`, `enable_dynamic_fee` y `dynamic_fee_config`. Coexiste con `CreatePool`; recomendamos `CreateCustomizablePool` para cualquier nuevo pool que necesite los nuevos controles.
-- **`OpenLimitOrder`** — abre una orden límite de un solo tick. Incrementa `LimitOrderNonce`, asigna `LimitOrderState`, e inserta la orden en la cohorte FIFO del tick.
-- **`IncreaseLimitOrder` / `DecreaseLimitOrder`** — ajusta la porción no ejecutada de una orden. Revierte en una orden completamente ejecutada con `InvalidOrderPhase`.
-- **`SettleLimitOrder`** — transfiere la salida ejecutada a la ATA del propietario. El llamante puede ser el propietario o el keeper `limit_order_admin` del pool.
-- **`CloseLimitOrder`** — cierra una orden completamente liquidada para recuperar el rent.
+- **`CreateDynamicFeeConfig` (admin)** — crear un nivel `DynamicFeeConfig` calibrado. Autoridad: mismo multisig de tesorería que `CreateAmmConfig`.
+- **`UpdateDynamicFeeConfig` (admin)** — actualizar los parámetros de un nivel existente.
+- **`CreateCustomizablePool`** — punto de entrada de creación de pool que expone `collect_fee_on`, `enable_dynamic_fee` y `dynamic_fee_config`. Coexiste con `CreatePool`; recomendamos `CreateCustomizablePool` para cualquier nuevo pool que necesite las nuevas opciones.
+- **`OpenLimitOrder`** — abrir una limit order de tick único. Incrementa `LimitOrderNonce`, asigna `LimitOrderState`, coloca la orden en la cohorte FIFO en el tick.
+- **`IncreaseLimitOrder` / `DecreaseLimitOrder`** — ajustar la porción no llenada de una orden. Revierte en una orden completamente llenada con `InvalidOrderPhase`.
+- **`SettleLimitOrder`** — transferir la salida llenada a la ATA del propietario. El llamante puede ser el propietario o el keeper `limit_order_admin` del pool.
+- **`CloseLimitOrder`** — cerrar una orden completamente liquidada para recuperar el rent.
 
 #### Cambios de comportamiento en `SwapV2`
 
-La ruta del swap en sí no cambia en su forma, pero tres cosas ocurren a lo largo del proceso:
+La ruta del swap en sí no cambia en forma, pero ahora ocurren tres cosas a lo largo del proceso:
 
-1. **Comisión dinámica** (cuando está habilitada): el `DynamicFeeInfo` del pool se actualiza en cada paso (decaimiento → acumulación → límite), y el recargo resultante se añade sobre la comisión base de ese paso.
-2. **Coincidencia de órdenes límite** (cuando el paso cruza un tick inicializado con órdenes abiertas): parte de la entrada del swap se consume en orden FIFO para ejecutar la cohorte de ese tick, con `unfilled_ratio_x64` actualizado atómicamente.
-3. **Enrutamiento de comisión unilateral** (cuando `fee_on != 0`): la comisión se toma de `token_0` o `token_1` independientemente de la dirección del swap, en lugar de siempre del lado de entrada.
+1. **Dynamic fee** (cuando está habilitado): el `DynamicFeeInfo` del pool se actualiza en cada paso (decaimiento → acumulación → límite), y el recargo resultante se añade sobre la comisión base para ese paso.
+2. **Coincidencia de limit orders** (cuando el paso cruza un tick inicializado que tiene órdenes abiertas): parte de la entrada del swap se consume con FIFO para llenar la cohorte en ese tick, con `unfilled_ratio_x64` actualizado de forma atómica.
+3. **Enrutamiento de single-sided fee** (cuando `fee_on != 0`): la comisión se toma de `token_0` o `token_1` independientemente de la dirección del swap, en lugar de tomarse siempre del lado de entrada.
 
-Cada uno de estos es una no-operación cuando el pool fue creado con los valores predeterminados legacy. Consulta [Instrucciones → SwapV2](/es/products/clmm/instructions) para la matriz de cambios de estado actualizada.
+Cada uno de estos es un no-op cuando el pool fue creado con los valores predeterminados heredados. Ver [Instrucciones → SwapV2](/es/products/clmm/instructions) para la matriz de cambios de estado actualizada.
 
 #### Nuevos códigos de error
 
-`6045` `InvalidDynamicFeeConfigParams`, `6046` `InvalidFeeOn`, `6047` `OrderAlreadyFilled`, `6048` `InvalidOrderPhase`, `6049` `InvalidLimitOrderAmount`, `6050` `OrderPhaseSaturated`. Cadenas completas en [Códigos de error](/es/reference/error-codes).
+`6045` `InvalidDynamicFeeConfigParams`, `6046` `InvalidFeeOn`, `6047` `OrderAlreadyFilled`, `6048` `InvalidOrderPhase`, `6049` `InvalidLimitOrderAmount`, `6050` `OrderPhaseSaturated`. Strings completos en [Códigos de error](/es/reference/error-codes).
 
 ### Qué cambió en el SDK (`@raydium-io/raydium-sdk-v2`, rama `clmm-dynamic-fee-and-limit-order`)
 
 - **Nuevos métodos en `raydium.clmm`**: `createCustomizablePool`, `openLimitOrder`, `increaseLimitOrder`, `decreaseLimitOrder`, `settleLimitOrder`, `settleAllLimitOrder`, `closeLimitOrder`, `closeAllLimitOrder`.
 - **Nuevos helpers REST en `raydium.api`**: `getClmmDynamicConfigs`, `getClmmLimitOrderConfigs`.
 - **Nuevos tipos**: enum `CollectFeeOn`, `DynamicFeeConfig`, `DynamicFeeInfo`, `LimitOrderState`, `LimitOrderConfig`.
-- **Reorganización interna**: `utils/` se movió a `libraries/`. El barrel del paquete no cambia; solo las importaciones directas bajo `@raydium-io/raydium-sdk-v2/utils/...` deben actualizarse a `…/libraries/...`.
+- **Reorganización interna**: `utils/` movido a `libraries/`. El barrel del paquete no cambia; solo las importaciones profundas bajo `@raydium-io/raydium-sdk-v2/utils/...` necesitan actualizarse a `…/libraries/...`.
 
-Los tutoriales completos en TypeScript están en [`products/clmm/code-demos`](/es/products/clmm/code-demos).
+Los tutoriales completos de TypeScript se encuentran en [`products/clmm/code-demos`](/es/products/clmm/code-demos).
 
 ### Qué cambió en las APIs
 
 - `api-v3` — dos nuevos endpoints bajo `/main/`:
-  - `GET /main/clmm-dynamic-config` — lista de niveles `DynamicFeeConfig`.
-  - `GET /main/clmm-limit-order-config` — configuración de órdenes límite por pool.
+  - `GET /main/clmm-dynamic-config` — lista de niveles de `DynamicFeeConfig`.
+  - `GET /main/clmm-limit-order-config` — configuración de limit order por pool.
 - `temp-api-v1` — tres nuevos endpoints bajo `/clmm/`:
-  - `GET /clmm/limit-orders/open?wallet=…` — órdenes abiertas (aún no ejecutadas) de una wallet.
-  - `GET /clmm/limit-orders/filled?wallet=…` — órdenes ejecutadas pendientes de liquidación.
+  - `GET /clmm/limit-orders/open?wallet=…` — órdenes abiertas (aún no llenadas) de una wallet.
+  - `GET /clmm/limit-orders/filled?wallet=…` — órdenes llenadas pero pendientes de liquidación.
   - `GET /clmm/limit-orders/closed?wallet=…` — historial de órdenes liquidadas y cerradas.
 
 Los cinco están documentados en la pestaña de Referencia de API.
 
 ### Superficie de autoridad
 
-El `limit_order_admin` es un keeper operacional off-chain, **no un multisig**. Solo puede llamar a `SettleLimitOrder` y `CloseLimitOrder` en órdenes existentes, y la salida de una liquidación siempre llega a la ATA del **propietario**. No puede mutar campos del pool, abrir ni modificar órdenes, ni firmar ninguna otra cosa. Consulta [Claves de admin y multisig → CLMM](/es/security/admin-and-multisig).
+El `limit_order_admin` es un keeper operacional off-chain, **no un multisig**. Solo puede llamar a `SettleLimitOrder` y `CloseLimitOrder` en órdenes existentes, y la salida de una liquidación siempre llega a la ATA del **propietario**. No puede mutar campos del pool, abrir o modificar órdenes, ni firmar nada más. Ver [Claves admin y multisig → CLMM](/es/security/admin-and-multisig).
 
 ### Páginas actualizadas
 
-- `products/clmm/overview` — nueva sección "Novedades" y punteros actualizados al siguiente paso.
-- `products/clmm/accounts` — tres nuevas cuentas, reorganización de `PoolState` con aviso de migración, adiciones a `TickState`, nuevos helpers de PDA.
+- `products/clmm/overview` — nueva sección "Novedades" y punteros de siguientes pasos actualizados.
+- `products/clmm/accounts` — tres nuevas cuentas, reestructuración de `PoolState` con advertencia de migración, adiciones a `TickState`, nuevos helpers de PDA.
 - `products/clmm/instructions` — siete nuevas instrucciones, addendum de comportamiento de `SwapV2`, matriz de cambios de estado actualizada.
-- `products/clmm/fees` — sección de comisión unilateral, sección de comisión dinámica con tabla de parámetros.
-- `products/clmm/math` — pseudocódigo de coincidencia de órdenes límite, derivación de comisión dinámica.
-- `products/clmm/code-demos` — demo de `createCustomizablePool`, tutorial completo de órdenes límite, nuevas advertencias.
-- `algorithms/clmm-math` — referencia cruzada a la coincidencia de órdenes límite y comisión dinámica en el bucle de swap multi-tick.
-- `sdk-api/typescript-sdk` — sección de adiciones al módulo CLMM, nota de migración de `utils/` → `libraries/`.
+- `products/clmm/fees` — sección de single-sided fee, sección de dynamic fee con tabla de parámetros.
+- `products/clmm/math` — pseudocódigo de coincidencia de limit orders, derivación de dynamic fee.
+- `products/clmm/code-demos` — demo de `createCustomizablePool`, tutorial completo de limit orders, nuevas advertencias.
+- `algorithms/clmm-math` — referencia cruzada a la coincidencia de limit orders y dynamic fee en el bucle de swap multi-tick.
+- `sdk-api/typescript-sdk` — sección de adiciones al módulo CLMM, nota de migración `utils/` → `libraries/`.
 - `api-reference/openapi/api-v3.yaml` — dos nuevos endpoints con esquemas de respuesta.
-- `api-reference/openapi/temp-api-v1.yaml` — tres nuevos endpoints de órdenes límite con esquemas `LimitOrderItem` / `LimitOrderPageResponse`.
+- `api-reference/openapi/temp-api-v1.yaml` — tres nuevos endpoints de limit orders con esquemas `LimitOrderItem` / `LimitOrderPageResponse`.
 - `api-reference/api-v3/overview` — nota sobre los nuevos endpoints de configuración CLMM.
-- `api-reference/temp-api-v1/overview` — nota sobre los nuevos endpoints de órdenes límite por wallet.
+- `api-reference/temp-api-v1/overview` — nota sobre los nuevos endpoints de limit orders con ámbito de wallet.
 - `reference/error-codes` — seis nuevos códigos de error CLMM (6045–6050).
-- `security/admin-and-multisig` — nueva fila de admin `DynamicFeeConfig` y fila de keeper `limit_order_admin`, con explicación de autoridad acotada.
+- `security/admin-and-multisig` — nueva fila de admin para `DynamicFeeConfig` y fila de keeper `limit_order_admin`, con explicación de autoridad acotada.
 
 **Verificado contra**:
-- Rama `feat_limitorder_dynamicfee` de `raydium-clmm`.
-- Rama `clmm-dynamic-fee-and-limit-order` de `@raydium-io/raydium-sdk-v2`.
-- `api-v3` y `temp-api-v1` `main` (los nuevos endpoints ya están integrados en main).
+- Rama `raydium-clmm` `feat_limitorder_dynamicfee`.
+- Rama `@raydium-io/raydium-sdk-v2` `clmm-dynamic-fee-and-limit-order`.
+- `api-v3` y `temp-api-v1` `main` (los nuevos endpoints ya están fusionados en main).
 
 ## 2026-04-26 — Publicación inicial
 
@@ -144,18 +140,18 @@ Primera versión pública del conjunto de documentación de Raydium.
 - `@raydium-io/raydium-sdk-v2@0.2.41-alpha`.
 - Registros de gobernanza del foro hasta abril de 2026.
 
-De aquí en adelante, cada actualización del protocolo, auditoría, votación de gobernanza o revisión de documentación se registrará como una nueva entrada en este archivo.
+A partir de ahora, cada actualización de protocolo, auditoría, votación de gobernanza o revisión de documentación se registra como una nueva entrada en este archivo.
 
-## Convenciones de documentación
+## Convenciones de la documentación
 
-- **Versionado**: esta documentación usa versionado basado en calendario (YYYY-MM-DD). Cada actualización crea una nueva entrada al principio del archivo.
-- **Fecha de verificación**: cada entrada registra cuándo el contenido fue cotejado por última vez contra el estado on-chain / API y el código fuente del programa. Si no se indica, asumir la fecha principal de la entrada.
-- **Cambios disruptivos**: señalados en un aviso destacado en las páginas afectadas y etiquetados en la entrada correspondiente.
-- **Cobertura**: este registro cubre el conjunto de documentación en sí. La línea de tiempo histórica propia del protocolo — lanzamientos de programas, deprecaciones, RIPs — está en [`introduction/history-and-milestones`](/es/introduction/history-and-milestones) y es la fuente de verdad sobre "cuándo ocurrió X en Raydium".
+- **Versionado**: esta documentación usa versionado basado en calendario (YYYY-MM-DD). Cada actualización crea una nueva entrada al inicio del archivo.
+- **Fecha de verificación**: cada entrada registra cuándo el contenido fue revisado por última vez contra el estado on-chain / API y el código fuente del programa. Si no se indica, se asume la fecha principal de la entrada.
+- **Cambios incompatibles**: señalados en una advertencia enmarcada en las páginas afectadas y etiquetados en la entrada correspondiente.
+- **Cobertura**: este registro de cambios cubre el conjunto de documentación en sí. La línea de tiempo histórica propia del protocolo — lanzamientos de programas, deprecaciones, RIPs — se encuentra en [`introduction/history-and-milestones`](/es/introduction/history-and-milestones) y es la fuente de verdad sobre "cuándo ocurrió X en Raydium".
 
 ## Correcciones
 
-Si encuentras un error en esta documentación, por favor abre un issue o pull request en el repositorio de documentación. Las correcciones se registran en este registro de cambios.
+Si encuentras un error en esta documentación, por favor abre un issue o pull request en el repositorio de documentación. Las correcciones se registran en este changelog.
 
 ## Referencias
 

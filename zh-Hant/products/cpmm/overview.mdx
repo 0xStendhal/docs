@@ -1,6 +1,6 @@
 ---
-title: "CPMM 總覽"
-description: "Raydium 的 CPMM（標準 AMM）是什麼、與 AMM v4 有何不同，以及何時應選擇它。"
+title: "CPMM 概覽"
+description: "Raydium 的 CPMM（標準 AMM）是什麼、與 AMM v4 的差異，以及何時應選擇它。"
 ---
 
 <Info>
@@ -11,78 +11,78 @@ description: "Raydium 的 CPMM（標準 AMM）是什麼、與 AMM v4 有何不�
 
 ## 一段話摘要
 
-CPMM — **C**onstant **P**roduct **M**arket **M**aker，在 Raydium 介面中正式稱為「標準 AMM」— 是經典 `x · y = k` AMM 的原生 Solana 實作。無需 OpenBook 訂單簿、無 Serum 遺留依賴、除 SPL Token 和 Token-2022 外無任何外部依賴。每個流動池由（兩個代幣金庫、一個 LP mint）三元組組成，由程式擁有的 authority PDA 管理，並以金庫餘額的乘積定價。這是 Raydium 推薦用於所有新恆積池的 AMM，也是 `/pools/create` 端點和網頁介面「建立流動池」流程的預設目標。
+CPMM — **C**onstant **P**roduct **M**arket **M**aker，在 Raydium UI 中正式名稱為「Standard AMM」— 是經典 `x · y = k` AMM 的原生 Solana 實作。無需 OpenBook 訂單簿、無 Serum 舊有依賴，除 SPL Token 和 Token-2022 外無任何外部依賴。每個池由（兩個 token vault、一個 LP mint）三元組構成，由程式擁有的 authority PDA 管理，價格由 vault 餘額的乘積決定。這是 Raydium 推薦用於所有新恆定乘積池的 AMM，也是 `/pools/create` 端點和網頁 UI「Create pool」流程的預設目標。
 
-## CPMM 的優勢
+## CPMM 提供的功能
 
-- **Token-2022 原生支援。** Transfer-fee、permanent-delegate、transfer-hook、default-account-state 以及 interest-bearing 擴充功能均已支援。Transfer fee 會對 swap 數學產生影響，並在交易的正確一側套用 — 詳見 [`algorithms/token-2022-transfer-fees`](/zh-Hant/algorithms/token-2022-transfer-fees)。
-- **四個費率層級，費用可預測。** 每個流動池在建立時會引用一個 `AmmConfig`。該設定包含交易費率、協議費用分成、基金費用分成，以及（選擇性的）建立者費用分成。預設值與完整分拆數學請見 [`products/cpmm/fees`](/zh-Hant/products/cpmm/fees)。
-- **透過觀測環形緩衝區實現鏈上 TWAP。** 每次 swap 都會更新一個 `observation` 帳戶。外部合約可讀取累積價格觀測值來計算 TWAP，無需自訂預言機。
-- **扁平帳戶結構。** 一個流動池由六個 PDA（authority、pool state、LP mint、兩個金庫、observation）完整描述。無需每個市場的 OpenBook 帳戶、無事件佇列、無請求佇列。交易在運算和帳戶數量上均比 AMM v4 更便宜。
-- **支援鎖倉賺費（Burn-and-earn）。** LP 代幣可鎖定於 [LP Lock](/zh-Hant/reference/program-addresses) 程式下，使流動池建立者可持續領取費用而不保留提領流動性的權利。用於「永久」流動性啟動。
+- **Token-2022 搭配經過審核的擴充功能允許清單。** CPMM **不**接受任意 Token-2022 mint。程式在建立池時強制執行安全擴充功能的白名單：`TransferFeeConfig`、`MetadataPointer`、`TokenMetadata`、`InterestBearingConfig` 和 `ScaledUiAmount`。mint 上的任何其他擴充功能都會導致 `Initialize` 以 `NotSupportMint` 拒絕 — 除非該 mint 本身在程式中維護的一個小型硬編碼 mint 允許清單上（用於逐案引入特定 mint）。轉帳費用尤其會影響 swap 數學計算，並在交易的正確一側套用 — 詳見 [`algorithms/token-2022-transfer-fees`](/zh-Hant/algorithms/token-2022-transfer-fees)。
+- **可預測的費用。** 每個池在建立時參照一個 `AmmConfig`。該設定包含交易費率（在 LP、協議和基金之間分配）以及獨立的創建者費率。創建者費用有自己的獨立分配桶 — 絕不是交易費的一部分。池在建立時選擇是否收取。預設值和完整的分配數學計算在 [`products/cpmm/fees`](/zh-Hant/products/cpmm/fees)。
+- **透過觀察環形緩衝區實現鏈上 TWAP。** 每次 swap 都會更新一個 `observation` 帳戶。外部合約可以讀取累積價格觀察值來計算 TWAP，無需自訂預言機。
+- **扁平帳戶佈局。** 一個池由六個 PDA 完整描述（authority、pool state、LP mint、兩個 vault、observation）。無每市場 OpenBook 帳戶、無事件佇列、無請求佇列。在計算量和帳戶數量方面，交易比 AMM v4 更便宜。
+- **支援銷毀即賺取。** LP token 可以在 [LP Lock](/zh-Hant/reference/program-addresses) 程式下鎖定，讓池創建者在不保留提取流動性權利的情況下持續領取費用。用於「永久」流動性啟動。
 
-## CPMM 的限制
+## CPMM 不提供什麼
 
-- **非集中流動性。** 流動性均勻分佈於整個價格區間，類似 Uniswap v2。若需要資本效率更高的做市方式 — 即將流動性集中於當前價格附近 — 請使用 [CLMM](/zh-Hant/products/clmm)。
-- **非混合模式。** 與 [AMM v4](/zh-Hant/products/amm-v4) 不同，CPMM 流動池不會在 OpenBook 市場上掛單。CPMM 流動池之間的路由透過 [AMM Routing](/zh-Hant/reference/program-addresses) 程式進行，而非透過 CLOB。
-- **不支援任意曲線啟動。** 曲線硬編碼為恆積。若您需要用於代幣發行的聯合曲線，請使用 [LaunchLab](/zh-Hant/products/launchlab)，它在完成填充後會畢業至 CPMM 流動池。
+- **不集中流動性。** 流動性均勻分布在整個價格範圍，類似 Uniswap v2。如果你需要資本效率更高的做市方式 — 即將流動性集中在當前價格附近 — 請使用 [CLMM](/zh-Hant/products/clmm)。
+- **不是混合模式。** 與 [AMM v4](/zh-Hant/products/amm-v4) 不同，CPMM 池不在 OpenBook 市場上放置掛單。跨 CPMM 池的路由通過 [AMM Routing](/zh-Hant/reference/program-addresses) 程式進行，而非通過 CLOB。
+- **不支援任意曲線啟動。** 曲線硬編碼為恆定乘積。如果你想為代幣啟動使用聯合曲線，請使用 [LaunchLab](/zh-Hant/products/launchlab)，它在填滿後會畢業到 CPMM 池。
 
 ## CPMM 與 AMM v4 的差異
 
 | 維度 | AMM v4 | CPMM |
-|-----------|--------|------|
-| 曲線 | 恆積 | 恆積 |
-| OpenBook 依賴 | 惰性（原本在 OpenBook 市場掛單；整合已停用） | 無 |
-| Token-2022 支援 | 無（僅 SPL Token） | **有**（包含 transfer fee） |
-| V2 swap 帳戶數量 | ~9 | ~11 |
-| 每次 swap 的運算單元 | ~80k–120k（V2 路徑） | ~60k–100k |
+|------|--------|------|
+| 曲線 | 恆定乘積 | 恆定乘積 |
+| OpenBook 依賴 | 惰性（原本在 OpenBook 市場下訂單；整合已停用） | 無 |
+| Token-2022 支援 | 無（僅 SPL Token） | **有**（包含轉帳費用） |
+| V2 swap 每筆帳戶數 | ~9 | ~11 |
+| 每次 swap 計算單位 | ~80k–120k（V2 路徑） | ~60k–100k |
 | TWAP 預言機 | 無原生預言機帳戶 | `observation` 環形緩衝區 |
-| 目前新建流動池 | 非預設（程式仍接受） | 預設 |
+| 今日新建池 | 非預設（程式仍接受） | 預設 |
 | 狀態 | 完全運作中 | 活躍，推薦使用 |
 
-遷移歷史的深入說明請見 [`protocol-overview/versions-and-migration`](/zh-Hant/protocol-overview/versions-and-migration)。
+遷移歷程的深入說明在 [`protocol-overview/versions-and-migration`](/zh-Hant/protocol-overview/versions-and-migration)。
 
 ## 心智模型
 
-CPMM 流動池是一個程式擁有的物件，持有三個餘額：`vault0`（token0）、`vault1`（token1），以及 LP mint 的供應量。LP mint 的供應量追蹤存款人對流動池的權益；代幣金庫持有實際資產。其他一切 — authority PDA、observation 帳戶、費用設定指標 — 都是讓這三變數關係可交易、可收費、可觀測的簿記機制。
+CPMM 池是一個由程式擁有的物件，持有三個餘額：`vault0`（token0）、`vault1`（token1）以及 LP mint 的供應量。LP mint 的供應量追蹤存款人對池的請求；token vault 持有實際資產。其他一切 — authority PDA、observation 帳戶、fee-config 指標 — 都是帳務處理，讓這三個變數的關係可以進行交易、收取費用並被觀察。
 
-每個面向使用者的操作都歸結為一個定義明確的狀態轉換：
+每個面向使用者的操作都歸結為明確定義的狀態轉換：
 
-- **存入（Deposit）：** 轉入 token0 和 token1，向使用者鑄造 LP，價格不變。
-- **提領（Withdraw）：** 從使用者銷毀 LP，按流動池當前比例轉出 token0 和 token1，價格不變。
-- **交換（Swap）：** 轉入一種代幣，轉出另一種代幣；比例沿 `x · y = k` 曲線移動（扣除費用）；observation 帳戶記錄新價格。
+- **存款（Deposit）：** 轉入 token0 和 token1，向使用者鑄造 LP，價格不變。
+- **提款（Withdraw）：** 從使用者銷毀 LP，按池的當前比例轉出 token0 和 token1，價格不變。
+- **兌換（Swap）：** 轉入一種 token，轉出另一種；比率沿 `x · y = k` 曲線移動（扣除費用）；observation 帳戶對新價格進行取樣。
 
-費用收取（`CollectProtocolFee`、`CollectFundFee`）是由各自 authority 簽署的獨立交易；不會在每次 swap 時發生。數學細節請見 [`products/cpmm/math`](/zh-Hant/products/cpmm/math)，指令集請見 [`products/cpmm/instructions`](/zh-Hant/products/cpmm/instructions)。
+費用收取（`CollectProtocolFee`、`CollectFundFee`）是由各自 authority 簽署的獨立交易；不會在每次 swap 時發生。數學計算詳述於 [`products/cpmm/math`](/zh-Hant/products/cpmm/math)，指令集詳述於 [`products/cpmm/instructions`](/zh-Hant/products/cpmm/instructions)。
 
 ## 何時選擇 CPMM
 
 在以下情況選擇 CPMM：
 
-- 您正在發行新代幣或新交易對，且對哪個價格區間會有交易量沒有強烈預期。
-- 其中一個或兩個代幣使用了 Token-2022 擴充功能。
-- 您希望採用簡單的每筆交易收費模式，而非動態的刻度式模式。
-- 您在整合 Raydium 路由，且不想承擔管理 CLMM 倉位的複雜度。
+- 你正在啟動新代幣或新交易對，且對哪個價格區間會有交易量沒有強烈意見。
+- 其中一個或兩個代幣使用 Token-2022 擴充功能。
+- 你想要簡單的每筆交易費用模式，而非動態的基於 tick 的模式。
+- 你正在整合並希望通過 Raydium 進行路由，而不承擔 CLMM 倉位的複雜性。
 
-在以下情況選擇 [CLMM](/zh-Hant/products/clmm)：
+在以下情況優先選擇 [CLMM](/zh-Hant/products/clmm)：
 
-- 交易對為穩定幣或高度相關資產（穩定幣對穩定幣、LST-SOL），且您希望將流動性集中於平價附近。
-- 您是做市商團隊，願意主動管理區間以獲得每單位 TVL 更高的費用年化報酬。
+- 交易對是穩定幣或高度相關（穩定幣對穩定幣、LST-SOL），且你希望將流動性集中在平價附近。
+- 你是願意主動管理範圍以獲得更高費用 APR（相對於 TVL）的做市團隊。
 
-在以下情況選擇 [AMM v4](/zh-Hant/products/amm-v4)：
+在以下情況優先選擇 [AMM v4](/zh-Hant/products/amm-v4)：
 
-- 您正在遷移現有的 AMM v4 工具，且不需要建立新流動池。
+- 你正在遷移現有的 AMM v4 工具，且不打算建立新池。
 
-（注意：AMM v4 的 OpenBook 混合模式已不再有效 — 這不再是選擇 AMM v4 的理由。）
+（注意：AMM v4 的 OpenBook 混合模式已不再活躍 — 這不再是選擇 AMM v4 的理由。）
 
 ## 下一步
 
-- [帳戶（Accounts）](/zh-Hant/products/cpmm/accounts) — CPMM 流動池的六個 PDA 及其推導方式。
-- [數學（Math）](/zh-Hant/products/cpmm/math) — `SwapBaseInput` 與 `SwapBaseOutput`、Token-2022 transfer fee 處理、observation 更新。
-- [指令（Instructions）](/zh-Hant/products/cpmm/instructions) — 包含帳戶列表的完整指令介面。
-- [費用（Fees）](/zh-Hant/products/cpmm/fees) — 四方費用分拆及收取方式。
-- [程式碼範例（Code demos）](/zh-Hant/products/cpmm/code-demos) — 可執行的 TypeScript 片段，涵蓋建立 / swap / 存入 / 提領。
+- [帳戶](/zh-Hant/products/cpmm/accounts) — CPMM 池的六個 PDA 及其推導方式。
+- [數學](/zh-Hant/products/cpmm/math) — `SwapBaseInput` 與 `SwapBaseOutput`、Token-2022 轉帳費用處理、observation 更新。
+- [指令](/zh-Hant/products/cpmm/instructions) — 附帶帳戶清單的完整指令介面。
+- [費用](/zh-Hant/products/cpmm/fees) — 四向費用分配及如何收取。
+- [程式碼示範](/zh-Hant/products/cpmm/code-demos) — 可執行的 TypeScript 片段，涵蓋建立 / swap / 存款 / 提款。
 
-資料來源：
+來源：
 
 - [Raydium CP-Swap 原始碼 — `raydium-io/raydium-cp-swap`](https://github.com/raydium-io/raydium-cp-swap)
-- [`reference/program-addresses`](/zh-Hant/reference/program-addresses) 查看規範程式 ID
+- [`reference/program-addresses`](/zh-Hant/reference/program-addresses) 查詢標準程式 ID

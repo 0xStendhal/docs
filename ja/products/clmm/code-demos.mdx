@@ -1,6 +1,6 @@
 ---
 title: "CLMM コードデモ"
-description: "TypeScript のエンドツーエンドサンプル：CLMM プールの作成、選択した価格範囲でのポジションのオープン、流動性の調整、スワップ、手数料とリワードの回収。"
+description: "TypeScript のエンドツーエンドサンプル: CLMM プールの作成、価格レンジの指定によるポジション開設、流動性の調整、スワップ、手数料とリワードの回収。"
 ---
 
 <Info>
@@ -10,7 +10,7 @@ description: "TypeScript のエンドツーエンドサンプル：CLMM プー�
 </Info>
 
 <Info>
-  **バージョン情報。** すべてのデモは `@raydium-io/raydium-sdk-v2@0.2.41-alpha` を対象とし、Solana mainnet-beta にて 2026-04 に検証済みです。プログラム ID は SDK を通じて [`reference/program-addresses`](/ja/reference/program-addresses) から取得されます。
+  **バージョン情報。** すべてのデモは `@raydium-io/raydium-sdk-v2@0.2.41-alpha` を使用し、Solana mainnet-beta に対して 2026-04 に検証済みです。プログラム ID は SDK 経由で [`reference/program-addresses`](/ja/reference/program-addresses) から取得されます。
 </Info>
 
 ## セットアップ
@@ -19,7 +19,7 @@ description: "TypeScript のエンドツーエンドサンプル：CLMM プー�
 npm install @raydium-io/raydium-sdk-v2 @solana/web3.js @solana/spl-token bn.js decimal.js
 ```
 
-標準的な初期化:
+このページの各デモは [`raydium-sdk-V2-demo/src/clmm`](https://github.com/raydium-io/raydium-sdk-V2-demo/tree/master/src/clmm) 内のファイルに対応しています。各セクションの横に GitHub リンクが記載されています。ブートストラップはデモリポジトリの `config.ts.template` ([ソース](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template)) に従います。非trivialな統合では `disableFeatureCheck: true` が推奨設定です:
 
 ```ts
 import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
@@ -30,10 +30,19 @@ const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-
 const owner = Keypair.fromSecretKey(
   new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
 );
-const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
+});
+export const txVersion = TxVersion.V0;
 ```
 
-## CLMM プールの作成
+## CLMM プールを作成する
+
+ソース: [`src/clmm/createPool.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/createPool.ts)
 
 ```ts
 import { PublicKey } from "@solana/web3.js";
@@ -66,12 +75,14 @@ console.log("Pool:", extInfo.address.id.toBase58(), "tx:", txId);
 
 SDK の動作:
 
-- derivation の前にバイト順で `mint1`/`mint2` をソートする。
-- `sqrt_price_x64 = floor(sqrt(initialPrice × 10^(dB−dA)) × 2^64)` を計算する。
-- `observation` および `tick_array_bitmap_extension` アカウントを作成する。
-- `ammConfig` で定義されたプール作成手数料を支払う。
+- 導出前にバイト順で `mint1`/`mint2` をソートします。
+- `sqrt_price_x64 = floor(sqrt(initialPrice × 10^(dB−dA)) × 2^64)` を計算します。
+- `observation` および `tick_array_bitmap_extension` アカウントを作成します。
+- `ammConfig` で定義されたプール作成手数料を支払います。
 
-## 選択した価格範囲でポジションをオープン
+## 指定した価格レンジでポジションを開く
+
+ソース: [`src/clmm/createPosition.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/createPosition.ts)
 
 ```ts
 import { PoolUtils, TickUtils } from "@raydium-io/raydium-sdk-v2";
@@ -124,9 +135,11 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Position opened, tx:", txId);
 ```
 
-SDK は範囲が触れるティック配列を自動的に計算し、未初期化のものがあれば `InitTickArray` 命令をバンドルします。
+SDK はレンジが触れる tick array を自動的に計算し、未初期化のものがあれば `InitTickArray` 命令をまとめてバンドルします。
 
-## 既存ポジションの流動性を増加
+## 既存ポジションの流動性を増やす
+
+ソース: [`src/clmm/increaseLiquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/increaseLiquidity.ts)
 
 ```ts
 const positionNftMint = new PublicKey("<POSITION_NFT_MINT>");
@@ -148,7 +161,9 @@ const { execute } = await raydium.clmm.increasePositionFromBase({
 await execute({ sendAndConfirm: true });
 ```
 
-## 流動性を減少（同時に手数料を回収）
+## 流動性を減らす（同時に手数料を回収する）
+
+ソース: [`src/clmm/decreaseLiquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/decreaseLiquidity.ts) および [`src/clmm/closePosition.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/closePosition.ts)
 
 ```ts
 const { execute } = await raydium.clmm.decreaseLiquidity({
@@ -165,11 +180,13 @@ const { execute } = await raydium.clmm.decreaseLiquidity({
 await execute({ sendAndConfirm: true });
 ```
 
-**手数料のみを回収する**には、`liquidity = new BN(0)` で `decreaseLiquidity` を呼び出します。この命令の副作用として `tokens_fees_owed_{0,1}` が決済され、転送されます。
+**手数料のみを回収する**には、`liquidity = new BN(0)` で `decreaseLiquidity` を呼び出します。命令のサイドエフェクトとして `tokens_fees_owed_{0,1}` が精算され、転送されます。
 
-流動性と手数料をゼロにした後にポジションを完全にクローズするには、最後の `decreaseLiquidity` 呼び出しで `closePosition: true` を渡します。SDK は `ClosePosition` を追加し、NFT をバーンします。
+流動性と手数料をゼロにした後でポジションを完全に閉じるには、最後の `decreaseLiquidity` 呼び出しで `closePosition: true` を渡します。SDK は `ClosePosition` を追加し、NFT をバーンします。
 
-## リワードの回収
+## リワードを回収する
+
+ソース: [`src/clmm/harvestAllRewards.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/harvestAllRewards.ts)
 
 ```ts
 const { execute } = await raydium.clmm.harvestAllRewards({
@@ -182,9 +199,11 @@ const { execute } = await raydium.clmm.harvestAllRewards({
 await execute({ sendAndConfirm: true });
 ```
 
-`harvestAllRewards` は渡されたすべてのプールのすべてのポジションを走査し、`CollectReward`（および必要な `UpdateRewardInfos`）命令をバッチ処理し、必要に応じてトランザクションを分割します。
+`harvestAllRewards` は渡されたすべてのプールのすべてのポジションを走査し、`CollectReward`（および必要な `UpdateRewardInfos`）命令をバッチ処理して、必要に応じてトランザクションを分割します。
 
 ## スワップ
+
+ソース: [`src/clmm/swap.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/swap.ts)
 
 ```ts
 import { PoolUtils } from "@raydium-io/raydium-sdk-v2";
@@ -217,17 +236,17 @@ const { execute } = await raydium.clmm.swap({
 await execute({ sendAndConfirm: true });
 ```
 
-`computeAmountOutFormat` はオンチェーンプログラムと同じロジックを使ってオフチェーンでティックマップを走査し、以下を返します:
+`computeAmountOutFormat` はオンチェーンプログラムと同じロジックを使ってオフチェーンで tick マップを走査し、以下を返します:
 
 - 期待される出力量、
 - スリッページ後の最小出力量、
-- 実際のスワップが触れるティック配列アカウントのリスト（`remainingAccounts`）。
+- 実際のスワップが触れる tick array アカウントのリスト (`remainingAccounts`)。
 
-シミュレーションで返された `remainingAccounts` を必ず渡してください。少なすぎると `TickArrayNotFound` でスワップが中断されます。古いものを渡すとコンピュートが無駄になります。
+シミュレーションが返した `remainingAccounts` は必ず渡してください: 少なすぎると `TickArrayNotFound` で途中リバートし、古いものを渡すと無駄なコンピュートが発生します。
 
-## カスタマイズ可能な CLMM プールの作成
+## カスタマイズ可能な CLMM プールを作成する
 
-`createCustomizablePool` は、プール作成時にダイナミック手数料と片側手数料のトグルを公開する新しいエントリーポイントです。`createPool` と同じ形式に加え、3 つの追加フィールドがあります:
+`createCustomizablePool` は、プール作成時に動的手数料とシングルサイド手数料の切り替えを公開する新しいエントリーポイントです。`createPool` と同じ形式に加えて3つの追加フィールドがあります:
 
 ```ts
 import { CLMM_PROGRAM_ID, CollectFeeOn } from "@raydium-io/raydium-sdk-v2";
@@ -253,13 +272,13 @@ await execute({ sendAndConfirm: true });
 console.log("Customizable pool:", extInfo.address.id.toBase58());
 ```
 
-`createPool` はデフォルト手数料・リミットオーダーなし・ダイナミック手数料なしのパスで引き続き使用できます。3 つの新しいオプションのいずれかが必要な場合は `createCustomizablePool` を使用してください。オンチェーンのアカウントリストについては [`products/clmm/instructions`](/ja/products/clmm/instructions) を参照してください。
+`createPool` はデフォルト手数料・リミットオーダーなし・動的手数料なしのパスで引き続き動作します。3つの新しいオプションのいずれかが必要な場合は `createCustomizablePool` を使用してください。オンチェーンのアカウント一覧は [`products/clmm/instructions`](/ja/products/clmm/instructions) を参照してください。
 
 ## リミットオーダー
 
-リミットオーダーはユーザーの入力を単一のティックに配置し、スワップがそのティックを通過したときに FIFO で約定されます。出力は決済時にオーナーの ATA に送られます。オーナーはオンラインである必要はありません。
+リミットオーダーはユーザーの入力を単一の tick に置き、スワップがその tick を通過したときに FIFO で約定されます。出力は精算時にオーナーの ATA に転送されます。約定のためにオーナーがオンラインである必要はありません。
 
-### リミットオーダーをオープン
+### リミットオーダーを開く
 
 ```ts
 import { TickUtils } from "@raydium-io/raydium-sdk-v2";
@@ -287,9 +306,9 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Limit order opened, tx:", txId);
 ```
 
-SDK は `(pool, owner, tick, nonce)` から `LimitOrderState` PDA を導出し、(pool, owner) ごとの `LimitOrderNonce` をインクリメントし、そのティックの FIFO コホートにオーダーを挿入します。
+SDK は `(pool, owner, tick, nonce)` から `LimitOrderState` PDA を導出し、(pool, owner) ごとの `LimitOrderNonce` をインクリメントして、その tick の FIFO コホートにオーダーを挿入します。
 
-### オープン中のオーダーの増減
+### オープン中のオーダーを増減する
 
 ```ts
 await raydium.clmm.increaseLimitOrder({
@@ -309,9 +328,9 @@ await raydium.clmm.decreaseLimitOrder({
 }).then((b) => b.execute({ sendAndConfirm: true }));
 ```
 
-`decreaseLimitOrder` はオーダーの**未約定**部分からのみ削除できます。約定済みの部分は決済まで locked です。オーダーがすでに完全に約定されている場合、両命令は `InvalidOrderPhase` でリバートします。
+`decreaseLimitOrder` はオーダーの**未約定**部分からのみ削除できます。約定済み部分は精算まで固定されます。オーダーがすでに完全に約定している場合、両命令は `InvalidOrderPhase` でリバートします。
 
-### 約定済みオーダーの決済
+### 約定済みオーダーを精算する
 
 ```ts
 await raydium.clmm.settleLimitOrder({
@@ -322,11 +341,11 @@ await raydium.clmm.settleLimitOrder({
 }).then((b) => b.execute({ sendAndConfirm: true }));
 ```
 
-`settleLimitOrder` はオーダーの `unfilled_ratio_x64` をコホートトラッカーと照合し、約定済みの出力を計算してオーナーの ATA に転送します。オーナー自身が呼び出すことも、`limit_order_admin`（オフチェーンの運用キーパー）がオーナーの代わりに呼び出すこともできます。出力は常にオーナーに送られます。
+`settleLimitOrder` はコホートトラッカーに対してオーダーの `unfilled_ratio_x64` を読み取り、約定済み出力量を計算してオーナーの ATA に転送します。オーナー自身が呼び出すこともでき、オフチェーンの運用キーパーである `limit_order_admin` もオーナーの代わりに呼び出すことができます。出力は常にオーナーに渡されます。
 
-完全に決済されたオーダーをクローズしてレントを回収するには、`closeLimitOrder`（単体）または `closeAllLimitOrder`（バッチ）を使用します。一度に多くのオーダーを決済するには、`settleAllLimitOrder` が v0 トランザクションに収まる限り多くの `SettleLimitOrder` 呼び出しをパックします。
+完全精算済みのオーダーを閉じてレントを回収するには、単一の場合は `closeLimitOrder`、バッチの場合は `closeAllLimitOrder` を使用します。一度に多くを精算するには、`settleAllLimitOrder` が v0 トランザクションに収まる限り多くの `SettleLimitOrder` 呼び出しをパックします。
 
-### ウォレットのオープンオーダーを一覧表示（オフチェーン）
+### ウォレットのオープンオーダーを一覧表示する（オフチェーン）
 
 ```ts
 // API helper. See api-reference/temp-api-v1.
@@ -335,7 +354,7 @@ const open = await fetch(
 ).then((r) => r.json());
 ```
 
-他の 2 つのフェーズには `…/filled` と `…/closed` エンドポイントが対応しています。ページネーションは `cursor` ベースです。
+`…/filled` および `…/closed` の companion エンドポイントが他の2つのフェーズをカバーします。ページネーションは `cursor` ベースです。
 
 ## Rust CPI スケルトン
 
@@ -411,7 +430,7 @@ pub fn proxy_swap(
 }
 ```
 
-`SwapV2` の remaining-account の順序:
+`SwapV2` の remaining account の順序:
 
 ```
 [tick_array_bitmap_extension?, tick_array_0, tick_array_1, …]
@@ -421,22 +440,22 @@ pub fn proxy_swap(
 
 ## よくある落とし穴
 
-- **ティック間隔に合っていないティックエンドポイント** → `InvalidTickIndex`。必ず `TickUtils.getPriceAndTick` でスナップしてください。
-- **`SwapV2` に供給するティック配列が不足** → `TickArrayNotFound`。`computeAmountOutFormat` を使ってリスト全体を取得してください。
-- **bitmap extension なしのフルレンジポジション** → extension PDA は書き込み可能でなければなりません。SDK がこれを自動的に処理します。
-- **`sqrt_price_x64` を `price` と混同** → ここでの 2 倍の混乱は特に深刻です。疑わしい場合は、人間が読める価格から SDK に計算させてください。
-- **リワードを頻繁に回収しすぎる** → 各回収に 1 トランザクションかかります。多くのポジションにわたって `harvestAllRewards` でバッチ処理してください。
-- **レントがミントに残っている状態で NFT をバーンする** → `ClosePosition` は NFT ミントと ATA も閉じます。別々にクローズするとプログラムがリバートします。
-- **間隔に合っていないティックでリミットオーダーをオープン** → `InvalidTickIndex`。必ず `TickUtils.getPriceAndTick` で量子化してください。
-- **完全に約定済みのオーダーで `decreaseLimitOrder` を呼び出す** → `InvalidOrderPhase`。代わりに `settleLimitOrder` の後に `closeLimitOrder` を使用してください。
-- **`enableDynamicFee: true` を渡しながら `dynamicFeeConfigId` を忘れる** → `CreateCustomizablePool` のリバートは `InvalidDynamicFeeConfigParams` になります。ダイナミック手数料をオフにするか、`/main/clmm-dynamic-config` から設定を選択してください。
+- **tick のスペーシングに合っていない tick エンドポイント** → `InvalidTickIndex`。必ず `TickUtils.getPriceAndTick` でスナップしてください。
+- **`SwapV2` に渡す tick array が不足している** → `TickArrayNotFound`。`computeAmountOutFormat` でフルリストを取得してください。
+- **bitmap extension なしの全レンジポジション** → extension PDA は書き込み可能である必要があります。SDK は自動的に処理します。
+- **`sqrt_price_x64` を `price` と混同する** → ここでの 2 倍の混乱は特に痛手です。迷ったら SDK に人間が読める価格から計算させてください。
+- **リワードを頻繁に回収しすぎる** → 各回収は 1 トランザクションを消費します。多くのポジションにわたって `harvestAllRewards` でバッチ処理してください。
+- **レントがまだ mint に紐づいている状態で NFT をバーンする** → `ClosePosition` は NFT mint と ATA も閉じます。それらを個別に閉じないでください。プログラムがリバートします。
+- **スペーシングに合っていない tick でリミットオーダーを開く** → `InvalidTickIndex`。必ず `TickUtils.getPriceAndTick` で量子化してください。
+- **完全約定済みのオーダーに `decreaseLimitOrder` を呼び出す** → `InvalidOrderPhase`。代わりに `settleLimitOrder` を呼び出してから `closeLimitOrder` を使用してください。
+- **`enableDynamicFee: true` を渡しながら `dynamicFeeConfigId` を忘れる** → `CreateCustomizablePool` のリバートは `InvalidDynamicFeeConfigParams` です。動的手数料をオフにするか、`/main/clmm-dynamic-config` からコンフィグを選択してください。
 
 ## 次のステップ
 
 - [`sdk-api/typescript-sdk`](/ja/sdk-api/typescript-sdk) — 完全な SDK サーフェス。
-- [`sdk-api/rest-api`](/ja/sdk-api/rest-api) — クォートおよびプールメタデータのエンドポイント。
-- [`user-flows/create-clmm-pool`](/ja/user-flows/create-clmm-pool) — コードなしのウォークスルー。
-- [`integration-guides/aggregator`](/ja/integration-guides/aggregator) — パスの一部として CLMM をルーティング。
+- [`sdk-api/rest-api`](/ja/sdk-api/rest-api) — 見積もりおよびプールメタデータエンドポイント。
+- [`user-flows/create-clmm-pool`](/ja/user-flows/create-clmm-pool) — コードを使わないウォークスルー。
+- [`integration-guides/aggregator`](/ja/integration-guides/aggregator) — パスの一部として CLMM をルーティングする。
 
 ソース:
 

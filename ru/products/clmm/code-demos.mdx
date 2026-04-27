@@ -1,6 +1,6 @@
 ---
 title: "Демо-примеры кода CLMM"
-description: "Полные примеры на TypeScript: создание пула CLMM, открытие позиции в заданном ценовом диапазоне, изменение ликвидности, swap и сбор комиссий и наград."
+description: "Полноценные примеры на TypeScript: создание пула CLMM, открытие позиции в заданном ценовом диапазоне, изменение ликвидности, swap, а также сбор комиссий и вознаграждений."
 ---
 
 <Info>
@@ -10,7 +10,7 @@ description: "Полные примеры на TypeScript: создание пу
 </Info>
 
 <Info>
-  **Версия.** Все демо ориентированы на `@raydium-io/raydium-sdk-v2@0.2.41-alpha` для Solana mainnet-beta, проверено 2026-04. Program ID берутся из [`reference/program-addresses`](/ru/reference/program-addresses) через SDK.
+  **Примечание о версии.** Все демо-примеры нацелены на `@raydium-io/raydium-sdk-v2@0.2.41-alpha` для Solana mainnet-beta, проверено в апреле 2026 г. ID программ берутся из [`reference/program-addresses`](/ru/reference/program-addresses) через SDK.
 </Info>
 
 ## Настройка
@@ -19,7 +19,7 @@ description: "Полные примеры на TypeScript: создание пу
 npm install @raydium-io/raydium-sdk-v2 @solana/web3.js @solana/spl-token bn.js decimal.js
 ```
 
-Стандартная инициализация:
+Каждый демо-пример на этой странице соответствует файлу в [`raydium-sdk-V2-demo/src/clmm`](https://github.com/raydium-io/raydium-sdk-V2-demo/tree/master/src/clmm); ссылка на GitHub приведена рядом с каждым разделом. Инициализация следует шаблону `config.ts.template` из репозитория ([источник](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template)) — `disableFeatureCheck: true` является рекомендуемой настройкой для любой нетривиальной интеграции:
 
 ```ts
 import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
@@ -30,10 +30,19 @@ const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-
 const owner = Keypair.fromSecretKey(
   new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
 );
-const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
+});
+export const txVersion = TxVersion.V0;
 ```
 
 ## Создание пула CLMM
+
+Источник: [`src/clmm/createPool.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/createPool.ts)
 
 ```ts
 import { PublicKey } from "@solana/web3.js";
@@ -72,6 +81,8 @@ SDK выполняет следующее:
 - Оплачивает комиссию за создание пула, определённую в `ammConfig`.
 
 ## Открытие позиции в заданном диапазоне
+
+Источник: [`src/clmm/createPosition.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/createPosition.ts)
 
 ```ts
 import { PoolUtils, TickUtils } from "@raydium-io/raydium-sdk-v2";
@@ -124,9 +135,11 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Position opened, tx:", txId);
 ```
 
-SDK автоматически вычисляет, каких tick array касается диапазон, и добавляет инструкции `InitTickArray`, если какие-либо из них не инициализированы.
+SDK автоматически определяет, каких tick-массивов касается диапазон, и добавляет инструкции `InitTickArray`, если какие-либо из них не инициализированы.
 
-## Увеличение ликвидности существующей позиции
+## Увеличение ликвидности на существующей позиции
+
+Источник: [`src/clmm/increaseLiquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/increaseLiquidity.ts)
 
 ```ts
 const positionNftMint = new PublicKey("<POSITION_NFT_MINT>");
@@ -150,6 +163,8 @@ await execute({ sendAndConfirm: true });
 
 ## Уменьшение ликвидности (и одновременный сбор комиссий)
 
+Источник: [`src/clmm/decreaseLiquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/decreaseLiquidity.ts) и [`src/clmm/closePosition.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/closePosition.ts)
+
 ```ts
 const { execute } = await raydium.clmm.decreaseLiquidity({
   poolInfo,
@@ -165,11 +180,13 @@ const { execute } = await raydium.clmm.decreaseLiquidity({
 await execute({ sendAndConfirm: true });
 ```
 
-Чтобы **только собрать комиссии**, вызовите `decreaseLiquidity` с `liquidity = new BN(0)`. Побочный эффект инструкции — расчёт `tokens_fees_owed_{0,1}` и их перевод.
+Чтобы **собрать только комиссии**, вызовите `decreaseLiquidity` с `liquidity = new BN(0)`. Побочным эффектом инструкции является расчёт `tokens_fees_owed_{0,1}` и их перевод.
 
-Чтобы полностью закрыть позицию после обнуления ликвидности и комиссий, передайте `closePosition: true` в последнем вызове `decreaseLiquidity`. SDK добавит `ClosePosition` и сожжёт NFT.
+Чтобы полностью закрыть позицию после обнуления ликвидности и сбора комиссий, передайте `closePosition: true` в последнем вызове `decreaseLiquidity`. SDK добавит `ClosePosition` и сожжёт NFT.
 
-## Сбор наград
+## Сбор вознаграждений
+
+Источник: [`src/clmm/harvestAllRewards.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/harvestAllRewards.ts)
 
 ```ts
 const { execute } = await raydium.clmm.harvestAllRewards({
@@ -182,9 +199,11 @@ const { execute } = await raydium.clmm.harvestAllRewards({
 await execute({ sendAndConfirm: true });
 ```
 
-`harvestAllRewards` обходит все позиции во всех переданных пулах, группирует инструкции `CollectReward` (и `UpdateRewardInfos` при необходимости) и при необходимости разбивает их на несколько транзакций.
+`harvestAllRewards` обходит каждую позицию в каждом переданном пуле, пакует инструкции `CollectReward` (и все `UpdateRewardInfos`) и при необходимости разбивает их на несколько транзакций.
 
 ## Swap
+
+Источник: [`src/clmm/swap.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/swap.ts)
 
 ```ts
 import { PoolUtils } from "@raydium-io/raydium-sdk-v2";
@@ -217,17 +236,17 @@ const { execute } = await raydium.clmm.swap({
 await execute({ sendAndConfirm: true });
 ```
 
-`computeAmountOutFormat` обходит карту тиков офчейн, используя ту же логику, что и программа на чейне, и возвращает:
+`computeAmountOutFormat` обходит карту тиков вне сети, используя ту же логику, что и программа на цепочке, и возвращает:
 
 - ожидаемое количество на выходе,
 - минимальное количество на выходе с учётом slippage,
-- список аккаунтов tick array, которые реальный swap затронет (`remainingAccounts`).
+- список аккаунтов tick-массивов, которых коснётся реальный swap (`remainingAccounts`).
 
-Всегда передавайте `remainingAccounts`, возвращённые симуляцией: если передать слишком мало, swap откатится в процессе обхода с ошибкой `TickArrayNotFound`; если передать устаревшие — будет потрачен лишний compute.
+Всегда передавайте `remainingAccounts`, полученный из симуляции: если передать слишком мало, swap прервётся в середине обхода с ошибкой `TickArrayNotFound`; если передать устаревшие — напрасно потратится вычислительный ресурс.
 
 ## Создание настраиваемого пула CLMM
 
-`createCustomizablePool` — новая точка входа, которая открывает переключатели динамической комиссии и односторонней комиссии на этапе создания пула. Принимает те же параметры, что и `createPool`, плюс три новых:
+`createCustomizablePool` — это новая точка входа, открывающая переключатели динамической комиссии и комиссии с одной стороны во время создания пула. Принимает те же параметры, что и `createPool`, плюс три дополнительных:
 
 ```ts
 import { CLMM_PROGRAM_ID, CollectFeeOn } from "@raydium-io/raydium-sdk-v2";
@@ -253,11 +272,11 @@ await execute({ sendAndConfirm: true });
 console.log("Customizable pool:", extInfo.address.id.toBase58());
 ```
 
-`createPool` по-прежнему работает для пути с комиссией по умолчанию, без лимитных ордеров и динамической комиссии. Используйте `createCustomizablePool`, когда нужен хотя бы один из трёх новых параметров. Список аккаунтов на чейне см. в [`products/clmm/instructions`](/ru/products/clmm/instructions).
+`createPool` по-прежнему работает для пути с комиссией по умолчанию, без лимитных ордеров и динамической комиссии. Используйте `createCustomizablePool` всякий раз, когда нужен хотя бы один из трёх новых параметров. Список аккаунтов на цепочке смотрите в [`products/clmm/instructions`](/ru/products/clmm/instructions).
 
 ## Лимитные ордера
 
-Лимитный ордер размещает ввод пользователя на одном тике и исполняется по принципу FIFO, когда swap пересекает этот тик. Выходные средства переводятся на ATA владельца в момент расчёта; владелец не обязан быть онлайн для исполнения.
+Лимитный ордер размещает ввод пользователя на одном тике и исполняется по принципу FIFO, когда swap пересекает этот тик. Выходные средства переводятся на ATA владельца в момент расчёта; владельцу не нужно быть онлайн для исполнения ордера.
 
 ### Открытие лимитного ордера
 
@@ -287,7 +306,7 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Limit order opened, tx:", txId);
 ```
 
-SDK деривирует PDA `LimitOrderState` из `(pool, owner, tick, nonce)`, увеличивает `LimitOrderNonce` для пары (pool, owner) и вставляет ордер в FIFO-очередь на этом тике.
+SDK выводит PDA `LimitOrderState` из `(pool, owner, tick, nonce)`, увеличивает `LimitOrderNonce` для пары (pool, owner) и вставляет ордер в FIFO-группу на данном тике.
 
 ### Увеличение / уменьшение открытого ордера
 
@@ -309,9 +328,9 @@ await raydium.clmm.decreaseLimitOrder({
 }).then((b) => b.execute({ sendAndConfirm: true }));
 ```
 
-`decreaseLimitOrder` может уменьшить только **неисполненную** часть ордера; исполненная часть заблокирована до расчёта. Обе инструкции откатываются с ошибкой `InvalidOrderPhase`, если ордер уже полностью исполнен.
+`decreaseLimitOrder` может удалять только из **неисполненной** части ордера; исполненная часть заблокирована до расчёта. Обе инструкции завершатся ошибкой `InvalidOrderPhase`, если ордер уже полностью исполнен.
 
-### Расчёт исполненного ордера
+### Расчёт по исполненному ордеру
 
 ```ts
 await raydium.clmm.settleLimitOrder({
@@ -322,11 +341,11 @@ await raydium.clmm.settleLimitOrder({
 }).then((b) => b.execute({ sendAndConfirm: true }));
 ```
 
-`settleLimitOrder` считывает `unfilled_ratio_x64` ордера в сравнении с трекером очереди, вычисляет исполненный выходной объём и переводит его на ATA владельца. Владелец может вызвать это самостоятельно; `limit_order_admin` (офчейн-кипер) также может вызвать это от имени владельца — выходные средства всё равно поступают владельцу.
+`settleLimitOrder` считывает `unfilled_ratio_x64` ордера относительно трекера группы, вычисляет исполненный вывод и переводит его на ATA владельца. Владелец может вызвать это самостоятельно; `limit_order_admin` (офлайн-хранитель) также может вызвать это от имени владельца — вывод всё равно поступает владельцу.
 
-Для закрытия полностью расчитанных ордеров с возвратом ренты используйте `closeLimitOrder` (одиночный) или `closeAllLimitOrder` (пакетный). Для расчёта множества ордеров одновременно `settleAllLimitOrder` упаковывает столько вызовов `SettleLimitOrder`, сколько помещается в v0-транзакцию.
+Для закрытия полностью расчётных ордеров с возвратом ренты используйте `closeLimitOrder` (одиночный) или `closeAllLimitOrder` (пакетный). Для расчёта по многим ордерам сразу `settleAllLimitOrder` упаковывает столько вызовов `SettleLimitOrder`, сколько помещается в транзакцию v0.
 
-### Список открытых ордеров кошелька (офчейн)
+### Получение списка открытых ордеров кошелька (вне сети)
 
 ```ts
 // API helper. See api-reference/temp-api-v1.
@@ -335,9 +354,9 @@ const open = await fetch(
 ).then((r) => r.json());
 ```
 
-Сопутствующие эндпоинты `…/filled` и `…/closed` охватывают две другие фазы. Пагинация основана на `cursor`.
+Смежные эндпоинты `…/filled` и `…/closed` охватывают две другие фазы. Пагинация основана на `cursor`.
 
-## Скелет CPI на Rust
+## Скелет Rust CPI
 
 ```rust
 use anchor_lang::prelude::*;
@@ -411,35 +430,35 @@ pub fn proxy_swap(
 }
 ```
 
-Порядок remaining accounts для `SwapV2`:
+Порядок remaining-аккаунтов для `SwapV2`:
 
 ```
 [tick_array_bitmap_extension?, tick_array_0, tick_array_1, …]
 ```
 
-Если swap не требует расширения — его можно опустить; в противном случае оно является первым remaining account.
+Если swap не требует расширения, опустите его; в противном случае это первый remaining-аккаунт.
 
-## Типичные ошибки
+## Распространённые ошибки
 
-- **Тики не выровнены по шагу** → `InvalidTickIndex`. Всегда выравнивайте через `TickUtils.getPriceAndTick`.
-- **Недостаточно tick array в `SwapV2`** → `TickArrayNotFound`. Используйте `computeAmountOutFormat` для получения полного списка.
-- **Позиция на весь диапазон без bitmap extension** → PDA расширения должен быть writable; SDK обрабатывает это автоматически.
-- **Путаница `sqrt_price_x64` с `price`** → ошибка в 2 раза здесь особенно болезненна. При любых сомнениях доверьте вычисление SDK, передав цену в читаемом виде.
-- **Слишком частый сбор наград** → каждый сбор стоит одну транзакцию. Используйте `harvestAllRewards` для пакетного сбора по многим позициям.
-- **Сжигание NFT при наличии непогашенной ренты минта** → `ClosePosition` также закрывает NFT mint и ATA; не закрывайте их отдельно, иначе программа откатится.
+- **Тик-endpoints не выровнены по шагу** → `InvalidTickIndex`. Всегда выравнивайте через `TickUtils.getPriceAndTick`.
+- **Недостаточно tick-массивов в `SwapV2`** → `TickArrayNotFound`. Используйте `computeAmountOutFormat` для получения полного списка.
+- **Позиция на полный диапазон без bitmap-расширения** → PDA расширения должен быть записываемым; SDK обрабатывает это автоматически.
+- **Путаница между `sqrt_price_x64` и `price`** → ошибка в коэффициент 2 здесь особенно болезненна. В случае сомнений пусть SDK вычислит это из удобочитаемой цены.
+- **Слишком частый сбор вознаграждений** → каждый сбор стоит одну транзакцию. Пакуйте через `harvestAllRewards` по многим позициям.
+- **Сжигание NFT при наличии задолженности по ренте перед mint** → `ClosePosition` также закрывает NFT mint и ATA; не закрывайте их отдельно, иначе программа вернёт ошибку.
 - **Открытие лимитного ордера на тике, не выровненном по шагу** → `InvalidTickIndex`. Всегда квантизируйте через `TickUtils.getPriceAndTick`.
-- **Вызов `decreaseLimitOrder` для полностью исполненного ордера** → `InvalidOrderPhase`. Используйте `settleLimitOrder`, затем `closeLimitOrder`.
-- **Отсутствие `dynamicFeeConfigId` при `enableDynamicFee: true`** → `CreateCustomizablePool` завершается с ошибкой `InvalidDynamicFeeConfigParams`. Либо отключите динамическую комиссию, либо выберите конфигурацию из `/main/clmm-dynamic-config`.
+- **Вызов `decreaseLimitOrder` на полностью исполненном ордере** → `InvalidOrderPhase`. Вместо этого используйте `settleLimitOrder`, затем `closeLimitOrder`.
+- **Забытый `dynamicFeeConfigId` при `enableDynamicFee: true`** → `CreateCustomizablePool` завершится ошибкой `InvalidDynamicFeeConfigParams`. Либо отключите динамическую комиссию, либо выберите конфигурацию из `/main/clmm-dynamic-config`.
 
-## Что дальше
+## Что изучить дальше
 
 - [`sdk-api/typescript-sdk`](/ru/sdk-api/typescript-sdk) — полная поверхность SDK.
 - [`sdk-api/rest-api`](/ru/sdk-api/rest-api) — эндпоинты котировок и метаданных пулов.
 - [`user-flows/create-clmm-pool`](/ru/user-flows/create-clmm-pool) — пошаговое руководство без кода.
-- [`integration-guides/aggregator`](/ru/integration-guides/aggregator) — маршрутизация CLMM как часть пути.
+- [`integration-guides/aggregator`](/ru/integration-guides/aggregator) — маршрутизация CLMM как части пути.
 
 Источники:
 
 - [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2)
-- [Демо-примеры Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2-demo)
+- [Raydium SDK v2 demos](https://github.com/raydium-io/raydium-sdk-V2-demo)
 - [`raydium-io/raydium-clmm`](https://github.com/raydium-io/raydium-clmm)

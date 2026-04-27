@@ -1,6 +1,6 @@
 ---
 title: "Farm / Staking コードデモ"
-description: "ファームの作成、LP のステーキング、報酬のハーベスト、報酬予算の補充を Raydium の farm v6 プログラムに対して行う TypeScript サンプル。"
+description: "Raydium の farm v6 プログラムに対してファームの作成、LP のステーク、報酬のハーベスト、報酬予算の追加補充を行う TypeScript のサンプル集。"
 ---
 
 <Info>
@@ -10,10 +10,12 @@ description: "ファームの作成、LP のステーキング、報酬のハー
 </Info>
 
 <Info>
-  **バージョン情報。** すべてのデモは `@raydium-io/raydium-sdk-v2@0.2.41-alpha` を対象とし、Solana mainnet-beta で 2026-04 に検証済みです。SDK はファームのプログラムオーナーに基づいて v3 / v5 / v6 を内部で自動選択します。以下の例は v6 ファームを前提としています。3 つのプログラム ID については [`reference/program-addresses`](/ja/reference/program-addresses) を参照してください。
+  **バージョン情報。** すべてのデモは `@raydium-io/raydium-sdk-v2@0.2.41-alpha` を使用し、Solana mainnet-beta を対象として 2026-04 に動作確認済みです。SDK はファームのプログラムオーナーに基づいて内部的に v3 / v5 / v6 を振り分けます。以下の例は v6 ファームを前提としています。3 つのプログラム ID については [`reference/program-addresses`](/ja/reference/program-addresses) を参照してください。
 </Info>
 
 ## セットアップ
+
+ここに掲載するデモは [`raydium-sdk-V2-demo/src/farm`](https://github.com/raydium-io/raydium-sdk-V2-demo/tree/master/src/farm) 内のファイルに対応しています。ブートストラップはデモリポジトリの [`config.ts.template`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template) に従います。
 
 ```ts
 import { Connection, Keypair, clusterApiUrl, PublicKey } from "@solana/web3.js";
@@ -25,7 +27,14 @@ const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-
 const owner = Keypair.fromSecretKey(
   new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
 );
-const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
+});
+export const txVersion = TxVersion.V0;
 ```
 
 ## ID でファームを取得する
@@ -47,9 +56,11 @@ for (const r of farm.rewardInfos) {
 }
 ```
 
-`getFarmById` はオンチェーンから `FarmState` を取得し、プログラムバージョンに応じてデコードし、固定小数点のエミッションレートを秒あたりの plain `Decimal` に正規化します。
+`getFarmById` はオンチェーンから `FarmState` を取得し、プログラムバージョンに応じてデコードしたうえで、固定小数点のエミッション率を通常の `Decimal` 毎秒に正規化します。
 
 ## LP トークンをステークする
+
+ソース: [`src/farm/stake.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/farm/stake.ts)
 
 ```ts
 const amount = new BN(1_000_000_000);   // 1 LP (assuming 9 decimals)
@@ -64,9 +75,11 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Deposit tx:", txId);
 ```
 
-SDK は未払い報酬の事前清算を自動的に処理するため、このウォレットがすでにこのファームにステークしている場合、同一トランザクション内でユーザーの ATA へ累積報酬が支払われます。
+SDK は未払いの報酬を事前に精算する処理を行うため、このウォレットがすでにそのファームにステークしている場合、同一トランザクション内でユーザーの ATA に対して累積報酬が支払われます。
 
 ## クレームのみ（ハーベスト）
+
+ソース: [`src/farm/harvest.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/farm/harvest.ts)
 
 ```ts
 const { execute } = await raydium.farm.harvestAllRewards({
@@ -77,9 +90,9 @@ const { execute } = await raydium.farm.harvestAllRewards({
 await execute({ sendAndConfirm: true });
 ```
 
-`harvestAllRewards` はリストを受け付けます — ポートフォリオビューを表示する UI では、呼び出しをまとめてください。各ファームは 1 トランザクション内の個別のインストラクションとしてクレームされます（1232 バイトのサイズ制限あり。ファームが 6 以上の場合は複数トランザクションに分割してください）。
+`harvestAllRewards` はリストを受け付けます。ポートフォリオビューを表示する UI では、この呼び出しをまとめて実行してください。各ファームは 1 つのトランザクション内の別々のインストラクションでクレームされます（1232 バイトのサイズ制限に注意。ファームが 6 件を超える場合は複数のトランザクションに分割してください）。
 
-v6 の単一ファームに対しては、明示的な `Harvest` パスを使用することもできます：
+v6 の単一ファームに対しては、明示的な `Harvest` パスを使うこともできます。
 
 ```ts
 const { execute } = await raydium.farm.withdraw({
@@ -90,9 +103,11 @@ const { execute } = await raydium.farm.withdraw({
 await execute({ sendAndConfirm: true });
 ```
 
-v3 と v5 では `amount: 0` のイディオムが必要です。SDK が正しくディスパッチします。
+v3 および v5 では `amount: 0` のイディオムが必須であり、SDK は正しく振り分けます。
 
 ## アンステーク
+
+ソース: [`src/farm/unstake.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/farm/unstake.ts)
 
 ```ts
 const amount = new BN(500_000_000);   // 0.5 LP
@@ -107,6 +122,8 @@ await execute({ sendAndConfirm: true });
 ```
 
 ## v6 ファームを作成する
+
+ソース: [`src/farm/createAmmFarm.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/farm/createAmmFarm.ts) および [`editAmmFarm.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/farm/editAmmFarm.ts)
 
 ```ts
 import { CurveCalculator } from "@raydium-io/raydium-sdk-v2"; // optional, for APR planning
@@ -142,11 +159,11 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Farm:", extInfo.farmId.toBase58(), "createTx:", txId);
 ```
 
-重要なポイント：
+重要なポイント:
 
-- `perSecond` は秒あたりの整数エミッションレートです。SDK は送信前に Q64.64 にパックします。小数のレートが必要な場合は、スケールを調整して duration を変更してください。
-- 全予算（`perSecond × duration`）が報酬 ATA に存在している必要があります — `create` はアトミックに報酬 vault へ移動します。
-- 1 回の `create` 呼び出しで最大 5 つの報酬をシードできます。追加のストリームごとにアカウントリストが `(reward_mint, reward_vault, sender_ata, token_program)` 分増加します。1232 バイトのトランザクションサイズ制限に注意してください。報酬が 4 つ以上の場合は、1〜2 つで作成し、後続のトランザクションで `AddReward` を使用してください。
+- `perSecond` は毎秒の整数エミッション率です。SDK は送信前にこれを Q64.64 にパックします。小数の率が必要な場合は、スケールを調整して期間を変更してください。
+- 全予算（`perSecond × duration`）が報酬 ATA に存在している必要があります。`create` はアトミックに報酬 vault へ移動させます。
+- 1 回の `create` 呼び出しで最大 5 つの報酬をシードできます。追加のストリームごとにアカウントリストが `(reward_mint, reward_vault, sender_ata, token_program)` の分だけ増えるため、1232 バイトのトランザクションサイズ制限に注意してください。報酬が 4 つ以上の場合は、1〜2 件で作成し、後続のトランザクションで `AddReward` を使用してください。
 
 ## 既存の報酬ストリームを補充する
 
@@ -171,7 +188,7 @@ const { execute } = await raydium.farm.setRewards({
 await execute({ sendAndConfirm: true });
 ```
 
-`setRewards` は `end_time` を延長し、差分予算を転送します。このインストラクションはストリームを短縮したり、稼働中のストリームで `per_second` を下げたり、報酬 mint を変更したりすることはできません。mint を変更するには、`end_time` を待って空きスロット（あれば）に `AddReward` を使うか、新しいファームを作成してください。
+`setRewards` は `end_time` を延長し、差分の予算を転送します。このインストラクションでストリームを短縮すること、稼働中のストリームの `per_second` を下げること、報酬 mint を変更することはできません。mint を変更する場合は、`end_time` まで待機して空きスロット（があれば）に `AddReward` を使うか、新しいファームを作成してください。
 
 ## 終了したストリームを再開する
 
@@ -195,7 +212,7 @@ await execute({ sendAndConfirm: true });
 
 ## Rust CPI
 
-AMM v4 とは異なり、v6 ファームプログラムにはフロントエンドおよび SDK ソースとともに公開されている Anchor クレート（`raydium_farm_v6`）が付属しています。最小限の `Deposit` の概要：
+AMM v4 とは異なり、v6 ファームプログラムにはフロントエンドと SDK のソースに合わせて公開された Anchor クレート（`raydium_farm_v6`）が含まれています。最小限の `Deposit` の例を以下に示します。
 
 ```rust
 use anchor_lang::prelude::*;
@@ -244,22 +261,22 @@ pub fn proxy_deposit<'info>(
 }
 ```
 
-`remaining_accounts` スライスはファームのアクティブな報酬スロットと 1 対 1 で一致する必要があります（インデックス順に `reward_vault_i`、`user_reward_ata_i` のペア）。これらを省略または順序を誤ると、サイレントな会計ミスが発生します — プログラムは誤った金額を転送します。
+`remaining_accounts` スライスはファームのアクティブな報酬スロットと 1 対 1 で一致する必要があります（インデックス順に `reward_vault_i`、`user_reward_ata_i` のペア）。これらを省略したり順序を誤ると、サイレントな誤計算が発生します。プログラムは誤った金額を転送します。
 
-## よくある落とし穴
+## 注意点
 
-- **引き出し前にクレームし忘れる。** 無害です — `Withdraw` は先に未払い報酬を清算します。ただし UI が「クレーム」と「引き出し」を別々に表示している場合、ユーザーは `Withdraw` 後もまだクレームすべきものがあると思い込む可能性があります。実際にはありません。その時点までに累積したすべてが支払われます。
-- **エミッション中に `total_staked = 0` になる。** 何もステークされていない間に累積したエミッションは没収されます（`reward_per_share` 更新式が 0 で割り、プログラムは更新をスキップします）。`open_time` がスケジュールされているプログラムでは、これを避けるために `open_time` に「シードステーク」を実行してください。
-- **Token-2022 の転送手数料。** Token-2022 報酬 mint を持つ v6 ファームでは、発行時（vault → user）に転送手数料が適用されます。APR の見積もりにこれを考慮してください。
-- **v5 での小さな `per_second`。** v5 の `u64` レートでは、1 トークン単位/秒未満の `per_second`（9 以上のデシマルを持つ mint では望ましいレートであることが多い）を表現できません — ストリームレートが 0 に丸められ、ファームは何も発行しません。v6 を使用してください。
+- **引き出し前のクレーム忘れ。** 実害はありません。`Withdraw` は先に未払い報酬を精算します。ただし、UI で「クレーム」と「引き出し」を別々に表示している場合、`Withdraw` の後にまだクレームできるものがあると思われる恐れがあります。そういったものはありません。その時点までに累積したすべての報酬は支払われています。
+- **エミッション中の `total_staked = 0`。** ステークが 0 の間に累積したエミッションは没収されます（`reward_per_share` の更新式が 0 で除算されるため、プログラムは更新をスキップします）。`open_time` が設定されているプログラムでは、これを避けるために `open_time` 時点で「シードステーク」を実行してください。
+- **Token-2022 の転送手数料。** Token-2022 の報酬 mint を持つ v6 ファームでは、エミット時（vault → ユーザー）に転送手数料が適用されます。APR の計算にこれを考慮してください。
+- **v5 での小さい `per_second`。** v5 の `u64` レートでは、毎秒 1 トークン単位未満（小数点以下 9 桁以上の mint では目標レートになることが多い）を表現できません。ストリームのレートが 0 に丸められてファームが何も放出しません。v6 を使用してください。
 
 ## 次のステップ
 
-- [`products/farm-staking/instructions`](/ja/products/farm-staking/instructions) — 基礎となるインストラクションリファレンス。
+- [`products/farm-staking/instructions`](/ja/products/farm-staking/instructions) — インストラクションの詳細なリファレンス。
 - [`products/clmm/fees`](/ja/products/clmm/fees) — CLMM のネイティブ報酬ストリームとの比較。
-- [`user-flows/migrate-amm-v4-to-cpmm`](/ja/user-flows/migrate-amm-v4-to-cpmm) — 新しい CPMM ファームのセットアップと組み合わせることが多い。
+- [`user-flows/migrate-amm-v4-to-cpmm`](/ja/user-flows/migrate-amm-v4-to-cpmm) — 新しい CPMM ファームの立ち上げとよく組み合わせて使われます。
 
-ソース：
+参考資料:
 
 - [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2)
-- Farm v6 IDL は `src/raydium/farm/` 以下の [`raydium-io/raydium-sdk-V2`](https://github.com/raydium-io/raydium-sdk-V2) にバンドルされています。
+- Farm v6 IDL は [`raydium-io/raydium-sdk-V2`](https://github.com/raydium-io/raydium-sdk-V2) の `src/raydium/farm/` に同梱されています。

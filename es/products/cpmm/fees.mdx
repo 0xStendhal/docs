@@ -1,6 +1,6 @@
 ---
-title: "Tarifas de CPMM"
-description: "Cómo CPMM divide una tarifa de intercambio entre los LPs, el tesoro del protocolo, el multisig del fondo y (opcionalmente) el creador del pool — y quién cobra qué, cuándo."
+title: "Comisiones de CPMM"
+description: "Cómo CPMM cobra una comisión de trading y una comisión de creador por separado, divide la comisión de trading entre los LPs, el tesoro del protocolo y el multisig del fondo, y quién cobra qué y cuándo."
 ---
 
 <Info>
@@ -9,92 +9,132 @@ description: "Cómo CPMM divide una tarifa de intercambio entre los LPs, el teso
   [Ver versión en inglés →](/products/cpmm/fees)
 </Info>
 
-## Los cuatro niveles de tarifa
+## Dos comisiones independientes, cuatro destinos
 
-Una tarifa de intercambio en CPMM se descuenta del monto de entrada del usuario y se divide en hasta cuatro destinos:
+CPMM aplica **dos comisiones con tasas separadas** en cada swap:
 
-1. **Tarifa LP** — se queda en el vault y hace crecer `k`. Se reclama implícitamente al quemar tokens LP.
-2. **Tarifa de protocolo** — se acumula en los contadores `PoolState.protocol_fees_token*`; la retira el firmante `protocol_owner` mediante `CollectProtocolFee`.
-3. **Tarifa de fondo** — se acumula en `PoolState.fund_fees_token*`; la retira el firmante `fund_owner` mediante `CollectFundFee`.
-4. **Tarifa de creador** (opcional) — se acumula por pool; la retira el creador del pool mediante `CollectCreatorFee`. Solo está activa si el pool se inicializó con una tasa de tarifa de creador distinta de cero.
+1. **Comisión de trading** — cobrada a `AmmConfig.trade_fee_rate` y dividida entre tres destinos:
+   - **Parte del LP** — permanece en el vault y aumenta `k`. Se reclama implícitamente quemando tokens LP.
+   - **Parte del protocolo** — acumulada en `PoolState.protocol_fees_token*`; recogida por el `protocol_owner` mediante `CollectProtocolFee`.
+   - **Parte del fondo** — acumulada en `PoolState.fund_fees_token*`; recogida por el `fund_owner` mediante `CollectFundFee`.
+2. **Comisión de creador** (opcional, por pool) — cobrada a `AmmConfig.creator_fee_rate` **independientemente** de la comisión de trading, acumulada en `PoolState.creator_fees_token*`, recogida por `pool_state.pool_creator` mediante `CollectCreatorFee`. Activa solo cuando el pool fue creado con `enable_creator_fee = true`.
 
-Tres de las cuatro (LP, protocolo, fondo) están gobernadas por el `AmmConfig` del pool. La tasa de tarifa de creador vive en el propio `PoolState` y queda fija al crear el pool.
+La comisión de creador **no** es una porción de la comisión de trading. Las dos tasas se suman cuando se cobra la comisión sobre el input del swap, pero cada una permanece en su propio bucket — las partes del protocolo y del fondo siempre se derivan únicamente de `trade_fee`, nunca de `creator_fee`. Un pool con `creator_fee_rate = 1000` (0.10%) y `trade_fee_rate = 2500` (0.25%) cobra un 0.35% combinado del input en un swap con comisión de creador sobre el input, del cual el creador retiene el 0.10% y el bucket de comisión de trading recibe el 0.25%.
+
+Las tasas de comisión de trading (`trade_fee_rate`, `protocol_fee_rate`, `fund_fee_rate`) y el `creator_fee_rate` residen en `AmmConfig`. El flag `enable_creator_fee` por pool y el modo `creator_fee_on` (en qué lado del trade se cobra la comisión de creador) residen en `PoolState`. Ver [`products/cpmm/accounts`](/es/products/cpmm/accounts).
 
 ## Tasas y unidades
 
-Las cuatro tasas son `u64`s denominadas en unidades de `1 / FEE_RATE_DENOMINATOR`, donde `FEE_RATE_DENOMINATOR = 1_000_000`.
+Todas las tasas son `u64`s denominadas en unidades de `1 / FEE_RATE_DENOMINATOR` donde `FEE_RATE_DENOMINATOR = 1_000_000`.
 
-- **`trade_fee_rate`** es una fracción del **volumen de intercambio**. `2500` ⇒ 0.25% de la entrada del usuario.
-- **`protocol_fee_rate`**, **`fund_fee_rate`**, **`creator_fee_rate`** son fracciones de la **tarifa de intercambio**, no del volumen. `120_000` ⇒ 12% de la tarifa de intercambio.
+- **`trade_fee_rate`** es una fracción del **volumen de swap**. `2500` ⇒ 0.25% del lado relevante (input u output, dependiendo de `creator_fee_on` — ver "De qué lado del trade se cobran las comisiones" más adelante).
+- **`creator_fee_rate`** es una fracción del **volumen de swap**, tomada **por separado** de la comisión de trading. `1000` ⇒ 0.10% del lado relevante.
+- **`protocol_fee_rate`** y **`fund_fee_rate`** son fracciones de la **comisión de trading**, no del volumen. `120_000` ⇒ 12% de la comisión de trading.
 
-Parámetros por defecto de `AmmConfig[index=0]` (el pool "estándar" de 0.25%) en mainnet, como referencia:
+Parámetros predeterminados para `AmmConfig[index=0]` (el pool "estándar" de 0.25%) en mainnet, como referencia:
 
 | Campo | Valor | Porcentaje efectivo |
 |-------|-------|---------------------|
-| `trade_fee_rate` | `2500` | 0.25% del volumen |
-| `protocol_fee_rate` | `120000` | 12% de la tarifa de intercambio ≈ **0.030% del volumen** |
-| `fund_fee_rate` | `40000` | 4% de la tarifa de intercambio ≈ **0.010% del volumen** |
-| `creator_fee_rate` | `0` (por defecto) | 0% |
-| → Tarifa LP efectiva | | **0.210% del volumen** |
+| `trade_fee_rate` | `2500` | 0.25% del volumen (bucket de comisión de trading) |
+| `protocol_fee_rate` | `120000` | 12% de la comisión de trading ≈ **0.030% del volumen** |
+| `fund_fee_rate` | `40000` | 4% de la comisión de trading ≈ **0.010% del volumen** |
+| `creator_fee_rate` | `0` (predeterminado) | 0% (bucket separado) |
+| → Parte efectiva del LP | | **0.210% del volumen** |
 
-En un swap de \$1,000 contra `AmmConfig[0]`: \$2.50 de tarifa de intercambio total, de la cual \$2.10 se queda con los LPs, \$0.30 va al protocolo, \$0.10 al fondo y \$0 al creador.
+Así, en un swap de \$1,000 contra `AmmConfig[0]` con `enable_creator_fee = false`: \$2.50 de comisión de trading total, de los cuales \$2.10 permanecen con los LPs, \$0.30 van al protocolo y \$0.10 al fondo. El bucket del creador es 0 porque la comisión de creador está desactivada.
 
-Confirma los valores actuales en mainnet consultando `GET https://api-v3.raydium.io/main/cpmm-config` — las tasas son modificables por el administrador y deben leerse en tiempo real en lugar de codificarse de forma fija.
+Si el mismo pool tuviera `enable_creator_fee = true` y `creator_fee_rate = 1000` (0.10%), el usuario paga \$1.00 adicional al bucket del creador — tomado del mismo lado del trade configurado por `creator_fee_on` — para un total de \$3.50 en comisiones. El bucket de comisión de trading y sus divisiones de protocolo/fondo no cambian.
+
+Confirma los valores actuales en mainnet contra `GET https://api-v3.raydium.io/main/cpmm-config` — las tasas son mutables por el administrador y deben leerse en tiempo real en lugar de codificarse de forma fija.
 
 ## La división, en código
 
 ```rust
-// From raydium-cp-swap/programs/cp-swap/src/states/curve.rs, paraphrased:
+// Paraphrased from raydium-cp-swap/programs/cp-swap/src/curve/{calculator,fees}.rs.
+// The actual code branches on `is_creator_fee_on_input`; both branches preserve the
+// invariant that creator_fee is its own rate, never a slice of trade_fee.
 
 const FEE_RATE_DENOMINATOR_VALUE: u64 = 1_000_000;
 
 pub struct FeeBreakdown {
-    pub amount_in_after_fee: u64,
-    pub trade_fee:     u64,
-    pub protocol_fee:  u64,
-    pub fund_fee:      u64,
-    pub creator_fee:   u64,
+    pub amount_in_after_fees: u64,    // input minus all fees taken on the input side
+    pub amount_out_after_fees: u64,   // output minus any creator fee taken on the output side
+    pub trade_fee:    u64,            // → split into LP / protocol / fund buckets below
+    pub protocol_fee: u64,            // share of trade_fee
+    pub fund_fee:     u64,            // share of trade_fee
+    pub creator_fee:  u64,            // independent bucket (input or output side)
 }
 
-fn take_fee(
-    amount: u64,
+fn take_fees_on_input(
+    amount_in: u64,
     trade_rate: u64,
+    creator_rate: u64,
     protocol_rate: u64,
     fund_rate: u64,
-    creator_rate: u64,
-) -> FeeBreakdown {
-    let trade_fee =
-        ((amount as u128) * (trade_rate as u128))
-            .div_ceil(FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+) -> (u64 /* trade_fee */, u64 /* creator_fee */, u64 /* amount_in_after_fees */) {
+    // The two rates are added so we round once on the combined fee, then split
+    // proportionally — this is purely a rounding/efficiency trick. The split
+    // honours the rates exactly: creator_fee/trade_fee == creator_rate/trade_rate.
+    let total_fee = ((amount_in as u128) * ((trade_rate + creator_rate) as u128))
+        .div_ceil(FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
 
+    let creator_fee = ((total_fee as u128) * (creator_rate as u128)
+                       / ((trade_rate + creator_rate) as u128)) as u64;
+    let trade_fee   = total_fee - creator_fee;
+
+    (trade_fee, creator_fee, amount_in - total_fee)
+}
+
+fn take_creator_fee_on_output(amount_out_swapped: u64, creator_rate: u64) -> (u64, u64) {
+    // When creator_fee_on routes the creator fee to the output side,
+    // trade_fee is taken on input as a single rate, and creator_fee
+    // is computed against the curve output.
+    let creator_fee = ((amount_out_swapped as u128) * (creator_rate as u128))
+        .div_ceil(FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+    (amount_out_swapped - creator_fee, creator_fee)
+}
+
+fn split_trade_fee(
+    trade_fee: u64,
+    protocol_rate: u64,
+    fund_rate: u64,
+) -> (u64 /* protocol_fee */, u64 /* fund_fee */) {
     let protocol_fee = (trade_fee as u128 * protocol_rate as u128
                         / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
     let fund_fee     = (trade_fee as u128 * fund_rate as u128
                         / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
-    let creator_fee  = (trade_fee as u128 * creator_rate as u128
-                        / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
-
-    FeeBreakdown {
-        amount_in_after_fee: amount - trade_fee,
-        trade_fee,
-        protocol_fee,
-        fund_fee,
-        creator_fee,
-    }
+    (protocol_fee, fund_fee)
 }
 ```
 
 Notas:
 
-- `trade_fee` redondea **hacia arriba** para que el pool nunca cobre de menos.
-- Las subdivisiones redondean **hacia abajo** para que su suma nunca supere la tarifa de intercambio (el resto va a la parte del LP).
-- `lp_fee = trade_fee − protocol_fee − fund_fee − creator_fee` es implícita — es la porción de la tarifa de intercambio que queda en la curva.
+- La comisión total sobre el input se redondea **hacia arriba** para que el pool nunca cobre de menos.
+- Las sub-divisiones de `trade_fee` (protocolo, fondo) se redondean **hacia abajo** para que su suma nunca supere `trade_fee`; el resto es la parte del LP.
+- `lp_share = trade_fee − protocol_fee − fund_fee` (creator_fee **no** se resta aquí porque es su propio bucket).
+- La comisión de creador se toma del input o del output según `PoolState.creator_fee_on` (ver la siguiente sección). La tasa no cambia en ninguno de los casos.
 
-## Cómo las tarifas "acumuladas" interactúan con la curva
+## De qué lado del trade se cobran las comisiones
 
-Un matiz importante: **las porciones de la tarifa de intercambio correspondientes al protocolo, al fondo y al creador permanecen físicamente en el vault** hasta que se llama a la instrucción `Collect*` respectiva. Pero quedan excluidas de la visión que tiene la curva del saldo del vault.
+CPMM tiene una configuración `creator_fee_on` por pool (`BothToken` / `OnlyToken0` / `OnlyToken1`) que determina si la comisión de creador se toma del lado del **input** o del **output** de un swap determinado. El helper de tiempo de ejecución `is_creator_fee_on_input(direction)` colapsa eso a un booleano por swap:
 
-Un ejemplo concreto después de un swap:
+| `creator_fee_on` | Swap `0 → 1` | Swap `1 → 0` |
+|------------------|---------------|---------------|
+| `BothToken` (`0`) | lado input | lado input |
+| `OnlyToken0` (`1`) | lado input | lado output |
+| `OnlyToken1` (`2`) | lado output | lado input |
+
+Cuando la comisión de creador está en el lado del **input**, tanto la comisión de trading como la comisión de creador se deducen de `amount_in` antes de que se ejecute la curva. Matemática de cotización: restar el `trade_rate + creator_rate` combinado del input.
+
+Cuando la comisión de creador está en el lado del **output**, solo la comisión de trading se deduce de `amount_in`; la curva produce un output sin comisión, y luego la comisión de creador se deduce de ese output. Matemática de cotización: restar `trade_rate` del input; restar `creator_rate` del output.
+
+La comisión de trading en sí siempre se cobra en el lado del input (el patrón estándar de Uniswap-V2). Solo la comisión de creador puede recaer en el output.
+
+## Cómo las comisiones "acumuladas" interactúan con la curva
+
+Una sutileza importante: **las comisiones de protocolo, fondo y creador permanecen físicamente en el vault** hasta que se llama a su respectiva instrucción `Collect*`. Pero quedan excluidas de la vista del vault que tiene la curva.
+
+Una imagen concreta después de un swap:
 
 ```
 raw_vault_0_balance = getTokenAccountBalance(vault_0).amount
@@ -106,63 +146,64 @@ curve_x = raw_vault_0_balance − (protocol_fees_token0
                                   + creator_fees_token0)
 ```
 
-El programa usa `curve_x` (y el análogo `curve_y`) al verificar que `k' ≥ k`. Así es como las tarifas que no corresponden a LP llegan a sus destinos **sin** inflar la participación del LP en el pool.
+El programa usa `curve_x` (y el análogo `curve_y`) al hacer cumplir `k' ≥ k`. Así es como las comisiones que no son del LP llegan a sus destinos **sin** inflar la parte del LP del pool.
 
-Consecuencias que debes tener en cuenta al diseñar:
+Consecuencias en las que debes pensar al diseñar:
 
-- **Cotizar usando saldos brutos es incorrecto.** Si construyes un cotizador sobre `getTokenAccountBalance`, sobreestimarás sistemáticamente el precio que el pool aceptará. Siempre resta las tarifas acumuladas, o simula con `SwapBaseInput` / la API.
+- **Cotizar usando balances brutos es incorrecto.** Si construyes un quoter usando `getTokenAccountBalance`, sobreestimarás sistemáticamente el precio que el pool honrará. Siempre resta las comisiones acumuladas, o simula mediante `SwapBaseInput` / la API.
 - **`CollectProtocolFee` no mueve el precio.** Mueve tokens fuera del vault *y* pone a cero los contadores `protocol_fees_token*`, por lo que `curve_x` y `curve_y` no cambian.
-- **Las tarifas LP no se acumulan en un contador.** Son implícitas en el saldo del vault. El derecho del LP a las tarifas LP acumuladas se ejerce quemando tokens LP (es decir, mediante `Withdraw`) — no existe `CollectLpFee`.
+- **Las comisiones del LP no se acumulan en un contador.** Son implícitas en el balance del vault. El derecho del LP sobre las comisiones acumuladas se ejerce quemando tokens LP (es decir, mediante `Withdraw`) — no existe `CollectLpFee`.
 
-## Interacción con las tarifas de transferencia de Token-2022
+## Interacción con las comisiones de transferencia de Token-2022
 
-Las tarifas de transferencia de Token-2022 las aplica el **mint**, no CPMM. Actúan sobre cada transferencia de tokens — swap, depósito, retiro y los sweeps de `Collect*`. El cálculo de la tarifa de intercambio de CPMM se realiza sobre el monto que **llegó efectivamente al vault**, es decir, neto de la tarifa de transferencia del mint de entrada (si aplica).
+Las comisiones de transferencia de Token-2022 son aplicadas por el **mint**, no por CPMM. Actúan en cada transferencia de tokens — swap, depósito, retiro y los sweeps de `Collect*`. La matemática de comisiones de trading de CPMM se calcula sobre el monto que **efectivamente llegó al vault**, es decir, neto de la comisión de transferencia del mint de input (si la hay).
 
-En el peor caso, un usuario paga tres impuestos distintos en un swap de entrada exacta:
+Así, en el peor caso un usuario paga tres impuestos distintos en un swap de input exacto:
 
-1. La tarifa de transferencia del mint de entrada sobre `amount_in` (a la autoridad de tarifas del mint).
-2. La `trade_fee` del pool sobre el resto (dividida según lo indicado).
-3. La tarifa de transferencia del mint de salida sobre `amount_out` (a la autoridad de tarifas del mint).
+1. La comisión de transferencia del mint de input sobre `amount_in` (para la autoridad de comisiones del mint).
+2. La `trade_fee` del pool sobre el resto (dividida según lo anterior).
+3. La comisión de transferencia del mint de output sobre `amount_out` (para la autoridad de comisiones del mint).
 
-El cotizador del SDK tiene en cuenta los tres, por lo que `minimum_amount_out` está denominado en lo que el usuario realmente recibe. Si escribes tu propio cotizador, replica ese comportamiento; de lo contrario, tus verificaciones de slippage serán sistemáticamente demasiado generosas.
+El quoter del SDK tiene en cuenta las tres, por lo que `minimum_amount_out` está denominado en lo que el usuario realmente recibe. Si estás escribiendo tu propio quoter, replica ese comportamiento, o tus verificaciones de slippage serán sistemáticamente demasiado generosas.
 
-Consulta [`algorithms/token-2022-transfer-fees`](/es/algorithms/token-2022-transfer-fees) para la derivación detallada.
+Ver [`algorithms/token-2022-transfer-fees`](/es/algorithms/token-2022-transfer-fees) para la derivación detallada.
 
-## Tarifa de creador
+## Comisión de creador
 
-La tarifa de creador es opcional y por pool, no por nivel de tarifa:
+La comisión de creador es opcional y por pool. La **tasa** reside en `AmmConfig.creator_fee_rate`; el **flag de habilitación** y el **lado** (`creator_fee_on`) residen en `PoolState`:
 
-- **Se habilita en `Initialize`** mediante un flag en los datos de la instrucción. La tasa se establece directamente en el `PoolState`.
-- **Está limitada** por el techo gobernado por el administrador en el programa CPMM (al momento de escribir esto, el techo es el 10% de la tarifa de intercambio, es decir, `creator_fee_rate ≤ 100_000`; verifica en el código fuente del programa antes de configurar).
-- **Se retira mediante `CollectCreatorFee`**, firmado por `PoolState.pool_creator`.
-- **Deshabilitarla tras la creación no está soportado.** Si un creador quiere eliminar su tarifa, debe dejarla en cero desde el principio; cambiar el firmante requiere una migración por parte del administrador.
+- **Habilitada en la creación del pool.** `Initialize` establece `enable_creator_fee = false` por defecto; los pools creados mediante `InitializeWithPermission` (usado por las graduaciones de LaunchLab y otras rutas con permisos) pueden pasar `enable_creator_fee = true` y elegir `creator_fee_on`.
+- **La tasa se comparte con el nivel de comisiones.** La tasa en sí es `AmmConfig.creator_fee_rate`, el mismo valor en todos los pools vinculados a esa configuración. Cada pool decide luego si cobrarla (`enable_creator_fee`) y en qué lado del swap cobrarla (`creator_fee_on`). Cuando `enable_creator_fee = false`, la tasa efectiva de comisión de creador del pool es cero independientemente del valor de la configuración (ver `PoolState::adjust_creator_fee_rate` en el código fuente).
+- **Independiente de la comisión de trading.** La comisión de creador nunca reduce las partes del LP / protocolo / fondo — es su propia tasa, aplicada por separado, acumulada en sus propios contadores.
+- **Se recoge mediante `CollectCreatorFee`**, firmado por `PoolState.pool_creator`.
+- **No puede volver a habilitarse ni redirigirse después de la creación.** Un pool inicializado con `enable_creator_fee = false` nunca cobrará una comisión de creador; uno inicializado con un `creator_fee_on` particular no puede cambiar de lado.
 
-Las tarifas de creador son el mecanismo detrás del patrón "Burn & Earn" de Raydium: los tokens LP se bloquean bajo el programa [LP Lock](/es/reference/program-addresses) para que el creador no pueda retirar liquidez, pero sigue pudiendo reclamar `CollectCreatorFee` indefinidamente.
+Las comisiones de creador son el mecanismo detrás del patrón "Burn & Earn" de Raydium: los tokens LP se bloquean bajo el programa [LP Lock](/es/reference/program-addresses) para que el creador no pueda retirar liquidez, pero aun así puede reclamar `CollectCreatorFee` indefinidamente.
 
-## Flujo operativo de cobro
+## Flujo operativo de la recogida
 
-| Firmante | Instrucción | Contadores que se ponen a cero | Frecuencia típica |
-|----------|-------------|-------------------------------|-------------------|
+| Firmante | Instrucción | Contadores fuente puestos a cero | Cadencia típica |
+|----------|-------------|----------------------------------|-----------------|
 | `amm_config.protocol_owner` | `CollectProtocolFee` | `protocol_fees_token{0,1}` | Semanal o programático |
 | `amm_config.fund_owner` | `CollectFundFee` | `fund_fees_token{0,1}` | Semanal o programático |
-| `pool_state.pool_creator` | `CollectCreatorFee` | contadores del creador | En cualquier momento |
+| `pool_state.pool_creator` | `CollectCreatorFee` | `creator_fees_token{0,1}` | En cualquier momento |
 
-Los propietarios de protocolo y fondo son el multisig de Raydium en mainnet; consulta [`security/admin-and-multisig`](/es/security/admin-and-multisig). El firmante creador es la cuenta que ejecutó `Initialize`.
+Los propietarios de protocolo y fondo son el multisig de Raydium en mainnet; ver [`security/admin-and-multisig`](/es/security/admin-and-multisig). El firmante creador es la cuenta que ejecutó `Initialize`.
 
-## Cambiar un nivel de tarifa
+## Cambiar un nivel de comisiones
 
-Las tasas de tarifa pueden ser modificadas por el administrador mediante `UpdateAmmConfig` (consulta [`products/cpmm/instructions`](/es/products/cpmm/instructions)). Los cambios surten efecto en el **siguiente swap** para todos los pools vinculados a ese `AmmConfig` — no hay migración, porque los pools cargan la configuración en cada swap.
+Las tasas de comisión pueden ser modificadas por el administrador mediante `UpdateAmmConfig` (ver [`products/cpmm/instructions`](/es/products/cpmm/instructions)). Los cambios tienen efecto en el **siguiente swap** para todos los pools vinculados a ese `AmmConfig` — no hay migración, ya que los pools cargan la configuración en cada swap.
 
 Lo que el administrador no puede hacer:
 
 - Mover un pool de un `AmmConfig` a otro.
-- Repriorizar retroactivamente tarifas ya acumuladas.
-- Cobrar tarifas sin el firmante `protocol_owner` / `fund_owner`.
+- Reprecia retroactivamente las comisiones ya acumuladas.
+- Cobrar comisiones sin el firmante `protocol_owner` / `fund_owner`.
 
-## Leer tarifas de un pool en ejecución
+## Leer las comisiones de un pool activo
 
 ```ts
-// Off-chain: current accrued fees
+// Off-chain: current accrued fees in each bucket
 const pool = await connection.getAccountInfo(poolStatePda);
 const decoded = PoolState.decode(pool.data);
 console.log(
@@ -175,34 +216,49 @@ console.log(
   decoded.fundFeesToken0.toString(),
   decoded.fundFeesToken1.toString(),
 );
+console.log(
+  "Creator accrued:",
+  decoded.creatorFeesToken0.toString(),
+  decoded.creatorFeesToken1.toString(),
+);
 
-// Off-chain: effective rates today
+// Off-chain: effective rates today.
+// trade_fee_rate, creator_fee_rate are fractions of volume (denominator 1e6).
+// protocol_fee_rate, fund_fee_rate are fractions of the *trade fee* (same denominator).
 const config = await fetch("https://api-v3.raydium.io/main/cpmm-config")
   .then((r) => r.json());
 const tier = config.data.find((t) => t.index === decoded.ammConfigIndex);
+
+const tradeFeeOfVolume   = tier.tradeFeeRate / 1_000_000;
+const protocolOfTradeFee = tier.protocolFeeRate / 1_000_000;
+const fundOfTradeFee     = tier.fundFeeRate / 1_000_000;
+const lpOfTradeFee       = 1 - protocolOfTradeFee - fundOfTradeFee;
+
+console.log("LP fee effective:",       (tradeFeeOfVolume * lpOfTradeFee * 100).toFixed(4), "%");
+console.log("Protocol fee effective:", (tradeFeeOfVolume * protocolOfTradeFee * 100).toFixed(4), "%");
+console.log("Fund fee effective:",     (tradeFeeOfVolume * fundOfTradeFee * 100).toFixed(4), "%");
 console.log(
-  "LP effective:",
-  (tier.tradeFeeRate - tier.protocolFeeRate - tier.fundFeeRate) /
-    1_000_000 *
-    100,
-  "%",
+  "Creator fee effective:",
+  decoded.enableCreatorFee
+    ? ((tier.creatorFeeRate / 1_000_000) * 100).toFixed(4) + " %"
+    : "0 % (disabled on this pool)",
 );
 ```
 
 ## Comparación con CLMM y AMM v4
 
-Consulta [`reference/fee-comparison`](/es/reference/fee-comparison) para una matriz comparativa. Resumen:
+Ver [`reference/fee-comparison`](/es/reference/fee-comparison) para una matriz comparativa. Resumen:
 
-- **AMM v4** usa una tarifa de intercambio fija del 0.25% con una división LP/protocolo diferente y sin tarifa de fondo.
-- Las tarifas de **CLMM** son por nivel de tick-spacing, se acumulan por posición (no por pool) y se reclaman mediante `DecreaseLiquidity` o `CollectFees`.
+- **AMM v4** usa una comisión de trading fija del 0.25% con una división LP/protocolo diferente y sin comisión de fondo.
+- **CLMM** las comisiones son por nivel de tick-spacing, acumuladas por posición (no por pool), y se reclaman mediante `DecreaseLiquidity` o `CollectFees`.
 
-## Próximos pasos
+## A dónde ir a continuación
 
-- [`products/cpmm/math`](/es/products/cpmm/math) — cómo el descuento de la tarifa de intercambio se integra en la curva.
-- [`products/cpmm/instructions`](/es/products/cpmm/instructions) — las listas de cuentas de las instrucciones `Collect*`.
-- [`algorithms/token-2022-transfer-fees`](/es/algorithms/token-2022-transfer-fees) — cómo combinar correctamente una tarifa de intercambio del pool con una tarifa de transferencia del mint.
+- [`products/cpmm/math`](/es/products/cpmm/math) — dónde encaja la deducción de la comisión de trading en la curva.
+- [`products/cpmm/instructions`](/es/products/cpmm/instructions) — las listas de cuentas de instrucción `Collect*`.
+- [`algorithms/token-2022-transfer-fees`](/es/algorithms/token-2022-transfer-fees) — cómo combinar correctamente una comisión de trading del pool con una comisión de transferencia del mint.
 
 Fuentes:
 
 - [`raydium-io/raydium-cp-swap` — `states/config.rs`, `states/pool.rs`, `states/curve.rs`](https://github.com/raydium-io/raydium-cp-swap)
-- [API de Raydium — `GET /main/cpmm-config`](https://api-v3.raydium.io/main/cpmm-config)
+- [Raydium API — `GET /main/cpmm-config`](https://api-v3.raydium.io/main/cpmm-config)

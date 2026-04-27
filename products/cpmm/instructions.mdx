@@ -11,8 +11,8 @@ description: "Every instruction on the CPMM program, with its arguments, account
 
 | Discriminator name | Who signs | What it does |
 |-------|-----------|--------------|
-| `Initialize` | pool creator | Create a new CPMM pool from two mints and an `AmmConfig`. |
-| `InitializeWithPermission` | pool creator + permission authority | Same as `Initialize` but gated by a `Permission` PDA. Used by platforms that restrict who can create pools against a given config (e.g. LaunchLab graduations). Lets the caller pin `creator_fee_on` (`BothToken`/`OnlyToken0`/`OnlyToken1`). |
+| `Initialize` | pool creator | Create a new CPMM pool from two mints and an `AmmConfig`. Permissionless; anyone can call it. Hardcodes `enable_creator_fee = false` on the new pool. The `pool_state` account can be either the canonical PDA or a fresh random keypair (see Initialize accounts). |
+| `InitializeWithPermission` | payer + a holder of a `Permission` PDA | Permissioned variant of `Initialize`. The caller (`payer`) must own a `Permission` PDA derived from their own pubkey. Used by platforms that need gated pool creation (e.g. LaunchLab graduations). Lets the caller pin `creator_fee_on` (`BothToken` / `OnlyToken0` / `OnlyToken1`) and forces `enable_creator_fee = true` on the new pool. The `creator` field on `pool_state` is set to a separately-passed `creator` account, not the payer. Same canonical-PDA-or-random-keypair flexibility for `pool_state` as `Initialize`. |
 | `Deposit` | LP | Add liquidity in both tokens; receive LP tokens. |
 | `Withdraw` | LP | Burn LP tokens; receive both underlying tokens pro-rata. |
 | `SwapBaseInput` | swapper | Exact-input swap (`amount_in` in, ≥ `minimum_amount_out` out). |
@@ -46,11 +46,11 @@ open_time:     u64   // Unix timestamp; swaps rejected before this
 
 | # | Name | W | S | Notes |
 |---|------|---|---|-------|
-| 1 | `creator` |   | S | Pays rent; receives the creator fee if enabled. |
+| 1 | `creator` | W | S | Pays rent; recorded as `pool_state.pool_creator`. |
 | 2 | `amm_config` |   |   | The chosen fee tier. |
 | 3 | `authority` |   |   | CPMM global authority PDA. |
-| 4 | `pool_state` | W |   | `init`ed here. |
-| 5 | `token_0_mint` |   |   | Sorted: `token0Mint < token1Mint`. |
+| 4 | `pool_state` | W | S* | `init`ed here. **Either** the canonical PDA `["pool", amm_config, token_0_mint, token_1_mint]` **or** a fresh random keypair — when not the canonical PDA, the program requires `pool_state` to sign (`require_eq!(pool_account_info.is_signer, true)`). The random-keypair path lets a creator dodge front-running attempts on the canonical PDA. The downstream PDAs (`lp_mint`, `vaults`, `observation_state`) are derived from `pool_state.key()` either way. |
+| 5 | `token_0_mint` |   |   | Sorted: `token_0_mint < token_1_mint`. |
 | 6 | `token_1_mint` |   |   | |
 | 7 | `lp_mint` | W |   | `init`ed here. Authority set to `authority`. |
 | 8 | `creator_token_0` | W |   | Source ATA for `init_amount_0`. |
@@ -67,19 +67,24 @@ open_time:     u64   // Unix timestamp; swaps rejected before this
 | 19 | `system_program` |   |   | |
 | 20 | `rent` |   |   | |
 
+`*` `pool_state` signs only on the random-keypair path; the canonical-PDA path runs without `pool_state` signing.
+
 **Preconditions**
 
 - Mints are sorted (`token_0_mint < token_1_mint` by byte order).
-- Neither mint uses a blocked Token-2022 extension (non-transferable, confidential-transfer, group).
+- Neither mint uses an extension outside the CPMM allow-list (`TransferFeeConfig`, `MetadataPointer`, `TokenMetadata`, `InterestBearingConfig`, `ScaledUiAmount`) — see [`products/cpmm/accounts`](/products/cpmm/accounts#vaults-and-token-2022). A small per-mint allow-list inside the program bypasses the check for case-by-case onboarding.
 - `creator` has at least `init_amount_0` and `init_amount_1` in the respective ATAs.
 - `amm_config.disable_create_pool == false`.
 
 **Postconditions**
 
 - `pool_state` exists with `lp_supply = sqrt(init_amount_0 * init_amount_1) − LOCKED_LP`.
-- The LP starter of `LOCKED_LP` (typically `100`) is minted to the authority PDA and effectively burned to prevent divisions by zero if the pool is fully withdrawn.
-- `observation_state` is initialized with `observation_index = 0`.
-- `create_pool_fee` is transferred to the protocol destination.
+- The LP starter of `LOCKED_LP` (`100` lamports of LP token) is permanently locked in the pool — `pool_state.lp_supply` records `liquidity − 100` while `100` LP units remain outside circulation, preventing the pool from being fully drained and dividing by zero.
+- `observation_state` is initialized; `observation_index = 0` and `pool_id = pool_state.key()`.
+- `create_pool_fee` lamports are transferred from the creator to the receiver and synced as native SOL (it is a wSOL ATA).
+- The pool's status bitmask is `0` (deposit / withdraw / swap all enabled).
+- `enable_creator_fee = false` and `creator_fee_on = BothToken`. `Initialize` does **not** support enabling the creator fee — that path is `InitializeWithPermission`.
+- `open_time` is bumped to `block_timestamp + 1` if the caller passed a value `<= block_timestamp`. Swaps are rejected before `open_time`; deposits and withdrawals work immediately.
 
 **Common errors** (full list in [`reference/error-codes`](/reference/error-codes))
 
@@ -360,13 +365,15 @@ Changes are signed by the admin and affect **every pool bound to this `AmmConfig
 
 | Instruction | `lp_supply` | Vault balances | Accrued-fee fields | `observation` |
 |-------------|------------|---------------|-------------------|---------------|
-| `Initialize` | + init LP | +` init_amount_{0,1}` | 0 | init |
+| `Initialize` | + init LP | + `init_amount_{0,1}` | 0 | init |
+| `InitializeWithPermission` | + init LP | + `init_amount_{0,1}` | 0 | init |
 | `Deposit` | + | + both | — | — |
 | `Withdraw` | − | − both | — | — |
-| `SwapBaseInput` | — | + in, − out | + (of trade_fee) | + (if interval elapsed) |
-| `SwapBaseOutput` | — | + in, − out | + (of trade_fee) | + (if interval elapsed) |
+| `SwapBaseInput` | — | + in, − out | + `trade_fee` split into protocol/fund; + `creator_fee` if enabled | + (if interval elapsed) |
+| `SwapBaseOutput` | — | + in, − out | + `trade_fee` split into protocol/fund; + `creator_fee` if enabled | + (if interval elapsed) |
 | `CollectProtocolFee` | — | − (by protocol buckets) | `protocol_*` → 0 | — |
 | `CollectFundFee` | — | − (by fund buckets) | `fund_*` → 0 | — |
+| `CollectCreatorFee` | — | − (by creator buckets) | `creator_*` → 0 | — |
 | `UpdatePoolStatus` | — | — | — | — |
 
 ## Where to go next

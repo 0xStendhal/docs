@@ -1,6 +1,6 @@
 ---
 title: "CPMM の数学"
-description: "定積不変式、SwapBaseInput と SwapBaseOutput の違い、Token-2022 転送手数料の処理、および観測アカウントの更新方法。"
+description: "定数積不変条件、SwapBaseInput と SwapBaseOutput の違い、Token-2022 転送手数料の処理、およびオブザベーションアカウントの更新方法。"
 ---
 
 <Info>
@@ -9,72 +9,93 @@ description: "定積不変式、SwapBaseInput と SwapBaseOutput の違い、Tok
   [英語版を表示 →](/products/cpmm/math)
 </Info>
 
-## 不変式
+## 不変条件
 
-CPMM は 2 つのバルトに対して古典的な定積不変式を維持します：
+CPMM は2つのボルトに対して古典的な定数積不変条件を維持します：
 
 $$
 x \cdot y = k
 $$
 
-ここで `x` は、Token-2022 転送手数料を受領時に差し引いた **後** の vault0 残高であり、`y` も同様です。すべてのスワップは、LP に付与されるトレード手数料を差し引いた後に `k' ≥ k` を満たす必要があります（プロトコル/ファンド/クリエイターの取り分はバルトに戻されません — 下記の[曲線上の手数料](#fees-on-the-curve)を参照）。したがって `k` は LP が手数料を累積するにつれて単調に増加します。
+ここで `x` は受取時の Token-2022 転送手数料を差し引いた**後**の vault0 残高であり、`y` も同様です。すべてのスワップは、LP に付与される取引手数料を考慮した後に `k' ≥ k` を満たす必要があります（プロトコル、ファンド、クリエイターのバケットは `k` に**カウントされません** — ボルト内に保持されますがカーブのビューからは除外されます。後述の[カーブ上の手数料](#fees-on-the-curve)を参照してください）。`k` は LP が手数料を積み上げるにつれ、時間とともに単調に増加します。
 
-LP シェアはプールの準備金によって価格付けされ、`k` によっては価格付けされません：
+LP シェアはプールのリザーブによって価格付けされ、`k` によるものではありません：
 
 $$
 \text{LP price in token0} = \frac{x}{\text{lpSupply}}, \qquad \text{LP price in token1} = \frac{y}{\text{lpSupply}}
 $$
 
-`ΔLP` 枚の LP トークンを焼却すると、正確に `ΔLP × x / lpSupply` の token0 と `ΔLP × y / lpSupply` の token1 が返されます。預け入れや引き出しでは曲線も `k` も動きません — 価格を変えるのはスワップだけです。
+`ΔLP` 枚の LP トークンをバーンすると、token0 は `ΔLP × x / lpSupply`、token1 は `ΔLP × y / lpSupply` が正確に返還されます。預入や引出によってカーブも `k` も変動しません — 価格を動かすのはスワップのみです。
 
 ## スワップパス上の手数料モデル
 
-CPMM はスワップごとに **1 回のトレード手数料** を適用します。手数料はユーザーの入力量から差し引かれ、*手数料後* の金額が曲線に入ります。トレード手数料はその後、プロトコル、ファンド、および（オプションで）クリエイターの取り分に分割されます — それらの取り分はバルトの会計から **抽出** され、`k` には寄与しません。LP の取り分だけがバルトに残り `k` を増加させます。
+CPMM はすべてのスワップに対して**独立した2種類の手数料**を適用します：
 
-定義：
+- **取引手数料**はインプット側で徴収され、`AmmConfig.trade_fee_rate` で課金されます。その後、LP、プロトコル、ファンドの各シェアに分割されます（LP シェアはボルトに残り `k` を増大させ、プロトコルおよびファンドのシェアはボルト会計から抽出されます）。
+- **クリエイター手数料**（`enable_creator_fee == true` の場合のみ有効）は `AmmConfig.creator_fee_rate` で課金されます。`PoolState.creator_fee_on` とスワップ方向に応じて**インプット**側または**アウトプット**側で徴収されます（[`products/cpmm/fees`](/ja/products/cpmm/fees#which-side-of-the-trade-the-fees-are-taken-from)を参照）。これは独自のバケットであり、取引手数料の一部では決してありません。
+
+以下を定義します：
 
 - `FEE_RATE_DENOMINATOR = 1_000_000`
-- `trade_fee_rate` — `AmmConfig` から取得、例：`2500` = 0.25%
-- `protocol_fee_rate`、`fund_fee_rate`、`creator_fee_rate` — いずれも取引量ではなく **トレード手数料** の `1/FEE_RATE_DENOMINATOR` 単位で表される
+- `trade_fee_rate` — `AmmConfig` から、例：`2500` = 関連ボリューム側の 0.25%
+- `creator_fee_rate` — `AmmConfig` から、例：`1000` = 関連ボリューム側の 0.10%
+- `protocol_fee_rate`、`fund_fee_rate` — ボリュームではなく**取引手数料**の `1/FEE_RATE_DENOMINATOR` 単位で表記
 
-スワップごとの分割は以下のとおりです：
+クリエイター手数料がインプット側の場合：
 
 ```
-trade_fee      = ceil(gross_amount * trade_fee_rate / FEE_RATE_DENOMINATOR)
+total_input_fee = ceil(amount_in * (trade_fee_rate + creator_fee_rate) / FEE_RATE_DENOMINATOR)
+creator_fee     = floor(total_input_fee * creator_fee_rate / (trade_fee_rate + creator_fee_rate))
+trade_fee       = total_input_fee - creator_fee
+amount_in_after_fees = amount_in - total_input_fee
+```
+
+クリエイター手数料がアウトプット側の場合：
+
+```
+trade_fee            = ceil(amount_in * trade_fee_rate / FEE_RATE_DENOMINATOR)
+amount_in_after_fees = amount_in - trade_fee
+amount_out_curve     = curve_output(amount_in_after_fees, ...)
+creator_fee          = ceil(amount_out_curve * creator_fee_rate / FEE_RATE_DENOMINATOR)
+amount_out           = amount_out_curve - creator_fee
+```
+
+どちらの場合も、取引手数料の分割は同じです：
+
+```
 protocol_fee   = floor(trade_fee * protocol_fee_rate / FEE_RATE_DENOMINATOR)
 fund_fee       = floor(trade_fee * fund_fee_rate     / FEE_RATE_DENOMINATOR)
-creator_fee    = floor(trade_fee * creator_fee_rate  / FEE_RATE_DENOMINATOR)   // 0 if disabled
-lp_fee         = trade_fee - protocol_fee - fund_fee - creator_fee
+lp_fee         = trade_fee - protocol_fee - fund_fee     // creator_fee はここでは引かれません
 ```
 
-`protocol_fee + fund_fee + creator_fee` の部分はバルトに追加されますが、プール状態（`protocol_fees_token*`、`fund_fees_token*`、およびクリエイター手数料カウンター）で別途追跡されます。定積不変式が `k' ≥ k` を確認する際、それらの累積済み未回収手数料を **差し引いた** バルト残高を使用するため、LP は `lp_fee` のみを取得します。
+`protocol_fee + fund_fee + creator_fee` の金額はボルト内に保持されますが、プール状態（`protocol_fees_token*`、`fund_fees_token*`、`creator_fees_token*`）で個別に追跡されます。定数積不変条件が `k' ≥ k` を検証する際、ボルト残高から3つの未回収手数料すべてを**差し引いた**値を使用します — つまり LP が得るのは `lp_fee` のみです。
 
-回収指示については [`products/cpmm/fees`](/ja/products/cpmm/fees) を参照してください。
+回収命令と数値例については [`products/cpmm/fees`](/ja/products/cpmm/fees) を参照してください。
 
-## SwapBaseInput（入力額確定）
+## SwapBaseInput（インプット確定）
 
-「ユーザーが入力ミントの `amount_in` を正確に提供し、出力ミントの少なくとも `minimum_amount_out` を受け取る。」
+「ユーザーはインプットミントの `amount_in` を正確に渡し、アウトプットミントの少なくとも `minimum_amount_out` を受け取ります。」
 
-Token-2022 を無視すると：
+Token-2022 を一旦無視すると：
 
 ```
 amount_in_after_trade_fee = amount_in - trade_fee
 amount_out                = y − (x * y) / (x + amount_in_after_trade_fee)
 ```
 
-代数的に整理すると：
+代数的に：
 
 $$
 \text{amount\_out} = \frac{y \cdot \Delta x_{\text{net}}}{x + \Delta x_{\text{net}}}
 $$
 
-ここで `Δx_net = amount_in_after_trade_fee`。
+ここで `Δx_net = amount_in_after_trade_fee` です。
 
-プログラムはその後、バルト会計を更新して、プロトコル/ファンド/クリエイターに支払うべき `trade_fee` の部分を「累積済み」バケットに入れ（次の `x` の曲線計算には含まれない）、LP 分は次のスワップに向けて `x` に加算されます。
+プログラムはその後ボルト会計を更新し、プロトコル/ファンド/クリエイターに帰属する `trade_fee` の部分を「未回収」バケットに置き（次の `x` のカーブには含まれない）、LP シェアは次のスワップのために `x` に加算されます。
 
-### 入力側の Token-2022
+### インプット側の Token-2022
 
-入力ミントに転送手数料エクステンションがある場合、**ミント** がユーザー → バルトへの転送時に手数料を差し引きます。そのためバルトが実際に受け取るのは `amount_in − transfer_fee_in` です。CPMM プログラムは以下を計算します：
+インプットミントに転送手数料エクステンションがある場合、**ミント**がユーザー → ボルトへの転送時に手数料を差し引きます。そのため、ボルトが実際に受け取るのは `amount_in − transfer_fee_in` です。CPMM プログラムは以下を計算します：
 
 ```
 amount_actually_received = amount_in − transfer_fee_in(amount_in)
@@ -82,11 +103,11 @@ trade_fee                = ceil(amount_actually_received * trade_fee_rate / FEE_
 amount_in_after_trade_fee = amount_actually_received − trade_fee
 ```
 
-そして `amount_in_after_trade_fee` を使って曲線を計算します。これが重要なのは、**曲線価格はユーザーの表面上の金額ではなく、バルトに実際に入った純額に基づいて計算される** からです。
+そして `amount_in_after_trade_fee` に対してカーブを実行します。**カーブ価格はボルトに実際に着地した正味金額に基づいて計算され**、ユーザーの表示上の金額ではないため、これは重要です。
 
-### 出力側の Token-2022
+### アウトプット側の Token-2022
 
-出力ミントに転送手数料がある場合、プールはバルトからユーザーに `amount_out` を送ります。**ミント** は転送時に手数料を徴収するため、ユーザーが受け取るのは `amount_out − transfer_fee_out(amount_out)` になります。プログラムは通常どおり曲線から `amount_out` を計算しますが、クォートを表示する際にプールの「バルト送信」数値をユーザーの「受取」数値に変換するのはインテグレーターの責任です。
+アウトプットミントに転送手数料がある場合、プールはボルトからユーザーへ `amount_out` を送ります。**ミント**がその後手数料を差し引くため、ユーザーが受け取るのは `amount_out − transfer_fee_out(amount_out)` です。プログラムは通常どおりカーブから `amount_out` を計算しますが、見積もりを表示する際にプールの「ボルト送出」数値をユーザーの「受取」数値に変換するのはインテグレーターの責任です。
 
 ### スリッページチェック
 
@@ -96,37 +117,37 @@ amount_in_after_trade_fee = amount_actually_received − trade_fee
 require(amount_out >= minimum_amount_out, "AmountSpecifiedLessThanMinimum")
 ```
 
-出力ミントに転送手数料が課される場合、SDK は `minimum_amount_out` を設定する前に転送手数料を適用するため、スリッページ定数はバルトが送信する額ではなく、ユーザーが実際に受け取る額で表されます。
+アウトプットミントに転送手数料がかかる場合、SDK は `minimum_amount_out` を設定する**前**に転送手数料を適用し、スリッページ定数がボルトの送出額ではなくユーザーが実際に受け取る額で表されるようにします。
 
-## SwapBaseOutput（出力額確定）
+## SwapBaseOutput（アウトプット確定）
 
-「ユーザーが出力ミントの `amount_out` を正確に受け取り、入力ミントの最大 `maximum_amount_in` を支払う意思がある。」
+「ユーザーはアウトプットミントの `amount_out` を正確に受け取り、インプットミントの最大 `maximum_amount_in` を支払う意思があります。」
 
-曲線を `Δx_net` について逆算すると：
+カーブを `Δx_net` について逆算すると：
 
 $$
 \Delta x_{\text{net}} = \left\lceil \frac{x \cdot \text{amount\_out}}{y - \text{amount\_out}} \right\rceil
 $$
 
-切り上げが重要です — 整数切り捨て後も `k' ≥ k` を保証します。次に：
+切り上げが重要です — 整数の切り捨て後も `k' ≥ k` を保証します。その後：
 
 ```
-// Work backwards from the net in to the gross in.
-// fee is applied on the gross, so:
+// 正味インプットからグロスインプットへ逆算します。
+// 手数料はグロスに適用されるため：
 //   net = gross − ceil(gross * rate / D)
 //       ≈ gross * (D − rate) / D
-// inverting with ceiling in the right places:
+// 適切な箇所で切り上げを使って逆算：
 gross_needed = ceil(Δx_net * D / (D − trade_fee_rate))
 ```
 
-Token-2022 入力の場合は以下でラップします：
+Token-2022 インプットの場合、次でラップします：
 
 ```
 gross_needed_before_mint_fee
   = inflate_for_transfer_fee(gross_needed, input_mint)
 ```
 
-これにより、ミントの転送手数料控除後もプールが `gross_needed` を受け取れるよう、ユーザーが十分な金額を支払います。
+これにより、ミントの転送手数料控除後もプールが `gross_needed` を受け取れるよう、ユーザーが十分な金額を支払うことが保証されます。
 
 ### スリッページチェック
 
@@ -136,19 +157,20 @@ require(gross_needed_before_mint_fee <= maximum_amount_in, "AmountSpecifiedExcee
 
 ## 計算例
 
-プール状態（Token-2022 を無視）：
+Token-2022 を無視したプール状態：
 
-- `x = 1_000_000_000_000`（token0 の 1,000,000.000000、小数点以下 6 桁）
-- `y = 2_000_000_000_000`（token1 の 2,000,000.000000、小数点以下 6 桁）
-- `AmmConfig`: `trade_fee_rate = 2500`、`protocol_fee_rate = 120_000`、`fund_fee_rate = 40_000`、`creator_fee_rate = 0`
+- `x = 1_000_000_000_000`（token0、6デシマルで 1,000,000.000000）
+- `y = 2_000_000_000_000`（token1、6デシマルで 2,000,000.000000）
+- `AmmConfig`：`trade_fee_rate = 2500`、`protocol_fee_rate = 120_000`、`fund_fee_rate = 40_000`、`creator_fee_rate = 0`
 
-ユーザー：`SwapBaseInput`、`amount_in = 1_000_000_000`（token0 の 1,000.000000）。
+ユーザー：`amount_in = 1_000_000_000`（token0 で 1,000.000000）で `SwapBaseInput`。クリエイター手数料は無効（`enable_creator_fee = false`）。
 
 ```
 trade_fee                = ceil(1_000_000_000 * 2500 / 1_000_000)       = 2_500_000
   protocol_fee           = floor(2_500_000 * 120_000 / 1_000_000)       = 300_000
   fund_fee               = floor(2_500_000 *  40_000 / 1_000_000)       = 100_000
-  lp_fee                 = 2_500_000 − 300_000 − 100_000 − 0            = 2_100_000
+  lp_fee                 = 2_500_000 − 300_000 − 100_000                 = 2_100_000
+creator_fee              = 0                                              // 無効
 
 amount_in_after_trade_fee = 1_000_000_000 − 2_500_000                    = 997_500_000
 
@@ -161,8 +183,8 @@ amount_out = y − (x * y) / (x + Δx_net)
 new_vault0_raw   = x + amount_in                                        = 1_001_000_000_000
 new_vault1       = y − amount_out                                       ≈ 1_998_004_984_991
 
-// Of the 1_000_000_000 received in vault0, 400_000 is "accrued fee"
-// (protocol + fund) that the curve should exclude:
+// vault0 に受け取った 1_000_000_000 のうち、400_000 はカーブが除外すべき
+// 「未回収手数料」（protocol + fund）です：
 curve_x          = new_vault0_raw − (protocol_fees_token0 + fund_fees_token0)
                  = 1_001_000_000_000 − 400_000
                  = 1_000_999_600_000
@@ -170,11 +192,13 @@ curve_x          = new_vault0_raw − (protocol_fees_token0 + fund_fees_token0)
 k' = curve_x * new_vault1 ≈ 2.000_002_501_E24  ≥  k = 2.0E24   ✓
 ```
 
-入力ミントに 1% の Token-2022 転送手数料がある場合、バルトは `1_000_000_000` ではなく `990_000_000` トークンを受け取り、以降のすべての計算はその純額を使用します。
+同じプールで `enable_creator_fee = true`、`creator_fee_rate = 1000`（0.10%）がインプット側に有効な場合、プログラムは `total_input_fee = ceil(1_000_000_000 * 3500 / 1_000_000) = 3_500_000` を課金し、`creator_fee = 1_000_000`、`trade_fee = 2_500_000` に分割します。`trade_fee` に対するプロトコル/ファンド/LP の演算は上記の例と変わりません — クリエイター手数料は独自のバケットであり、プロトコルおよびファンドバケットと同様に `creator_fees_token0` に積み立てられ、`curve_x` から除外されます。
 
-## 観測更新ルール
+インプットミントに 1% の Token-2022 転送手数料がある場合、ボルトは `1_000_000_000` ではなく `990_000_000` トークンを受け取り、その後のすべての計算でその正味金額が使用されます。
 
-スワップごとに、プログラムはリングバッファに新しい観測をプッシュするかどうかを評価します：
+## オブザベーション更新ルール
+
+すべてのスワップ時に、プログラムはリングバッファに新しいオブザベーションをプッシュするかどうかを評価します：
 
 ```
 let since_last = now − observations[head].block_timestamp;
@@ -193,42 +217,42 @@ if since_last >= MIN_OBSERVATION_INTERVAL {
 }
 ```
 
-2 つの特性：
+2つの特性：
 
-- **スポット価格ではなく累積価格。** 単一の観測は価格ではありません。時刻 `t0` から `t1` までの TWAP を取得するには、各端に最も近い観測を読み取り、`(cumulative(t1) − cumulative(t0)) / (t1 − t0)` を計算します。
-- **サンプルはレート制限される。** 同じスロット内の連続したスワップは 1 つの観測を共有することがあります。スワップ直後に観測を読み取ると、1 スロット古く見える場合がありますが、これは正常です。
+- **スポット価格ではなく累積価格。** 単一のオブザベーションは価格ではありません。時刻 `t0` から `t1` の TWAP を取得するには、各端に最も近いオブザベーションを読み取り、`(cumulative(t1) − cumulative(t0)) / (t1 − t0)` を計算します。
+- **サンプルはレートが制限されています。** 同じスロット内の連続するスワップは1つのオブザベーションを共有する場合があります。スワップ直後にオブザベーションを読み取ると、1スロット古く見える場合がありますが、これは正常です。
 
 詳細は [`products/clmm/accounts`](/ja/products/clmm/accounts) を参照してください。
 
-## 曲線上の手数料
+## カーブ上の手数料
 
-これは微妙な点であり、強調する価値があります。曲線の計算は **正味** のバルト残高に対して行われます — つまり、生の SPL 残高から累積済みプロトコル/ファンド/クリエイター手数料を差し引いた値です。具体的には：
+これは微妙な点であり、明確にする価値があります。カーブの演算は**正味**ボルト残高、つまり生の SPL 残高から未回収のプロトコル、ファンド、クリエイター手数料を引いた値に対して機能します（3つはすべて独立したバケットです — [`products/cpmm/fees`](/ja/products/cpmm/fees)を参照）。具体的なイメージ：
 
 ```
-raw_vault_balance   = what an RPC getTokenAccountBalance returns
-accrued_fees        = protocol_fees_token{0,1} + fund_fees_token{0,1} + creator_fees
+raw_vault_balance   = RPC getTokenAccountBalance が返す値
+accrued_fees        = protocol_fees_token{0,1} + fund_fees_token{0,1} + creator_fees_token{0,1}
 curve_balance       = raw_vault_balance − accrued_fees
 invariant           = curve_balance0 * curve_balance1
 ```
 
 インテグレーターへの影響：
 
-- **生の残高からクォートしないでください。** 最初に累積手数料フィールドを差し引くか、`SwapBaseInput` をシミュレーションとして呼び出してその戻り値を使用してください。
-- **`CollectProtocolFee` はバルトからトークンを移動させます。** 回収後、`raw_vault_balance` は減少しますが `curve_balance` は変わらず、プールの価格は動きません。これは意図的な設計です。
+- **生の残高から見積もりを出さないこと。** まず未回収手数料フィールドを差し引くか、シミュレーションとして `SwapBaseInput` を呼び出してその戻り値を使用してください。
+- **`CollectProtocolFee` はボルトからトークンを移動させます。** 回収後、`raw_vault_balance` は減少しますが `curve_balance` は変わりません。プールの価格は動きません。これは意図的な設計です。
 
 ## 精度とオーバーフロー
 
-- すべての曲線演算は `x * y` のオーバーフローを防ぐために `u128` 中間値を使用します。
-- 除算はゼロ方向に丸められますが、`SwapBaseOutput` の `Δx_net` は切り上げ、手数料計算は `trade_fee` で切り上げ、サブ分割で切り捨てとなります。これらの丸め方向は、整数切り捨てによって不変式が減少しないように選ばれています。
-- 極端なバルト比率（数十億対 1）のプールでは、小さな取引で精度の床に当たる場合があります。その場合、プログラムは `ZeroTradingTokens` を返します。[`reference/error-codes`](/ja/reference/error-codes) を参照してください。
+- すべてのカーブ演算は `u128` 中間値を使用して `x * y` のオーバーフローを防ぎます。
+- 除算はゼロ方向に丸められますが、例外として `SwapBaseOutput` の `Δx_net` は切り上げ、手数料計算では `trade_fee` を切り上げ、サブ分割では切り捨てます。これらの丸め方向は、整数の切り捨てによって不変条件が減少しないように選択されています。
+- 極端なボルト比率（数十億：1）を持つプールでは、小さなトレードで精度の下限に達する場合があります。その場合、プログラムは `ZeroTradingTokens` を返します。[`reference/error-codes`](/ja/reference/error-codes)を参照してください。
 
 ## 次のステップ
 
 - [`products/cpmm/fees`](/ja/products/cpmm/fees) — 完全な手数料ティアと回収のセマンティクス。
-- [`products/cpmm/instructions`](/ja/products/cpmm/instructions) — この数学を呼び出す指示。
-- [`algorithms/constant-product`](/ja/algorithms/constant-product) — AMM v4 と CPMM で共通する `x · y = k` の導出とエッジケース。
+- [`products/cpmm/instructions`](/ja/products/cpmm/instructions) — この数学を呼び出す命令。
+- [`algorithms/constant-product`](/ja/algorithms/constant-product) — AMM v4 と CPMM で共有される `x · y = k` の導出とエッジケース。
 
-参考資料：
+出典：
 
 - [`raydium-io/raydium-cp-swap` — `states/curve.rs` のスワップ数学](https://github.com/raydium-io/raydium-cp-swap)
-- [`security/audits`](/ja/security/audits) にリンクされた Raydium 監査レポート
+- [`security/audits`](/ja/security/audits) にリンクされている Raydium 監査レポート

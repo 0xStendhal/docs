@@ -1,6 +1,6 @@
 ---
 title: "Démos de code AMM v4"
-description: "Exemples TypeScript pour effectuer des swaps et fournir de la liquidité à un pool AMM v4 existant. La création d'un nouveau pool est hors périmètre — utilisez CPMM à la place."
+description: "Exemples TypeScript pour effectuer des swaps et fournir de la liquidité à un pool AMM v4 existant. La création de nouveaux pools est hors périmètre — utilisez CPMM à la place."
 ---
 
 <Info>
@@ -10,14 +10,16 @@ description: "Exemples TypeScript pour effectuer des swaps et fournir de la liqu
 </Info>
 
 <Info>
-  **Bannière de version.** Toutes les démos ciblent `@raydium-io/raydium-sdk-v2@0.2.41-alpha` sur Solana mainnet-beta, vérifiées en 2026-04. ID de programme : `675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8` (voir [`reference/program-addresses`](/fr/reference/program-addresses)).
+  **Bannière de version.** Toutes les démos ciblent `@raydium-io/raydium-sdk-v2@0.2.41-alpha` sur Solana mainnet-beta, vérifié en 2026-04. ID de programme : `675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8` (voir [`reference/program-addresses`](/fr/reference/program-addresses)).
 </Info>
 
 <Info>
-  **La création d'un nouveau pool n'est pas présentée ici.** L'interface Raydium ne propose plus la création de pool AMM v4 — les nouvelles paires utilisent par défaut [CPMM](/fr/products/cpmm/code-demos). Le programme AMM v4 lui-même accepte toujours `Initialize2` on-chain ; ce n'est simplement pas la voie recommandée. Les démos ci-dessous couvrent les opérations sur des pools actifs dont tout intégrateur a encore besoin : swap, dépôt, retrait.
+  **La création de nouveaux pools n'est pas présentée ici.** L'interface Raydium ne propose plus la création de pools AMM v4 — les nouvelles paires sont par défaut sur [CPMM](/fr/products/cpmm/code-demos). Le programme AMM v4 accepte toujours `Initialize2` on-chain ; ce n'est simplement pas le chemin recommandé. Les démos ci-dessous couvrent les opérations sur pools actifs dont tout intégrateur a encore besoin : swap, dépôt, retrait.
 </Info>
 
 ## Configuration
+
+Chaque démo de cette page correspond à un fichier dans [`raydium-sdk-V2-demo/src/amm`](https://github.com/raydium-io/raydium-sdk-V2-demo/tree/master/src/amm) ; le lien GitHub figure à côté de chaque section. L'initialisation suit le [`config.ts.template`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template) du dépôt de démo :
 
 ```ts
 import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
@@ -28,10 +30,19 @@ const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-
 const owner = Keypair.fromSecretKey(
   new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
 );
-const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
+});
+export const txVersion = TxVersion.V0;
 ```
 
-## Récupérer un pool par son identifiant
+## Récupérer un pool par identifiant
+
+Source : [`src/amm/fetchRpcPoolInfo.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/amm/fetchRpcPoolInfo.ts)
 
 ```ts
 import { PublicKey } from "@solana/web3.js";
@@ -48,9 +59,11 @@ console.log("Version:", poolInfo.version);       // 4 for AMM v4
 console.log("Market:", poolKeys.marketId.toBase58());
 ```
 
-`poolKeys` est la structure consommée par les constructeurs d'instructions. Elle contient tous les comptes AMM v4 et OpenBook dans l'ordre attendu par le programme.
+`poolKeys` est la structure que les constructeurs d'instructions consomment. Elle contient tous les comptes AMM v4 et OpenBook dans l'ordre attendu par le programme.
 
 ## Swap (base-in)
+
+Source : [`src/amm/swap.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/amm/swap.ts)
 
 ```ts
 import BN from "bn.js";
@@ -81,9 +94,11 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Swap tx:", txId);
 ```
 
-Le SDK ajoute automatiquement tous les comptes OpenBook. Ne tentez pas de les substituer manuellement — le programme valide chaque slot.
+Le SDK ajoute automatiquement tous les comptes OpenBook. N'essayez pas de les substituer manuellement — le programme valide chaque emplacement.
 
 ## Swap (base-out)
+
+Source : [`src/amm/swapBaseOut.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/amm/swapBaseOut.ts)
 
 ```ts
 const amountOut = new BN(1_000_000_000);       // 1 SOL (9-decimal base)
@@ -112,6 +127,8 @@ await execute({ sendAndConfirm: true });
 
 ## Ajouter de la liquidité
 
+Source : [`src/amm/addLiquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/amm/addLiquidity.ts)
+
 ```ts
 const amountA = new BN(100_000_000);           // 0.1 SOL
 
@@ -134,9 +151,11 @@ const { execute } = await raydium.liquidity.addLiquidity({
 await execute({ sendAndConfirm: true });
 ```
 
-`fixedSide: "a"` indique au SDK que vous avez fourni l'exact `amountInA` et que `amountInB` doit être au maximum `maxAnotherAmount`. La liquidité on-book du pool est réglée avant le calcul au prorata, de sorte que le ratio de dépôt correspond aux réserves les plus récentes.
+`fixedSide: "a"` indique au SDK que vous avez fourni le montant exact `amountInA` et que `amountInB` doit être au maximum `maxAnotherAmount`. La liquidité en carnet du pool est réglée avant le calcul au prorata, de sorte que le ratio de dépôt correspond aux réserves les plus récentes.
 
 ## Retirer de la liquidité
+
+Source : [`src/amm/withdrawLiquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/amm/withdrawLiquidity.ts)
 
 ```ts
 const lpAmount = new BN(50_000);               // LP to burn
@@ -153,11 +172,11 @@ const { execute } = await raydium.liquidity.removeLiquidity({
 await execute({ sendAndConfirm: true });
 ```
 
-Les minimums de slippage protègent contre une évolution de l'état du pool entre votre pré-cotation et le moment d'exécution.
+Les montants minimaux protègent contre un changement d'état du pool entre votre pré-cotation et le moment d'exécution.
 
-## Réglage des compute units / frais de priorité
+## Réglage des unités de calcul / frais de priorité
 
-Les swaps AMM v4 sont coûteux en compute car chaque instruction valide l'intégralité de l'état OpenBook. Un swap typique utilise entre 180k et 250k CU selon le nombre d'ordres ouverts à régler en cours de route. Transmettez toujours une limite de compute units :
+Les swaps AMM v4 sont lourds en calcul car chaque instruction valide l'intégralité de l'état OpenBook. Un swap typique utilise entre 180k et 250k CU selon le nombre d'ordres ouverts à régler en cours de route. Passez toujours une limite d'unités de calcul :
 
 ```ts
 import { ComputeBudgetProgram } from "@solana/web3.js";
@@ -175,7 +194,7 @@ Si vous omettez `computeBudgetConfig`, le SDK peut quand même utiliser sa propr
 
 ## CPI Rust direct
 
-Si vous devez effectuer un CPI vers AMM v4 depuis votre propre programme Anchor, vous devrez modéliser la liste de comptes de `SwapBaseIn` verbatim. Voici une esquisse minimale :
+Si vous devez effectuer un CPI vers AMM v4 depuis votre propre programme Anchor, vous devrez modéliser verbatim la liste de comptes de `SwapBaseIn`. Voici une esquisse minimale :
 
 ```rust
 use anchor_lang::prelude::*;
@@ -266,10 +285,10 @@ AMM v4 ne fournit pas de crate Anchor pour le CPI. L'esquisse ci-dessus utilise 
 
 ## Pièges courants
 
-- **Compte OpenBook manquant.** Les 8 comptes côté OpenBook sont requis sur chaque swap, dépôt et retrait ; le SDK gère cela, mais les instructions construites manuellement souvent pas.
-- **Lecture des soldes bruts des vaults.** Ne reflète pas les montants séquestrés on-book ni les PnL accumulés. Utilisez la cotation du SDK ou `api-v3.raydium.io/pools/info/ids`.
-- **File d'événements OpenBook pleine.** Un pool peut rejeter des swaps avec `SerumOrderError` lorsque la file d'événements de son marché doit être traitée (cranking). Le cranking est sans permission (`MonitorStep` sur les comptes OpenBook du marché).
-- **Mints Token-2022.** Non supportés. Un pool AMM v4 ne peut pas être créé avec un mint Token-2022 ; toute paire Token-2022 doit être sur CPMM ou CLMM.
+- **Compte OpenBook manquant.** Les 8 comptes côté OpenBook sont requis sur chaque swap, dépôt et retrait ; le SDK gère cela, les instructions construites à la main souvent non.
+- **Lecture des soldes bruts des vaults.** Ne reflète pas les montants en séquestre dans le carnet ni les PnL accumulés. Utilisez la cotation du SDK ou `api-v3.raydium.io/pools/info/ids`.
+- **File d'événements OpenBook pleine.** Un pool peut rejeter des swaps avec `SerumOrderError` lorsque la file d'événements de son marché a besoin d'être traitée (cranking). Le cranking est sans permission (`MonitorStep` sur les comptes OpenBook du marché).
+- **Mints Token-2022.** Non supporté. Un pool AMM v4 ne peut pas être créé avec un mint Token-2022 ; toute paire Token-2022 doit être sur CPMM ou CLMM.
 
 ## Prochaines étapes
 
@@ -280,4 +299,4 @@ AMM v4 ne fournit pas de crate Anchor pour le CPI. L'esquisse ci-dessus utilise 
 Sources :
 
 - [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2)
-- [Programme Raydium AMM](https://github.com/raydium-io/raydium-amm)
+- [Raydium AMM program](https://github.com/raydium-io/raydium-amm)

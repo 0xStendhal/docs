@@ -1,6 +1,6 @@
 ---
-title: "CPMM 費用"
-description: "CPMM 如何將交易費用分配給 LP、協議國庫、基金多簽，以及（可選）流動池創建者——誰收取什麼、何時收取。"
+title: "CPMM 手續費"
+description: "CPMM 如何收取交易手續費與獨立的創作者費用、如何將交易手續費分配給 LP、協議國庫與基金多簽，以及各方在何時收取什麼費用。"
 ---
 
 <Info>
@@ -9,92 +9,132 @@ description: "CPMM 如何將交易費用分配給 LP、協議國庫、基金多�
   [查看英文版 →](/products/cpmm/fees)
 </Info>
 
-## 四種費用等級
+## 兩項獨立費用，四個目的地
 
-CPMM 交易費用從用戶的輸入金額中扣取，並分配至最多四個目的地：
+CPMM 對每筆 swap 徵收**兩項費率獨立的費用**：
 
-1. **LP 費用** — 保留在 vault 中並增加 `k`。通過銷毀 LP 代幣隱式領取。
-2. **協議費用** — 計入 `PoolState.protocol_fees_token*` 計數器；由 `protocol_owner` 簽名者透過 `CollectProtocolFee` 提取。
-3. **基金費用** — 計入 `PoolState.fund_fees_token*`；由 `fund_owner` 簽名者透過 `CollectFundFee` 提取。
-4. **創建者費用**（可選）— 按流動池計入；由流動池創建者透過 `CollectCreatorFee` 提取。僅在流動池初始化時設置了非零創建者費率的情況下才有效。
+1. **交易手續費** — 依 `AmmConfig.trade_fee_rate` 收取，分配至三個目的地：
+   - **LP 份額** — 留在 vault 中並增加 `k`。透過燃燒 LP tokens 隱式領取。
+   - **協議份額** — 累積至 `PoolState.protocol_fees_token*`；由 `protocol_owner` 透過 `CollectProtocolFee` 提取。
+   - **基金份額** — 累積至 `PoolState.fund_fees_token*`；由 `fund_owner` 透過 `CollectFundFee` 提取。
+2. **創作者費用**（可選，按池設定）— 依 `AmmConfig.creator_fee_rate` **獨立於**交易手續費收取，累積至 `PoolState.creator_fees_token*`，由 `pool_state.pool_creator` 透過 `CollectCreatorFee` 提取。僅在建立池時設定 `enable_creator_fee = true` 時啟用。
 
-四種費用中的三種（LP、協議、基金）由流動池的 `AmmConfig` 管理。創建者費率存儲在 `PoolState` 本身，並在流動池創建時固定。
+創作者費用**並非**交易手續費的一部分。在對 swap 輸入收費時，兩個費率相加，但各自維持獨立的資金桶——協議和基金份額始終僅從 `trade_fee` 衍生，而非 `creator_fee`。若一個池的 `creator_fee_rate = 1000`（0.10%）且 `trade_fee_rate = 2500`（0.25%），在創作者費用收取於輸入側的 swap 中，合計向輸入收取 0.35%，其中創作者保留 0.10%，交易手續費資金桶獲得 0.25%。
+
+交易費率（`trade_fee_rate`、`protocol_fee_rate`、`fund_fee_rate`）和 `creator_fee_rate` 均存放於 `AmmConfig`。每個池的 `enable_creator_fee` 標誌和 `creator_fee_on` 模式（創作者費用從哪一側收取）存放於 `PoolState`。詳見 [`products/cpmm/accounts`](/zh-Hant/products/cpmm/accounts)。
 
 ## 費率與單位
 
-所有四種費率均為 `u64`，以 `1 / FEE_RATE_DENOMINATOR` 為單位，其中 `FEE_RATE_DENOMINATOR = 1_000_000`。
+所有費率均為 `u64`，單位為 `1 / FEE_RATE_DENOMINATOR`，其中 `FEE_RATE_DENOMINATOR = 1_000_000`。
 
-- **`trade_fee_rate`** 是**交易量**的分數。`2500` ⇒ 用戶輸入的 0.25%。
-- **`protocol_fee_rate`**、**`fund_fee_rate`**、**`creator_fee_rate`** 是**交易費用**的分數，而非交易量的分數。`120_000` ⇒ 交易費用的 12%。
+- **`trade_fee_rate`** 是**swap 量**的一個比例。`2500` ⇒ 相關側（輸入或輸出，取決於 `creator_fee_on`——詳見下方「費用從哪一側收取」）的 0.25%。
+- **`creator_fee_rate`** 是**swap 量**的一個比例，與交易手續費**分開**收取。`1000` ⇒ 相關側的 0.10%。
+- **`protocol_fee_rate`** 和 **`fund_fee_rate`** 是**交易手續費**的比例，而非交易量的比例。`120_000` ⇒ 交易手續費的 12%。
 
-主網上 `AmmConfig[index=0]`（「標準」0.25% 流動池）的默認參數，供參考：
+主網 `AmmConfig[index=0]`（「標準」0.25% 池）的預設參數，供參考：
 
 | 欄位 | 數值 | 實際百分比 |
-|-------|-------|-------------------|
-| `trade_fee_rate` | `2500` | 交易量的 0.25% |
-| `protocol_fee_rate` | `120000` | 交易費用的 12% ≈ **交易量的 0.030%** |
-| `fund_fee_rate` | `40000` | 交易費用的 4% ≈ **交易量的 0.010%** |
-| `creator_fee_rate` | `0`（默認） | 0% |
-| → LP 費用實際 | | **交易量的 0.210%** |
+|------|------|-----------|
+| `trade_fee_rate` | `2500` | 交易量的 0.25%（交易手續費資金桶） |
+| `protocol_fee_rate` | `120000` | 交易手續費的 12% ≈ **交易量的 0.030%** |
+| `fund_fee_rate` | `40000` | 交易手續費的 4% ≈ **交易量的 0.010%** |
+| `creator_fee_rate` | `0`（預設） | 0%（獨立資金桶） |
+| → LP 份額實際 | | **交易量的 0.210%** |
 
-因此，對 `AmmConfig[0]` 進行 \$1,000 的 swap：總交易費用 \$2.50，其中 \$2.10 歸 LP，\$0.30 歸協議，\$0.10 歸基金，\$0 歸創建者。
+因此，對 `AmmConfig[0]` 且 `enable_creator_fee = false` 的 \$1,000 swap：總交易手續費 \$2.50，其中 \$2.10 留給 LP，\$0.30 給協議，\$0.10 給基金。創作者資金桶為 0，因為創作者費用已停用。
 
-請透過 `GET https://api-v3.raydium.io/main/cpmm-config` 確認當前主網數值——費率可由管理員更改，應即時讀取而非硬編碼。
+若同一池設有 `enable_creator_fee = true` 且 `creator_fee_rate = 1000`（0.10%），用戶額外向創作者資金桶支付 \$1.00——從 `creator_fee_on` 設定的同一側收取——合計手續費為 \$3.50。交易手續費資金桶及其協議/基金分配不受影響。
 
-## 分配計算（程式碼）
+請對照 `GET https://api-v3.raydium.io/main/cpmm-config` 確認當前主網數值——費率可由管理員修改，應即時讀取而非硬編碼。
+
+## 分配邏輯（程式碼）
 
 ```rust
-// From raydium-cp-swap/programs/cp-swap/src/states/curve.rs, paraphrased:
+// Paraphrased from raydium-cp-swap/programs/cp-swap/src/curve/{calculator,fees}.rs.
+// The actual code branches on `is_creator_fee_on_input`; both branches preserve the
+// invariant that creator_fee is its own rate, never a slice of trade_fee.
 
 const FEE_RATE_DENOMINATOR_VALUE: u64 = 1_000_000;
 
 pub struct FeeBreakdown {
-    pub amount_in_after_fee: u64,
-    pub trade_fee:     u64,
-    pub protocol_fee:  u64,
-    pub fund_fee:      u64,
-    pub creator_fee:   u64,
+    pub amount_in_after_fees: u64,    // input minus all fees taken on the input side
+    pub amount_out_after_fees: u64,   // output minus any creator fee taken on the output side
+    pub trade_fee:    u64,            // → split into LP / protocol / fund buckets below
+    pub protocol_fee: u64,            // share of trade_fee
+    pub fund_fee:     u64,            // share of trade_fee
+    pub creator_fee:  u64,            // independent bucket (input or output side)
 }
 
-fn take_fee(
-    amount: u64,
+fn take_fees_on_input(
+    amount_in: u64,
     trade_rate: u64,
+    creator_rate: u64,
     protocol_rate: u64,
     fund_rate: u64,
-    creator_rate: u64,
-) -> FeeBreakdown {
-    let trade_fee =
-        ((amount as u128) * (trade_rate as u128))
-            .div_ceil(FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+) -> (u64 /* trade_fee */, u64 /* creator_fee */, u64 /* amount_in_after_fees */) {
+    // The two rates are added so we round once on the combined fee, then split
+    // proportionally — this is purely a rounding/efficiency trick. The split
+    // honours the rates exactly: creator_fee/trade_fee == creator_rate/trade_rate.
+    let total_fee = ((amount_in as u128) * ((trade_rate + creator_rate) as u128))
+        .div_ceil(FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
 
+    let creator_fee = ((total_fee as u128) * (creator_rate as u128)
+                       / ((trade_rate + creator_rate) as u128)) as u64;
+    let trade_fee   = total_fee - creator_fee;
+
+    (trade_fee, creator_fee, amount_in - total_fee)
+}
+
+fn take_creator_fee_on_output(amount_out_swapped: u64, creator_rate: u64) -> (u64, u64) {
+    // When creator_fee_on routes the creator fee to the output side,
+    // trade_fee is taken on input as a single rate, and creator_fee
+    // is computed against the curve output.
+    let creator_fee = ((amount_out_swapped as u128) * (creator_rate as u128))
+        .div_ceil(FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+    (amount_out_swapped - creator_fee, creator_fee)
+}
+
+fn split_trade_fee(
+    trade_fee: u64,
+    protocol_rate: u64,
+    fund_rate: u64,
+) -> (u64 /* protocol_fee */, u64 /* fund_fee */) {
     let protocol_fee = (trade_fee as u128 * protocol_rate as u128
                         / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
     let fund_fee     = (trade_fee as u128 * fund_rate as u128
                         / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
-    let creator_fee  = (trade_fee as u128 * creator_rate as u128
-                        / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
-
-    FeeBreakdown {
-        amount_in_after_fee: amount - trade_fee,
-        trade_fee,
-        protocol_fee,
-        fund_fee,
-        creator_fee,
-    }
+    (protocol_fee, fund_fee)
 }
 ```
 
-注意：
+注意事項：
 
-- `trade_fee` 採**無條件進位**，確保流動池不會收費不足。
-- 子分配採**無條件捨去**，確保其總和不超過交易費用（餘額歸 LP 份額）。
-- `lp_fee = trade_fee − protocol_fee − fund_fee − creator_fee` 是隱式的——它是留在曲線中的交易費用部分。
+- 輸入側的總費用**向上取整**，確保池不會少收。
+- `trade_fee` 的子分配（協議、基金）**向下取整**，使其總和不超過 `trade_fee`；餘額為 LP 份額。
+- `lp_share = trade_fee − protocol_fee − fund_fee`（此處**不**減去 `creator_fee`，因為它是獨立資金桶）。
+- 創作者費用依 `PoolState.creator_fee_on` 從輸入或輸出側收取（見下一節）。費率兩種情況下均不變。
 
-## 「已計入」費用與曲線的互動
+## 費用從哪一側收取
 
-一個重要細節：**協議、基金和創建者的交易費用在物理上仍保存於 vault 中**，直到各自的 `Collect*` 指令被調用。但它們被排除在曲線對 vault 餘額的計算之外。
+CPMM 有一個每池的 `creator_fee_on` 設定（`BothToken` / `OnlyToken0` / `OnlyToken1`），決定創作者費用從給定 swap 的**輸入**側還是**輸出**側收取。執行時輔助函式 `is_creator_fee_on_input(direction)` 將其折疊為每次 swap 的布林值：
 
-一次 swap 後的具體情況：
+| `creator_fee_on` | Swap `0 → 1` | Swap `1 → 0` |
+|------------------|--------------|--------------|
+| `BothToken` (`0`) | 輸入側 | 輸入側 |
+| `OnlyToken0` (`1`) | 輸入側 | 輸出側 |
+| `OnlyToken1` (`2`) | 輸出側 | 輸入側 |
+
+當創作者費用在**輸入**側時，交易手續費和創作者費用均在曲線運算前從 `amount_in` 扣除。報價計算：從輸入中扣除合計 `trade_rate + creator_rate`。
+
+當創作者費用在**輸出**側時，僅交易手續費從 `amount_in` 扣除；曲線產生未扣費的輸出，然後從該輸出扣除創作者費用。報價計算：從輸入扣除 `trade_rate`；從輸出扣除 `creator_rate`。
+
+交易手續費本身始終從輸入側收取（標準的 Uniswap-V2 模式）。只有創作者費用可以落在輸出側。
+
+## 「已累積」費用如何與曲線互動
+
+一個重要的細節：**協議、基金和創作者費用在呼叫各自的 `Collect*` 指令之前，實際仍存放在 vault 中**。但它們被排除在曲線對 vault 餘額的視角之外。
+
+一次 swap 後的具體示意：
 
 ```
 raw_vault_0_balance = getTokenAccountBalance(vault_0).amount
@@ -106,63 +146,64 @@ curve_x = raw_vault_0_balance − (protocol_fees_token0
                                   + creator_fees_token0)
 ```
 
-程序使用 `curve_x`（以及類似的 `curve_y`）來執行 `k' ≥ k`。這就是非 LP 費用在**不**膨脹 LP 份額的情況下到達各自目的地的方式。
+程式在執行 `k' ≥ k` 時使用 `curve_x`（及對應的 `curve_y`）。這就是非 LP 費用在**不**膨脹 LP 池份額的情況下到達各目的地的方式。
 
 你在設計時應注意的後果：
 
-- **基於原始餘額進行報價是錯誤的。** 如果你使用 `getTokenAccountBalance` 構建報價器，你將持續高估流動池將執行的價格。請始終扣除已計入的費用，或透過 `SwapBaseInput` / API 進行模擬。
-- **`CollectProtocolFee` 不會移動價格。** 它將代幣從 vault 中移出，同時將 `protocol_fees_token*` 計數器歸零，因此 `curve_x` 和 `curve_y` 不變。
-- **LP 費用不計入計數器。** 它們隱含在 vault 餘額中。LP 對累積 LP 費用的索取權是通過銷毀 LP 代幣（即透過 `Withdraw`）行使的——不存在 `CollectLpFee`。
+- **以原始餘額報價是錯誤的。** 若你基於 `getTokenAccountBalance` 建立報價器，將持續高估池實際成交的價格。請始終減去已累積費用，或透過 `SwapBaseInput` / API 模擬。
+- **`CollectProtocolFee` 不會移動價格。** 它將 tokens 從 vault 移出，**同時**將 `protocol_fees_token*` 計數器歸零，因此 `curve_x` 和 `curve_y` 保持不變。
+- **LP 費用不累積至計數器。** 它們隱含在 vault 餘額中。LP 對累積 LP 費用的權益透過燃燒 LP tokens（即透過 `Withdraw`）行使——不存在 `CollectLpFee`。
 
 ## 與 Token-2022 轉帳費用的互動
 
-Token-2022 轉帳費用由 **mint** 而非 CPMM 應用。它們作用於每次代幣轉帳——swap、存款、提款以及 `Collect*` 提取。CPMM 的交易費用計算是針對**實際進入 vault 的金額**，即扣除輸入 mint 的轉帳費用（如有）後的淨額。
+Token-2022 轉帳費用由 **mint** 套用，而非由 CPMM 套用。它們作用於每次 token 轉帳——swap、存款、提款以及 `Collect*` 提取。CPMM 的交易手續費計算是針對**實際存入 vault 的金額**計算的，即扣除輸入 mint 的轉帳費用後的淨額（如有）。
 
-因此，在最壞情況下，用戶在輸入精確的 swap 中需支付三種不同稅費：
+因此，在輸入精確的 swap 最壞情況下，用戶需支付三項不同稅費：
 
-1. 輸入 mint 對 `amount_in` 收取的轉帳費用（給 mint 的費用授權）。
-2. 流動池對餘額收取的 `trade_fee`（按上述方式分配）。
-3. 輸出 mint 對 `amount_out` 收取的轉帳費用（給 mint 的費用授權）。
+1. 輸入 mint 對 `amount_in` 的轉帳費用（付給 mint 的費用授權方）。
+2. 池對餘額收取的 `trade_fee`（按上述方式分配）。
+3. 輸出 mint 對 `amount_out` 的轉帳費用（付給 mint 的費用授權方）。
 
-SDK 的報價器會計算這三種費用，因此 `minimum_amount_out` 以用戶實際收到的金額為準。如果你自行編寫報價器，請反映這一行為，否則你的 slippage 檢查將系統性地過於寬鬆。
+SDK 的報價器已考慮這三項，因此 `minimum_amount_out` 以用戶實際收到的金額計。若你自行編寫報價器，請模仿該行為，否則你的滑點檢查將系統性地過於寬鬆。
 
-詳細推導請參閱 [`algorithms/token-2022-transfer-fees`](/zh-Hant/algorithms/token-2022-transfer-fees)。
+詳見 [`algorithms/token-2022-transfer-fees`](/zh-Hant/algorithms/token-2022-transfer-fees) 的詳細推導。
 
-## 創建者費用
+## 創作者費用
 
-創建者費用是可選的，且按流動池而非按費用等級設置：
+創作者費用是可選的，按池設定。**費率**存放於 `AmmConfig.creator_fee_rate`；**啟用標誌**和**收費側**（`creator_fee_on`）存放於 `PoolState`：
 
-- **在 `Initialize` 時啟用**，透過指令數據中的標誌設置。費率直接設置在 `PoolState` 上。
-- **受管理員治理上限的約束**（截至撰寫時上限為交易費用的 10%，即 `creator_fee_rate ≤ 100_000`；設置前請對照程序源代碼驗證）。
-- **透過 `CollectCreatorFee` 提取**，由 `PoolState.pool_creator` 簽名。
-- **創建後不支持停用。** 如果創建者希望取消費用，必須永遠將其設置為零；更換簽名者需要管理員遷移。
+- **在建立池時啟用。** `Initialize` 預設設定 `enable_creator_fee = false`；透過 `InitializeWithPermission` 建立的池（用於 LaunchLab 畢業及其他受限路徑）可傳入 `enable_creator_fee = true` 並選擇 `creator_fee_on`。
+- **費率與費用層級共享。** 費率本身為 `AmmConfig.creator_fee_rate`，綁定該配置的所有池共用此值。每個池再決定是否收取（`enable_creator_fee`）以及從哪一側收取（`creator_fee_on`）。當 `enable_creator_fee = false` 時，無論配置值如何，該池的創作者費用實際費率為零（詳見源碼中的 `PoolState::adjust_creator_fee_rate`）。
+- **獨立於交易手續費。** 創作者費用從不減少 LP / 協議 / 基金份額——它有自己的費率，獨立套用，累積在自己的計數器中。
+- **透過 `CollectCreatorFee` 提取**，由 `PoolState.pool_creator` 簽署。
+- **建立後無法重新啟用或重新路由。** 以 `enable_creator_fee = false` 初始化的池永遠不會收取創作者費用；以特定 `creator_fee_on` 初始化的池無法切換側別。
 
-創建者費用是 Raydium「Burn & Earn」模式背後的機制：LP 代幣被鎖定在 [LP Lock](/zh-Hant/reference/program-addresses) 程序下，使創建者無法提取流動性，但仍可無限期地領取 `CollectCreatorFee`。
+創作者費用是 Raydium「Burn & Earn」模式背後的機制：LP tokens 被鎖定在 [LP Lock](/zh-Hant/reference/program-addresses) 程式下，使創作者無法提取流動性，但仍可無限期領取 `CollectCreatorFee`。
 
-## 費用收取操作流程
+## 收費操作流程
 
-| 簽名者 | 指令 | 歸零的來源計數器 | 典型頻率 |
-|--------|-------------|------------------------|-----------------|
+| 簽署者 | 指令 | 歸零的源計數器 | 典型頻率 |
+|--------|------|--------------|---------|
 | `amm_config.protocol_owner` | `CollectProtocolFee` | `protocol_fees_token{0,1}` | 每週或程式化 |
 | `amm_config.fund_owner` | `CollectFundFee` | `fund_fees_token{0,1}` | 每週或程式化 |
-| `pool_state.pool_creator` | `CollectCreatorFee` | 創建者計數器 | 隨時 |
+| `pool_state.pool_creator` | `CollectCreatorFee` | `creator_fees_token{0,1}` | 隨時 |
 
-協議和基金所有者在主網上是 Raydium 多簽；請參閱 [`security/admin-and-multisig`](/zh-Hant/security/admin-and-multisig)。創建者簽名者是運行 `Initialize` 的帳戶。
+協議和基金所有者在主網上為 Raydium 多簽；詳見 [`security/admin-and-multisig`](/zh-Hant/security/admin-and-multisig)。創作者簽署者為執行 `Initialize` 的帳戶。
 
-## 更改費用等級
+## 更改費用層級
 
-管理員可透過 `UpdateAmmConfig` 更改費率（請參閱 [`products/cpmm/instructions`](/zh-Hant/products/cpmm/instructions)）。更改對綁定到該 `AmmConfig` 的每個流動池的**下一次 swap** 生效——不需要遷移，因為流動池每次 swap 時都會載入配置。
+管理員可透過 `UpdateAmmConfig` 修改費率（詳見 [`products/cpmm/instructions`](/zh-Hant/products/cpmm/instructions)）。變更對綁定該 `AmmConfig` 的每個池在**下一次 swap** 時生效——不需要遷移，因為池在每次 swap 時都會載入配置。
 
-管理員無法執行的操作：
+管理員無法做到的事：
 
-- 將流動池從一個 `AmmConfig` 移至另一個。
-- 對已計入的費用進行追溯重新定價。
-- 在沒有 `protocol_owner` / `fund_owner` 簽名者的情況下收取費用。
+- 將一個池從一個 `AmmConfig` 移至另一個。
+- 對已累積的費用追溯重新定價。
+- 在沒有 `protocol_owner` / `fund_owner` 簽署的情況下收取費用。
 
-## 從運行中的流動池讀取費用
+## 從運行中的池讀取費用
 
 ```ts
-// Off-chain: current accrued fees
+// Off-chain: current accrued fees in each bucket
 const pool = await connection.getAccountInfo(poolStatePda);
 const decoded = PoolState.decode(pool.data);
 console.log(
@@ -175,32 +216,47 @@ console.log(
   decoded.fundFeesToken0.toString(),
   decoded.fundFeesToken1.toString(),
 );
+console.log(
+  "Creator accrued:",
+  decoded.creatorFeesToken0.toString(),
+  decoded.creatorFeesToken1.toString(),
+);
 
-// Off-chain: effective rates today
+// Off-chain: effective rates today.
+// trade_fee_rate, creator_fee_rate are fractions of volume (denominator 1e6).
+// protocol_fee_rate, fund_fee_rate are fractions of the *trade fee* (same denominator).
 const config = await fetch("https://api-v3.raydium.io/main/cpmm-config")
   .then((r) => r.json());
 const tier = config.data.find((t) => t.index === decoded.ammConfigIndex);
+
+const tradeFeeOfVolume   = tier.tradeFeeRate / 1_000_000;
+const protocolOfTradeFee = tier.protocolFeeRate / 1_000_000;
+const fundOfTradeFee     = tier.fundFeeRate / 1_000_000;
+const lpOfTradeFee       = 1 - protocolOfTradeFee - fundOfTradeFee;
+
+console.log("LP fee effective:",       (tradeFeeOfVolume * lpOfTradeFee * 100).toFixed(4), "%");
+console.log("Protocol fee effective:", (tradeFeeOfVolume * protocolOfTradeFee * 100).toFixed(4), "%");
+console.log("Fund fee effective:",     (tradeFeeOfVolume * fundOfTradeFee * 100).toFixed(4), "%");
 console.log(
-  "LP effective:",
-  (tier.tradeFeeRate - tier.protocolFeeRate - tier.fundFeeRate) /
-    1_000_000 *
-    100,
-  "%",
+  "Creator fee effective:",
+  decoded.enableCreatorFee
+    ? ((tier.creatorFeeRate / 1_000_000) * 100).toFixed(4) + " %"
+    : "0 % (disabled on this pool)",
 );
 ```
 
 ## 與 CLMM 和 AMM v4 的比較
 
-請參閱 [`reference/fee-comparison`](/zh-Hant/reference/fee-comparison) 以獲取並排比較矩陣。摘要：
+詳見 [`reference/fee-comparison`](/zh-Hant/reference/fee-comparison) 的並排對比矩陣。摘要：
 
-- **AMM v4** 使用固定的 0.25% 交易費用，LP/協議分配比例不同，且無基金費用。
-- **CLMM** 費用按 tick 間距等級設置，按持倉（而非按流動池）計入，並透過 `DecreaseLiquidity` 或 `CollectFees` 領取。
+- **AMM v4** 使用固定 0.25% 交易手續費，LP/協議分配方式不同，且無基金費用。
+- **CLMM** 費用按 tick 間距層級劃分，按倉位（而非按池）累積，並透過 `DecreaseLiquidity` 或 `CollectFees` 領取。
 
 ## 下一步
 
-- [`products/cpmm/math`](/zh-Hant/products/cpmm/math) — 交易費用扣除如何嵌入曲線計算。
-- [`products/cpmm/instructions`](/zh-Hant/products/cpmm/instructions) — `Collect*` 指令帳戶列表。
-- [`algorithms/token-2022-transfer-fees`](/zh-Hant/algorithms/token-2022-transfer-fees) — 如何正確結合流動池交易費用與 mint 轉帳費用。
+- [`products/cpmm/math`](/zh-Hant/products/cpmm/math) — 交易手續費扣除如何接入曲線。
+- [`products/cpmm/instructions`](/zh-Hant/products/cpmm/instructions) — `Collect*` 指令的帳戶列表。
+- [`algorithms/token-2022-transfer-fees`](/zh-Hant/algorithms/token-2022-transfer-fees) — 如何正確將池交易手續費與 mint 轉帳費用結合。
 
 來源：
 

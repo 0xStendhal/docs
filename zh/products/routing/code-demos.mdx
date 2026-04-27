@@ -18,9 +18,11 @@ description: "TypeScript 示例：基于 SDK 的多跳 swap 路由，以及原�
 
 ## 示例 1：基于 SDK 的路由
 
+来源：[`src/trade/routeSwap.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/trade/routeSwap.ts)
+
 Raydium SDK 封装了路由构建逻辑。使用 SDK 的交易函数来组合多跳路由，并通过路由器自动执行。
 
-### 初始化
+### 初始化设置
 
 ```typescript
 import {
@@ -29,6 +31,7 @@ import {
   CPMM,
   CLMM,
   StableSwap,
+  TxVersion,
 } from "@raydium-io/raydium-sdk-v2";
 import {
   Connection,
@@ -43,12 +46,15 @@ const wallet = Keypair.fromSecretKey(/* your key bytes */);
 const raydium = await Raydium.load({
   connection,
   owner: wallet.publicKey,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
 });
 ```
 
 ### 构建多跳 swap
 
-SDK 提供了 `Trade` 类（或类似接口），可以计算路由并生成指令。具体 API 可能有所不同，请参阅 SDK 最新文档。
+SDK 提供了 `Trade` 类（或类似接口），可以计算路由并生成指令。具体 API 可能有所不同，请参阅 SDK 的最新文档。
 
 ```typescript
 // Example: swap USDC → SOL → mSOL using two hops
@@ -89,21 +95,21 @@ await connection.confirmTransaction(sig);
 SDK 负责处理：
 
 - 路由发现（使用哪些流动性池）。
-- 账户推导（池状态、vault 等）。
+- 账户派生（池状态、金库等）。
 - 指令打包（是否使用 `SwapBaseIn`、共享账户等）。
-- 滑点限制。
+- 滑点控制。
 
-生成的交易对于多跳路由会调用路由程序，或者在路由足够简单时直接拼接各池指令。
+最终生成的交易可能会调用路由程序来处理多跳路由，或者在路由足够简单时直接拼接各池的独立指令。
 
 ---
 
 ## 示例 2：原始指令构建（类 Rust 伪代码）
 
-如果需要更精细的控制，或正在构建一个通过 CPI 调用路由器的程序，可以手动构建指令。以下示例使用 **tag 8（`SwapBaseIn`）** — 推荐的 Current 变体 — 并通过用户自有 ATA 端到端路由。
+如果你需要更精细的控制，或者正在构建一个通过 CPI 调用路由器的程序，则需要手动构建指令。以下示例使用 **tag 8（`SwapBaseIn`）**——当前推荐的变体——并通过用户自有的 ATA 端到端路由。
 
-### 场景：USDC → SOL（CPMM） → mSOL（CPMM）
+### 场景：USDC → SOL（CPMM）→ mSOL（CPMM）
 
-#### 步骤 1：推导用户的 ATA
+#### 第 1 步：派生用户的 ATA
 
 ```typescript
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
@@ -133,9 +139,9 @@ const user_msol_ata = getAssociatedTokenAddressSync(MSOL_MINT, wallet.publicKey)
 // the wSOL ATA on tag 5).
 ```
 
-#### 步骤 2：收集每一跳的账户
+#### 第 2 步：收集每跳所需的账户
 
-第 1 跳是 CPMM 上的 USDC/SOL，第 2 跳是 CPMM 上的 SOL/mSOL。
+第 1 跳是 USDC/SOL 在 CPMM 上的 swap。第 2 跳是 SOL/mSOL 在 CPMM 上的 swap。
 
 ```typescript
 // Hop 1: USDC/SOL swap on CPMM
@@ -186,7 +192,7 @@ const hop2_accounts = [
 ];
 ```
 
-#### 步骤 3：构建指令
+#### 第 3 步：构建指令
 
 ```typescript
 import BN from "bn.js";
@@ -242,7 +248,7 @@ const instruction = new TransactionInstruction({
 });
 ```
 
-#### 步骤 4：发送交易
+#### 第 4 步：发送交易
 
 ```typescript
 const { blockhash } = await connection.getLatestBlockhash();
@@ -264,11 +270,11 @@ await connection.confirmTransaction(sig);
 
 ## 示例 3：错误处理
 
-常见错误及恢复方法：
+常见错误及其恢复方法：
 
 ### ExceededSlippage
 
-输出金额低于 `minimum_amount_out`。请以更高的滑点容忍度重试，或重新报价路由。
+输出金额低于 `minimum_amount_out`。请以更高的滑点容忍度重试，或重新获取路由报价。
 
 ```typescript
 try {
@@ -284,19 +290,19 @@ try {
 
 ### SqrtPriceX64（CLMM）
 
-某个 CLMM 跳的价格漂移超出了 `limit_prices` 的范围。请更新边界后重试。
+某个 CLMM 跳的价格超出了 `limit_prices` 的范围。请更新价格范围后重试。
 
 ### InvalidOwner
 
-某个中间或输出 ATA 不属于调用者。路由器会在每个 slot 验证所有权；请确保传入的每个 ATA 均由用户钱包派生（而非其他授权方）。
+某个中间账户或输出 ATA 不属于调用方。路由器会在每个 slot 验证所有权；请确保传入的每个 ATA 都是从用户钱包派生的（而非任何其他权限）。
 
 ---
 
-## 提示与最佳实践
+## 技巧与最佳实践
 
 ### 提前创建中间 ATA
 
-在首次通过某个新的中间代币进行路由之前，先创建用户的 ATA，以避免路由验证失败：
+在首次通过某个新的中间代币路由之前，请先创建用户的 ATA，以避免路由因验证失败而中断：
 
 ```typescript
 import { createAssociatedTokenAccountInstruction } from "@solana/spl-token";
@@ -313,11 +319,11 @@ const createAtaIx = createAssociatedTokenAccountInstruction(
 // (CloseTokenAccount) once the ATA is empty.
 ```
 
-对于 wSOL，推荐使用 [`CreateSyncNative`](/zh/products/routing/instructions#createsyncnative-tag-5)（tag 5）— 它在一条指令中完成 ATA 创建、SOL 转账和同步操作。
+对于 wSOL，优先使用 [`CreateSyncNative`](/zh/products/routing/instructions#createsyncnative-tag-5)（tag 5）——它在一条指令中完成 ATA 创建、SOL 转账和余额同步。
 
-### 执行前先报价
+### 执行前先获取报价
 
-在构建指令之前，始终查询池状态并计算预期输出：
+在构建指令之前，始终先查询池状态并计算预期输出：
 
 ```typescript
 // Pseudocode: get the current pool state and compute price
@@ -340,9 +346,9 @@ const amount_out_hop2 = computeSwapOutput(
 const minimum_amount_out = amount_out_hop2 * 0.99; // 1% slippage
 ```
 
-### 使用更新的指令变体（8–9）
+### 使用较新的指令变体（8–9）
 
-Tag 8 和 9（`SwapBaseIn` 和 `SwapBaseOut`）对 `limit_prices` 的处理更为宽松。如无需 CLMM 价格验证，优先使用它们而非旧版变体。
+tag 8 和 9（`SwapBaseIn` 和 `SwapBaseOut`）对 `limit_prices` 的处理更为宽松。如果不需要 CLMM 价格验证，优先选择它们而非旧版变体。
 
 ```typescript
 // Tag 8: SwapBaseIn with optional limit_prices
@@ -355,11 +361,11 @@ data[offset++] = 8;
 ## 下一步
 
 - [`products/routing/instructions`](/zh/products/routing/instructions) — 完整指令参考。
-- [`products/routing/accounts`](/zh/products/routing/accounts) — 账户推导详情。
-- [`products/cpmm/code-demos`](/zh/products/cpmm/code-demos) — CPMM swap 示例（供对比参考）。
+- [`products/routing/accounts`](/zh/products/routing/accounts) — 账户派生详情。
+- [`products/cpmm/code-demos`](/zh/products/cpmm/code-demos) — CPMM swap 示例对比。
 - [`reference/program-addresses`](/zh/reference/program-addresses) — 规范程序 ID 及 devnet 地址。
 
 来源：
 
-- npm 和 GitHub 上的 `@raydium-io/raydium-sdk-v2` 源码
+- `@raydium-io/raydium-sdk-v2` npm 及 GitHub 源码
 - `raydium-io/raydium-programs/raydium-route` 路由程序源码

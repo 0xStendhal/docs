@@ -1,6 +1,6 @@
 ---
 title: "CPMM 帳戶"
-description: "CPMM pool 所涉及的每個 PDA 與共用帳戶：PoolState、AmmConfig、authority、LP mint、token vault，以及 observation 環形緩衝區。"
+description: "CPMM 資金池所涉及的每個 PDA 和共享帳戶：PoolState、AmmConfig、authority、LP mint、token vault，以及 observation 環形緩衝區。"
 ---
 
 <Info>
@@ -10,29 +10,29 @@ description: "CPMM pool 所涉及的每個 PDA 與共用帳戶：PoolState、Amm
 </Info>
 
 <Info>
-  CPMM 的 Program ID 與 PDA seeds 已統一列於 [`reference/program-addresses`](/zh-Hant/reference/program-addresses)。本頁著重於**每個帳戶的用途及其所維護的不變量**，而非硬編碼的地址。
+  CPMM 的 Program ID 和 PDA seeds 已在 [`reference/program-addresses`](/zh-Hant/reference/program-addresses) 中列出。本頁重點說明**每個帳戶的用途及其維護的不變量**，而非硬編碼地址。
 </Info>
 
-## CPMM pool 的六個帳戶
+## CPMM 資金池的六個帳戶
 
-每個 CPMM pool 都由 CPMM 程式下的六個程式衍生地址（PDA）完整描述，並引用一個共用的 `AmmConfig` 帳戶。只要擁有兩個 mint，就能確定性地推導出一切，而無需存取網路。
-
-| 帳戶 | Seed(s) | 擁有者 | 用途 |
-|------|---------|--------|------|
-| `authority` | `"vault_and_lp_mint_auth_seed"` | CPMM | 每次 vault 移動及 LP mint/burn 的簽署者。跨**所有** CPMM pool 共用。 |
-| `poolState` | `"pool"`, `ammConfig`, `token0Mint`, `token1Mint` | CPMM | Pool 的狀態結構體——mint 對、vault 餘額、LP 供應量、費用累積、observation 指針。 |
-| `lpMint` | `"pool_lp_mint"`, `poolState` | SPL Token | Pool 的 LP token。Supply = 未兌回的 LP 總量。Mint authority = CPMM authority PDA。 |
-| `vault0` | `"pool_vault"`, `poolState`, `token0Mint` | SPL Token / Token-2022 | 持有 pool 的 token0 餘額。由 authority PDA 擁有。 |
-| `vault1` | `"pool_vault"`, `poolState`, `token1Mint` | SPL Token / Token-2022 | 持有 pool 的 token1 餘額。由 authority PDA 擁有。 |
-| `observation` | `"observation"`, `poolState` | CPMM | 用於 TWAP 的價格樣本環形緩衝區。每次 swap 都會寫入。 |
-
-以及共用的 config：
+每個 CPMM 資金池都由 CPMM 程式下的六個程式派生地址（PDA）完整描述，以及一個它所引用的共享 `AmmConfig` 帳戶。只要擁有兩個 mint，即可在不連網的情況下確定性地推導出所有內容。
 
 | 帳戶 | Seed(s) | 擁有者 | 用途 |
 |------|---------|--------|------|
-| `ammConfig` | `"amm_config"`, `index: u16` | CPMM | 持有交易/協議/基金/創建者費率及管理員金鑰。每個「費率層級」一個。PoolState 在創建時綁定到某個 config，之後無法更改。 |
+| `authority` | `"vault_and_lp_mint_auth_seed"` | CPMM | 每次 vault 轉移及每次 LP mint/burn 的簽署者。在**所有** CPMM 資金池之間共享。 |
+| `poolState` | `"pool"`、`ammConfig`、`token0Mint`、`token1Mint` **或**任何由簽署者提供的隨機 keypair | CPMM | 資金池的狀態結構體——mint 對、vault 餘額、LP 供應量、費用累積、observation 指標。CPMM `Initialize` 指令接受從四個 seeds 推導的標準 PDA **或**由建立者簽署的任意 keypair。隨機 keypair 路徑的存在是為了防範搶先攻擊：攻擊者監視 mempool 並搶佔標準 PDA，合法建立者可藉此繞開。 |
+| `lpMint` | `"pool_lp_mint"`、`poolState` | SPL Token | 資金池的 LP token。Supply = 流通中的 LP 總量。Mint authority = CPMM authority PDA。 |
+| `vault0` | `"pool_vault"`、`poolState`、`token0Mint` | SPL Token / Token-2022 | 持有資金池的 token0 餘額。由 authority PDA 擁有。 |
+| `vault1` | `"pool_vault"`、`poolState`、`token1Mint` | SPL Token / Token-2022 | 持有資金池的 token1 餘額。由 authority PDA 擁有。 |
+| `observation` | `"observation"`、`poolState` | CPMM | 用於 TWAP 的價格樣本環形緩衝區。每次 swap 時寫入。 |
 
-## 僅憑兩個 mint 推導 pool
+共享配置帳戶：
+
+| 帳戶 | Seed(s) | 擁有者 | 用途 |
+|------|---------|--------|------|
+| `ammConfig` | `"amm_config"`、`index: u16` | CPMM | 持有交易/協議/基金/建立者費率及管理員金鑰。每個「費用層級」對應一個。PoolState 在建立時綁定到某個配置，之後無法更改。 |
+
+## 僅憑兩個 mint 推導資金池
 
 ```ts
 import { PublicKey } from "@solana/web3.js";
@@ -110,12 +110,16 @@ export function deriveCpmmAccounts(
 ```
 
 <Tip>
-  **推導 pool PDA 前，請務必先對 mint 排序。** Seed 會按位元組順序對兩個 mint 進行雜湊，而非按使用者輸入的順序。若 `(A, B)` 和 `(B, A)` 兩個 pool 不進行排序，將在鏈上產生衝突——排序是程式使映射規範化的方式。
+  **推導資金池 PDA 前務必對 mint 進行排序。** Seed 按位元組順序對兩個 mint 進行哈希，而非按使用者順序。`(A, B)` 和 `(B, A)` 兩個資金池在鏈上會產生碰撞——排序是程式使映射具有標準性的方式。
 </Tip>
+
+<Note>
+  **Pool ID 並非總是標準 PDA。** `Initialize` 除上述 PDA 外，還接受任意簽署者 keypair 作為 `pool_state`。若傳入的帳戶與標準 PDA 不符，程式要求其必須是簽署者——即建立者傳入一個由其簽署的全新 keypair。這是防止搶先攻擊的設計：任何試圖搶佔標準 PDA 的第三方，都可被合法建立者使用隨機 keypair 繞開。下游 PDA（`lpMint`、`vault0`、`vault1`、`observation`）仍從 `poolState.key()` 派生，因此對所使用的地址保持唯一性。當你對資金池建立索引時，請務必從鏈上狀態（例如 CPMM 程式下的 `PoolState` 帳戶）探索 Pool ID，而非透過推導標準 PDA——後者會遺漏使用隨機 keypair 的資金池。
+</Note>
 
 ## 帳戶結構
 
-完整的 Rust 定義位於 [`raydium-cp-swap`](https://github.com/raydium-io/raydium-cp-swap) 原始碼中。以下欄位是整合時需要讀取的部分。
+完整的 Rust 定義位於 [`raydium-cp-swap`](https://github.com/raydium-io/raydium-cp-swap) 原始碼中。以下欄位是你在整合時會讀取的欄位。
 
 ### `PoolState`
 
@@ -163,13 +167,13 @@ pub struct PoolState {
 
 實際需要讀取的欄位：
 
-- **`lp_supply`** — pool 內部對 LP mint 總供應量的鏡像。用於 LP 份額計算；此值應與 mint 的鏈上供應量相符，但從 `PoolState` 讀取可避免額外的帳戶請求。
-- **`protocol_fees_token{0,1}`**、**`fund_fees_token{0,1}`** — 尚未提取的*累積*費用。這些不影響 swap 定價；它們存放在 vault 中，直到呼叫 `CollectProtocolFee` / `CollectFundFee`。
-- **`status`** — 控制 `Swap`、`Deposit`、`Withdraw` 是否允許的位元遮罩。由管理員透過 `UpdatePoolStatus` 更新。SDK 在建立交易前會檢查此值；若直接使用 CPI，請自行檢查。
-- **`token0_program` / `token1_program`** — 為每個 vault 進行 CPI 的 token 程式。一個可以是傳統 SPL Token，另一個可以是 Token-2022；兩者相互獨立。
-- **`open_time`** — Unix 時間戳。在此時間之前的 swap 會失敗。允許在 `open_time` 之前進行 Deposit，以便可以預先注入流動性。
-- **`creator_fee_on` / `enable_creator_fee`** — 共同控制此 pool 的可選創建者費用是否啟用，以及從 swap 哪一側收取。`enable_creator_fee == false` 完全停用創建者費用路徑。啟用後，`creator_fee_on` 選擇：`0` = 從 swap 輸入的 token 收取費用（`BothToken`）；`1` = 僅從 `token_0` 收取（跳過 `token_1 → token_0` 的 swap）；`2` = 僅從 `token_1` 收取。在 pool 創建時透過 `InitializeWithPermission` 設定，之後無法更改。
-- **`creator_fees_token_{0,1}`** — 累積的創建者費用，由 `CollectCreatorFee` 提取。
+- **`lp_supply`** — 資金池內部對 LP mint 總供應量的鏡像。用於 LP 份額計算；其值應與 mint 的鏈上供應量相符，但從 `PoolState` 讀取可避免額外的帳戶請求。
+- **`protocol_fees_token{0,1}`**、**`fund_fees_token{0,1}`** — 尚未提取的*累積*費用。這些不影響 swap 定價；它們存放在 vault 中，直到 `CollectProtocolFee` / `CollectFundFee` 被呼叫。
+- **`status`** — 一個位元遮罩，控制 `Swap`、`Deposit`、`Withdraw` 是否允許執行。由管理員透過 `UpdatePoolStatus` 更新。SDK 在建立交易前會檢查此欄位；若你直接進行 CPI，請自行檢查。
+- **`token0_program` / `token1_program`** — 對每個 vault 進行 CPI 時使用的 token 程式。一個可以是經典 SPL Token，另一個可以是 Token-2022；它們相互獨立。
+- **`open_time`** — Unix 時間戳。在此時間之前的 swap 會失敗。在 `open_time` 之前允許存款，以便對資金池進行初始注資。
+- **`creator_fee_on` / `enable_creator_fee`** — 共同控制此資金池是否啟用可選的建立者費用，以及從 swap 哪一側收取。`enable_creator_fee == false` 完全關閉建立者費用路徑。啟用後，`creator_fee_on` 選擇：`0` = 從 swap 輸入的 token 收取費用（`BothToken`）；`1` = 僅從 `token_0` 收取（`token_1 → token_0` swap 時跳過）；`2` = 僅從 `token_1` 收取。在建立資金池時透過 `InitializeWithPermission` 設定，之後無法更改。
+- **`creator_fees_token_{0,1}`** — 累積的建立者費用，透過 `CollectCreatorFee` 提取。
 
 ### `AmmConfig`
 
@@ -189,17 +193,17 @@ pub struct AmmConfig {
 }
 ```
 
-三個需要特別注意的地方：
+三個需要注意的地方：
 
-1. **`trade_fee_rate` 的單位為 `1/1_000_000`**，因此 `2500` 表示 0.25%。其他所有費率的單位為**交易費用**（非交易量）的 `1/1_000_000`。完整計算方式請參閱 [`products/cpmm/fees`](/zh-Hant/products/cpmm/fees)。
-2. **`index` 為 `u16`**，因此 seed 雜湊使用 2 個位元組的大端序。位元組順序差一位是常見的整合錯誤。
-3. **`AmmConfig` 在 pool 層級是不可變的。** Pool 在創建時指向某個 `AmmConfig` 且永不更換。費用變更會傳播，因為 pool 在每次 swap 時會讀取 config——但 pool 無法在費率層級之間移動。
+1. **`trade_fee_rate` 和 `creator_fee_rate` 是成交量的分數**，均以 `1/1_000_000` 為單位。`2500` 表示成交量的 0.25%。**`protocol_fee_rate` 和 `fund_fee_rate` 是*交易費用*的分數**（而非成交量），使用相同的 `1/1_000_000` 分母。建立者費用**不是**交易費用的分數——它是獨立的費率。完整計算方式請見 [`products/cpmm/fees`](/zh-Hant/products/cpmm/fees)。
+2. **`index` 是 `u16`**，因此 seed 哈希使用 2 位元組大端序。位元組順序的差一錯誤是常見的整合 bug。
+3. **`AmmConfig` 在資金池層級是不可變的。** 資金池在建立時指向某個 `AmmConfig`，之後不會切換。費用變更會傳播，因為資金池在每次 swap 時都會讀取配置——但資金池無法在費用層級之間移動。
 
-關於創建者費用的說明：CPMM 也支援儲存在 `PoolState`（而非 `AmmConfig`）上的可選每 pool 創建者費用。這由創建者在 pool 初始化時啟用，並透過 `CollectCreatorFee` 提取。分配機制請參閱 [`products/cpmm/fees`](/zh-Hant/products/cpmm/fees)。
+關於建立者費用的說明：**費率**本身（`creator_fee_rate`）位於 `AmmConfig` 上，在費用層級之間共享。某個特定資金池是否實際收取（`enable_creator_fee`）以及從 swap 哪一側收取（`creator_fee_on`）則位於 `PoolState` 上。建立者費用與交易費用**相互獨立**——它有自己的費率，累積到自己的計數器（`creator_fees_token_{0,1}`），且不會減少交易費用中 LP / 協議 / 基金的份額。提取方式為 `CollectCreatorFee`。完整機制請見 [`products/cpmm/fees`](/zh-Hant/products/cpmm/fees)。
 
 ### `Permission`
 
-供 `InitializeWithPermission` 使用的小型存取控制帳戶。CPMM 程式支援有許可的 pool 創建路徑，使其他程式（例如 LaunchLab 在將 token 畢業至 CPMM 時）能夠證明其有權對指定的 `AmmConfig` 創建 pool。
+一個小型存取控制帳戶，由 `InitializeWithPermission` 使用。CPMM 程式支援有許可的資金池建立路徑，以便其他程式（例如 LaunchLab 在將 token 畢業至 CPMM 時）可以證明其有權針對特定 `AmmConfig` 建立資金池。
 
 ```rust
 pub struct Permission {
@@ -208,30 +212,26 @@ pub struct Permission {
 }
 ```
 
-Permission PDA 由 CPMM 管理員透過 `CreatePermissionPda` 創建，並透過 `ClosePermissionPda` 撤銷。一般使用者不會直接與此帳戶互動——它是跨程式流程的底層管道。
+Permission PDA 由 CPMM 管理員透過 `CreatePermissionPda` 建立，並透過 `ClosePermissionPda` 撤銷。終端使用者不直接與此帳戶互動——它是跨程式流程的底層配置。
 
 ### Vault 與 Token-2022
 
-`vault0` 和 `vault1` 由 CPMM authority PDA 擁有，其 token 程式擁有者（`token_program`）為 SPL Token 或 Token-2022，在 pool 創建時由 mint 的程式決定。Pool 會透明地處理兩種情況——你只需在 `Swap` / `Deposit` / `Withdraw` 指令帳戶中為每一側傳入正確的 token 程式 ID。
+`vault0` 和 `vault1` 由 CPMM authority PDA 擁有，其 token 程式擁有者（`token_program`）為 SPL Token 或 Token-2022，在資金池建立時由 mint 的程式決定。資金池透明地處理這兩種情況——你只需在 `Swap` / `Deposit` / `Withdraw` 指令帳戶中，為每一側傳入正確的 token 程式 ID。
 
-對 CPMM 有影響的 Token-2022 擴充：
+CPMM 在資金池建立時強制執行嚴格的**擴展允許清單**（`utils/token.rs` 中的 `is_supported_mint`）。Token-2022 mint 只有在其攜帶的**每個**擴展均在此清單上時，才能用於 CPMM 資金池：
 
-- **Transfer fee。** 由 mint 在每次轉帳時套用。對於 `SwapBaseInput` 存入，pool 位於接收端；對於提取，pool 位於發送端。程式計算進入 vault 的**淨**金額，並相應設定曲線。請參閱 [`algorithms/token-2022-transfer-fees`](/zh-Hant/algorithms/token-2022-transfer-fees)。
-- **Permanent delegate。** 委託人可以從 pool vault 轉出 token。這是對 mint authority 的信任假設，而非對 pool 的。請向 LP 說明此點。
-- **Transfer hook。** 已支援；hook 的額外帳戶必須包含在指令的帳戶列表中。SDK 會從 mint 解析這些帳戶。
-- **Default account state = Frozen。** 除非使用者的 ATA 已被明確解凍，否則 LP 創建將失敗。
+- **`TransferFeeConfig`。** 由 mint 在每次轉移時套用。資金池在 `SwapBaseInput` 存款時處於接收方，在提款時處於發送方。程式計算存入 vault 的**淨**金額，並據此設定曲線。請見 [`algorithms/token-2022-transfer-fees`](/zh-Hant/algorithms/token-2022-transfer-fees)。
+- **`MetadataPointer`** 和 **`TokenMetadata`。** 標準的鏈上 metadata。不影響 swap 數學。
+- **`InterestBearingConfig`。** Mint 的 UI 金額累積利息。Vault 儲存原始金額；曲線僅對原始金額運算。顯示 APR 的 UI 應呼叫 Token-2022 輔助函式來渲染 UI 金額。
+- **`ScaledUiAmount`。** UI 顯示縮放擴展。與 `InterestBearingConfig` 相同處理——曲線使用原始金額。
 
-CPMM 程式在 pool 創建時拒絕的擴充（以保持曲線計算安全）：
+任何其他擴展——`PermanentDelegate`、`TransferHook`、`DefaultAccountState`、`NonTransferable`、`ConfidentialTransfer`、`Group`/`GroupMember`、`MintCloseAuthority` 等——都會導致 `Initialize` 以 `NotSupportMint` 拒絕。例外情況是程式中有一個小型硬編碼的 **mint 白名單**（少數特定 pubkey），可繞過擴展檢查；用於逐案引入特定 mint。
 
-- **Non-transferable。**
-- **Confidential-transfer。**
-- **Group/Group-member。**
-
-經過審查的完整擴充列表位於 CP-Swap 原始碼的 `utils/token.rs` 中，且可能隨時收緊。
+已審核的擴展清單和 mint 白名單位於 CP-Swap 原始碼的 `programs/cp-swap/src/utils/token.rs` 下，可能隨未來的程式升級而變更。
 
 ### Observation
 
-observation 帳戶是一個 `ObservationState` 條目的環形緩衝區，每個條目儲存一個 `block_timestamp` 和一個**累積價格**。每次 swap 時，如果距離上次記錄已過足夠時間，程式會附加一條新的 observation。TWAP 的計算方式是讀取兩條 observation，然後計算 `Δcumulative / Δtime`。
+observation 帳戶是一個由 `ObservationState` 條目組成的環形緩衝區，每個條目儲存一個 `block_timestamp` 和一個**累積價格**。每次 swap 時，若距上次 observation 已過足夠時間，程式會追加一個新的 observation。TWAP 的計算方式是讀取兩個 observation 並計算 `Δcumulative / Δtime`。
 
 ```rust
 // OBSERVATION_NUM is hardcoded in the program to 100.
@@ -253,36 +253,36 @@ pub struct ObservationState {
 }
 ```
 
-環形緩衝區的大小為 **100 條 observation**。每條 observation 為 40 位元組，因此陣列本身為 4,000 位元組；完整的 `ObservationState` PDA 在加上周圍欄位和鑑別器後約為 4,100 位元組。
+環形緩衝區大小為 **100 個 observation**。每個 observation 為 40 位元組，因此陣列本身為 4,000 位元組；完整的 `ObservationState` PDA 在包含周圍欄位和鑑別器後約為 4,100 位元組。
 
 兩條使用規則：
 
-- **不要將單條 observation 當作價格使用。** 它是*累積值*，而非即時價格。請使用兩條 observation 來計算 TWAP。
-- **選取至少相隔一個區塊的 observation。** 同一區塊內的 swap 可能不會產生新的 observation；連續讀取可能會返回相同的記錄。
+- **不要將單個 observation 用作價格。** 它是*累積值*，而非即時價格。請使用兩個 observation 來計算 TWAP。
+- **選取至少相隔一個區塊的 observation。** 同一區塊內的 swap 可能不會產生新的 observation；連續讀取可能返回相同的記錄。
 
-更多計算說明請參閱 [`products/clmm/accounts`](/zh-Hant/products/clmm/accounts)。
+更多數學內容請見 [`products/clmm/accounts`](/zh-Hant/products/clmm/accounts)。
 
 ## 帳戶生命週期
 
-| 事件 | 創建的帳戶 | 銷毀的帳戶 |
-|------|------------|------------|
-| `Initialize` | `poolState`, `lpMint`, `vault0`, `vault1`, `observation` | — |
-| `Deposit` | —（可能創建使用者的 LP ATA） | — |
+| 事件 | 建立的帳戶 | 銷毀的帳戶 |
+|------|-----------|-----------|
+| `Initialize` | `poolState`、`lpMint`、`vault0`、`vault1`、`observation` | — |
+| `Deposit` | —（可能建立使用者的 LP ATA） | — |
 | `Withdraw` | — | — |
-| `Swap` | —（可能創建使用者的目標 ATA） | — |
+| `Swap` | —（可能建立使用者的目標 ATA） | — |
 | `CollectProtocolFee` | — | — |
 | `CollectFundFee` | — | — |
 | `UpdatePoolStatus` | — | — |
 
-CPMM pool 及其 PDA **永遠不會關閉**。即使流動性為零，`poolState` 依然存在。這是刻意為之的設計：之後重新注入相同 pool 的流動性，可保留其歷史 observation 緩衝區，且其 PDA 推導保持穩定。
+CPMM 資金池及其 PDA **永不關閉**。即使流動性為零，`poolState` 仍會保留。這是刻意設計的：之後重新注資相同的資金池，可保留其歷史 observation 緩衝區，且其 PDA 推導保持穩定。
 
-## 各類資訊的查詢位置
+## 各類資訊的查閱位置
 
-- **指令帳戶列表**（上述帳戶在各指令中的可寫/簽署者狀態）：[`products/cpmm/instructions`](/zh-Hant/products/cpmm/instructions)。
+- **指令帳戶清單**（上述各帳戶在每條指令中是否可寫/需簽署）：[`products/cpmm/instructions`](/zh-Hant/products/cpmm/instructions)。
 - **費用累積語意**：[`products/cpmm/fees`](/zh-Hant/products/cpmm/fees)。
-- **Swap 計算 / observation 更新規則**：[`products/cpmm/math`](/zh-Hant/products/cpmm/math)。
-- **規範 seed / 程式 ID**：[`reference/program-addresses`](/zh-Hant/reference/program-addresses)。
+- **Swap 數學 / observation 更新規則**：[`products/cpmm/math`](/zh-Hant/products/cpmm/math)。
+- **標準 seeds / 程式 ID**：[`reference/program-addresses`](/zh-Hant/reference/program-addresses)。
 
-資料來源：
+來源：
 
 - [`raydium-io/raydium-cp-swap` — PoolState, AmmConfig, ObservationState](https://github.com/raydium-io/raydium-cp-swap)

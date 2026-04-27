@@ -1,6 +1,6 @@
 ---
 title: "CLMM 代码示例"
-description: "端到端 TypeScript 示例：创建 CLMM pool、在指定价格区间开仓、调整流动性、swap 以及领取手续费和奖励。"
+description: "端到端 TypeScript 示例：创建 CLMM 池、在指定价格区间开仓、调整流动性、执行 Swap 以及收取手续费和奖励。"
 ---
 
 <Info>
@@ -10,7 +10,7 @@ description: "端到端 TypeScript 示例：创建 CLMM pool、在指定价格�
 </Info>
 
 <Info>
-  **版本说明。** 所有示例针对 `@raydium-io/raydium-sdk-v2@0.2.41-alpha`，在 Solana mainnet-beta 上验证，验证时间为 2026-04。Program ID 通过 SDK 从 [`reference/program-addresses`](/zh/reference/program-addresses) 获取。
+  **版本说明。** 所有示例均针对 `@raydium-io/raydium-sdk-v2@0.2.41-alpha`，在 Solana mainnet-beta 上验证，验证时间为 2026-04。Program ID 通过 SDK 来自 [`reference/program-addresses`](/zh/reference/program-addresses)。
 </Info>
 
 ## 环境配置
@@ -19,7 +19,7 @@ description: "端到端 TypeScript 示例：创建 CLMM pool、在指定价格�
 npm install @raydium-io/raydium-sdk-v2 @solana/web3.js @solana/spl-token bn.js decimal.js
 ```
 
-标准初始化：
+本页每个示例均对应 [`raydium-sdk-V2-demo/src/clmm`](https://github.com/raydium-io/raydium-sdk-V2-demo/tree/master/src/clmm) 中的一个文件；每个章节旁边都有 GitHub 链接。初始化配置参考 demo 仓库的 `config.ts.template`（[源码](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template)）—— 对于任何非简单集成，建议使用 `disableFeatureCheck: true`：
 
 ```ts
 import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
@@ -30,10 +30,19 @@ const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-
 const owner = Keypair.fromSecretKey(
   new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
 );
-const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
+});
+export const txVersion = TxVersion.V0;
 ```
 
-## 创建 CLMM Pool
+## 创建 CLMM 池
+
+源码：[`src/clmm/createPool.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/createPool.ts)
 
 ```ts
 import { PublicKey } from "@solana/web3.js";
@@ -64,14 +73,16 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Pool:", extInfo.address.id.toBase58(), "tx:", txId);
 ```
 
-SDK 会：
+SDK 的处理逻辑：
 
-- 在派生地址前按字节顺序对 `mint1`/`mint2` 进行排序。
+- 在派生地址前按字节序对 `mint1`/`mint2` 排序。
 - 计算 `sqrt_price_x64 = floor(sqrt(initialPrice × 10^(dB−dA)) × 2^64)`。
 - 创建 `observation` 和 `tick_array_bitmap_extension` 账户。
-- 支付由 `ammConfig` 定义的 pool 创建费用。
+- 支付由 `ammConfig` 定义的建池费用。
 
 ## 在指定区间开仓
+
+源码：[`src/clmm/createPosition.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/createPosition.ts)
 
 ```ts
 import { PoolUtils, TickUtils } from "@raydium-io/raydium-sdk-v2";
@@ -79,12 +90,12 @@ import { PoolUtils, TickUtils } from "@raydium-io/raydium-sdk-v2";
 const poolId = new PublicKey("<POOL_ID>");
 const { poolInfo, poolKeys, rpcData } = await raydium.clmm.getPoolInfoFromRpc(poolId);
 
-// 选择价格区间，此处为当前价格 ±10%。
+// 选择价格区间，这里取当前价格的 ±10%。
 const currentPrice = new Decimal(poolInfo.price);
 const lowerPrice   = currentPrice.mul(0.9);
 const upperPrice   = currentPrice.mul(1.1);
 
-// 对齐到该 pool tick_spacing 的有效 tick。
+// 对齐到该池 tick_spacing 的有效 tick。
 const { tick: tickLower } = TickUtils.getPriceAndTick({
   poolInfo, price: lowerPrice, baseIn: true,
 });
@@ -92,7 +103,7 @@ const { tick: tickUpper } = TickUtils.getPriceAndTick({
   poolInfo, price: upperPrice, baseIn: true,
 });
 
-// 各代币存入数量。
+// 指定每种代币的存入数量。
 const inputAmount = new BN(10_000_000);  // 0.01 SOL
 const inputMint   = poolInfo.mintA.address;
 
@@ -124,9 +135,11 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Position opened, tx:", txId);
 ```
 
-SDK 会自动计算该区间涉及的 tick array，并在有未初始化的情况下打包 `InitTickArray` 指令。
+SDK 会自动计算区间所涉及的 tick 数组，并在有未初始化的数组时打包 `InitTickArray` 指令。
 
-## 增加已有仓位的流动性
+## 增加现有仓位的流动性
+
+源码：[`src/clmm/increaseLiquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/increaseLiquidity.ts)
 
 ```ts
 const positionNftMint = new PublicKey("<POSITION_NFT_MINT>");
@@ -148,7 +161,9 @@ const { execute } = await raydium.clmm.increasePositionFromBase({
 await execute({ sendAndConfirm: true });
 ```
 
-## 减少流动性（同时领取手续费）
+## 减少流动性（同时收取手续费）
+
+源码：[`src/clmm/decreaseLiquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/decreaseLiquidity.ts) 和 [`src/clmm/closePosition.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/closePosition.ts)
 
 ```ts
 const { execute } = await raydium.clmm.decreaseLiquidity({
@@ -165,11 +180,13 @@ const { execute } = await raydium.clmm.decreaseLiquidity({
 await execute({ sendAndConfirm: true });
 ```
 
-若**仅领取手续费**，以 `liquidity = new BN(0)` 调用 `decreaseLiquidity`。该指令的副作用是结算 `tokens_fees_owed_{0,1}` 并将其转出。
+若**仅收取手续费**，以 `liquidity = new BN(0)` 调用 `decreaseLiquidity`。该指令的副作用是结算 `tokens_fees_owed_{0,1}` 并将其转出。
 
-若要在清零流动性和手续费后完全关闭仓位，在最后一次 `decreaseLiquidity` 调用中传入 `closePosition: true`。SDK 会追加 `ClosePosition` 并销毁 NFT。
+若要在清空流动性和手续费后完全关闭仓位，在最后一次 `decreaseLiquidity` 调用中传入 `closePosition: true`。SDK 会附加 `ClosePosition` 并销毁 NFT。
 
-## 领取奖励
+## 收取奖励
+
+源码：[`src/clmm/harvestAllRewards.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/harvestAllRewards.ts)
 
 ```ts
 const { execute } = await raydium.clmm.harvestAllRewards({
@@ -182,9 +199,11 @@ const { execute } = await raydium.clmm.harvestAllRewards({
 await execute({ sendAndConfirm: true });
 ```
 
-`harvestAllRewards` 会遍历传入的所有 pool 上的每个仓位，批量打包 `CollectReward`（以及任何 `UpdateRewardInfos`）指令，并在需要时拆分到多笔交易中执行。
+`harvestAllRewards` 遍历传入的每个池中的每个仓位，批量打包 `CollectReward`（以及任何 `UpdateRewardInfos`）指令，并在需要时拆分到多个交易中。
 
 ## Swap
+
+源码：[`src/clmm/swap.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/swap.ts)
 
 ```ts
 import { PoolUtils } from "@raydium-io/raydium-sdk-v2";
@@ -217,23 +236,23 @@ const { execute } = await raydium.clmm.swap({
 await execute({ sendAndConfirm: true });
 ```
 
-`computeAmountOutFormat` 使用与链上程序相同的逻辑在链下遍历 tick map，并返回：
+`computeAmountOutFormat` 使用与链上程序相同的逻辑在链下遍历 tick 图，并返回：
 
 - 预期输出金额，
-- 经过滑点计算后的最小输出金额，
-- 实际 swap 将触及的 tick array 账户列表（`remainingAccounts`）。
+- 扣除滑点后的最小输出金额，
+- 实际 swap 将访问的 tick 数组账户列表（`remainingAccounts`）。
 
-务必传入模拟返回的 `remainingAccounts`：若传入数量不足，swap 在遍历过程中会以 `TickArrayNotFound` 回滚；若传入过时的账户，则会浪费计算资源。
+务必传入模拟返回的 `remainingAccounts`：若传入数量不足，swap 会在遍历过程中以 `TickArrayNotFound` 回滚；若传入过时的账户，则会浪费计算资源。
 
-## 创建可自定义的 CLMM Pool
+## 创建可定制化的 CLMM 池
 
-`createCustomizablePool` 是新的入口，在 pool 创建时暴露动态费率和单边费率开关。其参数与 `createPool` 基本相同，但新增了三个字段：
+`createCustomizablePool` 是新的入口，在建池时暴露了动态手续费和单边手续费开关。其参数与 `createPool` 相同，另加三个新字段：
 
 ```ts
 import { CLMM_PROGRAM_ID, CollectFeeOn } from "@raydium-io/raydium-sdk-v2";
 
 const dynamicFeeConfigs = await raydium.api.getClmmDynamicConfigs();    // GET /main/clmm-dynamic-config
-const dynamicFeeConfig  = dynamicFeeConfigs.find((c) => c.index === 0); // 选择一个校准档位
+const dynamicFeeConfig  = dynamicFeeConfigs.find((c) => c.index === 0); // 选择校准档位
 
 const { execute, extInfo } = await raydium.clmm.createCustomizablePool({
   programId: CLMM_PROGRAM_ID,
@@ -245,7 +264,7 @@ const { execute, extInfo } = await raydium.clmm.createCustomizablePool({
   // 新增字段：
   collectFeeOn:        CollectFeeOn.Token1Only,   // 0 = FromInput, 1 = Token0Only, 2 = Token1Only
   enableDynamicFee:    true,
-  dynamicFeeConfigId:  dynamicFeeConfig?.id,      // enableDynamicFee 为 false 时可省略
+  dynamicFeeConfigId:  dynamicFeeConfig?.id,      // enableDynamicFee 为 false 时省略
   txVersion: TxVersion.V0,
 });
 
@@ -253,13 +272,13 @@ await execute({ sendAndConfirm: true });
 console.log("Customizable pool:", extInfo.address.id.toBase58());
 ```
 
-`createPool` 仍可用于默认费率、无限价单、无动态费率的场景。当需要使用上述三个新开关中的任意一个时，请改用 `createCustomizablePool`。链上账户列表详见 [`products/clmm/instructions`](/zh/products/clmm/instructions)。
+`createPool` 仍适用于默认手续费、无限价单、无动态手续费的场景。当需要以上三个新选项中的任意一个时，请使用 `createCustomizablePool`。链上账户列表请参见 [`products/clmm/instructions`](/zh/products/clmm/instructions)。
 
 ## 限价单
 
-限价单将用户输入锁定在单个 tick 上，当 swap 穿过该 tick 时按 FIFO 顺序成交。成交输出在结算时推送至持有人的 ATA，持有人无需在线即可被成交。
+限价单将用户输入锁定在单个 tick，当 swap 穿越该 tick 时按 FIFO 顺序成交。输出在结算时推送到持有者的 ATA；持有者无需在线即可成交。
 
-### 开立限价单
+### 开设限价单
 
 ```ts
 import { TickUtils } from "@raydium-io/raydium-sdk-v2";
@@ -267,7 +286,7 @@ import { TickUtils } from "@raydium-io/raydium-sdk-v2";
 const limitConfigs = await raydium.api.getClmmLimitOrderConfigs(); // GET /main/clmm-limit-order-config
 const limitConfig  = limitConfigs.find((c) => c.poolId === poolInfo.id);
 
-// 限价单价格必须量化到 tick_spacing。
+// 限价必须量化到 tick_spacing。
 const targetPrice = new Decimal(180);                              // 以 180 USDC 卖出 SOL
 const { tick: limitTick } = TickUtils.getPriceAndTick({
   poolInfo, price: targetPrice, baseIn: true,
@@ -287,9 +306,9 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Limit order opened, tx:", txId);
 ```
 
-SDK 从 `(pool, owner, tick, nonce)` 派生 `LimitOrderState` PDA，递增每个 (pool, owner) 对应的 `LimitOrderNonce`，并将订单插入该 tick 的 FIFO 队列。
+SDK 从 `(pool, owner, tick, nonce)` 派生 `LimitOrderState` PDA，递增每个 `(pool, owner)` 的 `LimitOrderNonce`，并将订单插入该 tick 的 FIFO 队列。
 
-### 增加 / 减少未成交订单
+### 增加/减少未成交订单数量
 
 ```ts
 await raydium.clmm.increaseLimitOrder({
@@ -309,7 +328,7 @@ await raydium.clmm.decreaseLimitOrder({
 }).then((b) => b.execute({ sendAndConfirm: true }));
 ```
 
-`decreaseLimitOrder` 只能从订单的**未成交**部分中移除；已成交部分在结算前处于锁定状态。若订单已全部成交，两个指令均会以 `InvalidOrderPhase` 回滚。
+`decreaseLimitOrder` 只能从订单的**未成交**部分扣减；已成交部分在结算前被锁定。若订单已完全成交，两个指令均会以 `InvalidOrderPhase` 回滚。
 
 ### 结算已成交订单
 
@@ -322,20 +341,20 @@ await raydium.clmm.settleLimitOrder({
 }).then((b) => b.execute({ sendAndConfirm: true }));
 ```
 
-`settleLimitOrder` 将订单的 `unfilled_ratio_x64` 与队列追踪器进行比对，计算已成交输出并将其转入持有人的 ATA。持有人可自行调用；`limit_order_admin`（链下运营 keeper）也可代表持有人调用——输出仍归持有人所有。
+`settleLimitOrder` 根据队列追踪器读取订单的 `unfilled_ratio_x64`，计算已成交的输出金额，并将其转入持有者的 ATA。持有者可自行调用；链下运营 keeper `limit_order_admin` 也可代为调用——输出仍归属持有者。
 
-若要关闭已完全结算的订单以收回租金，请使用 `closeLimitOrder`（单个）或 `closeAllLimitOrder`（批量）。若要一次结算多个订单，`settleAllLimitOrder` 会将尽可能多的 `SettleLimitOrder` 调用打包到一笔 v0 交易中。
+若要关闭已完全结算的订单以回收租金，可使用 `closeLimitOrder`（单个）或 `closeAllLimitOrder`（批量）。若要批量结算，`settleAllLimitOrder` 会将尽可能多的 `SettleLimitOrder` 调用打包进一笔 v0 交易。
 
-### 查询钱包未成交订单（链下）
+### 查询钱包的未成交订单（链下）
 
 ```ts
-// API 辅助接口，详见 api-reference/temp-api-v1。
+// API 辅助方法，参见 api-reference/temp-api-v1。
 const open = await fetch(
   `https://temp-api-v1.raydium.io/clmm/limit-orders/open?wallet=<your-wallet-pubkey>`,
 ).then((r) => r.json());
 ```
 
-对应的 `…/filled` 和 `…/closed` 端点覆盖另外两个阶段。分页使用基于 `cursor` 的方式。
+对应的端点 `…/filled` 和 `…/closed` 分别覆盖其他两个阶段。分页采用 `cursor` 方式。
 
 ## Rust CPI 骨架
 
@@ -419,27 +438,27 @@ pub fn proxy_swap(
 
 若 swap 不需要 extension，可省略；否则它是第一个 remaining account。
 
-## 常见陷阱
+## 常见问题
 
-- **tick 端点未对齐 tick_spacing** → `InvalidTickIndex`。请始终通过 `TickUtils.getPriceAndTick` 对齐。
-- **`SwapV2` 中提供的 tick array 不足** → `TickArrayNotFound`。使用 `computeAmountOutFormat` 获取完整列表。
-- **全区间仓位缺少 bitmap extension** → extension PDA 必须可写；SDK 会自动处理此问题。
-- **将 `sqrt_price_x64` 误当作 `price`** → 此处的 2 倍混淆尤为严重。如有疑问，请让 SDK 从人类可读的价格来计算。
-- **过于频繁地领取奖励** → 每次领取消耗一笔交易。通过 `harvestAllRewards` 跨多个仓位批量操作。
-- **在 mint 仍有租金未还清时销毁 NFT** → `ClosePosition` 同时关闭 NFT mint 和 ATA；请勿单独关闭它们，否则程序会回滚。
-- **在非对齐 tick 上开立限价单** → `InvalidTickIndex`。请始终通过 `TickUtils.getPriceAndTick` 量化。
-- **对已全部成交的订单调用 `decreaseLimitOrder`** → `InvalidOrderPhase`。请改用 `settleLimitOrder` 后再调用 `closeLimitOrder`。
-- **在传入 `enableDynamicFee: true` 时忘记提供 `dynamicFeeConfigId`** → `CreateCustomizablePool` 会以 `InvalidDynamicFeeConfigParams` 回滚。请关闭动态费率，或从 `/main/clmm-dynamic-config` 中选择一个配置。
+- **tick 端点未对齐到 spacing** → `InvalidTickIndex`。请始终通过 `TickUtils.getPriceAndTick` 对齐。
+- **`SwapV2` 中提供的 tick 数组不足** → `TickArrayNotFound`。使用 `computeAmountOutFormat` 获取完整列表。
+- **全范围仓位缺少 bitmap extension** → extension PDA 必须可写；SDK 会自动处理。
+- **将 `sqrt_price_x64` 误当作 `price`** → 此处的 2 的幂次混淆会非常痛苦。如有疑问，让 SDK 从人类可读的价格计算。
+- **过于频繁地收取奖励** → 每次收取需要一笔交易。通过 `harvestAllRewards` 跨多个仓位批量处理。
+- **在租金仍欠 mint 时销毁 NFT** → `ClosePosition` 同时关闭 NFT mint 和 ATA；不要单独关闭它们，否则程序会回滚。
+- **在非对齐 tick 开设限价单** → `InvalidTickIndex`。请始终通过 `TickUtils.getPriceAndTick` 量化。
+- **对完全成交的订单调用 `decreaseLimitOrder`** → `InvalidOrderPhase`。请改用 `settleLimitOrder` 然后 `closeLimitOrder`。
+- **传入 `enableDynamicFee: true` 但忘记 `dynamicFeeConfigId`** → `CreateCustomizablePool` 回滚为 `InvalidDynamicFeeConfigParams`。请关闭动态手续费，或从 `/main/clmm-dynamic-config` 选取一个配置。
 
 ## 下一步
 
-- [`sdk-api/typescript-sdk`](/zh/sdk-api/typescript-sdk) — 完整 SDK 接口。
-- [`sdk-api/rest-api`](/zh/sdk-api/rest-api) — 报价和 pool 元数据端点。
-- [`user-flows/create-clmm-pool`](/zh/user-flows/create-clmm-pool) — 非代码操作指引。
+- [`sdk-api/typescript-sdk`](/zh/sdk-api/typescript-sdk) — 完整的 SDK 接口。
+- [`sdk-api/rest-api`](/zh/sdk-api/rest-api) — 报价和池元数据端点。
+- [`user-flows/create-clmm-pool`](/zh/user-flows/create-clmm-pool) — 非代码操作说明。
 - [`integration-guides/aggregator`](/zh/integration-guides/aggregator) — 将 CLMM 作为路径的一部分进行路由。
 
-参考资料：
+参考来源：
 
 - [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2)
-- [Raydium SDK v2 示例](https://github.com/raydium-io/raydium-sdk-V2-demo)
+- [Raydium SDK v2 demos](https://github.com/raydium-io/raydium-sdk-V2-demo)
 - [`raydium-io/raydium-clmm`](https://github.com/raydium-io/raydium-clmm)

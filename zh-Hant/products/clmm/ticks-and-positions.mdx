@@ -1,6 +1,6 @@
 ---
 title: "Ticks 與 Positions"
-description: "CLMM 如何將價格離散化為 ticks、tick-array 如何壓縮儲存，以及 position 所在位置的規則。"
+description: "CLMM 如何將價格離散化為 ticks、tick-arrays 如何壓縮儲存，以及 position 存在位置的規則。"
 ---
 
 <Info>
@@ -9,9 +9,9 @@ description: "CLMM 如何將價格離散化為 ticks、tick-array 如何壓縮�
   [查看英文版 →](/products/clmm/ticks-and-positions)
 </Info>
 
-## 為何需要 Ticks
+## 為什麼需要 Ticks
 
-CLMM 的流動性集中在特定價格區間內。為了讓區間在鏈上可操作，價格被量化為整數 **ticks**，每個 tick 是前一個的固定倍數：
+CLMM 的流動性集中於特定價格區間。為了讓區間在鏈上可以有效處理，價格被量化為整數 **ticks**，每個 tick 是前一個的固定倍數：
 
 $$
 \text{price}(i) = 1.0001^{\,i}
@@ -28,92 +28,92 @@ $$
 | `MAX_TICK = 443636` | ≈ `1.84e19` |
 | `MIN_TICK = -443636` | ≈ `5.42e-20` |
 
-`MIN_TICK` 和 `MAX_TICK` 的設定確保 `sqrt_price_x64` 在兩端都能放入 `u128`。每個 pool 都強制要求 `tick_lower >= MIN_TICK` 且 `tick_upper <= MAX_TICK`。實際上，Web UI 會將範圍限縮得更窄，以防止使用者將流動性鎖定在無法觸及的 ticks 中。
+`MIN_TICK` 與 `MAX_TICK` 的設計確保 `sqrt_price_x64` 在兩端都能放入 `u128`。每個 pool 都強制要求 `tick_lower >= MIN_TICK` 且 `tick_upper <= MAX_TICK`。實際上，網頁介面會將範圍限制在更窄的範圍內，以防止使用者將流動性鎖定在無法到達的 ticks。
 
 ## Tick Spacing
 
-Pool 的 `AmmConfig` 固定了一個 **tick spacing**——position 只能使用這些 ticks 作為端點。若 `tick_spacing = 60`，則只有 `…, −120, −60, 0, 60, 120, …` 這些 ticks 是有效的。若嘗試以端點 `31` 開啟 position，會以 `InvalidTickIndex` 錯誤回滾。
+Pool 的 `AmmConfig` 固定了一個 **tick spacing**——這是 position 允許作為端點的唯一 ticks。若 `tick_spacing = 60`，則只有 `…, −120, −60, 0, 60, 120, …` 這些 ticks 是有效的。嘗試以端點 `31` 開啟 position 會因 `InvalidTickIndex` 而回滾。
 
-常見的已發佈 spacing：
+常見的已發布 spacing：
 
-| 費率等級 | `trade_fee_rate` | Tick spacing | 每個 tick position 最粗略的價格步進 |
+| 費率等級 | `trade_fee_rate` | Tick spacing | 每個 tick position 最粗的價格步距 |
 |----------|------------------|--------------|---------------------------------------|
 | 0.01% | `100` | 1 | 0.01% |
 | 0.05% | `500` | 10 | 0.10% |
 | 0.25% | `2500` | 60 | 0.60% |
 | 1.00% | `10000` | 200 | 2.02% |
 
-Spacing 越粗，需要初始化的 tick array 越少，開啟寬範圍 position 越便宜，價格邊界也越模糊。波動性大的交易對通常使用 200-spacing 等級；穩定幣對通常使用 1-spacing 等級。
+Spacing 越粗，需要初始化的 tick arrays 越少，開啟廣範圍 position 的成本越低，價格邊界也越模糊。波動性較高的交易對通常使用 200 spacing 的等級；穩定幣交易對則使用 1 spacing 的等級。
 
 ## Tick Arrays
 
-Pool 不會在獨立帳戶中儲存每個 tick 的狀態。取而代之，`TICK_ARRAY_SIZE` 個相鄰的 ticks（目前 Raydium CLMM 為 60 個）被打包進單一的 `TickArrayState`。陣列的第一個 tick 是其 `start_tick_index`，它精確涵蓋 `TICK_ARRAY_SIZE * tick_spacing` 個整數 tick 單位。
+Pool 不會在獨立帳戶中儲存每個 tick 的狀態。相反地，`TICK_ARRAY_SIZE` 個相鄰 ticks（目前 Raydium CLMM 為 60 個）被打包進單一的 `TickArrayState`。陣列的第一個 tick 為其 `start_tick_index`，涵蓋範圍剛好為 `TICK_ARRAY_SIZE * tick_spacing` 個整數 tick 單位。
 
-以 `tick_spacing = 60` 和 `TICK_ARRAY_SIZE = 60` 為例：
+以 `tick_spacing = 60` 且 `TICK_ARRAY_SIZE = 60` 為例：
 
 - 每個 tick array 涵蓋 `60 × 60 = 3600` 個整數 ticks。
 - `start_tick_index` 是 3600 的倍數：`…, -7200, -3600, 0, 3600, 7200, …`。
 
-在 `tick_spacing = 60` 下，position 端點 `t = 2040` 位於 `start_tick_index = 0` 的 tick array 中。Position 端點 `t = 4200` 位於 `start_tick_index = 3600` 的陣列中。
+在 `tick_spacing = 60` 時，position 端點 `t = 2040` 位於 `start_tick_index = 0` 的 tick array 中。Position 端點 `t = 4200` 則位於 `start_tick_index = 3600` 的陣列中。
 
 ### 陣列何時建立
 
-Tick array 採用懶加載：**第一個**引用其中任何 tick 的 position 會初始化該陣列並支付租金。Swap 不會初始化 tick arrays——它們使用 bitmap 跳過未初始化的陣列。SDK 的開啟 position 流程會檢查所選範圍，計算它所接觸的 tick arrays 列表，並在與 `OpenPosition` 相同的交易中添加 `init_tick_array` 指令（如果有任何缺失）。
+Tick array 採用延遲初始化：**第一個**引用其中任何 tick 的 position 會初始化該陣列，並支付租金。Swap 不會初始化 tick arrays——它們使用 bitmap 跳過未初始化的陣列。SDK 的開啟 position 流程會檢查所選範圍，計算它涉及的 tick arrays 清單，並在 `OpenPosition` 的同一個交易中加入 `init_tick_array` 指令（若有缺少的話）。
 
-### 陣列何時關閉
+### Tick Arrays 不會被關閉
 
-當 `initialized_tick_count == 0` 時，陣列可被關閉。關閉後租金會退還給關閉帳戶的人。這通常由 UI 的「清理」操作處理，而非由使用者直接操作。
+一旦 tick array 被初始化，它將在 pool 的生命週期內持續存在。即使 `initialized_tick_count` 歸零後，程式也**不**提供關閉 tick array 的路徑。Tick arrays 沒有租金回收機制；第一個觸及陣列的 position 所支付的租金將永久鎖定在該帳戶中。這是一個刻意的取捨：對後續每個 position 而言，重複使用現有 tick array 是免費的，因此無論交易量多大，一個活躍的 pool 每個 `(pool, start_tick_index)` 插槽只需支付一次租金成本。
 
 ### Bitmap
 
-快速找到「當前 tick 左/右側下一個已初始化的 tick」至關重要——一次 swap 可能跨越許多 ticks。Pool 在 `PoolState` 中為 tick 0 周圍 ±1,024 個陣列的範圍內聯儲存了一個每 tick array 一位元的 bitmap。超出該範圍（全範圍 position、特殊設置），`TickArrayBitmapExtension` 提供溢出處理。
+快速找到「當前 tick 左側/右側下一個已初始化的 tick」至關重要——一次 swap 可能會跨越多個 ticks。Pool 在 `PoolState` 中內聯儲存了一個 1-bit-per-tick-array 的 bitmap，涵蓋 tick 0 周圍 ±1,024 個陣列的範圍。在此範圍之外（全範圍 positions、特殊設定），`TickArrayBitmapExtension` 提供溢出支援。
 
-Swap 遍歷 bitmap：`lowest_set_bit_above(tick_current_array_index)` 給出 swap 正在跨越方向上具有已初始化 tick 的下一個陣列。在該陣列內，類似的位元掃描定位下一個已初始化的 tick。
+Swap 遍歷 bitmap：`lowest_set_bit_above(tick_current_array_index)` 給出 swap 正在跨越方向上下一個含有已初始化 tick 的陣列。在該陣列內，類似的位元掃描定位下一個已初始化的 tick。
 
 ## `liquidity_gross` 與 `liquidity_net`
 
 每個**已初始化**的 tick 儲存兩個流動性值：
 
-- **`liquidity_gross`**——所有以此 tick 作為端點的 position 的 `L` 之和。當 `liquidity_gross` 降至零時，該 tick 變為未初始化狀態，可從 bitmap 中移除。
-- **`liquidity_net`**——當價格**向上**穿越此 tick 時（在 tick 空間中從左到右），pool 級別 `liquidity` 的*帶符號*變化量。若此 tick 是大小為 `L` 的 position 的下界，貢獻 `+L`；若是上界，貢獻 `−L`。
+- **`liquidity_gross`** — 所有以此 tick 為端點的 positions 的 `L` 總和。當 `liquidity_gross` 歸零時，該 tick 變為未初始化狀態，可從 bitmap 中移除。
+- **`liquidity_net`** — 當價格**向上移動**（在 tick 空間中從左到右）穿越此 tick 時，池層級 `liquidity` 的*有符號*變化量。若此 tick 是大小為 `L` 的 position 的下界，它貢獻 `+L`；若是上界，則貢獻 `−L`。
 
-實際範例：同一 pool 上的兩個 position。
+範例：同一個 pool 上的兩個 positions。
 
 - Position A：`tick_lower = -120`，`tick_upper = 0`，流動性 `L_A = 100`。
 - Position B：`tick_lower = -60`，`tick_upper = 60`，流動性 `L_B = 50`。
 
 逐 tick 狀態：
 
-| Tick | 關聯的 Position | `liquidity_gross` | `liquidity_net` |
-|------|------------|-------------------|------------------|
+| Tick | 觸及者 | `liquidity_gross` | `liquidity_net` |
+|------|--------|-------------------|------------------|
 | `-120` | A 下界 | 100 | +100 |
 | `-60` | B 下界 | 50 | +50 |
 | `0` | A 上界 | 100 | −100 |
 | `60` | B 上界 | 50 | −50 |
 
-不同 `tick_current` 值下，pool 級別的 `liquidity`：
+不同 `tick_current` 值下池層級的 `liquidity`：
 
-- `tick_current = -180`：`liquidity = 0`（所有 position 之前）
+- `tick_current = -180`：`liquidity = 0`（在所有 position 之前）
 - `tick_current = -90`：`liquidity = 100`（僅在 A 內）
 - `tick_current = -30`：`liquidity = 150`（在 A 和 B 內）
 - `tick_current = 30`：`liquidity = 50`（僅在 B 內）
 - `tick_current = 90`：`liquidity = 0`（超過兩者）
 
-在 swap 期間每次 tick 穿越時，程式將 `liquidity_net`（可能為負）加到 `PoolState.liquidity`。這正是 Uniswap-v3 的機制。
+在 swap 期間的每次 tick 穿越時，程式將 `liquidity_net`（可能為負）加到 `PoolState.liquidity`。這與 Uniswap v3 的機制完全相同。
 
 ## Positions 作為 NFT
 
-Raydium CLMM 的 position 是一個 NFT。開啟 position 時，會向呼叫者的錢包鑄造一個全新的 supply 為 1 的 mint，且該 mint 的權限歸屬於 CLMM 程式。程式將 position 所有權綁定到**在 CPI 時持有該 mint 的 ATA 餘額的人**。
+Raydium CLMM 的 position 是一個 NFT。開啟 position 會在呼叫者的錢包中鑄造一個全新的、供應量為 1 的 mint，且該 mint 的授權方為 CLMM 程式。程式根據**在 CPI 時持有該 mint 的 ATA 餘額的人**來確認 position 所有權。
 
 影響：
 
-- **Positions 可轉移。** 錢包可以透過轉移 NFT 來出售或空投 position。新持有者可以呼叫 `CollectRewards`、`IncreaseLiquidity` 等。
-- **Positions 在 CLMM 外部可定址。** 市場和錢包像其他 NFT 一樣顯示 positions。SDK 在 mint metadata 上設置合理的 `name`/`symbol`。
-- **Position 的 PDA 從 NFT mint 衍生。** 你無需知道當前持有者即可找到 `PersonalPositionState`。
+- **Positions 可轉讓。** 錢包可以透過轉移 NFT 來出售或空投 position。新持有者隨後可以呼叫 `CollectRewards`、`IncreaseLiquidity` 等指令。
+- **Positions 可在 CLMM 外部定址。** 市場和錢包像顯示其他 NFT 一樣顯示 positions。SDK 在 mint 元數據上設置合理的 `name`/`symbol`。
+- **Position 的 PDA 衍生自 NFT mint。** 你可以在不知道當前持有者的情況下找到 `PersonalPositionState`。
 
 ### Token-2022 Positions
 
-較新的 CLMM pool 可以在 Token-2022 下鑄造 position，而非傳統的 SPL Token。程式公開了兩個並行的開啟指令——`OpenPosition` 和 `OpenPositionWithToken22Nft`——除了哪個 token 程式擁有 NFT mint 之外，語意完全相同。錢包和市場的相容性有所不同；Raydium 的 UI 同時追蹤兩者。
+較新的 CLMM pools 可以在 Token-2022 下鑄造 positions，而非傳統的 SPL Token。程式公開了兩個並行的開啟指令——`OpenPosition` 和 `OpenPositionWithToken22Nft`——除了哪個 token 程式擁有 NFT mint 之外，語義完全相同。錢包和市場的相容性有所不同；Raydium 的 UI 同時追蹤兩者。
 
 ## 允許範圍規則
 
@@ -122,38 +122,38 @@ Raydium CLMM 的 position 是一個 NFT。開啟 position 時，會向呼叫者�
 1. `tick_lower < tick_upper`。
 2. `tick_lower % tick_spacing == 0` 且 `tick_upper % tick_spacing == 0`。
 3. `MIN_TICK <= tick_lower` 且 `tick_upper <= MAX_TICK`。
-4. 呼叫者已提供包含 `tick_lower` 和 `tick_upper` 的 tick arrays——已初始化，或在同一交易中透過 `init_tick_array` 初始化。
-5. 若此 position 延伸至擴展範圍，則需提供 bitmap extension 帳戶。
+4. 呼叫者已提供包含 `tick_lower` 和 `tick_upper` 的 tick arrays——已初始化，或在同一交易中通過 `init_tick_array` 初始化。
+5. 若此 position 延伸至擴展範圍，則需要 bitmap 擴展帳戶。
 
-若任何檢查失敗，指令會根據違反的限制以 `InvalidTickIndex`、`NotApproved` 或 `InsufficientLiquidity` 回滾。請參閱 [`reference/error-codes`](/zh-Hant/reference/error-codes)。
+若任何檢查失敗，指令將依違反的約束分別以 `InvalidTickIndex`、`NotApproved` 或 `InsufficientLiquidity` 回滾。請參閱 [`reference/error-codes`](/zh-Hant/reference/error-codes)。
 
-## 「在範圍內」與「超出範圍」
+## 「在範圍內」vs「在範圍外」
 
-當 `tick_lower <= tick_current < tick_upper` 時，position **在範圍內**。只有在範圍內的 positions 才會貢獻到 `PoolState.liquidity`，因此只有它們能賺取 swap 費用。
+當 `tick_lower <= tick_current < tick_upper` 時，position **在範圍內**。只有在範圍內的 positions 才會貢獻至 `PoolState.liquidity`，因此只有它們才能賺取 swap 手續費。
 
-超出範圍的 position：
+範圍外的 position：
 
-- 持有 100% 的*單一*代幣（價格已偏離的那一側）。具體來說，若 `tick_current < tick_lower`，position 僅持有 token1（價格移動後已被「賣入」）；若 `tick_current >= tick_upper`，則僅持有 token0。
-- **不會**賺取 swap 費用。
-- **會**繼續累積獎勵，如果 pool 的獎勵流向超出範圍的流動性——但 Raydium 的預設行為是「僅向在範圍內的流動性發放」，符合 Uniswap v3 慣例。請參閱 [`products/clmm/fees`](/zh-Hant/products/clmm/fees)。
+- 持有 100% 的*一種* token（價格已移過其範圍的那種）。具體而言，若 `tick_current < tick_lower`，position 僅持有 token1（價格已遠離，已被「賣出」）；若 `tick_current >= tick_upper`，則僅持有 token0。
+- **不**賺取 swap 手續費。
+- **確實**持續累積獎勵，若 pool 的獎勵流向範圍外的流動性發放——但 Raydium 的預設行為是「僅向範圍內發放」，與 Uniswap v3 慣例一致。請參閱 [`products/clmm/fees`](/zh-Hant/products/clmm/fees)。
 
-管理 CLMM positions 的 LP 大部分時間都在關注如何在價格移動時保持 positions 在範圍內。
+管理 CLMM positions 的 LPs 大部分精力都花在隨著價格移動保持 positions 在範圍內。
 
-## 常見的整合陷阱
+## 常見整合陷阱
 
-- **端點不符合 spacing。** 從目標價格計算 tick 的程式碼，在傳遞給 `OpenPosition` 之前必須對齊至 `tick_spacing` 的倍數。SDK 輔助函數（`TickUtils.getTickWithPriceAndTickspacing`）會處理這點；自行撰寫的數學往往不會。
-- **缺少 tick arrays。** 開啟寬範圍 position 可能需要初始化多個 tick arrays；忘記將它們作為可寫帳戶傳入會導致回滾。SDK 的 `openPositionFromBase` 會為你返回列表。
-- **Swap 後 tick 過時。** `tick_current` 在一次 swap 中可能跨越許多 ticks。如果你的 UX 從一次 RPC 呼叫顯示「當前 tick」，然後在稍後的呼叫中開啟 position，相對於即時價格的 position 可能偏差幾十個 ticks。在簽名前重新獲取。
-- **帶有額外 metadata 的 Position NFT。** 如果你要建立一個能識別 Raydium positions 的錢包，請通過其 mint authority（= CLMM 程式的 PDA）來偵測它們，而非通過硬編碼的 metadata 欄位。
+- **端點不符合 spacing。** 從目標價格計算 tick 的程式碼必須在傳遞給 `OpenPosition` 前對齊至 `tick_spacing` 的倍數。SDK 輔助函數（`TickUtils.getTickWithPriceAndTickspacing`）會處理這個問題；自行編寫的數學計算通常不會。
+- **缺少 tick arrays。** 開啟廣範圍的 position 可能需要初始化多個 tick arrays；忘記將它們作為可寫帳戶傳入會導致回滾。SDK 的 `openPositionFromBase` 會為你返回清單。
+- **Swap 後 tick 過時。** `tick_current` 在一次 swap 中可能跨越多個 ticks。若你的 UX 從一次 RPC 呼叫顯示「當前 tick」，然後在後續呼叫中開啟 position，相對於即時價格的位置可能偏差數十個 ticks。簽名前請重新獲取。
+- **含有額外元數據的 Position NFT。** 若你建立一個識別 Raydium positions 的錢包，應通過其 mint 授權（= CLMM 程式的 PDA）來偵測它們，而非通過硬編碼的元數據欄位。
 
 ## 下一步
 
-- [數學原理](/zh-Hant/products/clmm/math)——swap 逐步流程與費用增長推導，tick 邊界參與其中。
-- [帳戶](/zh-Hant/products/clmm/accounts)——`TickArrayState` 和 `PositionState` 的布局。
-- [費用與獎勵](/zh-Hant/products/clmm/fees)——在範圍內如何控制費用累積。
-- [`algorithms/clmm-math`](/zh-Hant/algorithms/clmm-math)——集中流動性公式的共同推導。
+- [數學](/zh-Hant/products/clmm/math) — tick 邊界參與其中的 swap 逐步推導與手續費增長推導。
+- [帳戶](/zh-Hant/products/clmm/accounts) — `TickArrayState` 和 `PositionState` 的佈局。
+- [手續費與獎勵](/zh-Hant/products/clmm/fees) — 在範圍內如何影響手續費累積。
+- [`algorithms/clmm-math`](/zh-Hant/algorithms/clmm-math) — 集中流動性公式的共享推導。
 
-資料來源：
+來源：
 
 - [`raydium-io/raydium-clmm` — `tick_array`、`tick`、`position` 模組](https://github.com/raydium-io/raydium-clmm)
-- "Uniswap v3 Core" 白皮書，§6（ticks），§7（fee growth）
+- "Uniswap v3 Core" 白皮書，§6（ticks），§7（手續費增長）

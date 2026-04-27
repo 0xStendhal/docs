@@ -11,7 +11,7 @@ $$
 x \cdot y = k
 $$
 
-where `x` is the vault0 balance **after** any Token-2022 transfer fees on receipt, and similarly for `y`. Every swap must leave `k' ≥ k` after accounting for trade fees credited to the LP (the protocol/fund/creator shares are *not* added back to the vaults — see [Fees on the curve](#fees-on-the-curve) below). `k` therefore grows monotonically over time as LPs accrue fees.
+where `x` is the vault0 balance **after** any Token-2022 transfer fees on receipt, and similarly for `y`. Every swap must leave `k' ≥ k` after accounting for trade fees credited to the LP (the protocol, fund, and creator buckets are *not* counted toward `k` — they sit in the vault but are excluded from the curve view, see [Fees on the curve](#fees-on-the-curve) below). `k` therefore grows monotonically over time as LPs accrue fees.
 
 LP shares are priced by the pool's reserves, not by `k`:
 
@@ -23,27 +23,48 @@ Burning `ΔLP` LP tokens returns exactly `ΔLP × x / lpSupply` of token0 and `�
 
 ## Fee model on the swap path
 
-CPMM applies **one trade fee per swap**. The fee is taken off the user's input amount; the *post-fee* amount is what enters the curve. The trade fee is then split into protocol, fund, and (optionally) creator shares — those shares are **extracted from the vault accounting** and do not contribute to `k`. Only the LP share stays in the vault and grows `k`.
+CPMM applies **two independently-rated fees** on every swap:
+
+- The **trade fee** is taken on the input side, charged at `AmmConfig.trade_fee_rate`. It is then split into LP, protocol, and fund shares (the LP share stays in the vault and grows `k`; the protocol and fund shares are extracted from vault accounting).
+- The **creator fee** (active only when `enable_creator_fee == true`) is charged at `AmmConfig.creator_fee_rate`. It is taken on the **input** side or the **output** side depending on `PoolState.creator_fee_on` and the swap direction (see [`products/cpmm/fees`](/products/cpmm/fees#which-side-of-the-trade-the-fees-are-taken-from)). It is its own bucket — never a slice of the trade fee.
 
 Let:
 
 - `FEE_RATE_DENOMINATOR = 1_000_000`
-- `trade_fee_rate` — from `AmmConfig`, e.g., `2500` = 0.25%
-- `protocol_fee_rate`, `fund_fee_rate`, `creator_fee_rate` — all denominated in units of `1/FEE_RATE_DENOMINATOR` **of the trade fee**, not of volume
+- `trade_fee_rate` — from `AmmConfig`, e.g., `2500` = 0.25% of the relevant volume side
+- `creator_fee_rate` — from `AmmConfig`, e.g., `1000` = 0.10% of the relevant volume side
+- `protocol_fee_rate`, `fund_fee_rate` — denominated in units of `1/FEE_RATE_DENOMINATOR` **of the trade fee**, not of volume
 
-The per-swap splits are therefore:
+When the creator fee is on the input side:
 
 ```
-trade_fee      = ceil(gross_amount * trade_fee_rate / FEE_RATE_DENOMINATOR)
+total_input_fee = ceil(amount_in * (trade_fee_rate + creator_fee_rate) / FEE_RATE_DENOMINATOR)
+creator_fee     = floor(total_input_fee * creator_fee_rate / (trade_fee_rate + creator_fee_rate))
+trade_fee       = total_input_fee - creator_fee
+amount_in_after_fees = amount_in - total_input_fee
+```
+
+When the creator fee is on the output side:
+
+```
+trade_fee            = ceil(amount_in * trade_fee_rate / FEE_RATE_DENOMINATOR)
+amount_in_after_fees = amount_in - trade_fee
+amount_out_curve     = curve_output(amount_in_after_fees, ...)
+creator_fee          = ceil(amount_out_curve * creator_fee_rate / FEE_RATE_DENOMINATOR)
+amount_out           = amount_out_curve - creator_fee
+```
+
+In both cases the trade fee is split the same way:
+
+```
 protocol_fee   = floor(trade_fee * protocol_fee_rate / FEE_RATE_DENOMINATOR)
 fund_fee       = floor(trade_fee * fund_fee_rate     / FEE_RATE_DENOMINATOR)
-creator_fee    = floor(trade_fee * creator_fee_rate  / FEE_RATE_DENOMINATOR)   // 0 if disabled
-lp_fee         = trade_fee - protocol_fee - fund_fee - creator_fee
+lp_fee         = trade_fee - protocol_fee - fund_fee     // creator_fee is NOT subtracted here
 ```
 
-The `protocol_fee + fund_fee + creator_fee` portion is added to the vault but tracked separately in the pool state (`protocol_fees_token*`, `fund_fees_token*`, and the creator-fee counter). When the constant-product invariant checks `k' ≥ k`, it uses vault balances **minus** those accrued-but-unswept fees — so LPs capture only `lp_fee`.
+The `protocol_fee + fund_fee + creator_fee` amount is held in the vaults but tracked separately on the pool state (`protocol_fees_token*`, `fund_fees_token*`, `creator_fees_token*`). When the constant-product invariant checks `k' ≥ k`, it uses vault balances **minus** all three accrued-but-unswept fees — so LPs capture only `lp_fee`.
 
-See [`products/cpmm/fees`](/products/cpmm/fees) for the collection instructions.
+See [`products/cpmm/fees`](/products/cpmm/fees) for the collection instructions and the worked numerical examples.
 
 ## SwapBaseInput (input-exact)
 
@@ -136,13 +157,14 @@ Pool state, ignoring Token-2022:
 - `y = 2_000_000_000_000` (2,000,000.000000 of token1, 6 decimals)
 - `AmmConfig`: `trade_fee_rate = 2500`, `protocol_fee_rate = 120_000`, `fund_fee_rate = 40_000`, `creator_fee_rate = 0`
 
-User: `SwapBaseInput` with `amount_in = 1_000_000_000` (1,000.000000 of token0).
+User: `SwapBaseInput` with `amount_in = 1_000_000_000` (1,000.000000 of token0). Creator fee is disabled (`enable_creator_fee = false`).
 
 ```
 trade_fee                = ceil(1_000_000_000 * 2500 / 1_000_000)       = 2_500_000
   protocol_fee           = floor(2_500_000 * 120_000 / 1_000_000)       = 300_000
   fund_fee               = floor(2_500_000 *  40_000 / 1_000_000)       = 100_000
-  lp_fee                 = 2_500_000 − 300_000 − 100_000 − 0            = 2_100_000
+  lp_fee                 = 2_500_000 − 300_000 − 100_000                 = 2_100_000
+creator_fee              = 0                                              // disabled
 
 amount_in_after_trade_fee = 1_000_000_000 − 2_500_000                    = 997_500_000
 
@@ -163,6 +185,8 @@ curve_x          = new_vault0_raw − (protocol_fees_token0 + fund_fees_token0)
 
 k' = curve_x * new_vault1 ≈ 2.000_002_501_E24  ≥  k = 2.0E24   ✓
 ```
+
+If the same pool had `enable_creator_fee = true` with `creator_fee_rate = 1000` (0.10%) on the input side, the program would charge `total_input_fee = ceil(1_000_000_000 * 3500 / 1_000_000) = 3_500_000`, then split it as `creator_fee = 1_000_000` and `trade_fee = 2_500_000`. The protocol/fund/LP arithmetic on `trade_fee` is unchanged from the example above — the creator fee is its own bucket, accrued to `creator_fees_token0` and excluded from `curve_x` along with the protocol and fund buckets.
 
 If the input mint has a 1% Token-2022 transfer fee, the vault receives `990_000_000` tokens instead of `1_000_000_000`, and every subsequent calculation uses that net amount.
 
@@ -196,11 +220,11 @@ More in [`products/clmm/accounts`](/products/clmm/accounts).
 
 ## Fees on the curve
 
-This is the subtle part and worth calling out. The curve arithmetic works against the **net** vault balances — i.e., raw SPL balance minus accrued protocol/fund/creator fees. A concrete picture:
+This is the subtle part and worth calling out. The curve arithmetic works against the **net** vault balances — i.e., raw SPL balance minus accrued protocol, fund, and creator fees (all three are independent buckets — see [`products/cpmm/fees`](/products/cpmm/fees)). A concrete picture:
 
 ```
 raw_vault_balance   = what an RPC getTokenAccountBalance returns
-accrued_fees        = protocol_fees_token{0,1} + fund_fees_token{0,1} + creator_fees
+accrued_fees        = protocol_fees_token{0,1} + fund_fees_token{0,1} + creator_fees_token{0,1}
 curve_balance       = raw_vault_balance − accrued_fees
 invariant           = curve_balance0 * curve_balance1
 ```

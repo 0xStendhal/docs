@@ -1,6 +1,6 @@
 ---
 title: "ルーティング コードデモ"
-description: "TypeScriptサンプル: SDKベースのルーターを通じたマルチホップスワップと、生のインストラクション構築。"
+description: "TypeScriptの例：SDKベースのルーター経由マルチホップスワップと、生のインストラクション構築。"
 ---
 
 <Info>
@@ -14,11 +14,13 @@ description: "TypeScriptサンプル: SDKベースのルーターを通じたマ
 - **SDK:** `@raydium-io/raydium-sdk-v2@0.2.41-alpha`
 - **ネットワーク:** mainnet-beta
 - **ルータープログラムID:** `routeUGWgWzqBWFcrCfv8tritsqukccJPu3q5GPP3xS`
-- **確認日:** 2026年4月
+- **確認済み:** 2026年4月
 
-## サンプル1: SDKベースのルーティング
+## 例1：SDKベースのルーティング
 
-Raydium SDKはルート構築を抽象化します。SDKのトレード関数を使用してマルチホップルートを構成し、ルーターを通じて自動的に実行します。
+ソース: [`src/trade/routeSwap.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/trade/routeSwap.ts)
+
+Raydium SDKはルート構築を抽象化します。SDKのトレード関数を使用してマルチホップルートを組み立て、ルーターを通じて自動的に実行します。
 
 ### セットアップ
 
@@ -29,6 +31,7 @@ import {
   CPMM,
   CLMM,
   StableSwap,
+  TxVersion,
 } from "@raydium-io/raydium-sdk-v2";
 import {
   Connection,
@@ -43,12 +46,15 @@ const wallet = Keypair.fromSecretKey(/* your key bytes */);
 const raydium = await Raydium.load({
   connection,
   owner: wallet.publicKey,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
 });
 ```
 
 ### マルチホップスワップの構築
 
-SDKはルートを計算してインストラクションを生成できる `Trade` クラス（または同等のもの）を提供します。正確なAPIは変わる場合があります。最新のSDKドキュメントを参照してください。
+SDKはルートを計算してインストラクションを生成できる`Trade`クラス（または同等のもの）を提供します。正確なAPIは異なる場合があります。SDKの最新ドキュメントを参照してください。
 
 ```typescript
 // Example: swap USDC → SOL → mSOL using two hops
@@ -86,24 +92,24 @@ await connection.confirmTransaction(sig);
 
 ### 期待される動作
 
-SDKが処理する内容:
+SDKが処理する内容：
 
 - ルート探索（どのプールを使用するか）。
-- アカウント導出（プール状態、ボールト等）。
-- インストラクションのパッキング（`SwapBaseIn`を使用するか、共有アカウントを使用するかなど）。
-- スリッページの強制適用。
+- アカウントの導出（プールの状態、Vaultなど）。
+- インストラクションのパッキング（`SwapBaseIn`や共有アカウントを使用するかどうかなど）。
+- スリッページの強制。
 
-結果のトランザクションは、マルチホップルートに対してルーティングプログラムを呼び出すか、ルートが十分にシンプルな場合は個別のプールインストラクションをつなぎ合わせる場合があります。
+生成されるトランザクションは、マルチホップルートにはルーティングプログラムを呼び出す場合や、ルートが十分シンプルであれば個別のプールインストラクションを組み合わせる場合があります。
 
 ---
 
-## サンプル2: 生のインストラクション構築（Rust風疑似コード）
+## 例2：生のインストラクション構築（Rust風の擬似コード）
 
-より細かい制御が必要な場合、またはルーターにCPIするプログラムを構築している場合は、インストラクションを手動で構築します。以下の例では**タグ8（`SwapBaseIn`）**—推奨されるCurrentバリアント—を使用し、ユーザー所有のATAを通じてエンドツーエンドでルーティングします。
+より細かい制御が必要な場合や、ルーターにCPIするプログラムを構築している場合は、インストラクションを手動で構築します。以下の例では **タグ8（`SwapBaseIn`）** — 推奨される現在のバリアント — を使用し、ユーザー所有のATAを通じてエンドツーエンドでルーティングします。
 
 ### シナリオ: USDC → SOL（CPMM）→ mSOL（CPMM）
 
-#### ステップ1: ユーザーのATAを導出する
+#### ステップ1：ユーザーのATAを導出する
 
 ```typescript
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
@@ -133,7 +139,7 @@ const user_msol_ata = getAssociatedTokenAddressSync(MSOL_MINT, wallet.publicKey)
 // the wSOL ATA on tag 5).
 ```
 
-#### ステップ2: 各ホップのアカウントを収集する
+#### ステップ2：各ホップのアカウントを収集する
 
 ホップ1はCPMM上のUSDC/SOLです。ホップ2はCPMM上のSOL/mSOLです。
 
@@ -186,7 +192,7 @@ const hop2_accounts = [
 ];
 ```
 
-#### ステップ3: インストラクションを構築する
+#### ステップ3：インストラクションを構築する
 
 ```typescript
 import BN from "bn.js";
@@ -242,7 +248,7 @@ const instruction = new TransactionInstruction({
 });
 ```
 
-#### ステップ4: トランザクションを送信する
+#### ステップ4：トランザクションを送信する
 
 ```typescript
 const { blockhash } = await connection.getLatestBlockhash();
@@ -262,13 +268,13 @@ await connection.confirmTransaction(sig);
 
 ---
 
-## サンプル3: エラーハンドリング
+## 例3：エラーハンドリング
 
-よくあるエラーとその対処方法:
+よくあるエラーとその対処法：
 
 ### ExceededSlippage
 
-出力が `minimum_amount_out` を下回りました。スリッページ許容値を大きくして再試行するか、ルートを再クォートしてください。
+出力が`minimum_amount_out`を下回りました。スリッページ許容値を高くしてリトライするか、ルートを再クォートしてください。
 
 ```typescript
 try {
@@ -284,11 +290,11 @@ try {
 
 ### SqrtPriceX64（CLMM）
 
-CLMMホップの価格が `limit_prices` の範囲外に移動しました。範囲を更新して再試行してください。
+CLMMホップの価格が`limit_prices`の範囲外にずれました。範囲を更新してリトライしてください。
 
 ### InvalidOwner
 
-中間または出力のATAが呼び出し元によって所有されていません。ルーターはすべてのスロットで所有権を検証します。渡す各ATAがユーザーのウォレット（他のオーソリティではなく）から導出されていることを確認してください。
+中間または出力のATAが呼び出し元に所有されていません。ルーターはすべてのスロットで所有権を検証します。渡す各ATAがユーザーのウォレット（他の権限ではない）から導出されていることを確認してください。
 
 ---
 
@@ -296,7 +302,7 @@ CLMMホップの価格が `limit_prices` の範囲外に移動しました。範
 
 ### 中間ATAを事前に作成する
 
-新しい中間トークンを初めてルーティングする前に、ユーザーのATAを作成しておくことでルートのバリデーション失敗を防ぎます:
+新しい中間トークンを初めてルーティングする前に、ルートが検証に失敗しないようユーザーのATAを作成しておきます：
 
 ```typescript
 import { createAssociatedTokenAccountInstruction } from "@solana/spl-token";
@@ -313,11 +319,11 @@ const createAtaIx = createAssociatedTokenAccountInstruction(
 // (CloseTokenAccount) once the ATA is empty.
 ```
 
-wSOLの場合は特に、[`CreateSyncNative`](/ja/products/routing/instructions#createsyncnative-tag-5)（タグ5）を優先してください。これはATAの作成、SOLの転送、同期を1つのインストラクションで行います。
+wSOLの場合は特に、[`CreateSyncNative`](/ja/products/routing/instructions#createsyncnative-tag-5)（タグ5）を優先してください — 1つのインストラクションでATA作成、SOL転送、同期を行います。
 
-### 実行前にクォートを取得する
+### 実行前にクォートする
 
-インストラクションを構築する前に、常にプールをクエリして期待される出力を計算してください:
+インストラクションを構築する前に、常にプールを照会して期待される出力を計算してください：
 
 ```typescript
 // Pseudocode: get the current pool state and compute price
@@ -342,7 +348,7 @@ const minimum_amount_out = amount_out_hop2 * 0.99; // 1% slippage
 
 ### 新しいインストラクションバリアント（8〜9）を使用する
 
-タグ8と9（`SwapBaseIn` と `SwapBaseOut`）は `limit_prices` に対してより寛容です。CLMMの価格バリデーションが不要な場合は、レガシーバリアントよりもこれらを優先してください。
+タグ8と9（`SwapBaseIn`と`SwapBaseOut`）は`limit_prices`に対してより寛容です。CLMMの価格検証が不要な場合は、レガシーバリアントよりもこちらを優先してください。
 
 ```typescript
 // Tag 8: SwapBaseIn with optional limit_prices
@@ -354,12 +360,12 @@ data[offset++] = 8;
 
 ## 次のステップ
 
-- [`products/routing/instructions`](/ja/products/routing/instructions) — インストラクションの完全なリファレンス。
+- [`products/routing/instructions`](/ja/products/routing/instructions) — 完全なインストラクションリファレンス。
 - [`products/routing/accounts`](/ja/products/routing/accounts) — アカウント導出の詳細。
-- [`products/cpmm/code-demos`](/ja/products/cpmm/code-demos) — 比較のためのCPMMスワップサンプル。
+- [`products/cpmm/code-demos`](/ja/products/cpmm/code-demos) — 比較用のCPMMスワップ例。
 - [`reference/program-addresses`](/ja/reference/program-addresses) — 正規のプログラムIDとdevnetアドレス。
 
-出典:
+ソース：
 
-- npm およびGitHub上の `@raydium-io/raydium-sdk-v2` ソース
-- ルータープログラムのソースとしての `raydium-io/raydium-programs/raydium-route`
+- `@raydium-io/raydium-sdk-v2` npmおよびGitHub上のソース
+- ルータープログラムのソース用 `raydium-io/raydium-programs/raydium-route`

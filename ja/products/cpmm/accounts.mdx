@@ -1,6 +1,6 @@
 ---
 title: "CPMMアカウント"
-description: "CPMMプールが使用するすべてのPDAと共有アカウント：PoolState、AmmConfig、authority、LPミント、トークンVault、観測リングバッファ。"
+description: "CPMMプールが参照するすべてのPDAと共有アカウント：PoolState、AmmConfig、authority、LPミント、トークンVault、およびObservationリングバッファ。"
 ---
 
 <Info>
@@ -10,27 +10,27 @@ description: "CPMMプールが使用するすべてのPDAと共有アカウン�
 </Info>
 
 <Info>
-  CPMMのプログラムIDとPDAシードの正規リストは [`reference/program-addresses`](/ja/reference/program-addresses) に掲載されています。このページでは**各アカウントの用途とそれが維持する不変条件**に焦点を当てており、ハードコードされたアドレスには触れません。
+  CPMMのプログラムIDとPDAシードは [`reference/program-addresses`](/ja/reference/program-addresses) に正式に記載されています。このページでは、**各アカウントの役割と維持される不変条件**に焦点を当てており、ハードコードされたアドレスについては触れません。
 </Info>
 
 ## CPMMプールの6つのアカウント
 
-すべてのCPMMプールは、CPMMプログラム配下の6つのプログラム派生アドレス（PDA）と、参照する共有の `AmmConfig` アカウント1つによって完全に記述されます。2つのミントさえあれば、ネットワークに接触することなくすべてを決定論的に導出できます。
+すべてのCPMMプールは、CPMMプログラム配下の6つのプログラム派生アドレス（PDA）と、それが参照する1つの共有 `AmmConfig` アカウントによって完全に記述されます。2つのミントアドレスさえあれば、ネットワークにアクセスすることなく、すべてを決定論的に導出できます。
 
-| アカウント | シード | オーナー | 用途 |
+| アカウント | シード | オーナー | 目的 |
 |---------|---------|-------|---------|
-| `authority` | `"vault_and_lp_mint_auth_seed"` | CPMM | すべてのVault操作とLPのミント/バーンに対する署名者。**すべての**CPMMプールで共有される。 |
-| `poolState` | `"pool"`, `ammConfig`, `token0Mint`, `token1Mint` | CPMM | プールのState構造体 — ミントペア、Vault残高、LP供給量、手数料累積、観測ポインタ。 |
-| `lpMint` | `"pool_lp_mint"`, `poolState` | SPL Token | プールのLPトークン。供給量 = 総LP残高。ミントauthority = CPMM authority PDA。 |
-| `vault0` | `"pool_vault"`, `poolState`, `token0Mint` | SPL Token / Token-2022 | プールのtoken0残高を保持。authority PDAが所有者。 |
-| `vault1` | `"pool_vault"`, `poolState`, `token1Mint` | SPL Token / Token-2022 | プールのtoken1残高を保持。authority PDAが所有者。 |
-| `observation` | `"observation"`, `poolState` | CPMM | TWAPに使用される価格サンプルのリングバッファ。スワップのたびに書き込まれる。 |
+| `authority` | `"vault_and_lp_mint_auth_seed"` | CPMM | すべてのVault移動とすべてのLPミント/バーンの署名者。**すべての**CPMMプールで共有される。 |
+| `poolState` | `"pool"`、`ammConfig`、`token0Mint`、`token1Mint` **または** 署名者が提供する任意のKeypair | CPMM | プールの状態構造体 — ミントペア、Vault残高、LP供給量、手数料累積、Observationポインタ。CPMMの `Initialize` 命令は、4つのシードから派生した正規PDaまたは作成者が署名した任意のKeypairのいずれかを受け付ける。ランダムKeypairのパスは、攻撃者がmempoolを監視して正規PDaを正当な作成者より先に占有するフロントランニング攻撃を防ぐために存在する。 |
+| `lpMint` | `"pool_lp_mint"`、`poolState` | SPL Token | プールのLPトークン。Supply = 発行済みLP合計。Mint authority = CPMM authority PDA。 |
+| `vault0` | `"pool_vault"`、`poolState`、`token0Mint` | SPL Token / Token-2022 | プールのtoken0残高を保持する。authority PDAが所有。 |
+| `vault1` | `"pool_vault"`、`poolState`、`token1Mint` | SPL Token / Token-2022 | プールのtoken1残高を保持する。authority PDAが所有。 |
+| `observation` | `"observation"`、`poolState` | CPMM | TWAPに使用される価格サンプルのリングバッファ。スワップのたびに書き込まれる。 |
 
-共有コンフィグ：
+共有コンフィグ:
 
-| アカウント | シード | オーナー | 用途 |
+| アカウント | シード | オーナー | 目的 |
 |---------|---------|-------|---------|
-| `ammConfig` | `"amm_config"`, `index: u16` | CPMM | 取引/プロトコル/ファンド/クリエイター手数料率と管理者キーを保持。「手数料ティア」ごとに1つ。PoolStateは作成時に1つにバインドされ、後から変更できない。 |
+| `ammConfig` | `"amm_config"`、`index: u16` | CPMM | 取引/プロトコル/ファンド/作成者手数料率と管理者キーを保持する。「手数料ティア」ごとに1つ。PoolstateはAmmConfigを作成時に紐付け、後から変更することはできない。 |
 
 ## 2つのミントだけからプールを導出する
 
@@ -110,12 +110,16 @@ export function deriveCpmmAccounts(
 ```
 
 <Tip>
-  **プールのPDAを導出する前に必ずミントをソートしてください。** シードはユーザーの順序ではなくバイト順で2つのミントをハッシュします。`(A, B)` と `(B, A)` の2つのプールはオンチェーンで衝突してしまいます — ソートによってプログラムがマッピングを正規化しています。
+  **プールPDAを導出する前に必ずミントをソートしてください。** シードは2つのミントをバイト順でハッシュします（ユーザー指定の順序ではありません）。`(A, B)` と `(B, A)` の2つのプールはオンチェーンで衝突してしまいます — ソートはプログラムがマッピングを正規化する手段です。
 </Tip>
 
-## アカウントのレイアウト
+<Note>
+  **プールIDは常に正規PDaとは限りません。** `Initialize` は上記のPDAに加えて、`pool_state` として任意の署名者Keypairも受け付けます。渡されたアカウントが正規PDaと一致しない場合、プログラムはそれが署名者であることを要求します — つまり、作成者は自身が署名した新しいKeypairを渡します。これがフロントラン対策です: 正規PDaを奪い取ろうとする第三者は、正当な作成者がランダムなKeypairを使用することで回避できます。下流のPDA（`lpMint`、`vault0`、`vault1`、`observation`）は依然として `poolState.key()` から導出されるため、使用されたアドレスに対して一意であり続けます。プールをインデックスする際は、正規PDaを導出するのではなく、常にオンチェーンの状態（例: CPMMプログラム配下の `PoolState` アカウント）からプールIDを取得してください — 後者の方法ではランダムKeypairプールが漏れてしまいます。
+</Note>
 
-完全なRust定義は [`raydium-cp-swap`](https://github.com/raydium-io/raydium-cp-swap) のソースにあります。以下のフィールドは統合時に読み取るものです。
+## アカウントレイアウト
+
+完全なRust定義は [`raydium-cp-swap`](https://github.com/raydium-io/raydium-cp-swap) のソースにあります。以下のフィールドは、インテグレーションで読み取るものです。
 
 ### `PoolState`
 
@@ -161,15 +165,15 @@ pub struct PoolState {
 }
 ```
 
-実際に読み取るべき内容：
+実際に読み取るべき内容:
 
-- **`lp_supply`** — LPミントの総供給量をプール内部で反映したもの。LP比率の計算に使用する。値はオンチェーンのミント供給量と一致するはずだが、`PoolState` から読み取ることでアカウントの追加フェッチを避けられる。
-- **`protocol_fees_token{0,1}`**、**`fund_fees_token{0,1}`** — まだスイープされていない*累積*手数料。これらはスワップ価格に影響しない。`CollectProtocolFee` / `CollectFundFee` が呼ばれるまでVaultに留まる。
-- **`status`** — `Swap`、`Deposit`、`Withdraw` が許可されているかどうかを制御するビットマスク。管理者が `UpdatePoolStatus` で更新する。SDKはトランザクション構築前にこれをチェックする。CPIで直接呼び出す場合は自分でチェックすること。
-- **`token0_program` / `token1_program`** — 各VaultへのCPIに使用するトークンプログラム。一方がクラシックSPL Tokenで他方がToken-2022になることもある。それぞれ独立している。
-- **`open_time`** — Unixタイムスタンプ。この時刻より前のスワップは失敗する。プールへのシード入れを可能にするため、`open_time` 前のDepositは許可されている。
-- **`creator_fee_on` / `enable_creator_fee`** — 合わせて、このプールのオプションのクリエイター手数料が有効かどうか、スワップのどちら側から徴収するかを制御する。`enable_creator_fee == false` の場合、クリエイター手数料のパスは完全に無効化される。有効な場合、`creator_fee_on` で選択する：`0` = スワップ入力トークンから手数料を取る（`BothToken`）；`1` = `token_0` からのみ（`token_1 → token_0` スワップはスキップ）；`2` = `token_1` からのみ。`InitializeWithPermission` でプール作成時に設定され、後から変更できない。
-- **`creator_fees_token_{0,1}`** — 累積クリエイター手数料。`CollectCreatorFee` でスイープされる。
+- **`lp_supply`** — プールのLPミント総供給量の内部ミラー。LPシェアの計算に使用します。値はミントのオンチェーン供給量と一致するはずですが、`PoolState` から読み取ることで余分なアカウントフェッチを避けられます。
+- **`protocol_fees_token{0,1}`**、**`fund_fees_token{0,1}`** — まだ回収されていない*累積*手数料。これらはスワップ価格に影響しません。`CollectProtocolFee` / `CollectFundFee` が呼ばれるまでVaultに蓄積されます。
+- **`status`** — `Swap`、`Deposit`、`Withdraw` が許可されているかを制御するビットマスク。管理者が `UpdatePoolStatus` 経由で更新します。SDKはトランザクション構築前にこれをチェックします。CPIで直接呼び出す場合は、自分でチェックしてください。
+- **`token0_program` / `token1_program`** — 各VaultにCPIするトークンプログラム。一方がクラシックSPL Tokenで、もう一方がToken-2022である場合もあり、独立しています。
+- **`open_time`** — Unixタイムスタンプ。この時刻より前のスワップは失敗します。プールに流動性を提供（シード）できるよう、`open_time` より前はDepositが許可されています。
+- **`creator_fee_on` / `enable_creator_fee`** — 合わせて、オプションの作成者手数料がこのプールで有効かどうか、スワップのどちら側から徴収されるかを制御します。`enable_creator_fee == false` の場合、作成者手数料のパスは完全に無効化されます。有効な場合、`creator_fee_on` で選択します: `0` = スワップの入力トークンから手数料を取る（`BothToken`）; `1` = `token_0` のみから手数料を取る（`token_1 → token_0` スワップはスキップ）; `2` = `token_1` のみから手数料を取る。`InitializeWithPermission` でプール作成時に設定され、後から変更できません。
+- **`creator_fees_token_{0,1}`** — 累積した作成者手数料。`CollectCreatorFee` で回収されます。
 
 ### `AmmConfig`
 
@@ -189,17 +193,17 @@ pub struct AmmConfig {
 }
 ```
 
-注意すべき3点：
+注意すべき3点:
 
-1. **`trade_fee_rate` の単位は `1/1_000_000`** なので、`2500` は0.25%を意味する。他のすべてのレートも **取引手数料**（ボリュームではない）の `1/1_000_000` 単位で表される。完全な計算式は [`products/cpmm/fees`](/ja/products/cpmm/fees) にある。
-2. **`index` は `u16`** なので、シードハッシュは2バイトのビッグエンディアンを使用する。バイト順のオフバイワンは統合時によくあるバグ。
-3. **`AmmConfig` はプールレベルで不変。** プールは作成時に1つの `AmmConfig` を指定し、変更できない。手数料変更はプールがスワップのたびにコンフィグを読み取るため伝播するが、プールを手数料ティア間で移動させることはできない。
+1. **`trade_fee_rate` と `creator_fee_rate` は取引量の割合**であり、どちらも `1/1_000_000` 単位で表されます。`2500` は取引量の0.25%を意味します。**`protocol_fee_rate` と `fund_fee_rate` は*取引手数料*の割合**（取引量の割合ではない）であり、同じ `1/1_000_000` の分母を使います。作成者手数料は取引手数料の割合ではなく、独自の独立したレートです。完全な計算式は [`products/cpmm/fees`](/ja/products/cpmm/fees) にあります。
+2. **`index` は `u16`** であるため、シードハッシュは2バイトのビッグエンディアンを使用します。バイト順の1つのずれは、よくあるインテグレーションのバグです。
+3. **`AmmConfig` はプールレベルで不変です。** プールは作成時に1つの `AmmConfig` を指定し、変更することはできません。手数料の変更は伝播しますが、これはプールがスワップのたびにコンフィグを読み取るためです — プールを手数料ティア間で移動させることはできません。
 
-クリエイター手数料について：CPMMは `AmmConfig` ではなく `PoolState` に保存されるオプションのプールごとのクリエイター手数料もサポートしている。これはクリエイターがプール初期化時に有効化し、`CollectCreatorFee` を通じて支払われる。分配の仕組みについては [`products/cpmm/fees`](/ja/products/cpmm/fees) を参照。
+作成者手数料について: **レート**自体（`creator_fee_rate`）は `AmmConfig` にあり、手数料ティア全体で共有されます。特定のプールが実際にそれを請求するかどうか（`enable_creator_fee`）と、スワップのどちら側に着地するか（`creator_fee_on`）は `PoolState` にあります。作成者手数料は取引手数料とは**独立して**います — 独自のレートを持ち、独自のカウンター（`creator_fees_token_{0,1}`）に累積され、取引手数料のLP/プロトコル/ファンドのシェアを減らすことはありません。回収は `CollectCreatorFee` を通じて行います。完全な仕組みは [`products/cpmm/fees`](/ja/products/cpmm/fees) を参照してください。
 
 ### `Permission`
 
-`InitializeWithPermission` で使用される小さなアクセス制御アカウント。CPMMプログラムは、他のプログラム（例：トークンをCPMMに卒業させるときのLaunchLab）が指定の `AmmConfig` に対してプールを作成する権限を証明できるよう、許可されたプール作成パスをサポートしている。
+`InitializeWithPermission` で使用される小さなアクセス制御アカウント。CPMMプログラムは、他のプログラム（例: トークンをCPMMに卒業させる際のLaunchLab）が特定の `AmmConfig` に対してプールを作成する権限があることを証明できるよう、権限付きプール作成パスをサポートしています。
 
 ```rust
 pub struct Permission {
@@ -208,30 +212,26 @@ pub struct Permission {
 }
 ```
 
-Permission PDAはCPMM管理者が `CreatePermissionPda` で作成し、`ClosePermissionPda` で失効させる。エンドユーザーはこのアカウントと直接やり取りしない — クロスプログラムフローの配管である。
+Permission PDAはCPMM管理者が `CreatePermissionPda` で作成し、`ClosePermissionPda` で失効させます。エンドユーザーはこのアカウントと直接やり取りしません — これはクロスプログラムフロー用の内部機構です。
 
 ### VaultとToken-2022
 
-`vault0` と `vault1` はCPMM authority PDAが所有し、トークンプログラムオーナー（`token_program`）はSPL TokenまたはToken-2022のどちらかで、プール作成時にミントのプログラムによって決定される。プールは両方のケースを透過的に処理する — `Swap` / `Deposit` / `Withdraw` のインストラクションアカウントで各サイドに適切なトークンプログラムIDを渡すだけでよい。
+`vault0` と `vault1` はCPMM authority PDAが所有しており、そのトークンプログラムオーナー（`token_program`）は、プール作成時にミントのプログラムによって決定されたSPL TokenまたはToken-2022のいずれかです。プールは2つのケースを透過的に処理します — `Swap` / `Deposit` / `Withdraw` 命令のアカウントに各サイドの正しいトークンプログラムIDを渡してください。
 
-CPMMで重要なToken-2022エクステンション：
+CPMMはプール作成時に厳格な**拡張許可リスト**を適用します（`utils/token.rs` の `is_supported_mint`）。Token-2022ミントがCPMMプールで使用できるのは、それが保持する**すべての**拡張がこのリストにある場合のみです:
 
-- **Transfer fee（転送手数料）。** ミントがすべての転送に適用する。プールは `SwapBaseInput` のデポジットでは受信側、引き出しでは送信側になる。プログラムはVaultに着地する**正味**の量を計算し、カーブをそれに合わせて設定する。[`algorithms/token-2022-transfer-fees`](/ja/algorithms/token-2022-transfer-fees) を参照。
-- **Permanent delegate（永久デリゲート）。** デリゲートはプールVaultからトークンを転送できる。これはプールではなくミントのauthorityに対するトラストの前提である。LPに対して文書化すること。
-- **Transfer hook（転送フック）。** サポートされている。フックの追加アカウントをインストラクションのアカウントリストに含める必要がある。SDKがミントからそれらを解決する。
-- **Default account state = Frozen（デフォルトアカウント状態 = 凍結）。** ユーザーのATAが明示的に凍結解除されていない限り、LP作成は失敗する。
+- **`TransferFeeConfig`。** ミントがすべての転送に適用します。プールは `SwapBaseInput` のDepositで受け取り側となり、Withdrawでは送り側となります。プログラムはVaultに着地する**正味**金額を計算し、それに応じてカーブを設定します。[`algorithms/token-2022-transfer-fees`](/ja/algorithms/token-2022-transfer-fees) を参照してください。
+- **`MetadataPointer`** および **`TokenMetadata`。** ミント上の標準メタデータ。スワップ計算への影響はありません。
+- **`InterestBearingConfig`。** ミントのUI表示量が利息を累積します。VaultはRAW量を保持し、カーブはRAW量のみで動作します。APRを表示するUIは、UI表示量をレンダリングするためにToken-2022ヘルパーを呼び出す必要があります。
+- **`ScaledUiAmount`。** UI表示スケーリング拡張。`InterestBearingConfig` と同じ扱い — カーブはRAW量を使用します。
 
-プール作成時にCPMMプログラムが拒否するエクステンション（カーブ計算を安全に保つため）：
+その他の拡張 — `PermanentDelegate`、`TransferHook`、`DefaultAccountState`、`NonTransferable`、`ConfidentialTransfer`、`Group`/`GroupMember`、`MintCloseAuthority` など — は、`Initialize` が `NotSupportMint` で拒否する原因となります。例外は、プログラム内のハードコードされた**ミントホワイトリスト**（特定のケースごとに特定のミントをオンボードするために使用される少数の特定pubkey）で、拡張チェックをバイパスします。
 
-- **Non-transferable（転送不可）。**
-- **Confidential-transfer（機密転送）。**
-- **Group/Group-member（グループ/グループメンバー）。**
-
-検証済みエクステンションの完全なリストはCP-Swapソースの `utils/token.rs` にあり、今後厳格化される可能性がある。
+検証済み拡張リストとミントホワイトリストは、`programs/cp-swap/src/utils/token.rs` 配下のCP-Swapソースにあり、将来のプログラムアップグレードで変更される可能性があります。
 
 ### Observation
 
-observationアカウントは `ObservationState` エントリのリングバッファで、各エントリに `block_timestamp` と**累積価格**を格納する。スワップのたびに、前回から十分な時間が経過していればプログラムが新しい観測を追記する。TWAPは2つの観測値を読み取り `Δcumulative / Δtime` を計算することで導出される。
+Observationアカウントは `ObservationState` エントリのリングバッファで、各エントリに `block_timestamp` と**累積価格**が格納されています。スワップのたびに、最後のObservation以降十分な時間が経過していれば、プログラムは新しいObservationを追加します。TWAPは2つのObservationを読み取り、`Δcumulative / Δtime` で割ることで計算されます。
 
 ```rust
 // OBSERVATION_NUM is hardcoded in the program to 100.
@@ -253,36 +253,36 @@ pub struct ObservationState {
 }
 ```
 
-リングバッファは**100個の観測値**を格納できる。各観測値は40バイトなので、配列だけで4,000バイト。`ObservationState` PDA全体は周辺フィールドとディスクリミネータを含めて約4,100バイトになる。
+リングバッファは**100エントリ**のサイズです。各Observationは40バイトであるため、配列だけで4,000バイトになります。完全な `ObservationState` PDAは、周囲のフィールドとディスクリミネーターを含めて約4,100バイトです。
 
-コンシューマーが守るべき2つのルール：
+消費者向けの2つのルール:
 
-- **単一の観測値を価格として使用しないこと。** それはスポット価格ではなく*累積値*である。TWAPを計算するには2つの観測値を使用すること。
-- **少なくとも1ブロック離れた観測値を選ぶこと。** 同一ブロック内のスワップでは新しい観測値が生成されない場合があり、連続して読み取ると同じレコードが返される可能性がある。
+- **単一のObservationを価格として使用しないでください。** それはスポット価格ではなく*累積値*です。TWAPを計算するには2つを使用してください。
+- **少なくとも1ブロック離れたObservationを選んでください。** 同じブロック内のスワップは新しいObservationを生成しない場合があります。連続したものを読み取ると同じレコードが返される可能性があります。
 
-詳細な計算式は [`products/clmm/accounts`](/ja/products/clmm/accounts) にある。
+より詳細な計算は [`products/clmm/accounts`](/ja/products/clmm/accounts) にあります。
 
 ## アカウントのライフサイクル
 
-| イベント | 作成されるアカウント | 破棄されるアカウント |
+| イベント | 作成されるアカウント | 削除されるアカウント |
 |-------|------------------|---------------------|
-| `Initialize` | `poolState`, `lpMint`, `vault0`, `vault1`, `observation` | — |
-| `Deposit` | — （ユーザーのLP ATAが作成される場合あり） | — |
+| `Initialize` | `poolState`、`lpMint`、`vault0`、`vault1`、`observation` | — |
+| `Deposit` | — （ユーザーのLP ATAを作成する場合あり） | — |
 | `Withdraw` | — | — |
-| `Swap` | — （ユーザーの送金先ATAが作成される場合あり） | — |
+| `Swap` | — （ユーザーの送金先ATAを作成する場合あり） | — |
 | `CollectProtocolFee` | — | — |
 | `CollectFundFee` | — | — |
 | `UpdatePoolStatus` | — | — |
 
-CPMMプールとそのPDAは**決してクローズされない**。流動性がゼロになっても `poolState` は残る。これは意図的な設計である。後で同じプールに再シードすると、過去の観測バッファが保持され、PDA導出が安定したままになる。
+CPMMプールとそのPDAは**決してクローズされません**。流動性がゼロになっても `poolState` は残ります。これは意図的なものです: 後で同じプールに再シードすると、その歴史的なObservationバッファが保持され、PDA導出が安定したままになります。
 
-## どこで何を読むか
+## どこで何を読み取るか
 
-- **インストラクションのアカウントリスト**（各インストラクションに対してどのアカウントが書き込み可能/署名者か）：[`products/cpmm/instructions`](/ja/products/cpmm/instructions)。
-- **手数料累積のセマンティクス**：[`products/cpmm/fees`](/ja/products/cpmm/fees)。
-- **スワップ計算/観測更新ルール**：[`products/cpmm/math`](/ja/products/cpmm/math)。
-- **正規シード/プログラムID**：[`reference/program-addresses`](/ja/reference/program-addresses)。
+- **命令のアカウントリスト**（各命令で上記のどれが書き込み可能/署名者か）: [`products/cpmm/instructions`](/ja/products/cpmm/instructions)。
+- **手数料累積のセマンティクス**: [`products/cpmm/fees`](/ja/products/cpmm/fees)。
+- **スワップ計算 / Observation更新ルール**: [`products/cpmm/math`](/ja/products/cpmm/math)。
+- **正規シード / プログラムID**: [`reference/program-addresses`](/ja/reference/program-addresses)。
 
-ソース：
+ソース:
 
 - [`raydium-io/raydium-cp-swap` — PoolState, AmmConfig, ObservationState](https://github.com/raydium-io/raydium-cp-swap)

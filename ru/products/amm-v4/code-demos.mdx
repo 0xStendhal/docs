@@ -1,6 +1,6 @@
 ---
-title: "Примеры кода AMM v4"
-description: "Примеры на TypeScript для совершения свопов и предоставления ликвидности в существующий пул AMM v4. Создание новых пулов не рассматривается — используйте CPMM."
+title: "Демо-примеры кода AMM v4"
+description: "Примеры на TypeScript для выполнения swap-операций и добавления ликвидности в существующий пул AMM v4. Создание нового пула не рассматривается — используйте CPMM."
 ---
 
 <Info>
@@ -10,14 +10,16 @@ description: "Примеры на TypeScript для совершения сво�
 </Info>
 
 <Info>
-  **Баннер версии.** Все демо используют `@raydium-io/raydium-sdk-v2@0.2.41-alpha` для Solana mainnet-beta, проверено в 2026-04. Program ID: `675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8` (см. [`reference/program-addresses`](/ru/reference/program-addresses)).
+  **Баннер версии.** Все демо используют `@raydium-io/raydium-sdk-v2@0.2.41-alpha` для Solana mainnet-beta, проверено 2026-04. Program ID: `675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8` (см. [`reference/program-addresses`](/ru/reference/program-addresses)).
 </Info>
 
 <Info>
-  **Создание новых пулов здесь не показано.** Интерфейс Raydium больше не предлагает создание пулов AMM v4 — новые пары по умолчанию используют [CPMM](/ru/products/cpmm/code-demos). Программа AMM v4 по-прежнему принимает `Initialize2` на блокчейне, но это не рекомендуемый путь. Приведённые ниже демо охватывают операции с действующим пулом, которые нужны каждому интегратору: swap, deposit, withdraw.
+  **Создание нового пула здесь не показано.** Интерфейс Raydium больше не предлагает создание пулов AMM v4 — новые пары по умолчанию используют [CPMM](/ru/products/cpmm/code-demos). Программа AMM v4 по-прежнему принимает `Initialize2` on-chain, однако это не рекомендуемый путь. Приведённые ниже демо охватывают операции с существующими пулами, необходимые каждому интегратору: swap, депозит, вывод.
 </Info>
 
 ## Настройка
+
+Каждое демо на этой странице соответствует файлу в [`raydium-sdk-V2-demo/src/amm`](https://github.com/raydium-io/raydium-sdk-V2-demo/tree/master/src/amm); ссылка на GitHub приведена рядом с каждым разделом. Инициализация следует шаблону [`config.ts.template`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template) из репозитория демо:
 
 ```ts
 import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
@@ -28,10 +30,19 @@ const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-
 const owner = Keypair.fromSecretKey(
   new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
 );
-const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
+});
+export const txVersion = TxVersion.V0;
 ```
 
-## Получение пула по идентификатору
+## Получение пула по id
+
+Источник: [`src/amm/fetchRpcPoolInfo.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/amm/fetchRpcPoolInfo.ts)
 
 ```ts
 import { PublicKey } from "@solana/web3.js";
@@ -48,9 +59,11 @@ console.log("Version:", poolInfo.version);       // 4 for AMM v4
 console.log("Market:", poolKeys.marketId.toBase58());
 ```
 
-`poolKeys` — это структура, которую используют конструкторы инструкций. Она содержит все аккаунты AMM v4 и OpenBook в порядке, ожидаемом программой.
+`poolKeys` — это структура, которую используют строители инструкций. Она содержит все аккаунты AMM v4 и OpenBook в порядке, ожидаемом программой.
 
 ## Swap (base-in)
+
+Источник: [`src/amm/swap.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/amm/swap.ts)
 
 ```ts
 import BN from "bn.js";
@@ -81,9 +94,11 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Swap tx:", txId);
 ```
 
-SDK автоматически добавляет все аккаунты OpenBook. Не пытайтесь подставить их вручную — программа проверяет каждый слот.
+SDK автоматически добавляет все аккаунты OpenBook. Не пытайтесь подставлять их вручную — программа проверяет каждый слот.
 
 ## Swap (base-out)
+
+Источник: [`src/amm/swapBaseOut.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/amm/swapBaseOut.ts)
 
 ```ts
 const amountOut = new BN(1_000_000_000);       // 1 SOL (9-decimal base)
@@ -112,6 +127,8 @@ await execute({ sendAndConfirm: true });
 
 ## Добавление ликвидности
 
+Источник: [`src/amm/addLiquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/amm/addLiquidity.ts)
+
 ```ts
 const amountA = new BN(100_000_000);           // 0.1 SOL
 
@@ -134,9 +151,11 @@ const { execute } = await raydium.liquidity.addLiquidity({
 await execute({ sendAndConfirm: true });
 ```
 
-`fixedSide: "a"` сообщает SDK, что вы указали точное значение `amountInA`, а `amountInB` должен быть не более `maxAnotherAmount`. Ликвидность пула в книге ордеров сводится до применения пропорциональной математики, поэтому соотношение депозита соответствует актуальным резервам.
+`fixedSide: "a"` указывает SDK, что вы передаёте точное значение `amountInA`, а `amountInB` должен быть не больше `maxAnotherAmount`. Ликвидность пула на книге заявок рассчитывается до пропорциональной математики, чтобы соотношение депозита соответствовало актуальным резервам.
 
 ## Вывод ликвидности
+
+Источник: [`src/amm/withdrawLiquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/amm/withdrawLiquidity.ts)
 
 ```ts
 const lpAmount = new BN(50_000);               // LP to burn
@@ -153,11 +172,11 @@ const { execute } = await raydium.liquidity.removeLiquidity({
 await execute({ sendAndConfirm: true });
 ```
 
-Минимальные значения slippage защищают от изменения состояния пула между моментом получения котировки и временем исполнения транзакции.
+Минимальные значения slippage защищают от изменения состояния пула между моментом предварительного расчёта и временем исполнения транзакции.
 
-## Настройка compute unit / приоритетной комиссии
+## Настройка compute-unit / приоритетных комиссий
 
-Свопы AMM v4 потребляют много compute units, поскольку каждая инструкция проверяет полное состояние OpenBook. Типичный swap использует 180k–250k CU в зависимости от того, сколько открытых ордеров нужно закрыть по пути. Всегда указывайте лимит compute unit:
+Swap-операции AMM v4 требуют значительных вычислительных ресурсов, поскольку каждая инструкция проверяет полное состояние OpenBook. Типичный swap использует 180k–250k CU в зависимости от количества открытых ордеров, которые нужно исполнить по пути. Всегда передавайте лимит compute-unit:
 
 ```ts
 import { ComputeBudgetProgram } from "@solana/web3.js";
@@ -171,11 +190,11 @@ const { execute, innerTransactions } = await raydium.liquidity.swap({
 });
 ```
 
-Если вы не передаёте `computeBudgetConfig`, SDK может использовать своё значение по умолчанию; проверьте `innerTransactions` для подтверждения. См. [`integration-guides/priority-fee-tuning`](/ru/integration-guides/priority-fee-tuning).
+Если вы не передаёте `computeBudgetConfig`, SDK может использовать собственное значение по умолчанию; проверьте `innerTransactions` для подтверждения. См. [`integration-guides/priority-fee-tuning`](/ru/integration-guides/priority-fee-tuning).
 
-## Прямой CPI на Rust
+## Прямой Rust CPI
 
-Если вам необходимо выполнить CPI в AMM v4 из собственной Anchor-программы, потребуется точно воспроизвести список аккаунтов `SwapBaseIn`. Минимальный набросок:
+Если вам необходимо выполнить CPI в AMM v4 из собственной Anchor-программы, вам нужно точно воспроизвести список аккаунтов `SwapBaseIn`. Минимальный набросок:
 
 ```rust
 use anchor_lang::prelude::*;
@@ -262,20 +281,20 @@ pub fn proxy_swap(
 }
 ```
 
-AMM v4 не поставляет Anchor-крейт для CPI. Набросок выше использует вручную сконструированный `Instruction`.
+AMM v4 не поставляет Anchor-крейт для CPI. Приведённый набросок использует инструкцию, построенную вручную.
 
 ## Типичные ошибки
 
-- **Отсутствует аккаунт OpenBook.** Все 8 аккаунтов на стороне OpenBook обязательны при каждом swap, deposit и withdraw; SDK обрабатывает это автоматически, вручную собранные инструкции часто — нет.
-- **Чтение сырых балансов vault.** Не отражает суммы, депонированные в книге ордеров, или накопленный PnL. Используйте котировку SDK или `api-v3.raydium.io/pools/info/ids`.
-- **Очередь событий OpenBook заполнена.** Пул может отклонять свопы с ошибкой `SerumOrderError`, когда очередь событий маркета требует обработки (cranking). Cranking является беспрерывным (`MonitorStep` на аккаунтах OpenBook маркета).
-- **Минты Token-2022.** Не поддерживаются. Пул AMM v4 не может быть создан с минтом Token-2022; любая пара Token-2022 должна использовать CPMM или CLMM.
+- **Отсутствует аккаунт OpenBook.** Все 8 аккаунтов со стороны OpenBook обязательны при каждом swap, депозите и выводе; SDK справляется с этим автоматически, ручные инструкции — часто нет.
+- **Чтение «сырых» балансов vault.** Это не отражает заблокированные на книге заявок суммы или накопленный PnL. Используйте SDK-расчёт или `api-v3.raydium.io/pools/info/ids`.
+- **Переполнение очереди событий OpenBook.** Пул может отклонять swap-операции с ошибкой `SerumOrderError`, когда очередь событий рынка требует обработки. Обработка (cranking) не требует разрешений (`MonitorStep` на аккаунтах OpenBook рынка).
+- **Минты Token-2022.** Не поддерживаются. Пул AMM v4 не может быть создан с минтом Token-2022; любую пару на Token-2022 следует размещать в CPMM или CLMM.
 
-## Что изучить дальше
+## Что дальше
 
-- [`products/amm-v4/instructions`](/ru/products/amm-v4/instructions) — уровень инструкций, лежащий в основе этих демо.
+- [`products/amm-v4/instructions`](/ru/products/amm-v4/instructions) — инструкции, лежащие в основе этих демо.
 - [`user-flows/migrate-amm-v4-to-cpmm`](/ru/user-flows/migrate-amm-v4-to-cpmm) — если вы LP и рассматриваете миграцию.
-- [`integration-guides/priority-fee-tuning`](/ru/integration-guides/priority-fee-tuning) — подбор приоритетной комиссии для тяжёлых свопов AMM v4.
+- [`integration-guides/priority-fee-tuning`](/ru/integration-guides/priority-fee-tuning) — настройка приоритетных комиссий для тяжёлых swap-операций AMM v4.
 
 Источники:
 

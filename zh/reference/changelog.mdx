@@ -1,6 +1,6 @@
 ---
 title: "更新日志"
-description: "本文档集更新的时间记录。条目记录了哪些章节发生了变化、原因，以及内容与链上状态和程序源码的核验时间。"
+description: "本文档集更新的日期记录。条目记录哪些章节发生了变更、原因，以及内容最后一次与链上状态和程序源码核对的时间。"
 ---
 
 <Info>
@@ -10,156 +10,152 @@ description: "本文档集更新的时间记录。条目记录了哪些章节发
 </Info>
 
 <Info>
-  本文档的更新日志——记录自项目上线以来这些页面的更新情况。关于协议本身的历史时间线（程序发布、RIP、弃用），请参阅 [`introduction/history-and-milestones`](/zh/introduction/history-and-milestones)。此处每个条目均包含日期、受影响章节列表、触发原因（协议变更、源代码变更、审计、治理、说明），以及核验日期（记录链上状态和程序源码最后一次与书面内容交叉核验的时间）。
+  这是文档的更新日志——记录自项目上线以来这些页面的更新情况。关于协议自身的历史时间线（程序发布、RIP、弃用），请参见 [`introduction/history-and-milestones`](/zh/introduction/history-and-milestones)。此处每条条目均包含日期、受影响章节列表、触发原因（协议变更、源码变更、审计、治理、说明），以及一个"核对日期"，标注链上状态和程序源码最后一次与文档内容进行交叉核对的时间。
 </Info>
 
 ## 待发布 — CLMM：限价单、单边手续费、动态手续费
 
-下一个 CLMM 版本新增三项池级功能。这些功能在创建池时按需启用，与现有池和头寸向后兼容。
+下一个 CLMM 版本新增三项池级别功能。它们在创建池时选择启用，与现有池和持仓向后兼容。
 
-### 集成商速览
+### 集成者速览
 
-- **限价单**现已成为 CLMM 的一等原语。LP 可在支持限价单的池中开设单 tick 订单；当 swap 穿越该 tick 时，订单按先进先出（FIFO）原则成交，链下 keeper（`limit_order_admin`）可在无需持有人在线的情况下结算已成交输出。七个新 SDK 方法（`openLimitOrder`、`increaseLimitOrder`、`decreaseLimitOrder`、`settleLimitOrder`、`closeLimitOrder`、`closeAllLimitOrder`、`settleAllLimitOrder`）和三个新 Temp API 端点（`/clmm/limit-orders/{open,filled,closed}`）覆盖完整流程。
-- **单边手续费（`CollectFeeOn`）** 让池可以从输入侧收取 swap 手续费（传统模式 `0`），或始终从 `token_0`（模式 `1`），或始终从 `token_1`（模式 `2`）收取。当交易对的一侧是规范记账代币时非常有用。
-- **动态手续费** 让池可以选择启用随波动性跟踪的附加费率，该费率随 tick 快速移动而上升并随时间衰减，由每个 tier 的 `DynamicFeeConfig` 和每个池的 `DynamicFeeInfo` 进行校准。新的 `/main/clmm-dynamic-config` 端点提供 tier 列表。
-- 新指令 `CreateCustomizablePool` 在创建池时暴露所有三个参数。经典 `CreatePool` 继续适用于默认手续费、无限价单的池。
-- **索引器破坏性变更**：`PoolState` 上的逐方向交易量计数器（`swap_in_amount_token_{0,1}`、`swap_out_amount_token_{0,1}`）和终身手续费计数器（`total_fees_token_{0,1}`、`total_fees_claimed_token_{0,1}`）已被退役为 padding，以为 `fee_on` 和 `dynamic_fee_info` 腾出空间。直接读取这些字段的索引器必须迁移到链上 `Observation` 环或 API。
+- **限价单**现在是 CLMM 的一等原语。LP 可以在支持限价单的池上开一个单 tick 订单；当 swap 穿越该 tick 时，订单按 FIFO 成交，链下守护进程（`limit_order_admin`）可以在订单所有者不在线的情况下结算已成交的输出。七个新 SDK 方法（`openLimitOrder`、`increaseLimitOrder`、`decreaseLimitOrder`、`settleLimitOrder`、`closeLimitOrder`、`closeAllLimitOrder`、`settleAllLimitOrder`）和三个新的 Temp API 端点（`/clmm/limit-orders/{open,filled,closed}`）涵盖完整流程。
+- **单边手续费（`CollectFeeOn`）** 允许池从输入侧收取 swap 手续费（传统模式，`0`），或始终从 `token_0`（模式 `1`），或始终从 `token_1`（模式 `2`）收取。当交易对的某一侧是标准记账代币时非常有用。
+- **动态手续费** 允许池选择启用波动率跟踪附加费，该附加费随 tick 快速移动而上升，随时间衰减，由每档 `DynamicFeeConfig` 和每池 `DynamicFeeInfo` 进行校准。新的 `/main/clmm-dynamic-config` 端点提供档位列表。
+- 新指令 `CreateCustomizablePool` 在创建池时暴露所有三个参数。经典的 `CreatePool` 继续适用于默认手续费、无限价单的池。
 
-### 为何重要（面向交易者、LP 和集成商）
+### 为什么这很重要（对交易者、LP 和集成者）
 
-- **交易者**在长尾和事件驱动交易对上可获得更紧的报价：动态手续费让池在不要求 LP 主动扩展价格范围的情况下吸收波动性附加费，限价单阶梯在特定价格处加深链上流动性，无需占用全范围资金。
-- **LP** 在集中范围和全范围头寸之外获得第三种策略：设置精确价格订单，价格到达时成交，结算为报价代币。已成交部分无需主动再平衡。
-- **集成商**可确定性地对动态手续费池建模——算法和参数完全在链上，校准 tier 可查询，swap 路径形状不变（仅每步手续费有所变化）。
+- **交易者**可以在长尾和事件驱动型交易对上获得更紧的报价：动态手续费让池从吃单方吸收波动率附加费，而无需 LP 主动扩大范围，限价单阶梯在特定价格上加深链上流动性，而无需承诺全范围资金。
+- **LP** 在集中范围和全范围持仓之外获得第三种策略：挂精确价格订单，价格到达时成交，结算为报价代币。已成交部分无需主动再平衡。
+- **集成者**可以确定性地对动态手续费池建模——算法和参数完全在链上，校准档位可查询，swap 路径形状不变（仅每步手续费不同）。
 
-### 程序变更内容
+### 程序的变更内容
 
 #### 新账户
 
-- **`DynamicFeeConfig`** — 每个 tier 的校准记录（过滤周期、衰减周期、减少因子、最大手续费分子、动态手续费控制）。由 `CreateDynamicFeeConfig`（管理员）创建，在启用动态手续费时由 `CreateCustomizablePool` 引用。
-- **`LimitOrderState`** — 每（池、持有人、tick、nonce）账户，存储订单的输入金额、未成交比例、阶段和账目快照。生命周期：`Open → Filled → Settled → Closed`。
-- **`LimitOrderNonce`** — 每（池、持有人）单调递增计数器，用于生成限价单 PDA seeds。
+- **`DynamicFeeConfig`** — 每档校准记录（过滤周期、衰减周期、缩减系数、最大手续费分子、动态手续费控制）。由 `CreateDynamicFeeConfig`（管理员）创建，启用动态手续费时由 `CreateCustomizablePool` 引用。
+- **`LimitOrderState`** — 每（池、所有者、tick、nonce）账户，保存订单的输入金额、未成交比例、阶段和账务快照。生命周期：`Open → Filled → Settled → Closed`。
+- **`LimitOrderNonce`** — 每（池、所有者）单调递增计数器，作为限价单 PDA 种子。
 
-参见 [Accounts → DynamicFeeConfig and DynamicFeeInfo](/zh/products/clmm/accounts) 和 [Accounts → LimitOrderState](/zh/products/clmm/accounts)。
+参见 [账户 → DynamicFeeConfig 和 DynamicFeeInfo](/zh/products/clmm/accounts) 和 [账户 → LimitOrderState](/zh/products/clmm/accounts)。
 
-#### `PoolState` 结构重组
+#### `PoolState` 新增字段
 
-| 字段组 | 旧布局 | 新布局 |
-|--------|--------|--------|
-| 逐方向交易量计数器 | `swap_in_amount_token_0`、`swap_out_amount_token_0`、`swap_in_amount_token_1`、`swap_out_amount_token_1` | 合并为 `padding5: [u128; 4]` |
-| 终身手续费计数器 | `total_fees_token_0`、`total_fees_claimed_token_0`、`total_fees_token_1`、`total_fees_claimed_token_1` | 合并为 `padding6: [u64; 4]` |
-| 单边手续费 | — | `fee_on: u8`（0 = FromInput，1 = Token0Only，2 = Token1Only） |
-| 动态手续费 | — | `dynamic_fee_info: DynamicFeeInfo`（嵌入式） |
-| 末尾保留字段 | `padding1: [u64; ?]` | `padding1: [u64; 14]` |
+| 字段组 | 新字段 |
+|--------|--------|
+| 单边手续费 | `fee_on: u8`（0 = FromInput，1 = Token0Only，2 = Token1Only） |
+| 动态手续费 | `dynamic_fee_info: DynamicFeeInfo`（嵌入） |
 
-账户总大小不变。**索引器**：将交易量跟踪从 `PoolState` 切换到 `Observation` 环或 API。已退役的计数器在现有池上不会被清零（它们保留最后写入的值），因此升级后重新读取将返回过时数据。
+账户总大小不变。
 
 #### `TickState` 新增字段（无破坏性变更）
 
-在 `TickState` 末尾新增四个字段，替换部分尾部 padding：
+在 `TickState` 末尾新增四个字段，替换部分尾部填充：
 
-- `order_phase: u64` — 计数器，用于区分此 tick 上的限价单批次。
-- `orders_amount: u64` — 此 tick 上所有未结订单承诺的总输入（并非所有订单都完全未成交）。
-- `part_filled_orders_remaining: u64` — 当前被 swap 消耗的批次中仍未成交的输入。
-- `unfilled_ratio_x64: u128` — Q64.64 比率，用于计算每个订单的成交份额。
+- `order_phase: u64` — 用于区分该 tick 处限价单批次的计数器。
+- `orders_amount: u64` — 该 tick 所有未结订单承诺的总输入（并非全部未成交）。
+- `part_filled_orders_remaining: u64` — 当前正在被 swap 消耗的批次中仍未成交的输入。
+- `unfilled_ratio_x64: u128` — Q64.64 比例，用于计算每个订单的成交份额。
 
-Tick 数组布局、大小和 PDA seeds 均不变。
+Tick 数组布局、大小和 PDA 种子不变。
 
 #### 新指令
 
-- **`CreateDynamicFeeConfig`（管理员）** — 创建已校准的 `DynamicFeeConfig` tier。权限：与 `CreateAmmConfig` 相同的金库多签。
-- **`UpdateDynamicFeeConfig`（管理员）** — 更新现有 tier 的参数。
-- **`CreateCustomizablePool`** — 池创建入口点，暴露 `collect_fee_on`、`enable_dynamic_fee` 和 `dynamic_fee_config`。与 `CreatePool` 共存；建议所有需要新参数的新池使用 `CreateCustomizablePool`。
-- **`OpenLimitOrder`** — 开设单 tick 限价单。递增 `LimitOrderNonce`，分配 `LimitOrderState`，将订单插入 tick 处的 FIFO 批次。
-- **`IncreaseLimitOrder` / `DecreaseLimitOrder`** — 调整订单的未成交部分。对已完全成交的订单返回 `InvalidOrderPhase` 错误。
-- **`SettleLimitOrder`** — 将已成交输出转入持有人的 ATA。调用方可以是持有人或池的 `limit_order_admin` keeper。
-- **`CloseLimitOrder`** — 关闭已完全结算的订单以回收租金。
+- **`CreateDynamicFeeConfig`（管理员）** — 创建已校准的 `DynamicFeeConfig` 档位。权限：与 `CreateAmmConfig` 相同的国库多签。
+- **`UpdateDynamicFeeConfig`（管理员）** — 更新现有档位的参数。
+- **`CreateCustomizablePool`** — 池创建入口点，暴露 `collect_fee_on`、`enable_dynamic_fee` 和 `dynamic_fee_config`。与 `CreatePool` 共存；我们建议对任何需要新参数的新池使用 `CreateCustomizablePool`。
+- **`OpenLimitOrder`** — 开一个单 tick 限价单。递增 `LimitOrderNonce`，分配 `LimitOrderState`，将订单插入该 tick 的 FIFO 批次。
+- **`IncreaseLimitOrder` / `DecreaseLimitOrder`** — 调整订单的未成交部分。对完全成交的订单以 `InvalidOrderPhase` 回滚。
+- **`SettleLimitOrder`** — 将已成交的输出归集到所有者的 ATA。调用方可以是所有者或池的 `limit_order_admin` 守护进程。
+- **`CloseLimitOrder`** — 关闭完全结算的订单以回收租金。
 
 #### `SwapV2` 行为变更
 
-swap 路径形状本身不变，但沿途会发生三件事：
+swap 路径形状本身不变，但路径中现在会发生三件事：
 
-1. **动态手续费**（启用时）：每步更新池的 `DynamicFeeInfo`（衰减 → 累积 → 封顶），将产生的附加费叠加到该步骤的基础手续费之上。
-2. **限价单匹配**（当步骤穿越有未结订单的已初始化 tick 时）：部分 swap 输入按 FIFO 消耗以填充该 tick 处的批次，`unfilled_ratio_x64` 原子更新。
-3. **单边手续费路由**（当 `fee_on != 0` 时）：无论 swap 方向如何，手续费均从 `token_0` 或 `token_1` 收取，而非始终从输入侧收取。
+1. **动态手续费**（启用时）：每步更新池的 `DynamicFeeInfo`（衰减 → 累积 → 上限），并将产生的附加费叠加到该步的基础手续费之上。
+2. **限价单撮合**（当该步穿越有未结订单的已初始化 tick 时）：部分 swap 输入按 FIFO 消耗，填充该 tick 的批次，并原子更新 `unfilled_ratio_x64`。
+3. **单边手续费路由**（当 `fee_on != 0` 时）：无论 swap 方向如何，手续费从 `token_0` 或 `token_1` 收取，而不总是从输入侧收取。
 
-当池以传统默认值创建时，以上每项均为无操作。参见 [Instructions → SwapV2](/zh/products/clmm/instructions) 获取更新后的状态变更矩阵。
+当池以传统默认值创建时，上述三项均为无操作。参见 [指令 → SwapV2](/zh/products/clmm/instructions) 查看更新后的状态变更矩阵。
 
 #### 新错误码
 
-`6045` `InvalidDynamicFeeConfigParams`、`6046` `InvalidFeeOn`、`6047` `OrderAlreadyFilled`、`6048` `InvalidOrderPhase`、`6049` `InvalidLimitOrderAmount`、`6050` `OrderPhaseSaturated`。完整字符串见[错误码](/zh/reference/error-codes)。
+`6045` `InvalidDynamicFeeConfigParams`，`6046` `InvalidFeeOn`，`6047` `OrderAlreadyFilled`，`6048` `InvalidOrderPhase`，`6049` `InvalidLimitOrderAmount`，`6050` `OrderPhaseSaturated`。完整字符串见 [错误码](/zh/reference/error-codes)。
 
-### SDK 变更内容（`@raydium-io/raydium-sdk-v2`，分支 `clmm-dynamic-fee-and-limit-order`）
+### SDK 的变更内容（`@raydium-io/raydium-sdk-v2`，分支 `clmm-dynamic-fee-and-limit-order`）
 
-- **`raydium.clmm` 新方法**：`createCustomizablePool`、`openLimitOrder`、`increaseLimitOrder`、`decreaseLimitOrder`、`settleLimitOrder`、`settleAllLimitOrder`、`closeLimitOrder`、`closeAllLimitOrder`。
-- **`raydium.api` 新 REST 辅助方法**：`getClmmDynamicConfigs`、`getClmmLimitOrderConfigs`。
+- **`raydium.clmm` 上的新方法**：`createCustomizablePool`、`openLimitOrder`、`increaseLimitOrder`、`decreaseLimitOrder`、`settleLimitOrder`、`settleAllLimitOrder`、`closeLimitOrder`、`closeAllLimitOrder`。
+- **`raydium.api` 上的新 REST 辅助方法**：`getClmmDynamicConfigs`、`getClmmLimitOrderConfigs`。
 - **新类型**：`CollectFeeOn` 枚举、`DynamicFeeConfig`、`DynamicFeeInfo`、`LimitOrderState`、`LimitOrderConfig`。
-- **内部重组**：`utils/` 移至 `libraries/`。包导出桶不变；仅 `@raydium-io/raydium-sdk-v2/utils/...` 下的深层导入需更新为 `…/libraries/...`。
+- **内部重组**：`utils/` 移至 `libraries/`。包导出桶不变；只有 `@raydium-io/raydium-sdk-v2/utils/...` 下的深层导入需要更新为 `…/libraries/...`。
 
-端到端 TypeScript 演示见 [`products/clmm/code-demos`](/zh/products/clmm/code-demos)。
+端到端 TypeScript 演示代码位于 [`products/clmm/code-demos`](/zh/products/clmm/code-demos)。
 
-### API 变更内容
+### API 的变更内容
 
 - `api-v3` — `/main/` 下两个新端点：
-  - `GET /main/clmm-dynamic-config` — `DynamicFeeConfig` tier 列表。
-  - `GET /main/clmm-limit-order-config` — 每个池的限价单配置。
+  - `GET /main/clmm-dynamic-config` — `DynamicFeeConfig` 档位列表。
+  - `GET /main/clmm-limit-order-config` — 每池限价单配置。
 - `temp-api-v1` — `/clmm/` 下三个新端点：
   - `GET /clmm/limit-orders/open?wallet=…` — 钱包的未结（尚未成交）订单。
   - `GET /clmm/limit-orders/filled?wallet=…` — 已成交但待结算的订单。
-  - `GET /clmm/limit-orders/closed?wallet=…` — 已结算并关闭的历史记录。
+  - `GET /clmm/limit-orders/closed?wallet=…` — 已结算和关闭的历史记录。
 
-以上五个端点均已在 API 参考标签页中记录。
+以上五个端点均在 API 参考选项卡中有文档说明。
 
 ### 权限范围
 
-`limit_order_admin` 是一个链下运营 keeper，**不是多签**。它只能对现有订单调用 `SettleLimitOrder` 和 `CloseLimitOrder`，结算输出始终转入**持有人**的 ATA。它不能修改池字段、开设或修改订单，也不能为任何其他操作签名。参见 [Admin keys and multisig → CLMM](/zh/security/admin-and-multisig)。
+`limit_order_admin` 是链下操作守护进程，**不是多签**。它只能对现有订单调用 `SettleLimitOrder` 和 `CloseLimitOrder`，结算的输出始终进入**所有者**的 ATA。它无法修改池字段、开单或修改订单，也无法为其他任何事务签名。参见 [管理员密钥和多签 → CLMM](/zh/security/admin-and-multisig)。
 
-### 已更新页面
+### 已更新的页面
 
-- `products/clmm/overview` — 新增"新功能"章节和更新后的后续步骤指引。
-- `products/clmm/accounts` — 三个新账户、带迁移警告的 `PoolState` 重组、`TickState` 新增字段、新 PDA 辅助方法。
-- `products/clmm/instructions` — 七条新指令、`SwapV2` 行为补充说明、更新后的状态变更矩阵。
-- `products/clmm/fees` — 单边手续费章节、含参数表的动态手续费章节。
-- `products/clmm/math` — 限价单匹配伪代码、动态手续费推导。
-- `products/clmm/code-demos` — `createCustomizablePool` 演示、完整限价单演练、新注意事项。
-- `algorithms/clmm-math` — 多 tick swap 循环中限价单匹配和动态手续费的交叉引用。
-- `sdk-api/typescript-sdk` — CLMM 模块新增内容章节、`utils/` → `libraries/` 迁移说明。
-- `api-reference/openapi/api-v3.yaml` — 两个新端点及响应 schema。
-- `api-reference/openapi/temp-api-v1.yaml` — 三个新限价单端点及 `LimitOrderItem` / `LimitOrderPageResponse` schema。
-- `api-reference/api-v3/overview` — 新 CLMM 配置端点说明。
-- `api-reference/temp-api-v1/overview` — 新钱包范围限价单端点说明。
+- `products/clmm/overview` — 新增"新功能"章节及更新的后续步骤指引。
+- `products/clmm/accounts` — 三个新账户，带迁移警告的 `PoolState` 重塑，`TickState` 新增字段，新 PDA 辅助方法。
+- `products/clmm/instructions` — 七个新指令，`SwapV2` 行为附录，更新的状态变更矩阵。
+- `products/clmm/fees` — 单边手续费章节，带参数表的动态手续费章节。
+- `products/clmm/math` — 限价单撮合伪代码，动态手续费推导。
+- `products/clmm/code-demos` — `createCustomizablePool` 演示，完整限价单演示，新注意事项。
+- `algorithms/clmm-math` — 在多 tick swap 循环中交叉引用限价单撮合和动态手续费。
+- `sdk-api/typescript-sdk` — CLMM 模块新增章节，`utils/` → `libraries/` 迁移说明。
+- `api-reference/openapi/api-v3.yaml` — 两个带响应 schema 的新端点。
+- `api-reference/openapi/temp-api-v1.yaml` — 三个新限价单端点，包含 `LimitOrderItem` / `LimitOrderPageResponse` schema。
+- `api-reference/api-v3/overview` — 关于新 CLMM 配置端点的说明。
+- `api-reference/temp-api-v1/overview` — 关于新钱包范围限价单端点的说明。
 - `reference/error-codes` — 六个新 CLMM 错误码（6045–6050）。
-- `security/admin-and-multisig` — 新增 `DynamicFeeConfig` 管理员行和 `limit_order_admin` keeper 行，附有权限范围说明。
+- `security/admin-and-multisig` — 新增 `DynamicFeeConfig` 管理员行和 `limit_order_admin` 守护进程行，附带有限权限说明。
 
-**核验依据**：
+**已核对**：
 - `raydium-clmm` 分支 `feat_limitorder_dynamicfee`。
 - `@raydium-io/raydium-sdk-v2` 分支 `clmm-dynamic-fee-and-limit-order`。
-- `api-v3` 和 `temp-api-v1` `main`（新端点已合并至 main）。
+- `api-v3` 和 `temp-api-v1` `main`（新端点已合并到 main）。
 
 ## 2026-04-26 — 首次发布
 
 Raydium 文档集首次公开发布。
 
-**核验依据**：
-- Solana mainnet-beta 上的线上程序部署。
+**已核对**：
+- Solana mainnet-beta 上的实时程序部署。
 - `@raydium-io/raydium-sdk-v2@0.2.41-alpha`。
 - 截至 2026 年 4 月的论坛治理记录。
 
-此后，每次协议升级、审计、治理投票或文档修订均作为新条目添加至本文件。
+今后，每次协议升级、审计、治理投票或文档修订都将作为新条目添加到此文件顶部。
 
-## 文档惯例
+## 文档约定
 
-- **版本控制**：本文档使用基于日历的版本控制（YYYY-MM-DD）。每次更新在文件顶部创建新条目。
-- **核验日期**：每个条目记录内容最后一次与链上/API 状态及程序源码交叉核验的时间。如未注明，则以条目主日期为准。
-- **破坏性变更**：在受影响页面以框线警告标出，并在下方条目中标记。
-- **覆盖范围**：本更新日志覆盖文档集本身。协议自身的历史时间线——程序发布、弃用、RIP——记录于 [`introduction/history-and-milestones`](/zh/introduction/history-and-milestones)，是"Raydium 上 X 何时发生"的权威来源。
+- **版本控制**：本文档使用基于日历的版本控制（YYYY-MM-DD）。每次更新在文件顶部创建一个新条目。
+- **核对日期**：每条条目记录内容最后一次与链上/API 状态和程序源码交叉核对的时间。若未注明，默认为条目的主日期。
+- **破坏性变更**：在受影响页面以方框警告标注，并在下方条目中标记。
+- **覆盖范围**：本更新日志涵盖文档集本身。协议自身的历史时间线——程序发布、弃用、RIP——位于 [`introduction/history-and-milestones`](/zh/introduction/history-and-milestones)，是"Raydium 上 X 何时发生"的权威来源。
 
 ## 纠错
 
-如发现本文档有误，请在文档仓库提交 issue 或 pull request。纠错记录将录入本更新日志。
+如果您在本文档中发现错误，请在文档仓库上提交 issue 或 pull request。纠正内容将记录在本更新日志中。
 
 ## 相关链接
 
-- [`introduction/history-and-milestones`](/zh/introduction/history-and-milestones) — 协议自身时间线。
+- [`introduction/history-and-milestones`](/zh/introduction/history-and-milestones) — 协议自身的时间线。
 - [`security/audits`](/zh/security/audits) — 审计历史。
 - [`operations/fee-parameters`](/zh/operations/fee-parameters) — 手续费变更记录。
 - [`reference/program-addresses`](/zh/reference/program-addresses) — 程序 ID 权威来源。

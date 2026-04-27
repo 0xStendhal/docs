@@ -1,6 +1,6 @@
 ---
 title: "CLMM 程式碼範例"
-description: "端對端 TypeScript 範例：建立 CLMM 池、在指定價格範圍內開倉、調整流動性、執行 Swap，以及收取手續費與獎勵。"
+description: "端到端 TypeScript 範例：建立 CLMM 池、在指定價格範圍內開倉、調整流動性、執行 swap，以及收取手續費和獎勵。"
 ---
 
 <Info>
@@ -10,7 +10,7 @@ description: "端對端 TypeScript 範例：建立 CLMM 池、在指定價格範
 </Info>
 
 <Info>
-  **版本說明。** 所有範例以 `@raydium-io/raydium-sdk-v2@0.2.41-alpha` 為目標，連接 Solana mainnet-beta，驗證日期為 2026-04。Program ID 透過 SDK 從 [`reference/program-addresses`](/zh-Hant/reference/program-addresses) 取得。
+  **版本說明。** 所有範例針對 `@raydium-io/raydium-sdk-v2@0.2.41-alpha`，連接 Solana mainnet-beta，驗證日期為 2026-04。Program ID 透過 SDK 來自 [`reference/program-addresses`](/zh-Hant/reference/program-addresses)。
 </Info>
 
 ## 環境設置
@@ -19,7 +19,7 @@ description: "端對端 TypeScript 範例：建立 CLMM 池、在指定價格範
 npm install @raydium-io/raydium-sdk-v2 @solana/web3.js @solana/spl-token bn.js decimal.js
 ```
 
-標準初始化：
+本頁所有範例均對應 [`raydium-sdk-V2-demo/src/clmm`](https://github.com/raydium-io/raydium-sdk-V2-demo/tree/master/src/clmm) 中的檔案；GitHub 連結位於各章節旁。初始化方式遵循 demo repo 的 `config.ts.template`（[來源](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template)）—— 對於任何非簡單整合，建議使用 `disableFeatureCheck: true`：
 
 ```ts
 import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
@@ -30,10 +30,19 @@ const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-
 const owner = Keypair.fromSecretKey(
   new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
 );
-const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
+});
+export const txVersion = TxVersion.V0;
 ```
 
 ## 建立 CLMM 池
+
+來源：[`src/clmm/createPool.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/createPool.ts)
 
 ```ts
 import { PublicKey } from "@solana/web3.js";
@@ -64,14 +73,16 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Pool:", extInfo.address.id.toBase58(), "tx:", txId);
 ```
 
-SDK 的行為：
+SDK 的處理邏輯：
 
-- 在推導地址前，以位元組順序對 `mint1`/`mint2` 排序。
+- 在推導地址前，依位元組順序排序 `mint1`/`mint2`。
 - 計算 `sqrt_price_x64 = floor(sqrt(initialPrice × 10^(dB−dA)) × 2^64)`。
-- 建立 `observation` 與 `tick_array_bitmap_extension` 帳戶。
-- 支付由 `ammConfig` 定義的建池費用。
+- 建立 `observation` 和 `tick_array_bitmap_extension` 帳戶。
+- 支付由 `ammConfig` 定義的建池手續費。
 
 ## 在指定範圍內開倉
+
+來源：[`src/clmm/createPosition.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/createPosition.ts)
 
 ```ts
 import { PoolUtils, TickUtils } from "@raydium-io/raydium-sdk-v2";
@@ -79,12 +90,12 @@ import { PoolUtils, TickUtils } from "@raydium-io/raydium-sdk-v2";
 const poolId = new PublicKey("<POOL_ID>");
 const { poolInfo, poolKeys, rpcData } = await raydium.clmm.getPoolInfoFromRpc(poolId);
 
-// 選擇價格範圍，此處為當前價格的 ±10%。
+// 選擇價格範圍。此處：當前價格 ±10%。
 const currentPrice = new Decimal(poolInfo.price);
 const lowerPrice   = currentPrice.mul(0.9);
 const upperPrice   = currentPrice.mul(1.1);
 
-// 對齊至此池 tick_spacing 的有效 tick。
+// 對齊到此池 tick_spacing 的有效 tick。
 const { tick: tickLower } = TickUtils.getPriceAndTick({
   poolInfo, price: lowerPrice, baseIn: true,
 });
@@ -92,7 +103,7 @@ const { tick: tickUpper } = TickUtils.getPriceAndTick({
   poolInfo, price: upperPrice, baseIn: true,
 });
 
-// 存入各代幣的數量。
+// 每種代幣的存入數量。
 const inputAmount = new BN(10_000_000);  // 0.01 SOL
 const inputMint   = poolInfo.mintA.address;
 
@@ -124,9 +135,11 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Position opened, tx:", txId);
 ```
 
-SDK 會自動計算該範圍所涉及的 tick array，若有未初始化的 tick array，則會附加 `InitTickArray` 指令。
+SDK 會自動計算該範圍觸及的 tick array，並在有未初始化的情況下打包 `InitTickArray` 指令。
 
-## 對現有倉位增加流動性
+## 增加現有倉位的流動性
+
+來源：[`src/clmm/increaseLiquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/increaseLiquidity.ts)
 
 ```ts
 const positionNftMint = new PublicKey("<POSITION_NFT_MINT>");
@@ -150,6 +163,8 @@ await execute({ sendAndConfirm: true });
 
 ## 減少流動性（同時收取手續費）
 
+來源：[`src/clmm/decreaseLiquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/decreaseLiquidity.ts) 和 [`src/clmm/closePosition.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/closePosition.ts)
+
 ```ts
 const { execute } = await raydium.clmm.decreaseLiquidity({
   poolInfo,
@@ -165,11 +180,13 @@ const { execute } = await raydium.clmm.decreaseLiquidity({
 await execute({ sendAndConfirm: true });
 ```
 
-若只想**收取手續費**，以 `liquidity = new BN(0)` 呼叫 `decreaseLiquidity`。該指令的副作用是結算 `tokens_fees_owed_{0,1}` 並將其轉出。
+若**僅收取手續費**，以 `liquidity = new BN(0)` 呼叫 `decreaseLiquidity`。該指令的副作用是結算 `tokens_fees_owed_{0,1}` 並將其轉出。
 
-若要在將流動性與手續費歸零後完全關閉倉位，請在最後一次 `decreaseLiquidity` 呼叫中傳入 `closePosition: true`。SDK 會附加 `ClosePosition` 並銷毀 NFT。
+若要在清零流動性和手續費後完全關閉倉位，在最後一次 `decreaseLiquidity` 呼叫時傳入 `closePosition: true`。SDK 會附加 `ClosePosition` 並銷毀 NFT。
 
 ## 收取獎勵
+
+來源：[`src/clmm/harvestAllRewards.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/harvestAllRewards.ts)
 
 ```ts
 const { execute } = await raydium.clmm.harvestAllRewards({
@@ -182,9 +199,11 @@ const { execute } = await raydium.clmm.harvestAllRewards({
 await execute({ sendAndConfirm: true });
 ```
 
-`harvestAllRewards` 會遍歷傳入的所有池中的每個倉位，批次打包 `CollectReward`（以及所有 `UpdateRewardInfos`）指令，並在必要時分拆至多筆交易。
+`harvestAllRewards` 會遍歷傳入的每個池的所有倉位，批次處理 `CollectReward`（及任何 `UpdateRewardInfos`）指令，並在需要時拆分為多筆交易。
 
 ## Swap
+
+來源：[`src/clmm/swap.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/swap.ts)
 
 ```ts
 import { PoolUtils } from "@raydium-io/raydium-sdk-v2";
@@ -219,15 +238,15 @@ await execute({ sendAndConfirm: true });
 
 `computeAmountOutFormat` 使用與鏈上程式相同的邏輯在鏈下遍歷 tick map，並回傳：
 
-- 預期的輸出數量，
-- 扣除 slippage 後的最低輸出數量，
-- 實際 swap 會觸及的 tick array 帳戶清單（`remainingAccounts`）。
+- 預期輸出數量，
+- 扣除滑點後的最低輸出數量，
+- 實際 swap 將觸及的 tick array 帳戶列表（`remainingAccounts`）。
 
-請務必傳入模擬回傳的 `remainingAccounts`：若傳入數量不足，swap 將在遍歷途中以 `TickArrayNotFound` 回滾；若傳入過時的資料，則會浪費算力。
+請務必傳入模擬回傳的 `remainingAccounts`：若傳入數量不足，swap 將在遍歷途中以 `TickArrayNotFound` 回退；若傳入過時的帳戶，則會浪費運算資源。
 
 ## 建立可自訂的 CLMM 池
 
-`createCustomizablePool` 是新的進入點，可在建池時開啟動態手續費與單側手續費功能。其參數結構與 `createPool` 相同，另增加三個欄位：
+`createCustomizablePool` 是新的入口點，在建池時開放動態手續費和單邊手續費的切換選項。其參數與 `createPool` 相同，並新增了三個欄位：
 
 ```ts
 import { CLMM_PROGRAM_ID, CollectFeeOn } from "@raydium-io/raydium-sdk-v2";
@@ -242,10 +261,10 @@ const { execute, extInfo } = await raydium.clmm.createCustomizablePool({
   ammConfig,
   initialPrice,
   startTime: new BN(0),
-  // 新欄位：
+  // 新增欄位：
   collectFeeOn:        CollectFeeOn.Token1Only,   // 0 = FromInput, 1 = Token0Only, 2 = Token1Only
   enableDynamicFee:    true,
-  dynamicFeeConfigId:  dynamicFeeConfig?.id,      // 當 enableDynamicFee 為 false 時可省略
+  dynamicFeeConfigId:  dynamicFeeConfig?.id,      // 當 enableDynamicFee 為 false 時省略
   txVersion: TxVersion.V0,
 });
 
@@ -253,13 +272,13 @@ await execute({ sendAndConfirm: true });
 console.log("Customizable pool:", extInfo.address.id.toBase58());
 ```
 
-`createPool` 仍適用於預設手續費、無限價單、無動態手續費的情境。若需要使用上述三個新選項中的任何一個，請改用 `createCustomizablePool`。鏈上帳戶清單請參考 [`products/clmm/instructions`](/zh-Hant/products/clmm/instructions)。
+`createPool` 仍適用於預設手續費、無限價單、無動態手續費的情境。當您需要以上三個新選項中的任一個時，請使用 `createCustomizablePool`。鏈上帳戶列表請參閱 [`products/clmm/instructions`](/zh-Hant/products/clmm/instructions)。
 
 ## 限價單
 
-限價單將使用者的輸入停放在單一 tick，並在 swap 穿越該 tick 時依先進先出（FIFO）順序成交。輸出在結算時推送至擁有者的 ATA；擁有者無需在線即可成交。
+限價單將使用者的輸入鎖定在單一 tick，並在 swap 穿越該 tick 時依 FIFO 順序成交。輸出在結算時推送至持有者的 ATA；持有者無需在線即可被成交。
 
-### 開立限價單
+### 開設限價單
 
 ```ts
 import { TickUtils } from "@raydium-io/raydium-sdk-v2";
@@ -267,7 +286,7 @@ import { TickUtils } from "@raydium-io/raydium-sdk-v2";
 const limitConfigs = await raydium.api.getClmmLimitOrderConfigs(); // GET /main/clmm-limit-order-config
 const limitConfig  = limitConfigs.find((c) => c.poolId === poolInfo.id);
 
-// 限價必須量化至 tick_spacing。
+// 限價必須量化到 tick_spacing。
 const targetPrice = new Decimal(180);                              // 以 180 USDC 賣出 SOL
 const { tick: limitTick } = TickUtils.getPriceAndTick({
   poolInfo, price: targetPrice, baseIn: true,
@@ -287,9 +306,9 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Limit order opened, tx:", txId);
 ```
 
-SDK 從 `(pool, owner, tick, nonce)` 推導 `LimitOrderState` PDA，遞增每個 (pool, owner) 的 `LimitOrderNonce`，並將訂單插入該 tick 的 FIFO 隊列。
+SDK 從 `(pool, owner, tick, nonce)` 推導 `LimitOrderState` PDA，遞增每個 (pool, owner) 的 `LimitOrderNonce`，並將訂單插入該 tick 的 FIFO 隊列中。
 
-### 增加／減少未成交訂單數量
+### 增加／減少未成交訂單
 
 ```ts
 await raydium.clmm.increaseLimitOrder({
@@ -309,9 +328,9 @@ await raydium.clmm.decreaseLimitOrder({
 }).then((b) => b.execute({ sendAndConfirm: true }));
 ```
 
-`decreaseLimitOrder` 只能從訂單的**未成交**部分移除；已成交部分在結算前是鎖定的。若訂單已完全成交，兩個指令都會以 `InvalidOrderPhase` 回滾。
+`decreaseLimitOrder` 只能從訂單的**未成交**部分中移除；已成交部分在結算前處於鎖定狀態。若訂單已完全成交，兩個指令都會以 `InvalidOrderPhase` 回退。
 
-### 結算已成交的訂單
+### 結算已成交訂單
 
 ```ts
 await raydium.clmm.settleLimitOrder({
@@ -322,20 +341,20 @@ await raydium.clmm.settleLimitOrder({
 }).then((b) => b.execute({ sendAndConfirm: true }));
 ```
 
-`settleLimitOrder` 根據隊列追蹤器讀取訂單的 `unfilled_ratio_x64`，計算已成交的輸出，並將其轉入擁有者的 ATA。擁有者可自行呼叫此指令；`limit_order_admin`（鏈下操作守護程式）也可代表擁有者呼叫——輸出仍會轉給擁有者。
+`settleLimitOrder` 對照隊列追蹤器讀取訂單的 `unfilled_ratio_x64`，計算已成交的輸出，並將其轉移至持有者的 ATA。持有者可自行呼叫此方法；`limit_order_admin`（鏈下操作型 keeper）也可代表持有者呼叫——輸出仍會發送給持有者。
 
-若要關閉已完全結算的訂單以回收租金，請使用 `closeLimitOrder`（單筆）或 `closeAllLimitOrder`（批次）。若要一次結算多筆訂單，`settleAllLimitOrder` 會盡可能將多個 `SettleLimitOrder` 呼叫打包進一筆 v0 交易。
+若要關閉已完全結算的訂單以回收租金，使用 `closeLimitOrder`（單筆）或 `closeAllLimitOrder`（批次）。若要一次結算多筆，`settleAllLimitOrder` 會將盡可能多的 `SettleLimitOrder` 呼叫打包進一筆 v0 交易。
 
 ### 列出錢包的未成交訂單（鏈下）
 
 ```ts
-// API 輔助工具。詳見 api-reference/temp-api-v1。
+// API 輔助工具。參見 api-reference/temp-api-v1。
 const open = await fetch(
   `https://temp-api-v1.raydium.io/clmm/limit-orders/open?wallet=<your-wallet-pubkey>`,
 ).then((r) => r.json());
 ```
 
-`…/filled` 與 `…/closed` 端點分別對應另外兩個階段。分頁採用 `cursor` 方式。
+對應的端點 `…/filled` 和 `…/closed` 涵蓋另外兩個階段。分頁採用 `cursor` 方式。
 
 ## Rust CPI 骨架
 
@@ -380,7 +399,7 @@ pub struct ProxyClmmSwap<'info> {
     /// CHECK:
     pub output_vault_mint: UncheckedAccount<'info>,
     pub clmm_program: Program<'info, AmmV3>,
-    // `remaining_accounts` 攜帶 tick_array 與 bitmap_extension 帳戶。
+    // `remaining_accounts` 攜帶 tick_array 和 bitmap_extension 帳戶。
 }
 
 pub fn proxy_swap(
@@ -417,29 +436,29 @@ pub fn proxy_swap(
 [tick_array_bitmap_extension?, tick_array_0, tick_array_1, …]
 ```
 
-若 swap 不需要 extension，可省略；否則它是第一個 remaining account。
+若 swap 不需要 extension，則省略；否則它是第一個 remaining account。
 
 ## 常見陷阱
 
-- **tick 端點不符合 spacing** → `InvalidTickIndex`。請務必透過 `TickUtils.getPriceAndTick` 對齊。
-- **`SwapV2` 提供的 tick array 數量不足** → `TickArrayNotFound`。請使用 `computeAmountOutFormat` 取得完整清單。
-- **全範圍倉位缺少 bitmap extension** → extension PDA 必須具有可寫入權限；SDK 會自動處理此情況。
-- **將 `sqrt_price_x64` 誤認為 `price`** → 此處 2 倍的混淆特別棘手。如有疑慮，請讓 SDK 從人類可讀的價格計算。
-- **過於頻繁地收取獎勵** → 每次收取需消耗一筆交易。請透過 `harvestAllRewards` 跨多個倉位批次處理。
-- **在租金仍欠付 mint 時銷毀 NFT** → `ClosePosition` 同時關閉 NFT mint 和 ATA；請勿單獨關閉它們，否則程式將回滾。
-- **在非對齊 tick 開立限價單** → `InvalidTickIndex`。請務必透過 `TickUtils.getPriceAndTick` 量化。
-- **對已完全成交的訂單呼叫 `decreaseLimitOrder`** → `InvalidOrderPhase`。請改用 `settleLimitOrder` 後再呼叫 `closeLimitOrder`。
-- **傳入 `enableDynamicFee: true` 卻忘記 `dynamicFeeConfigId`** → `CreateCustomizablePool` 會以 `InvalidDynamicFeeConfigParams` 回滾。請關閉動態手續費，或從 `/main/clmm-dynamic-config` 選取一個設定。
+- **tick 端點未對齊間距** → `InvalidTickIndex`。請務必透過 `TickUtils.getPriceAndTick` 對齊。
+- **`SwapV2` 中提供的 tick array 數量不足** → `TickArrayNotFound`。使用 `computeAmountOutFormat` 取得完整列表。
+- **全範圍倉位缺少 bitmap extension** → extension PDA 必須可寫；SDK 會自動處理此問題。
+- **將 `sqrt_price_x64` 誤認為 `price`** → 此處的 2 倍混淆尤為棘手。如有疑問，讓 SDK 從人類可讀的價格計算。
+- **過於頻繁地收取獎勵** → 每次收取需要一筆交易。透過 `harvestAllRewards` 跨多個倉位批次處理。
+- **在租金仍欠給 mint 時銷毀 NFT** → `ClosePosition` 也會關閉 NFT mint 和 ATA；請勿單獨關閉它們，否則程式將回退。
+- **在非間距 tick 開設限價單** → `InvalidTickIndex`。請務必透過 `TickUtils.getPriceAndTick` 量化。
+- **對已完全成交的訂單呼叫 `decreaseLimitOrder`** → `InvalidOrderPhase`。請改用 `settleLimitOrder` 再呼叫 `closeLimitOrder`。
+- **傳入 `enableDynamicFee: true` 時忘記 `dynamicFeeConfigId`** → `CreateCustomizablePool` 回退錯誤為 `InvalidDynamicFeeConfigParams`。請關閉動態手續費，或從 `/main/clmm-dynamic-config` 選擇一個設定。
 
 ## 下一步
 
 - [`sdk-api/typescript-sdk`](/zh-Hant/sdk-api/typescript-sdk) — 完整 SDK 介面。
-- [`sdk-api/rest-api`](/zh-Hant/sdk-api/rest-api) — 報價與池元資料端點。
+- [`sdk-api/rest-api`](/zh-Hant/sdk-api/rest-api) — 報價和池元數據端點。
 - [`user-flows/create-clmm-pool`](/zh-Hant/user-flows/create-clmm-pool) — 非程式碼操作說明。
-- [`integration-guides/aggregator`](/zh-Hant/integration-guides/aggregator) — 將 CLMM 納入路由路徑。
+- [`integration-guides/aggregator`](/zh-Hant/integration-guides/aggregator) — 將 CLMM 作為路徑的一部分進行路由。
 
-資料來源：
+來源：
 
 - [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2)
-- [Raydium SDK v2 範例](https://github.com/raydium-io/raydium-sdk-V2-demo)
+- [Raydium SDK v2 demos](https://github.com/raydium-io/raydium-sdk-V2-demo)
 - [`raydium-io/raydium-clmm`](https://github.com/raydium-io/raydium-clmm)

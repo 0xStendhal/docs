@@ -1,6 +1,6 @@
 ---
 title: "Инструкции CPMM"
-description: "Все инструкции программы CPMM с аргументами, списком аккаунтов, предварительными/последующими условиями и возможными ошибками."
+description: "Каждая инструкция программы CPMM с аргументами, списком аккаунтов, предусловиями/постусловиями и возможными ошибками."
 ---
 
 <Info>
@@ -10,61 +10,61 @@ description: "Все инструкции программы CPMM с аргум�
 </Info>
 
 <Info>
-  Эта страница является авторитетным справочником по инструкциям. Код, который фактически составляет эти инструкции, см. в [`products/cpmm/code-demos`](/ru/products/cpmm/code-demos). Значения кодов ошибок см. в [`reference/error-codes`](/ru/reference/error-codes).
+  Эта страница является авторитетным справочником по инструкциям. Для кода, который непосредственно составляет эти инструкции, см. [`products/cpmm/code-demos`](/ru/products/cpmm/code-demos). Значения кодов ошибок см. в [`reference/error-codes`](/ru/reference/error-codes).
 </Info>
 
-## Краткий обзор инструкций
+## Обзор инструкций
 
 | Имя дискриминатора | Кто подписывает | Что делает |
 |-------|-----------|--------------|
-| `Initialize` | создатель пула | Создаёт новый CPMM пул из двух минтов и `AmmConfig`. |
-| `InitializeWithPermission` | создатель пула + authority разрешения | То же, что `Initialize`, но с проверкой через `Permission` PDA. Используется платформами, ограничивающими создание пулов под заданный config (например, выпускники LaunchLab). Позволяет задать `creator_fee_on` (`BothToken`/`OnlyToken0`/`OnlyToken1`). |
-| `Deposit` | LP | Добавить ликвидность в обоих токенах; получить LP токены. |
-| `Withdraw` | LP | Сжечь LP токены; получить оба базовых токена пропорционально. |
-| `SwapBaseInput` | свапер | Своп с фиксированным входом (`amount_in` на входе, ≥ `minimum_amount_out` на выходе). |
-| `SwapBaseOutput` | свапер | Своп с фиксированным выходом (≤ `maximum_amount_in` на входе, `amount_out` на выходе). |
-| `CollectProtocolFee` | `protocol_owner` (из `AmmConfig`) | Снять накопленные протокольные комиссии из vault. |
-| `CollectFundFee` | `fund_owner` (из `AmmConfig`) | Снять накопленные fund-комиссии из vault. |
-| `CollectCreatorFee` | `pool_creator` | Снять накопленные creator-комиссии (если creator fee была включена). |
+| `Initialize` | создатель пула | Создаёт новый CPMM-пул из двух минтов и `AmmConfig`. Без разрешений; может вызвать любой. Жёстко задаёт `enable_creator_fee = false` на новом пуле. Аккаунт `pool_state` может быть каноническим PDA или свежим случайным keypair (см. аккаунты Initialize). |
+| `InitializeWithPermission` | payer + держатель `Permission` PDA | Разрешённый вариант `Initialize`. Вызывающий (`payer`) должен владеть `Permission` PDA, выведенным из собственного pubkey. Используется платформами, которым нужно создание пула с проверкой прав (например, выпускники LaunchLab). Позволяет вызывающему задать `creator_fee_on` (`BothToken` / `OnlyToken0` / `OnlyToken1`) и принудительно устанавливает `enable_creator_fee = true` на новом пуле. Поле `creator` в `pool_state` устанавливается на отдельно переданный аккаунт `creator`, а не на payer. Та же гибкость с каноническим PDA или случайным keypair для `pool_state`, что и в `Initialize`. |
+| `Deposit` | LP | Добавить ликвидность в обоих токенах; получить LP-токены. |
+| `Withdraw` | LP | Сжечь LP-токены; получить оба базовых токена пропорционально. |
+| `SwapBaseInput` | свопер | Своп с фиксированным вводом (`amount_in` на входе, ≥ `minimum_amount_out` на выходе). |
+| `SwapBaseOutput` | свопер | Своп с фиксированным выводом (≤ `maximum_amount_in` на входе, `amount_out` на выходе). |
+| `CollectProtocolFee` | `protocol_owner` (из `AmmConfig`) | Вывести накопленные комиссии протокола из vault-аккаунтов. |
+| `CollectFundFee` | `fund_owner` (из `AmmConfig`) | Вывести накопленные fund-комиссии из vault-аккаунтов. |
+| `CollectCreatorFee` | `pool_creator` | Вывести накопленные комиссии создателя (если комиссия создателя была включена). |
 | `UpdatePoolStatus` | `admin` | Приостановить / возобновить конкретные операции в пуле через битовую маску. |
 | `UpdateAmmConfig` | `admin` | Изменить ставки комиссий или владельца протокола/фонда в `AmmConfig`. |
-| `CreateAmmConfig` | `admin` | Создать новый fee tier (новый аккаунт `AmmConfig`). |
-| `CreatePermissionPda` | `admin` | Создать `Permission` PDA, позволяющий конкретному authority вызывать `InitializeWithPermission`. |
+| `CreateAmmConfig` | `admin` | Создать новый ценовой уровень (новый аккаунт `AmmConfig`). |
+| `CreatePermissionPda` | `admin` | Создать `Permission` PDA, позволяющий конкретному авторитету вызывать `InitializeWithPermission`. |
 | `ClosePermissionPda` | `admin` | Отозвать ранее выданный `Permission` PDA. |
 
-Битовая маска статуса: `status` каждого пула — это `u8`, где бит 0 = депозит отключён, бит 1 = вывод отключён, бит 2 = своп отключён (`PoolStatusBitIndex { Deposit, Withdraw, Swap }` в программе). Сброшенный бит означает, что операция разрешена; установленный — что она приостановлена. `UpdatePoolStatus` принимает сырое значение `u8` и перезаписывает существующее.
+Битовая маска статуса: поле `status` каждого пула — это `u8`, где бит 0 = депозит отключён, бит 1 = вывод отключён, бит 2 = своп отключён (`PoolStatusBitIndex { Deposit, Withdraw, Swap }` в программе). Сброшенный бит означает, что операция разрешена; установленный бит означает, что она приостановлена. `UpdatePoolStatus` принимает сырое значение `u8` и перезаписывает существующее.
 
-Следующие разделы подробно рассматривают каждую инструкцию. Порядок аккаунтов соответствует IDL CPMM; SDK и Rust-клиент в `raydium-cp-swap/programs/cp-swap/src/instructions` следуют этому же порядку.
+Следующие разделы подробно разбирают каждую инструкцию. Порядок аккаунтов соответствует IDL CPMM; SDK и Rust-клиент в `raydium-cp-swap/programs/cp-swap/src/instructions` следуют этому порядку.
 
 ## `Initialize`
 
-Создать новый CPMM пул.
+Создать новый CPMM-пул.
 
 **Аргументы**
 
 ```
 init_amount_0: u64
 init_amount_1: u64
-open_time:     u64   // Unix timestamp; свапы до этого момента отклоняются
+open_time:     u64   // Unix timestamp; свопы отклоняются до этого момента
 ```
 
-**Аккаунты** (W = writable, S = signer)
+**Аккаунты** (W = изменяемый, S = подписант)
 
 | # | Имя | W | S | Примечания |
 |---|------|---|---|-------|
-| 1 | `creator` |   | S | Оплачивает rent; получает creator fee если включена. |
-| 2 | `amm_config` |   |   | Выбранный fee tier. |
-| 3 | `authority` |   |   | Глобальный authority PDA CPMM. |
-| 4 | `pool_state` | W |   | Инициализируется здесь. |
-| 5 | `token_0_mint` |   |   | Отсортировано: `token0Mint < token1Mint`. |
+| 1 | `creator` | W | S | Оплачивает ренту; записывается как `pool_state.pool_creator`. |
+| 2 | `amm_config` |   |   | Выбранный ценовой уровень. |
+| 3 | `authority` |   |   | Глобальный PDA authority CPMM. |
+| 4 | `pool_state` | W | S* | Инициализируется здесь. **Либо** канонический PDA `["pool", amm_config, token_0_mint, token_1_mint]`, **либо** свежий случайный keypair — когда не канонический PDA, программа требует, чтобы `pool_state` подписал (`require_eq!(pool_account_info.is_signer, true)`). Путь со случайным keypair позволяет создателю избежать фронтраннинга на каноническом PDA. Дочерние PDA (`lp_mint`, `vaults`, `observation_state`) выводятся из `pool_state.key()` в обоих случаях. |
+| 5 | `token_0_mint` |   |   | Отсортированы: `token_0_mint < token_1_mint`. |
 | 6 | `token_1_mint` |   |   | |
-| 7 | `lp_mint` | W |   | Инициализируется здесь. Authority устанавливается в `authority`. |
-| 8 | `creator_token_0` | W |   | Источник ATA для `init_amount_0`. |
-| 9 | `creator_token_1` | W |   | Источник ATA для `init_amount_1`. |
-| 10 | `creator_lp_token` | W |   | Назначение для LP (создаётся если отсутствует). |
+| 7 | `lp_mint` | W |   | Инициализируется здесь. Authority установлен на `authority`. |
+| 8 | `creator_token_0` | W |   | Исходный ATA для `init_amount_0`. |
+| 9 | `creator_token_1` | W |   | Исходный ATA для `init_amount_1`. |
+| 10 | `creator_lp_token` | W |   | Получатель LP-токенов (создаётся при отсутствии). |
 | 11 | `token_0_vault` | W |   | Инициализируется здесь. Принадлежит `authority`. |
 | 12 | `token_1_vault` | W |   | |
-| 13 | `create_pool_fee` | W |   | Целевой ATA для `create_pool_fee`, уплачиваемого создателем. |
+| 13 | `create_pool_fee` | W |   | ATA-получатель `create_pool_fee`, уплачиваемой создателем. |
 | 14 | `observation_state` | W |   | Инициализируется здесь. |
 | 15 | `token_program` |   |   | SPL Token (для LP mint). |
 | 16 | `token_0_program` |   |   | SPL Token или Token-2022. |
@@ -73,19 +73,24 @@ open_time:     u64   // Unix timestamp; свапы до этого момент�
 | 19 | `system_program` |   |   | |
 | 20 | `rent` |   |   | |
 
+`*` `pool_state` подписывает только при пути со случайным keypair; путь с каноническим PDA обходится без подписи `pool_state`.
+
 **Предусловия**
 
-- Минты отсортированы (`token_0_mint < token_1_mint` по байтовому порядку).
-- Ни один минт не использует заблокированное расширение Token-2022 (non-transferable, confidential-transfer, group).
-- У `creator` есть не менее `init_amount_0` и `init_amount_1` в соответствующих ATA.
+- Минты отсортированы (`token_0_mint < token_1_mint` по порядку байт).
+- Ни один минт не использует расширение вне списка допустимых для CPMM (`TransferFeeConfig`, `MetadataPointer`, `TokenMetadata`, `InterestBearingConfig`, `ScaledUiAmount`) — см. [`products/cpmm/accounts`](/ru/products/cpmm/accounts#vaults-and-token-2022). Небольшой список исключений внутри программы обходит проверку для отдельных случаев.
+- У `creator` есть как минимум `init_amount_0` и `init_amount_1` в соответствующих ATA.
 - `amm_config.disable_create_pool == false`.
 
 **Постусловия**
 
 - `pool_state` существует с `lp_supply = sqrt(init_amount_0 * init_amount_1) − LOCKED_LP`.
-- Стартовый LP в размере `LOCKED_LP` (обычно `100`) минтится в authority PDA и фактически сжигается для предотвращения деления на ноль при полном выводе из пула.
-- `observation_state` инициализируется с `observation_index = 0`.
-- `create_pool_fee` передаётся в адрес назначения протокола.
+- Стартовые LP-токены в размере `LOCKED_LP` (`100` lamports LP-токена) навсегда заблокированы в пуле — `pool_state.lp_supply` фиксирует `liquidity − 100`, тогда как 100 единиц LP остаются вне оборота, предотвращая полное опустошение пула и деление на ноль.
+- `observation_state` инициализирован; `observation_index = 0` и `pool_id = pool_state.key()`.
+- Lamports `create_pool_fee` переводятся от создателя получателю и синхронизируются как нативный SOL (это wSOL ATA).
+- Битовая маска статуса пула равна `0` (депозит / вывод / своп — всё разрешено).
+- `enable_creator_fee = false` и `creator_fee_on = BothToken`. `Initialize` **не** поддерживает включение комиссии создателя — для этого используется `InitializeWithPermission`.
+- `open_time` увеличивается до `block_timestamp + 1`, если переданное значение `<= block_timestamp`. Свопы отклоняются до `open_time`; депозиты и выводы работают немедленно.
 
 **Распространённые ошибки** (полный список в [`reference/error-codes`](/ru/reference/error-codes))
 
@@ -100,7 +105,7 @@ open_time:     u64   // Unix timestamp; свапы до этого момент�
 **Аргументы**
 
 ```
-lp_token_amount:   u64   // сколько LP токенов выпустить для LP-провайдера
+lp_token_amount:   u64   // сколько LP-токенов выпустить для LP
 maximum_token_0:   u64
 maximum_token_1:   u64
 ```
@@ -132,19 +137,19 @@ require(needed_token_0 <= maximum_token_0, "ExceededSlippage")
 require(needed_token_1 <= maximum_token_1, "ExceededSlippage")
 ```
 
-Пропорциональность `k` не изменяется — оба vault и `lp_supply` масштабируются на один и тот же коэффициент.
+Пропорциональность `k` не изменяется — оба vault'а и `lp_supply` масштабируются на один и тот же коэффициент.
 
 **Постусловия**
 
 - `lp_supply += lp_token_amount`.
-- `vault_0 += needed_token_0` (за вычетом любой transfer fee Token-2022 на входе).
-- `vault_1 += needed_token_1` (за вычетом любой transfer fee Token-2022 на входе).
+- `vault_0 += needed_token_0` (за вычетом комиссии за перевод Token-2022 на входе, если применимо).
+- `vault_1 += needed_token_1` (за вычетом комиссии за перевод Token-2022 на входе, если применимо).
 
 **Распространённые ошибки** — `ExceededSlippage`, `ZeroTradingTokens`, `InvalidStatus` если депозит приостановлен.
 
 ## `Withdraw`
 
-Сжечь LP токены и получить оба базовых токена пропорционально.
+Сжечь LP-токены и получить оба базовых токена пропорционально.
 
 **Аргументы**
 
@@ -172,7 +177,7 @@ minimum_token_1:   u64
 | 12 | `vault_1_mint` |   |   |
 | 13 | `lp_mint` | W |   |
 
-(Идентично `Deposit`; `lp_mint` доступен для записи, поскольку LP токены сжигаются.)
+(Идентично `Deposit`; `lp_mint` изменяем, так как LP-токены сжигаются.)
 
 **Математика**
 
@@ -186,11 +191,11 @@ require(out_token_1 >= minimum_token_1, "ExceededSlippage")
 **Постусловия**
 
 - `lp_supply -= lp_token_amount`.
-- Vault отправляют `out_token_0` / `out_token_1` (брутто; пользователь получает нетто за вычетом любой transfer fee Token-2022).
+- Vault'ы отправляют `out_token_0` / `out_token_1` (брутто; пользователь получает нетто за вычетом комиссии за перевод Token-2022, если применимо).
 
 ## `SwapBaseInput`
 
-Своп с фиксированным входом.
+Своп с фиксированным вводом.
 
 **Аргументы**
 
@@ -217,7 +222,7 @@ minimum_amount_out:   u64
 | 12 | `output_token_mint` |   |   |
 | 13 | `observation_state` | W |   |
 
-Порядок **input → output** определяется направлением пользователя, а не каноническими `token_0 / token_1` пула. Программа определяет, какой vault является входным/выходным, сопоставляя минты.
+Порядок **input → output** определяется направлением пользователя, а не каноническим `token_0 / token_1` пула. Программа определяет, какой vault какой, сопоставляя минты.
 
 **Математика** — см. [`products/cpmm/math`](/ru/products/cpmm/math).
 
@@ -225,19 +230,19 @@ minimum_amount_out:   u64
 
 - `open_time <= now`.
 - `pool_status` разрешает своп.
-- Ни один минт не приостановлен или заморожен для данного authority.
+- Ни один минт не приостановлен и не заморожен для этого authority.
 - `amount_in > 0`.
 
 **Распространённые ошибки**
 
 - `ExceededSlippage` — `amount_out < minimum_amount_out`.
 - `ZeroTradingTokens` — сделка округляется до нуля.
-- `NotApproved` — пул приостановлен для свапов через `UpdatePoolStatus`.
-- `InvalidInput` — минты не соответствуют ни одному из vault минтов пула.
+- `NotApproved` — пул приостановлен для свопов через `UpdatePoolStatus`.
+- `InvalidInput` — минты не совпадают ни с одним из vault-минтов пула.
 
 ## `SwapBaseOutput`
 
-Своп с фиксированным выходом.
+Своп с фиксированным выводом.
 
 **Аргументы**
 
@@ -246,7 +251,7 @@ max_amount_in:  u64
 amount_out:     u64
 ```
 
-**Аккаунты** — те же, что и в `SwapBaseInput`.
+**Аккаунты** — те же, что у `SwapBaseInput`.
 
 **Математика** — обратная кривая с округлением вверх, см. [`products/cpmm/math`](/ru/products/cpmm/math).
 
@@ -254,15 +259,15 @@ amount_out:     u64
 
 ## `CollectProtocolFee`
 
-Снять накопленные протокольные комиссии из vault в адрес назначения протокола.
+Вывести накопленные комиссии протокола из vault'ов в адрес протокола.
 
-**Аргументы** — отсутствуют.
+**Аргументы** — нет.
 
 **Аккаунты**
 
 | # | Имя | W | S |
 |---|------|---|---|
-| 1 | `owner` |   | S | Должен соответствовать `amm_config.protocol_owner`. |
+| 1 | `owner` |   | S | Должен совпадать с `amm_config.protocol_owner`. |
 | 2 | `authority` |   |   |
 | 3 | `pool_state` | W |   |
 | 4 | `amm_config` |   |   |
@@ -290,15 +295,15 @@ pool_state.protocol_fees_token1 = 0
 
 ## `CollectFundFee`
 
-Аналогична `CollectProtocolFee`, но подписывается `fund_owner` и обнуляет счётчики `fund_fees_*`.
+Та же структура, что у `CollectProtocolFee`, но подписывается `fund_owner` и обнуляет счётчики `fund_fees_*`.
 
 ## `CollectCreatorFee`
 
-Аналогичная форма, подписывается `pool_state.pool_creator`. Переводы выполняются только если пул был инициализирован с ненулевой ставкой creator fee.
+Та же структура, подписывается `pool_state.pool_creator`. Выполняет переводы только если пул был инициализирован с ненулевой ставкой комиссии создателя.
 
 ## `UpdatePoolStatus`
 
-Приостановить или возобновить отдельные операции в пуле. Поле `status` является битовой маской:
+Приостановить или возобновить отдельные операции в пуле. Поле `status` — битовая маска:
 
 | Бит | Флаг | Эффект при установке |
 |-----|------|-----------------|
@@ -316,14 +321,14 @@ status: u8      // новая битовая маска
 
 | # | Имя | W | S |
 |---|------|---|---|
-| 1 | `authority` |   | S | Должен соответствовать admin-ключу программы CPMM. |
+| 1 | `authority` |   | S | Должен совпадать с ключом admin в программе CPMM. |
 | 2 | `pool_state` | W |   |
 
-Admin-ключ — это upgrade authority программы CPMM, на практике — мультисиг Raydium. См. [`security/admin-and-multisig`](/ru/security/admin-and-multisig).
+Ключ admin — это upgrade authority программы CPMM, на практике — мультисиг Raydium. См. [`security/admin-and-multisig`](/ru/security/admin-and-multisig).
 
 ## `CreateAmmConfig`
 
-Создать новый fee tier.
+Создать новый ценовой уровень.
 
 **Аргументы**
 
@@ -350,7 +355,7 @@ create_pool_fee:   u64
 
 ## `UpdateAmmConfig`
 
-Изменить ставки комиссий или владение существующим `AmmConfig`. Принимает `param: u8` (дискриминатор изменяемого поля) и `value: u64`. Семантика значений по параметрам описана в исходном коде; наиболее распространённые:
+Изменить ставки комиссий или владение существующим `AmmConfig`. Принимает `param: u8` (дискриминатор обновляемого поля) и `value: u64`. Семантика значений по параметрам описана в исходном коде; наиболее распространённые:
 
 - `param = 0` → `trade_fee_rate`
 - `param = 1` → `protocol_fee_rate`
@@ -360,26 +365,28 @@ create_pool_fee:   u64
 - `param = 5` → `create_pool_fee`
 - `param = 6` → `disable_create_pool`
 
-Изменения подписываются admin и затрагивают **все пулы, привязанные к данному `AmmConfig`**, начиная со следующего свапа. Миграции нет; пулы просто считывают новые значения.
+Изменения подписываются admin и влияют на **каждый пул, привязанный к этому `AmmConfig`**, при следующем свопе. Миграции нет; пулы просто читают новые значения.
 
-## Матрица изменений состояния
+## Матрица изменения состояния
 
-| Инструкция | `lp_supply` | Балансы vault | Поля накопленных комиссий | `observation` |
+| Инструкция | `lp_supply` | Балансы vault'ов | Поля накопленных комиссий | `observation` |
 |-------------|------------|---------------|-------------------|---------------|
 | `Initialize` | + init LP | + `init_amount_{0,1}` | 0 | init |
+| `InitializeWithPermission` | + init LP | + `init_amount_{0,1}` | 0 | init |
 | `Deposit` | + | + оба | — | — |
 | `Withdraw` | − | − оба | — | — |
-| `SwapBaseInput` | — | + вход, − выход | + (от trade_fee) | + (если истёк интервал) |
-| `SwapBaseOutput` | — | + вход, − выход | + (от trade_fee) | + (если истёк интервал) |
-| `CollectProtocolFee` | — | − (по protocol-бакетам) | `protocol_*` → 0 | — |
-| `CollectFundFee` | — | − (по fund-бакетам) | `fund_*` → 0 | — |
+| `SwapBaseInput` | — | + in, − out | + `trade_fee` делится между protocol/fund; + `creator_fee` если включено | + (если интервал истёк) |
+| `SwapBaseOutput` | — | + in, − out | + `trade_fee` делится между protocol/fund; + `creator_fee` если включено | + (если интервал истёк) |
+| `CollectProtocolFee` | — | − (на protocol-бакеты) | `protocol_*` → 0 | — |
+| `CollectFundFee` | — | − (на fund-бакеты) | `fund_*` → 0 | — |
+| `CollectCreatorFee` | — | − (на creator-бакеты) | `creator_*` → 0 | — |
 | `UpdatePoolStatus` | — | — | — | — |
 
-## Что изучить далее
+## Что изучить дальше
 
-- [`products/cpmm/code-demos`](/ru/products/cpmm/code-demos) — запускаемые TypeScript-примеры для вышеперечисленного.
+- [`products/cpmm/code-demos`](/ru/products/cpmm/code-demos) — запускаемые примеры на TypeScript для вышеуказанных инструкций.
 - [`reference/error-codes`](/ru/reference/error-codes) — полная таблица ошибок Anchor.
-- [`products/cpmm/fees`](/ru/products/cpmm/fees) — модель начисления комиссий, из которой забирают `CollectProtocolFee` / `CollectFundFee` / `CollectCreatorFee`.
+- [`products/cpmm/fees`](/ru/products/cpmm/fees) — модель накопления комиссий, которую выводят `CollectProtocolFee` / `CollectFundFee` / `CollectCreatorFee`.
 
 Источники:
 

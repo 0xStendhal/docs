@@ -1,6 +1,6 @@
 ---
-title: "Развертывание пула CLMM"
-description: "Готовый к запуску Node-скрипт, создающий новый пул CLMM и открывающий начальную сконцентрированную позицию."
+title: "Развёртывание пула CLMM"
+description: "Готовый Node-скрипт для создания нового пула CLMM и открытия начальной концентрированной позиции. Повторяет официальный процесс raydium-sdk-V2-demo."
 ---
 
 <Info>
@@ -10,186 +10,296 @@ description: "Готовый к запуску Node-скрипт, создающ
 </Info>
 
 <Info>
-  **Что делает этот скрипт.** Создаёт новый пул CLMM на выбранном уровне комиссии, затем открывает одну сконцентрированную позицию, покрывающую ±20% вокруг текущей цены. Две операции, один скрипт.
+  **Что делает этот скрипт.** Создаёт новый пул CLMM с выбранным уровнем комиссии, затем открывает начальную концентрированную позицию. Две транзакции — один скрипт. Код взят из официальных демо-примеров в [`raydium-sdk-V2-demo/src/clmm`](https://github.com/raydium-io/raydium-sdk-V2-demo/tree/master/src/clmm) и адаптирован в единый файл, запускаемый в Node.
 </Info>
 
 ## Подготовка
 
-Убедитесь, что вы прочитали [предварительные требования быстрого старта](/ru/quick-start) и у вас установлены `RPC_URL`, `KEYPAIR` и все зависимости.
+Убедитесь, что вы прочитали [предварительные требования быстрого старта](/ru/quick-start) и у вас настроены `RPC_URL`, `KEYPAIR`, а зависимости установлены.
 
-Для пулов CLMM также требуется разовый сбор за создание (~0.15 SOL на mainnet). В вашем кошельке должны быть оба seed-минта.
+Создание пула CLMM требует единоразовой оплаты и аренды tick-массивов для начальной позиции. Вам также понадобятся оба seed-минта в кошельке — открытие позиции при цене внутри выбранного диапазона требует ликвидности с обеих сторон.
 
-## Скрипт
+## Шаг 1 — `config.ts`
 
-Сохраните как `create-clmm.mjs`:
+Сохраните как `config.ts`. Структура совпадает с [`src/config.ts.template`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template) из демо-репозитория — `disableFeatureCheck` принудительно установлен в `true` (рекомендуется для любой нетривиальной интеграции, чтобы SDK не блокировался на стартовой проверке функций):
 
 ```ts
-// create-clmm.mjs
-import { Connection, Keypair, PublicKey } from "@solana/web3.js";
-import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
-import BN from "bn.js";
-import Decimal from "decimal.js";
+// config.ts
+import { Raydium, TxVersion, parseTokenAccountResp } from "@raydium-io/raydium-sdk-v2";
+import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
+import { TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } from "@solana/spl-token";
+import bs58 from "bs58";
 import fs from "node:fs";
 
-// ── Config from env ──────────────────────────────────────────────
-const RPC_URL    = process.env.RPC_URL    ?? "https://api.mainnet-beta.solana.com";
-const KEYPAIR    = process.env.KEYPAIR    ?? `${process.env.HOME}/.config/solana/id.json`;
-const MINT_A     = process.env.MINT_A;     // required
-const MINT_B     = process.env.MINT_B;     // required
-const INIT_PRICE = process.env.INIT_PRICE; // required, decimal price of B per A (e.g. "160" for 160 USDC/SOL)
-const AMOUNT_A   = process.env.AMOUNT_A;   // required, raw units of mint A to deposit
-const FEE_TIER   = process.env.FEE_TIER ?? "0.0025"; // 0.0001 / 0.0005 / 0.0025 / 0.01
-
-if (!MINT_A || !MINT_B || !INIT_PRICE || !AMOUNT_A) {
-  console.error("Set MINT_A, MINT_B, INIT_PRICE, AMOUNT_A env vars.");
-  process.exit(1);
-}
-
-// ── Setup ────────────────────────────────────────────────────────
-const connection = new Connection(RPC_URL, "confirmed");
-const owner = Keypair.fromSecretKey(
-  new Uint8Array(JSON.parse(fs.readFileSync(KEYPAIR, "utf8"))),
+export const owner: Keypair = Keypair.fromSecretKey(
+  // accept either a JSON-array keypair file (same shape Solana CLI writes) or a bs58 secret in env
+  process.env.KEYPAIR_BS58
+    ? bs58.decode(process.env.KEYPAIR_BS58)
+    : new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
 );
-const raydium = await Raydium.load({
-  owner,
-  connection,
-  cluster: "mainnet",
-  disableFeatureCheck: false,
-  blockhashCommitment: "finalized",
-});
 
-// ── Pick the matching fee tier ──────────────────────────────────
-const ammConfigs = await raydium.api.getClmmConfigs();
-const ammConfig  = ammConfigs.find(
-  (c) => Math.abs(c.tradeFeeRate / 1e6 - parseFloat(FEE_TIER)) < 1e-9,
+export const connection = new Connection(
+  process.env.RPC_URL ?? clusterApiUrl("mainnet-beta"),
+  "confirmed",
 );
-if (!ammConfig) throw new Error(`No CLMM config for fee tier ${FEE_TIER}`);
+export const txVersion = TxVersion.V0;
+const cluster = "mainnet" as "mainnet" | "devnet";
 
-// ── Resolve mints ───────────────────────────────────────────────
-const mintA = await raydium.token.getTokenInfo(new PublicKey(MINT_A));
-const mintB = await raydium.token.getTokenInfo(new PublicKey(MINT_B));
+let raydium: Raydium | undefined;
+export const initSdk = async (params?: { loadToken?: boolean }) => {
+  if (raydium) return raydium;
+  raydium = await Raydium.load({
+    owner,
+    connection,
+    cluster,
+    disableFeatureCheck: true,
+    disableLoadToken: !params?.loadToken,
+    blockhashCommitment: "finalized",
+  });
+  return raydium;
+};
 
-// ── Create pool ─────────────────────────────────────────────────
-const { execute: executeCreate, extInfo } = await raydium.clmm.createPool({
-  mint1:           mintA,
-  mint2:           mintB,
-  ammConfig,
-  initialPrice:    new Decimal(INIT_PRICE),
-  startTime:       new BN(0),
-  txVersion:       TxVersion.V0,
-});
+export const fetchTokenAccountData = async () => {
+  const solAccountResp = await connection.getAccountInfo(owner.publicKey);
+  const tokenAccountResp = await connection.getTokenAccountsByOwner(owner.publicKey, {
+    programId: TOKEN_PROGRAM_ID,
+  });
+  const token2022Req = await connection.getTokenAccountsByOwner(owner.publicKey, {
+    programId: TOKEN_2022_PROGRAM_ID,
+  });
+  return parseTokenAccountResp({
+    owner: owner.publicKey,
+    solAccountResp,
+    tokenAccountResp: {
+      context: tokenAccountResp.context,
+      value: [...tokenAccountResp.value, ...token2022Req.value],
+    },
+  });
+};
+```
 
-const { txId: createTxId } = await executeCreate({ sendAndConfirm: true });
-const poolId = extInfo.address.id;
+## Шаг 2 — `createPool.ts`
 
-console.log(`Pool ID:    ${poolId.toBase58()}`);
-console.log(`Create tx:  https://solscan.io/tx/${createTxId}`);
+Сохраните рядом с `config.ts`. Источник: [`src/clmm/createPool.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/createPool.ts).
 
-// ── Open initial position: ±20% around current price ────────────
-const { poolInfo, poolKeys } = await raydium.clmm.getPoolInfoFromRpc(poolId);
+```ts
+// createPool.ts
+import { CLMM_PROGRAM_ID, DEVNET_PROGRAM_ID } from "@raydium-io/raydium-sdk-v2";
+import { PublicKey } from "@solana/web3.js";
+import Decimal from "decimal.js";
+import { initSdk, txVersion } from "./config";
 
-const currentPrice = new Decimal(poolInfo.price);
-const lowerPrice   = currentPrice.mul(0.8);
-const upperPrice   = currentPrice.mul(1.2);
+export const createPool = async () => {
+  const raydium = await initSdk({ loadToken: true });
 
-const { tickLower, tickUpper } = raydium.clmm.getPriceAndTick({
-  poolInfo,
-  baseIn: true,
-  price: lowerPrice,
-});
-const { tickLower: _t, tickUpper: tickUpperFromUpper } = raydium.clmm.getPriceAndTick({
-  poolInfo,
-  baseIn: true,
-  price: upperPrice,
-});
+  // RAY
+  const mint1 = await raydium.token.getTokenInfo("4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R");
+  // USDT
+  const mint2 = await raydium.token.getTokenInfo("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB");
 
-const { execute: executePosition, extInfo: posInfo } =
-  await raydium.clmm.openPositionFromBase({
-    poolInfo,
-    poolKeys,
-    tickLower,
-    tickUpper: tickUpperFromUpper,
-    base:     "MintA",
-    baseAmount: new BN(AMOUNT_A),
-    otherAmountMax: new BN("18446744073709551615"), // u64::MAX as cap
-    txVersion: TxVersion.V0,
+  // Fee tiers come from the live API. On devnet the published `id` field is wrong;
+  // re-derive the PDA before passing it to the SDK.
+  const clmmConfigs = await raydium.api.getClmmConfigs();
+
+  const { execute } = await raydium.clmm.createPool({
+    programId: CLMM_PROGRAM_ID,
+    // programId: DEVNET_PROGRAM_ID.CLMM_PROGRAM_ID,
+    mint1,
+    mint2,
+    ammConfig: {
+      ...clmmConfigs[0],
+      id: new PublicKey(clmmConfigs[0].id),
+      fundOwner: "",
+      description: "",
+    },
+    initialPrice: new Decimal(1),
+    txVersion,
+    // optional: set up priority fee here
+    // computeBudgetConfig: { units: 600000, microLamports: 46591500 },
   });
 
-const { txId: posTxId } = await executePosition({ sendAndConfirm: true });
+  const { txId } = await execute({ sendAndConfirm: true });
+  console.log("clmm pool created:", { txId: `https://explorer.solana.com/tx/${txId}` });
+  process.exit();
+};
 
-console.log(`Position NFT: ${posInfo.nftMint.toBase58()}`);
-console.log(`Position tx:  https://solscan.io/tx/${posTxId}`);
+createPool();
+```
+
+## Шаг 3 — `createPosition.ts`
+
+Источник: [`src/clmm/createPosition.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/createPosition.ts).
+
+```ts
+// createPosition.ts
+import {
+  ApiV3PoolInfoConcentratedItem,
+  TickUtils,
+  PoolUtils,
+  ClmmKeys,
+} from "@raydium-io/raydium-sdk-v2";
+import BN from "bn.js";
+import Decimal from "decimal.js";
+import { initSdk, txVersion } from "./config";
+import { isValidClmm } from "./utils";
+
+export const createPosition = async () => {
+  const raydium = await initSdk();
+
+  let poolInfo: ApiV3PoolInfoConcentratedItem;
+  // RAY-USDC pool
+  const poolId = "61R1ndXxvsWXXkWSyNkCxnzwd3zUNB8Q2ibmkiLPC8ht";
+  let poolKeys: ClmmKeys | undefined;
+
+  if (raydium.cluster === "mainnet") {
+    const data = await raydium.api.fetchPoolById({ ids: poolId });
+    poolInfo = data[0] as ApiV3PoolInfoConcentratedItem;
+    if (!isValidClmm(poolInfo.programId)) throw new Error("target pool is not CLMM pool");
+  } else {
+    const data = await raydium.clmm.getPoolInfoFromRpc(poolId);
+    poolInfo = data.poolInfo;
+    poolKeys = data.poolKeys;
+  }
+
+  // Optional: pull on-chain real-time price to avoid slippage errors from a stale API quote.
+  // const rpcData = await raydium.clmm.getRpcClmmPoolInfo({ poolId: poolInfo.id });
+  // poolInfo.price = rpcData.currentPrice;
+
+  const inputAmount = 0.000001; // RAY amount
+  const [startPrice, endPrice] = [0.000001, 100000];
+
+  const { tick: lowerTick } = TickUtils.getPriceAndTick({
+    poolInfo,
+    price: new Decimal(startPrice),
+    baseIn: true,
+  });
+  const { tick: upperTick } = TickUtils.getPriceAndTick({
+    poolInfo,
+    price: new Decimal(endPrice),
+    baseIn: true,
+  });
+
+  const epochInfo = await raydium.fetchEpochInfo();
+  const res = await PoolUtils.getLiquidityAmountOutFromAmountIn({
+    poolInfo,
+    slippage: 0,
+    inputA: true,
+    tickUpper: Math.max(lowerTick, upperTick),
+    tickLower: Math.min(lowerTick, upperTick),
+    amount: new BN(new Decimal(inputAmount || "0").mul(10 ** poolInfo.mintA.decimals).toFixed(0)),
+    add: true,
+    amountHasFee: true,
+    epochInfo,
+  });
+
+  const { execute, extInfo } = await raydium.clmm.openPositionFromBase({
+    poolInfo,
+    poolKeys,
+    tickUpper: Math.max(lowerTick, upperTick),
+    tickLower: Math.min(lowerTick, upperTick),
+    base: "MintA",
+    ownerInfo: { useSOLBalance: true },
+    baseAmount: new BN(new Decimal(inputAmount || "0").mul(10 ** poolInfo.mintA.decimals).toFixed(0)),
+    otherAmountMax: res.amountSlippageB.amount,
+    txVersion,
+    computeBudgetConfig: { units: 600000, microLamports: 100000 },
+  });
+
+  const { txId } = await execute({ sendAndConfirm: true });
+  console.log("clmm position opened:", { txId, nft: extInfo.nftMint.toBase58() });
+  process.exit();
+};
+
+createPosition();
+```
+
+## Шаг 4 — `utils.ts`
+
+Источник: [`src/clmm/utils.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/utils.ts).
+
+```ts
+// utils.ts
+import { CLMM_PROGRAM_ID, DEVNET_PROGRAM_ID } from "@raydium-io/raydium-sdk-v2";
+
+const VALID_PROGRAM_IDS = new Set<string>([
+  CLMM_PROGRAM_ID.toBase58(),
+  DEVNET_PROGRAM_ID.CLMM_PROGRAM_ID.toBase58(),
+]);
+
+export const isValidClmm = (programId: string) => VALID_PROGRAM_IDS.has(programId);
 ```
 
 ## Запуск
 
-Пример: создание пула SOL/USDC CLMM с комиссией 0.25%, начальной ценой 160 USDC/SOL и депозитом 1 SOL в виде ликвидности позиции:
-
 ```bash
-export MINT_A="So11111111111111111111111111111111111111112"
-export MINT_B="EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
-export INIT_PRICE="160"
-export AMOUNT_A="1000000000"   # 1 SOL
-export FEE_TIER="0.0025"       # 0.25%
+# create the pool first
+RPC_URL="https://api.mainnet-beta.solana.com" \
+KEYPAIR="$HOME/.config/solana/id.json" \
+npx tsx createPool.ts
 
-node create-clmm.mjs
-```
-
-Ожидаемый вывод:
-
-```
-Pool ID:      Bz1k...4Mqr
-Create tx:    https://solscan.io/tx/7Yp...
-Position NFT: 9Hc2...vY3X
-Position tx:  https://solscan.io/tx/2Jw...
+# then open an initial position against the new pool id
+# (edit poolId at the top of createPosition.ts to point at your new pool)
+RPC_URL="https://api.mainnet-beta.solana.com" \
+KEYPAIR="$HOME/.config/solana/id.json" \
+npx tsx createPosition.ts
 ```
 
 ## Что произошло
 
-Скрипт выполнил две транзакции последовательно:
+**Транзакция 1 — `raydium.clmm.createPool`** инициализировала:
 
-**Транзакция 1 — `createPool`** инициализировала:
-- аккаунт состояния пула по каноническому PDA для `(mintA, mintB, ammConfig)`,
-- vault-аккаунты для обоих минтов,
-- bitmap тикового массива,
-- ценовый оракул,
+- состояние пула по каноническому PDA для `(mint1, mint2, ammConfig)`,
+- `token_0_vault` и `token_1_vault` (отсортированы по байт-порядку минта),
+- кольцевой буфер `observation`,
+- встроенный bitmap tick-массива,
 
-и установила начальный sqrt-price из вашего `INIT_PRICE`.
+и установила начальное значение `sqrt_price_x64` из вашего `initialPrice`.
 
-**Транзакция 2 — `openPositionFromBase`** открыла сконцентрированную позицию:
-- выпустила Position NFT в ваш кошелёк (NFT *и есть* позиция; передача NFT передаёт позицию),
-- выделила тиковые массивы на нижней и верхней границах (разовая аренда, если это первая позиция в данных диапазонах),
-- внесла `AMOUNT_A` минта A и соответствующее количество минта B (вычисленное SDK исходя из ценового диапазона и текущей цены),
-- начислила позиции ликвидность, пропорциональную ширине диапазона.
+**Транзакция 2 — `raydium.clmm.openPositionFromBase`** открыла концентрированную позицию:
 
-Чем уже диапазон, тем выше эффективность капитала. Компромисс — непостоянные потери (impermanent loss): чем теснее диапазон, тем болезненнее выход цены за его пределы. ±20% вокруг текущей цены — разумная отправная точка для пары стейблкоин/волатильный токен вроде SOL/USDC; сужайте или расширяйте в зависимости от волатильности.
+- выпустила NFT позиции в ваш кошелёк (NFT *и есть* позиция; передача NFT передаёт позицию),
+- выделила tick-массивы на нижней и верхней границах (единоразовая аренда, если это первая позиция в данных диапазонах; tick-массивы никогда не закрываются программой, поэтому последующие позиции в тех же массивах не платят дополнительную аренду),
+- внесла `inputAmount` токена `mint1` и соответствующее количество `mint2` (рассчитанное через `PoolUtils.getLiquidityAmountOutFromAmountIn`),
+- зачислила позиции ликвидность пропорционально ширине диапазона.
+
+Чем уже диапазон, тем выше капитальная эффективность на каждый доллар TVL — и тем болезненнее непостоянные убытки при выходе цены за пределы диапазона. Диапазон выше (`[0.000001, 100000]`) фактически является полным; сузьте его, чтобы сконцентрировать комиссии вблизи текущей рыночной цены.
 
 ## Выбор уровня комиссии
 
-| `FEE_TIER` | Когда использовать |
-|---|---|
-| `0.0001` (1bp) | Стейблкоин/стейблкоин, очень низкие ожидаемые непостоянные потери |
-| `0.0005` (5bp) | Высококоррелированные активы (например, liquid-staked vs базовый токен) |
-| `0.0025` (25bp) | Стандартная пара токенов, blue-chip + стейблкоин |
-| `0.01` (1%) | Волатильная или малоликвидная пара с высоким риском IL |
+`clmmConfigs[0]` — уровень с наименьшей комиссией. Полный набор публикуется по адресу `GET https://api-v3.raydium.io/main/clmm-config`:
 
-Полную матрицу принятия решений см. в [`user-flows/choosing-a-pool-type`](/ru/user-flows/choosing-a-pool-type).
+| Индекс | `tradeFeeRate` | Шаг тика | Когда использовать |
+|---|---|---|---|
+| 0 | `100` (1 bp) | 1 | Стабильные / стабильные пары, очень низкие непостоянные убытки |
+| 1 | `500` (5 bp) | 10 | Высококоррелированные активы (например, liquid-staked vs базовый) |
+| 2 | `2_500` (25 bp) | 60 | Стандартная пара токенов, blue-chip + стабильный |
+| 3 | `10_000` (1.00%) | 200 | Волатильные или малоликвидные пары с высоким риском непостоянных убытков |
 
-## Распространённые ошибки
+Смотрите [`user-flows/choosing-a-pool-type`](/ru/user-flows/choosing-a-pool-type) для полной матрицы принятия решений.
 
-- **`Pool already exists for this config`** — Пул CLMM для этой тройки `(mintA, mintB, fee_tier)` уже существует. Найдите его.
-- **`Insufficient funds for amount B`** — В вашем кошельке есть запрошенное количество минта A, но нет соответствующего количества минта B. CLMM требует обе стороны для открытия позиции, когда цена находится внутри диапазона.
-- **`Tick out of range`** — Ваша `lowerPrice` или `upperPrice` выходит за пределы допустимого ценового диапазона CLMM (границы sqrt-price). Используйте более разумный диапазон относительно текущей цены.
+## Частые ошибки
 
-## Предостережения
+- **`Pool already exists for this config`** — Пул CLMM для данной тройки `(mint1, mint2, ammConfig)` уже существует. Найдите существующий ID пула и пропустите Шаг 2.
+- **`Insufficient funds for amount B`** — В кошельке есть запрошенное количество `mintA`, но не хватает соответствующего `mintB`. Открытие позиции при цене внутри диапазона требует ликвидности с обеих сторон.
+- **`Tick out of range`** — Ваш `lowerPrice` или `upperPrice` выходит за пределы допустимого ценового диапазона. Используйте более разумный диапазон относительно текущей цены.
+- **Устаревшая цена** — Котировка из API может быть устаревшей на 5–60 секунд. Если `executePosition` завершается с ошибкой slippage, раскомментируйте блок `getRpcClmmPoolInfo` в `createPosition.ts`, чтобы получить актуальную цену непосредственно перед подписанием.
 
-- **Position NFT — ваш единственный ключ к позиции.** Потеряете NFT (или передадите его) — потеряете доступ к позиции. Обращайтесь с ним как с ключом.
-- **Позиции вне диапазона не приносят комиссий.** Если цена выходит за пределы `[lowerPrice, upperPrice]`, ваша позиция полностью переходит в подешевевший актив и не приносит дохода до перебалансировки.
-- **Аренда тикового массива.** Первая позиция в никогда ранее не использовавшемся тиковом массиве оплачивает ~0.005 SOL аренды для этого массива. Эта аренда идёт на аккаунт массива, а не Raydium.
+## Замечания
+
+- **NFT позиции — единственный ключ доступа.** Потеряете NFT или передадите его — потеряете доступ к позиции. Относитесь к нему как к ключу.
+- **Позиции вне диапазона не зарабатывают комиссии.** Если цена выходит за пределы `[lowerPrice, upperPrice]`, позиция полностью переходит в один актив и ничего не приносит до ребалансировки.
+- **Аренда tick-массива необратима.** Первая позиция, затрагивающая неинициализированный tick-массив, оплачивает его аренду; программа не предоставляет способа закрыть tick-массивы, поэтому эта аренда постоянная. Последующие позиции в том же массиве бесплатны.
 
 ## Далее
 
 - [`products/clmm/overview`](/ru/products/clmm/overview) — полная механика CLMM.
-- [`products/clmm/ticks-and-positions`](/ru/products/clmm/ticks-and-positions) — математика, лежащая в основе тиков.
-- [`algorithms/impermanent-loss`](/ru/algorithms/impermanent-loss) — количественная оценка усиления IL в CLMM.
+- [`products/clmm/ticks-and-positions`](/ru/products/clmm/ticks-and-positions) — математика тиков.
+- [`algorithms/impermanent-loss`](/ru/algorithms/impermanent-loss) — оценка усиления непостоянных убытков в CLMM.
 - [`user-flows/create-clmm-pool`](/ru/user-flows/create-clmm-pool) — тот же процесс через интерфейс Raydium.
+
+Источники:
+
+- [`raydium-sdk-V2-demo/src/clmm/createPool.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/createPool.ts)
+- [`raydium-sdk-V2-demo/src/clmm/createPosition.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/createPosition.ts)
+- [`raydium-sdk-V2-demo/src/clmm/utils.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/utils.ts)
+- [`raydium-sdk-V2-demo/src/config.ts.template`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template)

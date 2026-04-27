@@ -1,6 +1,6 @@
 ---
-title: "LaunchLab 程式碼範例"
-description: "完整 TypeScript 範例：建立 LaunchLab launch、在 bonding curve 上買賣、畢業進入 CPMM pool，以及收取創建者費用。"
+title: "LaunchLab 程式碼示範"
+description: "端對端 TypeScript：建立 LaunchLab 發行、在聯結曲線上買賣、畢業進入 CPMM 池，以及收取創作者費用。"
 ---
 
 <Info>
@@ -10,17 +10,19 @@ description: "完整 TypeScript 範例：建立 LaunchLab launch、在 bonding c
 </Info>
 
 <Info>
-  **版本資訊。**
+  **版本說明。**
 
   - SDK: `@raydium-io/raydium-sdk-v2@0.2.41-alpha`
-  - Cluster: Solana `mainnet-beta`
-  - Program ID: 請參閱 [`reference/program-addresses`](/zh-Hant/reference/program-addresses)
+  - 叢集：Solana `mainnet-beta`
+  - 程式 ID：請參閱 [`reference/program-addresses`](/zh-Hant/reference/program-addresses)
   - 最後驗證：2026-04
 
-  請在您的 `package.json` 中鎖定 SDK 版本。Bonding curve 介面在次要版本之間已有所演進。
+  請在您的 `package.json` 中鎖定 SDK 版本。聯結曲線介面在次要版本之間已有所演進。
 </Info>
 
 ## 設定
+
+此處的示範對應 [`raydium-sdk-V2-demo/src/launchpad`](https://github.com/raydium-io/raydium-sdk-V2-demo/tree/master/src/launchpad) 中的檔案。引導設定遵循示範儲存庫的 [`config.ts.template`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template)：
 
 ```ts
 import { Connection, Keypair, clusterApiUrl, PublicKey } from "@solana/web3.js";
@@ -32,10 +34,19 @@ const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-
 const owner = Keypair.fromSecretKey(
   new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
 );
-const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
+});
+export const txVersion = TxVersion.V0;
 ```
 
-## 建立 launch
+## 建立發行
+
+來源：[`src/launchpad/createMint.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/createMint.ts)（以及 [`createBonkMintApi.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/createBonkMintApi.ts)，用於 API 驅動的 Bonk 變體）
 
 ```ts
 import { NATIVE_MINT } from "@solana/spl-token";
@@ -83,11 +94,11 @@ console.log("Create tx:", txId);
 
 注意事項：
 
-- `initialK` 是 quadratic curve 的縮放因子。調整它以在畢業時鎖定特定的 CPMM 開盤價格。請參閱 [`products/launchlab/bonding-curve`](/zh-Hant/products/launchlab/bonding-curve) 了解推導過程。
-- SDK 會在單一交易中處理建立 base mint、metadata PDA，以及兩個 vault。如果 metadata URI 很長，可能超過 1232 bytes；在這種情況下，SDK 會拆分成兩筆交易。
-- `Initialize` 之後，launch 在 `openTime` 之前無法交易。將 `openTime` 設定為提前一兩分鐘，以減少搶先者搶佔第一筆買單的機會。
+- `initialK` 是二次曲線的縮放因子。調整它以在畢業時以特定的開盤 CPMM 價格為目標。推導過程請參閱 [`products/launchlab/bonding-curve`](/zh-Hant/products/launchlab/bonding-curve)。
+- SDK 在單一交易中處理建立 base mint、metadata PDA 和兩個 vault。如果 metadata URI 較長，可能超過 1232 bytes；在這種情況下，SDK 會拆分為兩個交易。
+- 在 `Initialize` 之後，發行在 `openTime` 之前無法交易。將 `openTime` 設置為提前一到兩分鐘，以減少搶先者搶佔第一筆買入的機會。
 
-## 取得 launch 狀態
+## 獲取發行狀態
 
 ```ts
 const launchId = new PublicKey("<LAUNCH_STATE>");
@@ -103,9 +114,11 @@ if (launch.status === 1) {
 }
 ```
 
-`getLaunchById` 回傳解碼後的 `LaunchState`，以及計算出的「距畢業進度」分數（型別為 `Decimal`）。
+`getLaunchById` 返回已解碼的 `LaunchState`，以及計算出的「距畢業進度」分數（以 `Decimal` 表示）。
 
-## 買入 — 精確 quote 輸入
+## 買入 — 精確報價輸入
+
+來源：[`src/launchpad/buy.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/buy.ts)
 
 ```ts
 const quoteIn        = new BN(1).mul(new BN(10).pow(new BN(9)));  // 1 SOL
@@ -130,7 +143,7 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Buy tx:", txId);
 ```
 
-`computeBuyBase` 模擬鏈上的 Newton solver（quadratic curve）或封閉形式的 CPMM-inverse（curve_type 1）。用它來填充 UI 中的「您將收到」欄位。
+`computeBuyBase` 模擬鏈上的 Newton 求解器（二次曲線）或封閉形式的 CPMM 逆運算（curve_type 1）。使用它來填充 UI 的「您將收到」欄位。
 
 ## 買入 — 精確 base 輸出
 
@@ -148,9 +161,11 @@ const { execute } = await raydium.launchpad.buyExactOut({
 await execute({ sendAndConfirm: true });
 ```
 
-適用於「精確買入 X 個代幣」的 UI。如果 curve 移動幅度足以使所需 quote 超過 `maximumQuoteIn`，則以 `ExceededSlippage` 拒絕。
+適用於「精確購買 X 個代幣」的 UI。如果曲線移動幅度足夠大，導致報價需求超過 `maximumQuoteIn`，則會以 `ExceededSlippage` 拒絕。
 
 ## 賣出
+
+來源：[`src/launchpad/sell.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/sell.ts)
 
 ```ts
 const baseIn           = new BN(500_000).mul(new BN(10).pow(new BN(6)));  // 0.5M base
@@ -166,11 +181,11 @@ const { execute } = await raydium.launchpad.sellExactIn({
 await execute({ sendAndConfirm: true });
 ```
 
-Curve 的賣出路徑與買入路徑對稱：將 `base_sold` 減少 `baseIn` 會回傳 `quote_out`，其等於 `base_sold − baseIn` 至 `base_sold` 之間 curve 下方的積分面積，再減去賣出費用。
+曲線的賣出路徑與買入路徑對稱：將 `base_sold` 減少 `baseIn` 會返回 `quote_out`，等於曲線在 `base_sold − baseIn` 和 `base_sold` 之間的積分面積，減去賣出費用。
 
-## 在跨越閾值的買入交易中自動畢業
+## 在達到門檻的買入時自動畢業
 
-當 SDK 偵測到買入後的狀態將跨越閾值時，會在 `buy*` 交易中串接一個 `Graduate` 指令：
+當 SDK 檢測到買入後的狀態將超過門檻時，會在 `buy*` 交易中鏈接一條 `Graduate` 指令：
 
 ```ts
 const { execute, willGraduate } = await raydium.launchpad.buyExactIn({
@@ -188,11 +203,11 @@ if (willGraduate) {
 const { txId } = await execute({ sendAndConfirm: true });
 ```
 
-由於 `Graduate` 是無需許可的，任何人（包括 MEV bot）都可以搶先在閾值跨越後的幾秒內提交第一個 `Graduate`，而非幾分鐘後。第一個上鏈者只需支付 CPMM pool 帳戶的租金，不會獲得其他好處。
+由於 `Graduate` 是無需許可的，任何人（包括 MEV 機器人）都可以在門檻被超過後搶先執行第一個 `Graduate`——通常是幾秒後，而非幾分鐘。搶先執行者只需支付 CPMM 池帳戶的租金；他們沒有其他好處。
 
 ## 手動 `Graduate`
 
-如果 `autoGraduate` 已關閉，或跨越閾值的交易失敗，您可以單獨觸發畢業：
+如果 `autoGraduate` 被關閉，或達到門檻的交易失敗，您可以單獨觸發畢業：
 
 ```ts
 const { execute } = await raydium.launchpad.graduate({
@@ -203,9 +218,11 @@ const { execute } = await raydium.launchpad.graduate({
 await execute({ sendAndConfirm: true });
 ```
 
-如果提交時 `quote_reserve_real < quote_reserve_target`，會以 `NotAtThreshold` 回滾。可安全重試——成功後的第二次 `Graduate` 嘗試會以 `NotActive` 回滾。
+如果在提交時 `quote_reserve_real < quote_reserve_target`，則以 `NotAtThreshold` 回退。可安全重試——成功後第二次嘗試 `Graduate` 會以 `NotActive` 回退。
 
-## 收取創建者費用
+## 收取創作者費用
+
+來源：[`src/launchpad/claimCreatorFee.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/claimCreatorFee.ts)（單一 mint）和 [`collectAllCreatorFees.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/collectAllCreatorFees.ts)（批量）
 
 ```ts
 const { execute } = await raydium.launchpad.collectCreatorFees({
@@ -216,11 +233,11 @@ const { execute } = await raydium.launchpad.collectCreatorFees({
 await execute({ sendAndConfirm: true });
 ```
 
-將累積的創建者費用計數器 quote 金額轉移至創建者在 quote mint 上的 ATA。可在畢業前或畢業後呼叫；建議定期執行，而非等待大量餘額累積。
+將累積的創作者費用計數器報價金額轉移到創作者在報價 mint 上的 ATA。可在畢業前或畢業後調用；建議定期使用，而不是等待大量餘額累積。
 
-## 追蹤 launch 的生命週期
+## 追蹤發行的整個生命週期
 
-將以上整合，一個監控腳本可能如下所示：
+綜合起來，一個監控腳本可能如下所示：
 
 ```ts
 async function watch(launchId: PublicKey) {
@@ -247,20 +264,20 @@ async function watch(launchId: PublicKey) {
 
 ## Rust CPI
 
-從您自己的 Anchor 程式呼叫 LaunchLab 的情況較少見（大多數 launch 整合僅在 TS 端進行）。如果您需要，程式提供了一個 Anchor crate `raydium_launchlab`，包含 `cpi::accounts::Buy`、`cpi::accounts::Sell` 等——模式與 CPMM / CLMM CPI 範例相同。待本站內容補全後，請參閱 [`sdk-api/rust-cpi`](/zh-Hant/sdk-api/rust-cpi) 取得通用模板。
+從您自己的 Anchor 程式呼叫 LaunchLab 較為少見（大多數發行整合僅在 TS 端進行）。如果您確實需要，程式提供了一個 Anchor crate `raydium_launchlab`，包含 `cpi::accounts::Buy`、`cpi::accounts::Sell` 等——模式與 CPMM / CLMM CPI 範例相同。一旦本網站完善，請參閱 [`sdk-api/rust-cpi`](/zh-Hant/sdk-api/rust-cpi) 的通用模板。
 
-## 常見陷阱
+## 常見問題
 
-- **費用分配的整數誤差。** 如果 `total_share` 與 `lp_share + creator_share + protocol_share` 的總和不完全相等，`Initialize` 會以 `InvalidFeeShares` 回滾。請將 `totalShare` 設定為各分項之和。
-- **使用不在允許清單內的 quote mint。** `launch_config.allowed_quote_mints` 是固定清單；傳入其他 mint 會導致回滾。請先使用 `raydium.launchpad.getConfig()` 確認。
-- **Metadata 大小。** 過長的 `uri` 字串會讓 Metaplex CPI 超出預算。請將 `uri` 控制在約 200 字元以內——大多數 CDN 托管的 JSON metadata 都能輕鬆符合此限制。
-- **畢業競速。** 自動化 bot 會監控 `quote_reserve_real`，並在閾值跨越後一到兩個 slot 內搶先提交 `Graduate`。這是無害的——它們只需支付租金——但這意味著您的 UI 應將 `status` 轉換視為快速事件來處理。
+- **費用分配計算差一。** 如果 `total_share` 不完全等於 `lp_share + creator_share + protocol_share`，`Initialize` 會以 `InvalidFeeShares` 回退。請將 `totalShare` 設置為各項之和。
+- **使用不允許的報價 mint。** `launch_config.allowed_quote_mints` 是一個固定列表；傳入任何其他 mint 都會回退。請先使用 `raydium.launchpad.getConfig()` 進行確認。
+- **Metadata 大小。** 過長的 `uri` 字串會使 Metaplex CPI 超出預算。請將 `uri` 保持在約 200 字元以內——大多數 CDN 託管的 JSON metadata 都符合此要求。
+- **畢業競爭。** 自動化機器人監控 `quote_reserve_real`，並在門檻超過後的一到兩個 slot 內搶先執行 `Graduate`。這是無害的——他們只需支付租金——但這意味著您的 UI 應將 `status` 轉換視為快速事件。
 
-## 後續步驟
+## 下一步
 
-- [`products/launchlab/bonding-curve`](/zh-Hant/products/launchlab/bonding-curve) — curve 數學。
-- [`products/cpmm/code-demos`](/zh-Hant/products/cpmm/code-demos) — 如何使用所產生的 pool。
-- [`user-flows/launch-token-launchlab`](/zh-Hant/user-flows/launch-token-launchlab) — 完整的代幣發行指南，包含鏈下步驟。
+- [`products/launchlab/bonding-curve`](/zh-Hant/products/launchlab/bonding-curve) — 曲線數學。
+- [`products/cpmm/code-demos`](/zh-Hant/products/cpmm/code-demos) — 如何使用所產生的池。
+- [`user-flows/launch-token-launchlab`](/zh-Hant/user-flows/launch-token-launchlab) — 端對端發行代幣指南，包括鏈下步驟。
 
 來源：
 

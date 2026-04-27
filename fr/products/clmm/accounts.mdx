@@ -1,6 +1,6 @@
 ---
 title: "Comptes CLMM"
-description: "Chaque compte impliqué dans un pool CLMM : PoolState, AmmConfig, TickArrayState, TickArrayBitmapExtension, PersonalPositionState, ProtocolPositionState et Observation."
+description: "Chaque compte impliqué dans un pool CLMM : PoolState, AmmConfig, TickArrayState, TickArrayBitmapExtension, PersonalPositionState et Observation."
 ---
 
 <Info>
@@ -10,7 +10,7 @@ description: "Chaque compte impliqué dans un pool CLMM : PoolState, AmmConfig, 
 </Info>
 
 <Info>
-  Cette page décrit la **structure et le rôle** de chaque compte. Les seeds sont canoniques et listées dans [`reference/program-addresses`](/fr/reference/program-addresses). Un pool CLMM implique plus de comptes qu'un pool CPMM car la liquidité est stockée de manière sparse sur la plage de ticks ; comprendre cette sparsité constitue l'essentiel de cette page.
+  Cette page décrit la **structure et le rôle** de chaque compte. Les seeds sont canoniques et listées dans [`reference/program-addresses`](/fr/reference/program-addresses). Un pool CLMM est plus gourmand en comptes qu'un pool CPMM car la liquidité est stockée de façon éparse sur l'ensemble de la plage de ticks ; comprendre cette parcimonie est l'essentiel de cette page.
 </Info>
 
 ## Inventaire des comptes
@@ -19,22 +19,21 @@ Un pool CLMM actif est décrit par les familles de comptes suivantes. Tous appar
 
 | Compte | Rôle | Nombre par pool |
 |---------|---------|----------------|
-| `AmmConfig` | Palier de frais : taux de frais de transaction, part protocole, part fonds, tick-spacing par défaut. Partagé entre tous les pools de ce palier. | 1 (partagé) |
+| `AmmConfig` | Niveau de frais : taux de frais d'échange, part protocole, part fonds, tick-spacing par défaut. Partagé entre tous les pools de ce niveau. | 1 (partagé) |
 | `PoolState` | `sqrt_price_x64` courant, tick courant, liquidité totale, croissance globale des frais, infos de récompense, pointeur d'observation. | 1 |
 | `TickArrayState` | Un bloc de `TICK_ARRAY_SIZE` ticks adjacents. Initialisé uniquement à la demande. | 0 ≤ N ≤ plage |
-| `TickArrayBitmapExtension` | Bitmap de débordement indiquant quels tableaux de ticks existent au-delà du bitmap inline de `PoolState`. | 0 ou 1 |
-| `PersonalPositionState` | Un par position LP. Stocke la plage, la liquidité et la dernière croissance de frais/récompense observée. Autorité = détenteur du NFT. | 1 par position |
-| `ProtocolPositionState` | Un par combinaison `(pool, tick_lower, tick_upper)`. Agrège toutes les positions personnelles ayant la même plage. | 1 par plage unique |
-| NFT mint de position | Mint avec une offre de 1, associé à `PersonalPositionState`. Le transfert du NFT transfère la position. | 1 par position |
+| `TickArrayBitmapExtension` | Bitmap de débordement suivant les tick arrays existant au-delà du bitmap inline dans `PoolState`. | 0 ou 1 |
+| `PersonalPositionState` | Un par position LP. Stocke la plage, la liquidité, et la dernière croissance vue des frais/récompenses. Authority = propriétaire du NFT. | 1 par position |
+| Mint du NFT de position | Mint avec supply 1, associé à `PersonalPositionState`. Transférer le NFT transfère la position. | 1 par position |
 | `ObservationState` | Buffer circulaire d'observations de prix pour le TWAP. | 1 |
-| `token_0_vault`, `token_1_vault` | Comptes de tokens détenant les soldes du pool. Détenus par l'autorité du pool. | 2 |
+| `token_0_vault`, `token_1_vault` | Comptes de tokens contenant les soldes du pool. Détenus par l'autorité du pool. | 2 |
 | `DynamicFeeConfig` | Ensemble de paramètres réutilisable pour le mécanisme de frais dynamiques. Les pools créés via `create_customizable_pool` peuvent y adhérer. Géré par l'admin. | partagé (par index) |
-| `LimitOrderState` | Un par ordre limite ouvert. Enregistre le propriétaire, le tick, le sens, le montant total, le snapshot de sortie réglée. | 1 par ordre |
-| `LimitOrderNonce` | Compteur par `(wallet, nonce_index)` dérivant des PDAs d'ordres uniques. | 1 par (wallet, index) |
+| `LimitOrderState` | Un par ordre à cours limité ouvert. Enregistre le propriétaire, le tick, le sens, le montant total, le snapshot de sortie réglée. | 1 par ordre |
+| `LimitOrderNonce` | Compteur par `(wallet, nonce_index)` qui dérive des PDAs d'ordre uniques. | 1 par (wallet, index) |
 
 ## `PoolState`
 
-L'état en direct du pool, lu à chaque swap et à chaque changement de position.
+L'état actif du pool, lu à chaque swap et chaque changement de position.
 
 ```rust
 // programs/amm/src/states/pool.rs
@@ -67,7 +66,7 @@ pub struct PoolState {
     pub protocol_fees_token_0: u64,
     pub protocol_fees_token_1: u64,
 
-    // Reserved (formerly cumulative swap-volume counters; deprecated).
+    // Reserved padding for future upgrades.
     pub padding5: [u128; 4],
 
     // Status bitmask. Bits 0-5: open-position, decrease-liquidity,
@@ -88,7 +87,7 @@ pub struct PoolState {
     // Inline bitmap tracking initialized tick-arrays in the primary range.
     pub tick_array_bitmap: [u64; 16],
 
-    // Reserved (formerly lifetime fee counters; deprecated).
+    // Reserved padding for future upgrades.
     pub padding6: [u64; 4],
 
     pub fund_fees_token_0: u64,
@@ -107,17 +106,15 @@ pub struct PoolState {
 }
 ```
 
-La mise à jour de 2025 a effacé quatre blocs de compteurs anciennement informationnels et réutilisé leurs octets. **Les indexeurs qui lisent `swap_in_amount_token_0` / `swap_out_amount_token_0` / `swap_in_amount_token_1` / `swap_out_amount_token_1` et les compteurs `total_fees_*` sur la durée de vie doivent migrer** — ces octets sont désormais `padding5` et `padding6`. Les données de volume et de frais sur la durée de vie doivent être reconstruites hors chaîne à partir de `SwapEvent` et `CollectFeeEvent`.
-
 Champs que vous utiliserez réellement :
 
-- **`sqrt_price_x64`** et **`tick_current`** représentent l'état de prix du pool. Ils sont mis à jour ensemble à chaque swap. `tick_current` est le plancher de `log_{1.0001}(price)`.
-- **`liquidity`** est la liquidité **active** — la somme des valeurs `L` de toutes les positions dont la plage contient `tick_current`. Elle change chaque fois qu'un swap franchit un tick et chaque fois qu'une position est ouverte/fermée/redimensionnée.
-- **`fee_growth_global_{0,1}_x64`** sont les frais cumulatifs gagnés par unité de liquidité sur toute l'histoire du pool. Les positions lisent ceci pour calculer ce qui leur est dû.
-- **`tick_spacing`** est verrouillé sur l'`AmmConfig` à l'initialisation et ne change jamais. Il détermine quels indices de ticks peuvent être des bornes de position.
-- **`tick_array_bitmap`** est un bitmap **inline** couvrant la plage de ticks couramment utilisée autour du prix spot. Pour les pools dont les positions s'étendent loin, le suivi de débordement réside dans le compte séparé `TickArrayBitmapExtension`.
-- **`fee_on`** est fixé à la création du pool. `0` (FromInput) reproduit le comportement classique Uniswap-V3. `1` et `2` dirigent les frais de swap vers un seul côté du carnet — voir [`products/clmm/fees`](/fr/products/clmm/fees) pour les compromis.
-- **`dynamic_fee_info`** porte l'état de volatilité pour la surcharge de frais dynamiques. Lorsqu'activé, chaque swap recalcule un `dynamic_fee_component` en plus de `AmmConfig.trade_fee_rate`. La structure est documentée sous `DynamicFeeInfo` ci-dessous ; les pools sans frais dynamiques laissent l'ensemble de la struct à zéro.
+- **`sqrt_price_x64`** et **`tick_current`** constituent l'état de prix du pool. Ils sont mis à jour ensemble à chaque swap. `tick_current` est le plancher de `log_{1.0001}(price)`.
+- **`liquidity`** est la liquidité **active** — la somme des valeurs `L` pour toutes les positions dont la plage contient `tick_current`. Elle change chaque fois qu'un swap franchit un tick et chaque fois qu'une position est ouverte, fermée ou redimensionnée.
+- **`fee_growth_global_{0,1}_x64`** sont les frais cumulés gagnés par unité de liquidité sur l'ensemble de l'historique du pool. Les positions lisent cela pour calculer ce qui leur est dû.
+- **`tick_spacing`** est verrouillé à l'`AmmConfig` lors de l'initialisation et ne change jamais. Il détermine quels indices de ticks sont autorisés comme points d'extrémité de position.
+- **`tick_array_bitmap`** est un bitmap **inline** couvrant la plage de ticks couramment utilisée autour du prix spot. Pour les pools dont les positions s'étendent loin, le suivi de débordement se trouve dans le `TickArrayBitmapExtension` séparé.
+- **`fee_on`** est fixé à la création du pool. `0` (FromInput) reproduit le comportement classique d'Uniswap-V3. `1` et `2` dirigent les frais de swap vers un seul côté du carnet — voir [`products/clmm/fees`](/fr/products/clmm/fees) pour les compromis.
+- **`dynamic_fee_info`** contient l'état de volatilité pour la surcharge de frais dynamiques. Lorsqu'activé, chaque swap recalcule un `dynamic_fee_component` en plus du `AmmConfig.trade_fee_rate`. La structure est documentée sous `DynamicFeeInfo` ci-dessous ; les pools sans frais dynamiques laissent l'intégralité de la struct à zéro.
 
 ## `AmmConfig`
 
@@ -138,20 +135,20 @@ pub struct AmmConfig {
 }
 ```
 
-Un ensemble typique de paliers de frais CLMM publiés (à confirmer via `GET https://api-v3.raydium.io/main/clmm-config`) :
+Un ensemble typique de niveaux de frais CLMM publiés (à vérifier contre `GET https://api-v3.raydium.io/main/clmm-config`) :
 
-| Index | `trade_fee_rate` | Tick spacing | Usage typique |
+| Index | `trade_fee_rate` | Tick spacing | Utilisation typique |
 |-------|------------------|--------------|-------------|
 | 0 | `100` (0.01%) | 1 | Paires stables, USDC/USDT |
 | 1 | `500` (0.05%) | 10 | Blue-chips corrélés |
 | 2 | `2_500` (0.25%) | 60 | Paires standard |
-| 3 | `10_000` (1.00%) | 200 | Actifs volatils ou longue traîne |
+| 3 | `10_000` (1.00%) | 200 | Volatils ou longue traîne |
 
-`protocol_fee_rate` et `fund_fee_rate` sont des fractions des frais de transaction ; même convention que pour CPMM. Voir [`products/clmm/fees`](/fr/products/clmm/fees).
+`protocol_fee_rate` et `fund_fee_rate` sont des fractions des frais d'échange ; même convention que CPMM. Voir [`products/clmm/fees`](/fr/products/clmm/fees).
 
 ## `TickArrayState`
 
-Le CLMM ne stocke pas un seul enregistrement par tick. Ce serait des milliards de comptes. Il regroupe plutôt **`TICK_ARRAY_SIZE` ticks adjacents initialisés ou non** (généralement 60 ou 88 selon la version du programme) dans un `TickArrayState` créé paresseusement à la première utilisation.
+Le CLMM ne stocke pas un enregistrement unique par tick. Ce serait des milliards de comptes. À la place, il regroupe **`TICK_ARRAY_SIZE` ticks adjacents initialisés ou non** (typiquement 60 ou 88 selon la version du programme) dans un `TickArrayState` créé de façon paresseuse à la première utilisation.
 
 ```rust
 pub const TICK_ARRAY_SIZE: usize = 60;
@@ -185,25 +182,23 @@ pub struct TickState {
 }
 ```
 
-Les quatre champs d'ordre limite sont à zéro sur tout tick qui n'a jamais été utilisé pour un ordre limite. Lorsque des ordres sont ouverts sur un tick, le programme les suit sous forme d'une séquence de cohortes :
+Les quatre champs d'ordre à cours limité sont à zéro pour tout tick n'ayant jamais été utilisé pour un ordre à cours limité. Lorsque des ordres sont ouverts sur un tick, le programme les suit sous forme d'une séquence de cohortes :
 
 - `order_phase` est l'identifiant de cohorte. Il s'incrémente chaque fois qu'une cohorte passe de « entièrement non exécutée » à « partiellement exécutée ».
-- `orders_amount` est le total en token d'entrée de la cohorte courante (la plus récente).
-- `part_filled_orders_remaining` suit la cohorte précédente en cours d'exécution par les swaps en cours.
-- `unfilled_ratio_x64` est un multiplicateur Q64.64 porté par la cohorte : lorsqu'un swap exécute X% de la cohorte, le ratio est multiplié par `(1 − X)`. Chaque ordre ouvert stocke son propre snapshot `(order_phase, unfilled_ratio_x64)` au moment de l'ouverture, ce qui ramène le calcul de règlement à une comparaison de snapshots.
-
-Un tick qui contient des ordres limites ouverts **ne peut pas** voir son tableau de ticks fermé — le chemin de fermeture vérifie que `orders_amount + part_filled_orders_remaining == 0`.
+- `orders_amount` est le total en tokens d'entrée de la cohorte courante (la plus récente).
+- `part_filled_orders_remaining` suit la cohorte précédente en cours d'exécution par des swaps en cours.
+- `unfilled_ratio_x64` est un multiplicateur Q64.64 porté par la cohorte : lorsqu'un swap exécute X% de la cohorte, le ratio est multiplié par `(1 − X)`. Chaque ordre ouvert stocke son propre snapshot `(order_phase, unfilled_ratio_x64)` au moment de l'ouverture, de sorte que le calcul de règlement se réduit à une comparaison de snapshots.
 
 Règles :
 
-- Un tick *t* servant de borne de position doit satisfaire `t % tick_spacing == 0`. Le programme rejette les positions hors espacement.
-- Le **tableau** d'un tick est situé à `floor(t / (TICK_ARRAY_SIZE * tick_spacing)) * (TICK_ARRAY_SIZE * tick_spacing)`.
-- Un tableau de ticks est initialisé paresseusement : la première position ou le premier swap qui touche un tableau non initialisé le crée en payant le loyer.
-- Un tableau de ticks est **fermable** uniquement lorsque `initialized_tick_count == 0` — c'est-à-dire qu'aucun tick en son sein n'est référencé. Le SDK expose cela indirectement via des helpers de nettoyage dans `ClosePosition`.
+- Un tick d'extrémité de position *t* doit satisfaire `t % tick_spacing == 0`. Le programme rejette les positions hors espacement.
+- L'**array** d'un tick est situé à `floor(t / (TICK_ARRAY_SIZE * tick_spacing)) * (TICK_ARRAY_SIZE * tick_spacing)`.
+- Un tick array est initialisé de façon paresseuse : la première position ou le premier swap touchant un array non initialisé le crée, en payant le rent.
+- Un tick array n'est **jamais fermé** par le programme. Une fois alloué, il persiste pour la durée de vie du pool, même après que chaque tick en son sein revient à `liquidity_gross == 0`. Les positions et swaps ultérieurs réutilisent le compte existant sans rent supplémentaire. Il n'existe pas de chemin de nettoyage des tick arrays déclenché par `ClosePosition`.
 
 ### `TickArrayBitmapExtension`
 
-`PoolState.tick_array_bitmap` (inline) couvre la plage « proche du prix spot » — ±1 024 tableaux de ticks. Au-delà de cette plage (pour des valeurs de tick extrêmes), le programme maintient un compte d'extension :
+`PoolState.tick_array_bitmap` (inline) couvre la plage « proche du spot » — ±1 024 tick arrays. Au-delà de cette plage (pour des valeurs de tick extrêmes), le programme maintient un compte d'extension :
 
 ```rust
 pub struct TickArrayBitmapExtension {
@@ -213,19 +208,19 @@ pub struct TickArrayBitmapExtension {
 }
 ```
 
-Si la plage de votre position est « normale », vous n'avez jamais à vous préoccuper du compte d'extension. Les positions pleine plage (par ex. `(MIN_TICK, MAX_TICK)`) le nécessitent ; le SDK le résout pour vous.
+Si la plage de votre position est « normale », vous n'avez jamais à vous préoccuper du compte d'extension. Les positions pleine plage (par exemple `(MIN_TICK, MAX_TICK)`) en ont besoin ; le SDK le résout pour vous.
 
 ## Positions
 
 Une position CLMM est un **ensemble** de trois comptes plus un mint :
 
-### NFT mint de position
+### Mint du NFT de position
 
-Un mint SPL Token avec une offre de 1. L'adresse du mint est un PDA déterministe ; le NFT de position dans le wallet du propriétaire est simplement un ATA détenant ce token unique. Transférer le NFT est la façon dont une position change de mains — le programme attribue l'autorisation au **détenteur actuel du solde ATA du NFT**, pas à une Pubkey stockée dans l'état.
+Un mint SPL Token avec supply 1. L'adresse du mint est une PDA déterministe ; le NFT de position dans le wallet du propriétaire est simplement une ATA contenant ce token unique. Transférer le NFT est le moyen par lequel une position change de mains — le programme délègue l'autorisation au **détenteur actuel du solde ATA du NFT**, et non à une Pubkey stockée dans l'état.
 
 ### `PersonalPositionState`
 
-Un par position ouverte. Indexé sur le mint NFT.
+Un par position ouverte. Indexé à partir du mint du NFT.
 
 ```rust
 pub struct PersonalPositionState {
@@ -255,29 +250,13 @@ pub struct PositionRewardInfo {
 }
 ```
 
-### `ProtocolPositionState`
+### `ProtocolPositionState` (déprécié)
 
-Un par `(pool, tick_lower, tick_upper)`. Plusieurs positions personnelles ayant la même plage le partagent ; c'est ce que la carte des ticks référence réellement pour la comptabilité agrégée de liquidité.
+<Note>
+  Les anciennes versions du CLMM stockaient la comptabilité agrégée par `(pool, tick_lower, tick_upper)` dans une PDA `ProtocolPositionState`. **Les nouvelles versions ne créent plus ni ne lisent ce compte.** L'emplacement apparaît toujours dans les listes de comptes `OpenPosition` / `IncreaseLiquidity` / `DecreaseLiquidity` en tant qu'`UncheckedAccount` pour la compatibilité ABI, mais le programme n'y écrit pas. Les comptes existants on-chain sont vestigiaux ; l'admin peut appeler `CloseProtocolPosition` pour récupérer leur rent.
 
-```rust
-pub struct ProtocolPositionState {
-    pub bump: u8,
-    pub pool_id: Pubkey,
-    pub tick_lower_index: i32,
-    pub tick_upper_index: i32,
-    pub liquidity: u128,                  // sum of all personal position Ls in this range
-
-    pub fee_growth_inside_0_last_x64: u128,
-    pub fee_growth_inside_1_last_x64: u128,
-    pub token_fees_owed_0: u64,
-    pub token_fees_owed_1: u64,
-
-    pub reward_growth_inside: [u128; 3],
-    pub padding: [u64; 7],
-}
-```
-
-Pourquoi deux couches ? Les calculs au niveau du pool opèrent sur des **plages**, pas sur des positions individuelles. La position protocole est ce que les ticks référencent. Chaque position personnelle est ensuite une créance fractionnelle sur sa position protocole, réglée au moment de la collecte.
+  La comptabilité agrégée de plage est désormais dérivée directement des deux ticks d'extrémité (`liquidity_gross`, `liquidity_net`, et les `fee_growth_outside_*` / `reward_growths_outside_x64` par tick) dans `TickArrayState`. La formule de croissance des frais à l'intérieur `fee_growth_inside = global − outside_lower − outside_upper` continue de fonctionner sans compte de position agrégé.
+</Note>
 
 ## Observation
 
@@ -300,11 +279,11 @@ pub struct ObservationState {
 }
 ```
 
-Le buffer d'observations du CLMM stocke un **tick cumulatif**, pas un prix cumulatif. Les consommateurs externes calculent le prix moyen géométrique sur un intervalle à partir de `(tick_cumulative[t1] − tick_cumulative[t0]) / (t1 − t0)` puis `price = 1.0001 ** tick`. Voir [`algorithms/clmm-math`](/fr/algorithms/clmm-math).
+Le buffer d'observation du CLMM stocke un **tick cumulatif**, et non un prix cumulatif. Les consommateurs externes calculent le prix moyen géométrique sur un intervalle à partir de `(tick_cumulative[t1] − tick_cumulative[t0]) / (t1 − t0)` puis `price = 1.0001 ** tick`. Voir [`algorithms/clmm-math`](/fr/algorithms/clmm-math).
 
 ## `DynamicFeeConfig` et `DynamicFeeInfo`
 
-Les paramètres de frais dynamiques résident à deux endroits. Le modèle réutilisable — `DynamicFeeConfig` — est géré par l'admin et partagé entre les pools qui y adhèrent. L'état d'exécution par pool — `DynamicFeeInfo` — est intégré dans `PoolState` et mis à jour à chaque swap.
+Les paramètres de frais dynamiques résident en deux endroits. Le modèle réutilisable — `DynamicFeeConfig` — est géré par l'admin et partagé entre les pools qui y adhèrent. L'état d'exécution par pool — `DynamicFeeInfo` — est intégré dans `PoolState` et mis à jour par chaque swap.
 
 ### `DynamicFeeConfig`
 
@@ -321,7 +300,7 @@ pub struct DynamicFeeConfig {
 }
 ```
 
-Seed PDA : `["dynamic_fee_config", index.to_be_bytes()]`. Créé via `create_dynamic_fee_config` (réservé à l'admin) et modifié via `update_dynamic_fee_config`. Un pool créé avec `enable_dynamic_fee = true` capture les six paramètres de la config dans son propre `DynamicFeeInfo` au moment de la création ; les modifications ultérieures du `DynamicFeeConfig` n'affectent pas rétroactivement les pools existants.
+Seed PDA : `["dynamic_fee_config", index.to_be_bytes()]`. Créé via `create_dynamic_fee_config` (réservé à l'admin) et modifié via `update_dynamic_fee_config`. Un pool créé avec `enable_dynamic_fee = true` copie les six paramètres de la config dans son propre `DynamicFeeInfo` au moment de la création ; les modifications ultérieures du `DynamicFeeConfig` n'affectent pas rétroactivement les pools existants.
 
 ### `DynamicFeeInfo` (intégré dans `PoolState`)
 
@@ -340,7 +319,7 @@ pub struct DynamicFeeInfo {
 }
 ```
 
-Les quatre derniers champs sont l'état ; les six premiers sont la configuration copiée depuis `DynamicFeeConfig`. Le calcul des frais et les règles de décroissance sont documentés sous [`products/clmm/math`](/fr/products/clmm/math) et [`products/clmm/fees`](/fr/products/clmm/fees).
+Les quatre derniers champs sont l'état ; les six premiers sont la configuration copiée depuis `DynamicFeeConfig`. Le calcul des frais et les règles de décroissance sont documentés dans [`products/clmm/math`](/fr/products/clmm/math) et [`products/clmm/fees`](/fr/products/clmm/fees).
 
 Constantes utilisées par la formule :
 
@@ -349,11 +328,11 @@ Constantes utilisées par la formule :
 | `VOLATILITY_ACCUMULATOR_SCALE` | `10_000` | Granularité de l'accumulateur de volatilité |
 | `REDUCTION_FACTOR_DENOMINATOR` | `10_000` | Dénominateur pour `reduction_factor` |
 | `DYNAMIC_FEE_CONTROL_DENOMINATOR` | `100_000` | Dénominateur pour `dynamic_fee_control` |
-| `MAX_FEE_RATE_NUMERATOR` | `100_000` | Plafond dur de 10% sur le taux de frais résultant |
+| `MAX_FEE_RATE_NUMERATOR` | `100_000` | Plafond absolu de 10% sur le taux de frais résultant |
 
 ## `LimitOrderState`
 
-Un compte par ordre limite ouvert.
+Un compte par ordre à cours limité ouvert.
 
 ```rust
 // programs/amm/src/states/limit_order.rs
@@ -376,15 +355,15 @@ pub struct LimitOrderState {
 Cycle de vie :
 
 1. **Ouverture** — l'utilisateur appelle `open_limit_order`, dépose `total_amount` du token d'entrée, l'ordre est lié à une cohorte `TickState`.
-2. **(optionnel) Augmentation / Diminution** — `increase_limit_order` ajoute à `total_amount` ; `decrease_limit_order` retourne les tokens non exécutés (et toute sortie réglée jusqu'à ce point).
-3. **Règlement** — lorsque la cohorte est entièrement ou partiellement exécutée, le propriétaire *ou* le keeper opérationnel appelle `settle_limit_order` pour pousser les tokens de sortie vers l'ATA du propriétaire.
-4. **Fermeture** — une fois que `unfilled_amount == 0`, le compte est fermable. Le loyer revient toujours au `owner`.
+2. **(optionnel) Augmenter / Diminuer** — `increase_limit_order` ajoute à `total_amount` ; `decrease_limit_order` retourne les tokens non exécutés (et toute sortie réglée jusqu'à ce point).
+3. **Règlement** — lorsque la cohorte est entièrement ou partiellement exécutée, le propriétaire *ou* le keeper opérationnel appelle `settle_limit_order` pour envoyer les tokens de sortie vers l'ATA du propriétaire.
+4. **Fermeture** — une fois que `unfilled_amount == 0`, le compte peut être fermé. Le rent retourne toujours à `owner`.
 
-Seed PDA : `[owner.as_ref(), limit_order_nonce.key().as_ref(), limit_order_nonce.order_nonce.to_be_bytes().as_ref()]`. Le PDA d'ordre est donc unique par `(owner, nonce_index, order_nonce)`.
+Seed PDA : `[owner.as_ref(), limit_order_nonce.key().as_ref(), limit_order_nonce.order_nonce.to_be_bytes().as_ref()]`. La PDA d'ordre est donc unique par `(owner, nonce_index, order_nonce)`.
 
 ## `LimitOrderNonce`
 
-Compteur par `(wallet, nonce_index)` permettant à un seul utilisateur de gérer plusieurs pipelines parallèles d'ordres limites sans collision de PDAs.
+Compteur par `(wallet, nonce_index)` permettant à un seul utilisateur d'exécuter plusieurs pipelines parallèles d'ordres à cours limité sans collision de PDAs.
 
 ```rust
 pub struct LimitOrderNonce {
@@ -397,7 +376,7 @@ pub struct LimitOrderNonce {
 
 Seed PDA : `[user_wallet.as_ref(), &[nonce_index]]`. La plupart des clients utilisent `nonce_index = 0` et laissent `order_nonce` porter la cardinalité.
 
-## Dériver les comptes clés
+## Dérivation des comptes clés
 
 ```ts
 import { PublicKey } from "@solana/web3.js";
@@ -479,58 +458,47 @@ export function deriveLimitOrder(
   return pda;
 }
 
-export function derivePositionAccounts(
-  nftMint: PublicKey,
-  pool: PublicKey,
-  tickLower: number,
-  tickUpper: number,
-) {
+export function derivePersonalPosition(nftMint: PublicKey) {
   const [personalPosition] = PublicKey.findProgramAddressSync(
     [Buffer.from("position"), nftMint.toBuffer()],
     CLMM_PROGRAM_ID,
   );
-  const [protocolPosition] = PublicKey.findProgramAddressSync(
-    [Buffer.from("position"),
-     pool.toBuffer(),
-     i32ToBytes(tickLower),
-     i32ToBytes(tickUpper)],
-    CLMM_PROGRAM_ID,
-  );
-  return { personalPosition, protocolPosition };
+  return personalPosition;
 }
 ```
 
-Les chaînes de seed exactes doivent toujours être vérifiées par rapport à l'IDL on-chain et à [`reference/program-addresses`](/fr/reference/program-addresses).
+Les chaînes de seed exactes doivent toujours être vérifiées contre l'IDL on-chain et [`reference/program-addresses`](/fr/reference/program-addresses).
 
 ## Référence rapide du cycle de vie
 
 | Événement | Comptes créés | Comptes détruits |
 |-------|------------------|---------------------|
 | `CreatePool` | `poolState`, `observation`, `token_0_vault`, `token_1_vault` | — |
-| `OpenPosition[WithToken22Nft]` | NFT mint + ATA, `personalPosition`, (souvent) `protocolPosition`, éventuellement nouveau(x) `tickArrayState`(s), `tickArrayBitmapExtension` si inexistant | — |
-| `IncreaseLiquidity` | Éventuellement nouveau(x) `tickArrayState`(s) | — |
-| `DecreaseLiquidity` | — | Ferme éventuellement des entrées de tick (mais pas le tableau) |
-| `ClosePosition` | — | NFT mint, `personalPosition` |
-| `SwapV2` | Éventuellement nouveau `tickArrayState` | — |
-| `OpenLimitOrder` | `limitOrderState`, éventuellement `limitOrderNonce` (init si nécessaire), éventuellement nouveau `tickArrayState` | — |
+| `OpenPosition[WithToken22Nft]` | Mint NFT + ATA, `personalPosition`, éventuellement de nouveaux `tickArrayState`(s), `tickArrayBitmapExtension` si inexistant | — |
+| `IncreaseLiquidity` | Éventuellement de nouveaux `tickArrayState`(s) | — |
+| `DecreaseLiquidity` | — | Efface éventuellement des entrées de tick (mais le `tickArrayState` lui-même n'est pas fermé) |
+| `ClosePosition` | — | Mint NFT, `personalPosition` |
+| `SwapV2` | Éventuellement un nouveau `tickArrayState` | — |
+| `OpenLimitOrder` | `limitOrderState`, éventuellement `limitOrderNonce` (init-if-needed), éventuellement un nouveau `tickArrayState` | — |
 | `IncreaseLimitOrder` | — | — |
 | `DecreaseLimitOrder` | — | Ferme `limitOrderState` si l'ordre est entièrement consommé |
 | `SettleLimitOrder` | — | — |
-| `CloseLimitOrder` | — | `limitOrderState` (loyer → `owner`) |
+| `CloseLimitOrder` | — | `limitOrderState` (rent → `owner`) |
 | `CreateDynamicFeeConfig` | `dynamicFeeConfig` | — |
-| `CreateCustomizablePool` | `poolState`, `observation`, vaults — identique à `CreatePool`. Capture `dynamicFeeConfig` si `enable_dynamic_fee = true`. | — |
+| `CreateCustomizablePool` | `poolState`, `observation`, vaults — identique à `CreatePool`. Copie `dynamicFeeConfig` si `enable_dynamic_fee = true`. | — |
 | `CollectRewards` | — | — |
 | `UpdateRewardInfos` | — | — |
+| `CloseProtocolPosition` (admin) | — | `protocolPositionState` vestigial (rent → admin) |
 
-Les tableaux de ticks et l'extension bitmap persistent jusqu'à ce qu'aucun tick en leur sein ne soit référencé. Le SDK et l'interface exposent des helpers de « nettoyage » qui ferment les comptes non référencés et remboursent le loyer.
+Les comptes `TickArrayState` ne sont **jamais fermés par le programme** — ils persistent pour la durée de vie du pool. Une fois qu'un tick array a été initialisé, il reste on-chain même lorsque chaque tick en son sein revient à `liquidity_gross == 0`. La réutilisation d'un tick array existant est gratuite ; seule la première position à toucher un array jamais initialisé paie son rent.
 
 ## Où trouver quoi
 
 - **Calcul des ticks et mécanique des plages** : [`products/clmm/ticks-and-positions`](/fr/products/clmm/ticks-and-positions).
 - **Parcours de swap et calcul de la croissance des frais** : [`products/clmm/math`](/fr/products/clmm/math).
-- **Listes de comptes par instruction** : [`products/clmm/instructions`](/fr/products/clmm/instructions).
-- **Frais et accumulation de récompenses** : [`products/clmm/fees`](/fr/products/clmm/fees).
-- **IDs de programme et seeds canoniques** : [`reference/program-addresses`](/fr/reference/program-addresses).
+- **Listes de comptes des instructions** : [`products/clmm/instructions`](/fr/products/clmm/instructions).
+- **Frais et accumulation des récompenses** : [`products/clmm/fees`](/fr/products/clmm/fees).
+- **IDs de programme canoniques et seeds** : [`reference/program-addresses`](/fr/reference/program-addresses).
 
 Sources :
 

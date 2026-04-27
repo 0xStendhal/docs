@@ -1,6 +1,6 @@
 ---
 title: "CPMM 数学原理"
-description: "恒积不变量、SwapBaseInput 与 SwapBaseOutput、Token-2022 转账手续费处理，以及观察账户的更新方式。"
+description: "恒定乘积不变量、SwapBaseInput 与 SwapBaseOutput、Token-2022 转账手续费处理，以及观察账户的更新方式。"
 ---
 
 <Info>
@@ -11,51 +11,72 @@ description: "恒积不变量、SwapBaseInput 与 SwapBaseOutput、Token-2022 �
 
 ## 不变量
 
-CPMM 在其两个金库上维护经典的恒积不变量：
+CPMM 在其两个 vault 上维护经典的恒定乘积不变量：
 
 $$
 x \cdot y = k
 $$
 
-其中 `x` 是 vault0 在收到任何 Token-2022 转账手续费**之后**的余额，`y` 同理。每次 swap 在计入归属于 LP 的交易手续费后，都必须保证 `k' ≥ k`（协议/基金/创建者的份额**不会**被加回金库——详见下文[曲线上的手续费](#fees-on-the-curve)）。因此，随着 LP 不断累积手续费，`k` 会单调递增。
+其中 `x` 是 vault0 在扣除任何 Token-2022 转账手续费后实际到账的余额，`y` 同理。每笔 swap 在计入归属于 LP 的交易手续费后，必须满足 `k' ≥ k`（协议、基金和创建者三个手续费桶*不*计入 `k`——它们存在于 vault 中，但从曲线视角被排除，详见下文[曲线上的手续费](#fees-on-the-curve)）。因此，随着 LP 不断累积手续费，`k` 会单调递增。
 
-LP 份额以池子的储备而非 `k` 定价：
+LP 份额按池子储备量定价，而非按 `k` 定价：
 
 $$
 \text{LP price in token0} = \frac{x}{\text{lpSupply}}, \qquad \text{LP price in token1} = \frac{y}{\text{lpSupply}}
 $$
 
-销毁 `ΔLP` 个 LP 代币，将精确返还 `ΔLP × x / lpSupply` 的 token0 和 `ΔLP × y / lpSupply` 的 token1。存入或提取时，曲线和 `k` 均不变——只有 swap 会改变价格。
+燃烧 `ΔLP` 个 LP token，将精确返还 `ΔLP × x / lpSupply` 的 token0 和 `ΔLP × y / lpSupply` 的 token1。存款或取款不会改变曲线或 `k`——只有 swap 才会改变价格。
 
-## swap 路径上的手续费模型
+## Swap 路径上的手续费模型
 
-CPMM 每次 swap **收取一笔交易手续费**。手续费从用户的输入金额中扣除；进入曲线的是**扣费后**的金额。交易手续费随后拆分为协议份额、基金份额和（可选的）创建者份额——这些份额从**金库会计中提取**，不计入 `k`。只有 LP 份额留在金库中并增大 `k`。
+CPMM 对每笔 swap 收取**两种独立费率的手续费**：
+
+- **交易手续费**在输入端收取，费率为 `AmmConfig.trade_fee_rate`。然后拆分为 LP、协议和基金份额（LP 份额留在 vault 中并增大 `k`；协议和基金份额从 vault 账务中提取）。
+- **创建者手续费**（仅在 `enable_creator_fee == true` 时生效）费率为 `AmmConfig.creator_fee_rate`。根据 `PoolState.creator_fee_on` 和 swap 方向，从**输入**端或**输出**端收取（详见 [`products/cpmm/fees`](/zh/products/cpmm/fees#which-side-of-the-trade-the-fees-are-taken-from)）。它是独立的手续费桶——绝不是交易手续费的一部分。
 
 定义：
 
 - `FEE_RATE_DENOMINATOR = 1_000_000`
-- `trade_fee_rate` — 来自 `AmmConfig`，例如 `2500` = 0.25%
-- `protocol_fee_rate`、`fund_fee_rate`、`creator_fee_rate` — 均以 `1/FEE_RATE_DENOMINATOR` **的交易手续费**为单位，而非成交量
+- `trade_fee_rate` — 来自 `AmmConfig`，例如 `2500` = 相关方向交易量的 0.25%
+- `creator_fee_rate` — 来自 `AmmConfig`，例如 `1000` = 相关方向交易量的 0.10%
+- `protocol_fee_rate`、`fund_fee_rate` — 以 `1/FEE_RATE_DENOMINATOR` 为单位，**相对于交易手续费**计算，而非相对于交易量
 
-因此每笔 swap 的拆分为：
+当创建者手续费在输入端时：
 
 ```
-trade_fee      = ceil(gross_amount * trade_fee_rate / FEE_RATE_DENOMINATOR)
+total_input_fee = ceil(amount_in * (trade_fee_rate + creator_fee_rate) / FEE_RATE_DENOMINATOR)
+creator_fee     = floor(total_input_fee * creator_fee_rate / (trade_fee_rate + creator_fee_rate))
+trade_fee       = total_input_fee - creator_fee
+amount_in_after_fees = amount_in - total_input_fee
+```
+
+当创建者手续费在输出端时：
+
+```
+trade_fee            = ceil(amount_in * trade_fee_rate / FEE_RATE_DENOMINATOR)
+amount_in_after_fees = amount_in - trade_fee
+amount_out_curve     = curve_output(amount_in_after_fees, ...)
+creator_fee          = ceil(amount_out_curve * creator_fee_rate / FEE_RATE_DENOMINATOR)
+amount_out           = amount_out_curve - creator_fee
+```
+
+两种情况下，交易手续费的拆分方式相同：
+
+```
 protocol_fee   = floor(trade_fee * protocol_fee_rate / FEE_RATE_DENOMINATOR)
 fund_fee       = floor(trade_fee * fund_fee_rate     / FEE_RATE_DENOMINATOR)
-creator_fee    = floor(trade_fee * creator_fee_rate  / FEE_RATE_DENOMINATOR)   // 0 if disabled
-lp_fee         = trade_fee - protocol_fee - fund_fee - creator_fee
+lp_fee         = trade_fee - protocol_fee - fund_fee     // creator_fee 不在此处扣减
 ```
 
-`protocol_fee + fund_fee + creator_fee` 部分会被加入金库，但在池子状态中单独追踪（`protocol_fees_token*`、`fund_fees_token*` 以及创建者手续费计数器）。当恒积不变量检查 `k' ≥ k` 时，使用的是金库余额**减去**那些已累积但未提取的手续费——因此 LP 只获取 `lp_fee`。
+`protocol_fee + fund_fee + creator_fee` 的金额存放在 vault 中，但在池子状态中单独追踪（`protocol_fees_token*`、`fund_fees_token*`、`creator_fees_token*`）。恒定乘积不变量在检查 `k' ≥ k` 时，使用的是 vault 余额**减去**所有三个已累积但尚未提取的手续费——因此 LP 只获得 `lp_fee`。
 
-集合指令详见 [`products/cpmm/fees`](/zh/products/cpmm/fees)。
+手续费收取指令和实际数值示例，请参见 [`products/cpmm/fees`](/zh/products/cpmm/fees)。
 
 ## SwapBaseInput（精确输入）
 
-"用户精确给出 `amount_in` 的输入 mint，并收到至少 `minimum_amount_out` 的输出 mint。"
+"用户精确提供 `amount_in` 数量的输入 mint，并收到至少 `minimum_amount_out` 数量的输出 mint。"
 
-暂不考虑 Token-2022：
+暂时忽略 Token-2022：
 
 ```
 amount_in_after_trade_fee = amount_in - trade_fee
@@ -70,11 +91,11 @@ $$
 
 其中 `Δx_net = amount_in_after_trade_fee`。
 
-程序随后更新金库会计，使 `trade_fee` 中归属于协议/基金/创建者的部分存入"已累积"桶（不计入曲线下一个 `x`），而 LP 份额则加入 `x` 参与下次 swap。
+程序随后更新 vault 账务，使 `trade_fee` 中应归属于协议/基金/创建者的部分存入"已累积"桶（不计入曲线的下一个 `x`），而 LP 份额则加入 `x` 参与下一笔 swap。
 
 ### 输入端的 Token-2022
 
-如果输入 mint 带有转账手续费扩展，**mint** 会在从用户到金库的转账中扣除其手续费。因此金库实际收到的是 `amount_in − transfer_fee_in`。CPMM 程序因此计算：
+如果输入 mint 有转账手续费扩展，**mint** 会在用户 → vault 的转账过程中扣除其手续费。因此 vault 实际收到的是 `amount_in − transfer_fee_in`。CPMM 程序因此计算：
 
 ```
 amount_actually_received = amount_in − transfer_fee_in(amount_in)
@@ -82,11 +103,11 @@ trade_fee                = ceil(amount_actually_received * trade_fee_rate / FEE_
 amount_in_after_trade_fee = amount_actually_received − trade_fee
 ```
 
-并以 `amount_in_after_trade_fee` 运行曲线。这很重要，因为**曲线价格是基于实际进入金库的净额**计算的，而非用户的名义金额。
+并以 `amount_in_after_trade_fee` 运行曲线计算。这很重要，因为**曲线价格是基于实际到账 vault 的净额计算的**，而非用户的名义金额。
 
 ### 输出端的 Token-2022
 
-如果输出 mint 有转账手续费，池子从金库向用户发送 `amount_out`。**mint** 会在转出时扣除其手续费，因此用户实际收到 `amount_out − transfer_fee_out(amount_out)`。程序照常从曲线计算 `amount_out`，但在显示报价时，将金库的"发送金额"换算为用户的"实收金额"是集成方的责任。
+如果输出 mint 有转账手续费，池子从其 vault 向用户发送 `amount_out`。**mint** 会在转出过程中扣除其手续费，因此用户实际收到 `amount_out − transfer_fee_out(amount_out)`。程序照常从曲线计算 `amount_out`，但集成商在显示报价时，有责任将池子的"vault 发送"数字转换为"用户实际收到"数字。
 
 ### 滑点检查
 
@@ -96,37 +117,37 @@ amount_in_after_trade_fee = amount_actually_received − trade_fee
 require(amount_out >= minimum_amount_out, "AmountSpecifiedLessThanMinimum")
 ```
 
-若输出 mint 收取转账手续费，SDK 会在设置 `minimum_amount_out` 之前先扣除转账手续费，使滑点常量以用户实际收到的金额为单位，而非金库发送的金额。
+如果输出 mint 收取转账手续费，SDK 会在设置 `minimum_amount_out` 之前先扣除转账手续费，从而使滑点常数以用户实际收到的金额为基准，而非 vault 发送的金额。
 
 ## SwapBaseOutput（精确输出）
 
-"用户将精确收到 `amount_out` 的输出 mint，并愿意支付最多 `maximum_amount_in` 的输入 mint。"
+"用户将精确收到 `amount_out` 数量的输出 mint，并愿意最多支付 `maximum_amount_in` 数量的输入 mint。"
 
-对曲线反解 `Δx_net`：
+对曲线反推 `Δx_net`：
 
 $$
 \Delta x_{\text{net}} = \left\lceil \frac{x \cdot \text{amount\_out}}{y - \text{amount\_out}} \right\rceil
 $$
 
-向上取整很重要——它保证整数截断后 `k' ≥ k`。然后：
+向上取整很重要——它保证在整数截断后 `k' ≥ k`。然后：
 
 ```
-// Work backwards from the net in to the gross in.
-// fee is applied on the gross, so:
+// 从净输入反推总输入。
+// 手续费作用于总输入，因此：
 //   net = gross − ceil(gross * rate / D)
 //       ≈ gross * (D − rate) / D
-// inverting with ceiling in the right places:
+// 在正确位置向上取整后反推：
 gross_needed = ceil(Δx_net * D / (D − trade_fee_rate))
 ```
 
-对于 Token-2022 输入，再包一层：
+对于 Token-2022 输入，额外包装：
 
 ```
 gross_needed_before_mint_fee
   = inflate_for_transfer_fee(gross_needed, input_mint)
 ```
 
-使用户支付足够金额，以确保扣除 mint 转账手续费后，池子仍能收到 `gross_needed`。
+确保用户支付足够金额，使得 mint 扣除转账手续费后，池子仍能收到 `gross_needed`。
 
 ### 滑点检查
 
@@ -138,17 +159,18 @@ require(gross_needed_before_mint_fee <= maximum_amount_in, "AmountSpecifiedExcee
 
 池子状态，忽略 Token-2022：
 
-- `x = 1_000_000_000_000`（token0，6 位小数，即 1,000,000.000000）
-- `y = 2_000_000_000_000`（token1，6 位小数，即 2,000,000.000000）
+- `x = 1_000_000_000_000`（token0，精度 6 位，共 1,000,000.000000）
+- `y = 2_000_000_000_000`（token1，精度 6 位，共 2,000,000.000000）
 - `AmmConfig`：`trade_fee_rate = 2500`，`protocol_fee_rate = 120_000`，`fund_fee_rate = 40_000`，`creator_fee_rate = 0`
 
-用户：`SwapBaseInput`，`amount_in = 1_000_000_000`（token0，即 1,000.000000）。
+用户：`SwapBaseInput`，`amount_in = 1_000_000_000`（token0，1,000.000000）。创建者手续费已禁用（`enable_creator_fee = false`）。
 
 ```
 trade_fee                = ceil(1_000_000_000 * 2500 / 1_000_000)       = 2_500_000
   protocol_fee           = floor(2_500_000 * 120_000 / 1_000_000)       = 300_000
   fund_fee               = floor(2_500_000 *  40_000 / 1_000_000)       = 100_000
-  lp_fee                 = 2_500_000 − 300_000 − 100_000 − 0            = 2_100_000
+  lp_fee                 = 2_500_000 − 300_000 − 100_000                 = 2_100_000
+creator_fee              = 0                                              // 已禁用
 
 amount_in_after_trade_fee = 1_000_000_000 − 2_500_000                    = 997_500_000
 
@@ -161,8 +183,8 @@ amount_out = y − (x * y) / (x + Δx_net)
 new_vault0_raw   = x + amount_in                                        = 1_001_000_000_000
 new_vault1       = y − amount_out                                       ≈ 1_998_004_984_991
 
-// Of the 1_000_000_000 received in vault0, 400_000 is "accrued fee"
-// (protocol + fund) that the curve should exclude:
+// vault0 收到的 1_000_000_000 中，有 400_000 是"已累积手续费"
+//（协议 + 基金），曲线应将其排除：
 curve_x          = new_vault0_raw − (protocol_fees_token0 + fund_fees_token0)
                  = 1_001_000_000_000 − 400_000
                  = 1_000_999_600_000
@@ -170,11 +192,13 @@ curve_x          = new_vault0_raw − (protocol_fees_token0 + fund_fees_token0)
 k' = curve_x * new_vault1 ≈ 2.000_002_501_E24  ≥  k = 2.0E24   ✓
 ```
 
-若输入 mint 有 1% 的 Token-2022 转账手续费，金库实际收到 `990_000_000` 个代币而非 `1_000_000_000`，后续所有计算均使用该净额。
+如果同一池子启用了 `enable_creator_fee = true`，且 `creator_fee_rate = 1000`（0.10%）作用于输入端，程序将收取 `total_input_fee = ceil(1_000_000_000 * 3500 / 1_000_000) = 3_500_000`，然后拆分为 `creator_fee = 1_000_000` 和 `trade_fee = 2_500_000`。`trade_fee` 上的协议/基金/LP 计算与上述示例完全相同——创建者手续费是独立的桶，累积到 `creator_fees_token0` 并与协议和基金桶一起从 `curve_x` 中排除。
 
-## 观察更新规则
+如果输入 mint 有 1% 的 Token-2022 转账手续费，vault 实际收到 `990_000_000` 个 token 而非 `1_000_000_000`，后续所有计算均使用该净额。
 
-每次 swap 时，程序评估是否将新的观察值推入环形缓冲区：
+## 观察账户更新规则
+
+每笔 swap 时，程序判断是否将新的观察值推入环形缓冲区：
 
 ```
 let since_last = now − observations[head].block_timestamp;
@@ -195,40 +219,40 @@ if since_last >= MIN_OBSERVATION_INTERVAL {
 
 两个特性：
 
-- **累积价格，而非即时价格。** 单条观察本身不是价格。要获取从 `t0` 到 `t1` 的 TWAP，需读取最接近两端的观察值，并计算 `(cumulative(t1) − cumulative(t0)) / (t1 − t0)`。
-- **采样有速率限制。** 同一 slot 内的连续 swap 可能共享一条观察记录。在 swap 后立即读取观察值，因此可能看起来落后一个 slot——这是正常现象。
+- **累积价格，而非即时价格。** 单个观察值不是价格。要获取从时间 `t0` 到 `t1` 的 TWAP，读取最接近两端的观察值并计算 `(cumulative(t1) − cumulative(t0)) / (t1 − t0)`。
+- **采样有频率限制。** 同一 slot 内的连续 swap 可能共享一个观察值。在 swap 后立即读取观察值可能会看起来落后一个 slot——这是正常现象。
 
-更多内容详见 [`products/clmm/accounts`](/zh/products/clmm/accounts)。
+更多信息见 [`products/clmm/accounts`](/zh/products/clmm/accounts)。
 
 ## 曲线上的手续费
 
-这是微妙之处，值得特别说明。曲线运算基于**净**金库余额——即原始 SPL 余额减去已累积的协议/基金/创建者手续费。具体示意：
+这是较为微妙的部分，值得特别说明。曲线运算使用的是**净** vault 余额——即原始 SPL 余额减去已累积的协议、基金和创建者手续费（三者均为独立的桶——见 [`products/cpmm/fees`](/zh/products/cpmm/fees)）。具体示意：
 
 ```
-raw_vault_balance   = what an RPC getTokenAccountBalance returns
-accrued_fees        = protocol_fees_token{0,1} + fund_fees_token{0,1} + creator_fees
+raw_vault_balance   = RPC getTokenAccountBalance 返回的值
+accrued_fees        = protocol_fees_token{0,1} + fund_fees_token{0,1} + creator_fees_token{0,1}
 curve_balance       = raw_vault_balance − accrued_fees
 invariant           = curve_balance0 * curve_balance1
 ```
 
-对集成方的影响：
+对集成商的影响：
 
-- **不要基于原始余额报价。** 请先减去已累积手续费字段，或以模拟方式调用 `SwapBaseInput` 并取其返回值。
-- **`CollectProtocolFee` 会将代币移出金库。** 提取后，`raw_vault_balance` 下降，但 `curve_balance` 不变；池子价格不会移动。这是有意为之的。
+- **不要基于原始余额计算报价。** 先减去已累积手续费字段，或将 `SwapBaseInput` 作为模拟调用并取其返回值。
+- **`CollectProtocolFee` 会将 token 移出 vault。** 收取后，`raw_vault_balance` 下降，但 `curve_balance` 不变；池子价格不会移动。这是有意为之。
 
 ## 精度与溢出
 
 - 所有曲线运算使用 `u128` 中间值，以防止 `x * y` 溢出。
 - 除法向零取整，但 `SwapBaseOutput` 的 `Δx_net` 向上取整，手续费计算中 `trade_fee` 向上取整、子拆分向下取整。这些取整方向的选择确保不变量不会因整数截断而减小。
-- 金库比例极端（数十亿比 1）的池子在小额交易时可能触及精度下限；程序在该情况下返回 `ZeroTradingTokens`。详见 [`reference/error-codes`](/zh/reference/error-codes)。
+- 极端 vault 比例（十亿比 1）的池子在小额交易时可能遭遇精度下限；程序在该情况下返回 `ZeroTradingTokens`。见 [`reference/error-codes`](/zh/reference/error-codes)。
 
-## 下一步
+## 后续参考
 
-- [`products/cpmm/fees`](/zh/products/cpmm/fees) — 完整的手续费层级与收取语义。
+- [`products/cpmm/fees`](/zh/products/cpmm/fees) — 完整的手续费层级和收取语义。
 - [`products/cpmm/instructions`](/zh/products/cpmm/instructions) — 调用此数学逻辑的指令。
-- [`algorithms/constant-product`](/zh/algorithms/constant-product) — AMM v4 和 CPMM 共用的 `x · y = k` 推导与边界情况。
+- [`algorithms/constant-product`](/zh/algorithms/constant-product) — AMM v4 和 CPMM 共用的 `x · y = k` 推导及边界情况。
 
-参考来源：
+参考资料：
 
-- [`raydium-io/raydium-cp-swap` — `states/curve.rs` 中的 swap 数学实现](https://github.com/raydium-io/raydium-cp-swap)
-- [`security/audits`](/zh/security/audits) 中链接的 Raydium 审计报告
+- [`raydium-io/raydium-cp-swap` — `states/curve.rs` 中的 swap 数学](https://github.com/raydium-io/raydium-cp-swap)
+- Raydium 审计报告链接见 [`security/audits`](/zh/security/audits)

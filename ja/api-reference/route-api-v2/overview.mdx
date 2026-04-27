@@ -11,33 +11,33 @@ description: Solana 向けサーバーサイド swap トランザクションビ
 
 ## Transaction API とは？
 
-Raydium Transaction API（Route V2）は、クライアントが RPC 接続を維持したり Raydium SDK 全体をバンドルしたりすることなく、シリアライズされた Solana swap トランザクションを構築するサーバーサイドサービスです。これにより、以下のような場合の統合が大幅に簡素化されます：
+Raydium Transaction API（Route V2）は、クライアントが RPC 接続を維持したり、Raydium SDK 全体をバンドルしたりすることなく、シリアライズされた Solana swap トランザクションを構築するサーバーサイドサービスです。これにより、以下のような統合が大幅に簡素化されます：
 
 - ローカル RPC クライアントを実行できない Web フロントエンド
 - リソースが限られたモバイルアプリケーション
-- ヘッドレストレーディングボット
-- アグリゲーターおよびウォレットプロバイダー
+- ヘッドレス取引ボット
+- アグリゲーターやウォレットプロバイダー
 
-クライアント側で複雑なプールルーティングとトランザクション構築を行う代わりに、API から swap クォートとトランザクション構築をリクエストし、任意の Solana RPC を使って結果に署名してブロードキャストします。
+クライアント側で複雑な pool ルーティングやトランザクション構築を行う代わりに、API から swap クォートとトランザクションの構築をリクエストし、任意の Solana RPC を使って結果に署名してブロードキャストします。
 
 ## ワークフロー概要
 
-Transaction API は処理を 2 つのフェーズに分離します：
+Transaction API は処理を 2 つのフェーズに分けています：
 
-### 1. 計算フェーズ：クォートの取得
-`/compute/swap-base-in` または `/compute/swap-base-out` を呼び出して、現在のプール状態に基づく swap の期待出力（または必要な入力）を取得します。このエンドポイントは**読み取り専用**であり、署名は不要です：
+### 1. 計算フェーズ：クォートを取得する
+`/compute/swap-base-in` または `/compute/swap-base-out` を呼び出して、現在の pool 状態に基づく予想 swap 出力（または必要な入力）を取得します。このエンドポイントは**読み取り専用**で、署名は不要です：
 
 ```bash
 GET /compute/swap-base-in?inputMint=EPjF...&outputMint=So111...&amount=1000000&slippageBps=50&txVersion=V0
 ```
 
 レスポンスには以下が含まれます：
-- 期待される出力量
-- ルートの内訳（使用するプールと流動性ソース）
-- 価格インパクト
+- 予想出力額
+- ルート内訳（どの pool と流動性ソースが使用されるか）
+- 価格への影響
 
 ### 2. トランザクションフェーズ：構築と署名
-計算レスポンスを取得したら、それをウォレットと設定とともに `/transaction/swap-base-in` または `/transaction/swap-base-out` に渡します：
+計算レスポンスを取得したら、ウォレットと設定とともに `/transaction/swap-base-in` または `/transaction/swap-base-out` に渡します：
 
 ```bash
 POST /transaction/swap-base-in
@@ -56,67 +56,67 @@ Content-Type: application/json
 ```
 
 レスポンスには以下が含まれます：
-- 署名の準備ができた Base64 エンコードのバージョン付きトランザクション
-- アドレスルックアップテーブルのアドレス（txVersion=V0 の場合）
+- 署名の準備ができた base64 エンコードのバージョン付きトランザクション
+- アドレスルックアップテーブルのアドレス（`txVersion=V0` の場合）
 
 クライアントはその後：
 1. トランザクションをデコードする
 2. ユーザーのキーペアで署名する
-3. 任意の Solana RPC を介してブロードキャストする
+3. 任意の Solana RPC 経由でブロードキャストする
 4. 確認を待つ
 
 ## 計算エンドポイント
 
 ### `GET /compute/swap-base-in`
-**ユースケース**：ユーザーが入力量を指定し、出力を計算します。
+**ユースケース**：ユーザーが入力額を指定し、出力を計算します。
 
-**必須クエリパラメーター**：
-- `inputMint` – 送信するトークンの mint アドレス
-- `outputMint` – 受け取りたいトークンの mint アドレス
-- `amount` – lamport 単位の入力量（最小単位）
-- `slippageBps` – 許容できる最大スリッページ（basis points、0〜10000）
+**必須クエリパラメータ**：
+- `inputMint` – 送信するトークンの Mint アドレス
+- `outputMint` – 受け取りたいトークンの Mint アドレス
+- `amount` – lamports 単位の入力額（最小単位）
+- `slippageBps` – 許容できる最大 slippage（0〜10000 の basis points）
 - `txVersion` – `V0` または `LEGACY`
 
 **オプション**：
-- `referrerBps` – 紹介者の authority を持っている場合、紹介者手数料として徴収する出力の basis points
+- `referrerBps` – 紹介者の authority がある場合、紹介手数料として徴収する出力の basis points
 
 ### `GET /compute/swap-base-out`
-**ユースケース**：ユーザーが希望する出力量を指定し、必要な入力を計算します。
+**ユースケース**：ユーザーが希望する出力を指定し、必要な入力を計算します。
 
-**必須クエリパラメーター**：
+**必須クエリパラメータ**：
 - `inputMint`、`outputMint`、`amount`（希望する出力）、`slippageBps`、`txVersion`
 
-**注意**：base-out の場合、紹介者 basis points はありません（未実装）。
+**注意**：base-out では紹介 basis points はサポートされていません（未実装）。
 
 ## トランザクションエンドポイント
 
 ### `POST /transaction/swap-base-in`
-固定入力量のトランザクションを構築します。
+固定入力額のトランザクションを構築します。
 
 **必須ボディ**：
-- `wallet` – 署名ウォレットアドレス
+- `wallet` – 署名ウォレットのアドレス
 - `swapResponse` – 計算レスポンスオブジェクト全体
 - `txVersion` – トランザクションバージョン
-- `computeUnitPriceMicroLamports` – マイクロlamport 単位の優先手数料
+- `computeUnitPriceMicroLamports` – マイクロ lamports 単位の優先手数料
 
 **オプション**：
 - `wrapSol` – true の場合、入力用にネイティブ SOL をラップする
-- `unwrapSol` – true の場合、出力の WSOL を SOL にアンラップする
+- `unwrapSol` – true の場合、出力で WSOL を SOL にアンラップする
 - `inputAccount` – 入力用トークンアカウント（SOL をラップしない場合は必須）
 - `outputAccount` – 出力用トークンアカウント
-- `nonceInfo` – オフライン署名用の Durable nonce
-- `jitoInfo` – Jito MEV プロテクションバンドルパラメーター
+- `nonceInfo` – オフライン署名用の durable nonce
+- `jitoInfo` – Jito MEV 保護バンドルのパラメータ
 - `referrerWallet` – 手数料徴収用の紹介者ウォレット
 
 ### `POST /transaction/swap-base-out`
-固定出力量のトランザクションを構築します。
+固定出力額のトランザクションを構築します。
 
-**base-in と同じパラメーター**、ただし以下を除く：
+**base-in と同じパラメータ**ですが、以下が異なります：
 - `referrerInfo` フィールドは現在コメントアウトされています（未実装）
 
 ## レスポンスエンベロープ
 
-すべてのエンドポイントは標準エンベロープを返します：
+すべてのエンドポイントは標準的なエンベロープを返します：
 
 ```json
 {
@@ -127,11 +127,11 @@ Content-Type: application/json
 }
 ```
 
-エラー時は `success` が `false` となり、`msg` にエラーコード（例：`REQ_WALLET_ERROR`、`REQ_SLIPPAGE_BPS_ERROR`）が含まれます。
+エラーの場合、`success` は `false` となり、`msg` にエラーコード（例：`REQ_WALLET_ERROR`、`REQ_SLIPPAGE_BPS_ERROR`）が含まれます。
 
-## トランザクションレスポンスの構造
+## トランザクションレスポンスの形式
 
-成功したトランザクションレスポンスの例：
+成功したトランザクションレスポンスは次のようになります：
 
 ```json
 {
@@ -147,7 +147,7 @@ Content-Type: application/json
 
 ## 統合例
 
-疑似コードによる典型的なフロー：
+擬似コードによる典型的なフローを示します：
 
 ```typescript
 // 1. Get quote
@@ -190,50 +190,90 @@ const sig = await rpc.sendTransaction(transaction);
 await rpc.confirmTransaction(sig);
 ```
 
-## 主要パラメーターの説明
+## 主要パラメータの説明
 
 ### `txVersion`
-- **V0**：Address Lookup Tables（ALTs）を使用したモダンな Solana トランザクション。シリアライズサイズが小さく、手数料が低い。
+- **V0**：アドレスルックアップテーブル（ALT）を使用したモダンな Solana トランザクション。シリアライズサイズが小さく、手数料が低い。
 - **LEGACY**：ALT 以前のトランザクション形式。サイズは大きいが、すべての RPC エンドポイントで動作する。
 
 可能な限り **V0** を選択し、RPC やウォレットが ALT をサポートしていない場合は **LEGACY** にフォールバックしてください。
 
 ### `computeUnitPriceMicroLamports`
-より速いブロック取り込みのための優先手数料。優先手数料なしの場合は `0` を設定し、ネットワークが混雑している場合は高い値（例：`1000`）を設定して競合します。単位はコンピュートユニットあたりのマイクロlamportです。
+より速いブロック採択のための優先手数料。優先手数料なしの場合は `0` に設定し、混雑したネットワークで競合するにはより高い値（例：`1000`）を使用します。単位はコンピュートユニットあたりのマイクロ lamports です。
 
 ### `slippageBps`
-basis points 単位の最大スリッページ許容値。`100` = 1%、`50` = 0.5%。
-- 安定したほとんどの swap には低い値（例：25〜50 bps）を使用する
-- ボラティリティが高いまたは流動性が低いペアでは増やす
+basis points 単位の最大 slippage 許容値。`100` = 1%、`50` = 0.5%。
+- 安定した swap には低い値（例：25〜50 bps）を使用する
+- ボラティリティが高いペアや流動性が低いペアでは高くする
 
 ### `wrapSol` と `unwrapSol`
-- **wrapSol**：`true` の場合、API がネイティブ SOL を WSOL にラップします。`inputAccount` は不要です。
-- **unwrapSol**：`true` の場合、API が出力の WSOL をネイティブ SOL にアンラップします。`outputAccount` は不要です。
 
-両方が `false` の場合、明示的なトークンアカウントを提供する必要があります。
+この 2 つのフラグは、swap API がトレードの両側でネイティブ SOL を処理する方法です。`WSOL`（`So11111111111111111111111111111111111111112`）は SPL 表現であり、Raydium の pool は WSOL vault を保有し、bare lamports は保有しないため、オンチェーンの swap は常に WSOL を移動します。
+
+- **`wrapSol`**：`inputMint === WSOL` の場合にのみ関係します。`true` の場合、返されるトランザクションには以下の命令が含まれます：
+  1. 支払者用の一時的な WSOL トークンアカウントを作成する（`createAssociatedTokenAccountIdempotent` 経由）
+  2. swap 入力を支払者のネイティブ SOL 残高からそのアカウントに転送する
+  3. `syncNative` で WSOL 残高が移動した lamports を反映するようにする
+  4. swap を実行する
+  5. 最後に WSOL アカウントを閉じて残りを支払者のネイティブ SOL 残高に戻す
+
+  `wrapSol: true` の場合、`inputAccount` フィールドは省略する必要があります — API はそれを無視して一時的なラッパーを使用します。ユーザーがウォレットのネイティブ残高から SOL を使いたい場合に使用してください。
+- **`unwrapSol`**：`outputMint === WSOL` の場合にのみ関係します。`true` の場合、返されるトランザクションは swap の最後に宛先 WSOL アカウントを閉じ、lamports を支払者のネイティブ SOL 残高に戻します。ユーザーは WSOL ATA 残高ではなく「SOL を受け取る」ことになります。
+
+  `unwrapSol: true` の場合、`outputAccount` フィールドは省略する必要があります。基盤となる pool の出力が WSOL であっても、ユーザーが SOL を受け取りたい場合に使用してください。
+
+#### よくある組み合わせ
+
+| ユーザーの意図 | `inputMint` | `outputMint` | `wrapSol` | `unwrapSol` | `inputAccount` | `outputAccount` |
+|---|---|---|---|---|---|---|
+| ネイティブ SOL を使い、他の SPL トークンを受け取る | `WSOL` | other | `true` | `false` | 省略 | 必須（または ATA デフォルトに依存） |
+| 任意の SPL を使い、ネイティブ SOL を受け取る | other | `WSOL` | `false` | `true` | 必須 | 省略 |
+| ネイティブ SOL を使い、ネイティブ SOL を受け取る（まれ；いずれにせよ WSOL 経由でルーティング） | `WSOL` | `WSOL` | `true` | `true` | 省略 | 省略 |
+| WSOL ATA 残高を直接使う（入力側でネイティブ SOL は関与しない） | `WSOL` | other | `false` | `false` | 必須（WSOL ATA） | 必須 |
+| ユーザーの WSOL ATA に WSOL を受け取る（アンラップしない） | other | `WSOL` | `false` | `false` | 必須 | 必須（WSOL ATA） |
+
+`wrapSol` と `unwrapSol` の両方が `false` で、swap のいずれかの側が WSOL の場合、対応するトークンアカウントを**明示的に**指定する必要があります。その場合、API は不足している WSOL ATA を自動解決しません。
+
+[SDK デモリポジトリ](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/api/swap.ts)の TypeScript 参照例では、これらのフラグを直接計算しています：
+
+```ts
+const [isInputSol, isOutputSol] = [
+  inputMint === NATIVE_MINT.toBase58(),
+  outputMint === NATIVE_MINT.toBase58(),
+];
+
+await axios.post(`${API_URLS.SWAP_HOST}/transaction/swap-base-in`, {
+  // ...
+  wallet:        owner.publicKey.toBase58(),
+  wrapSol:       isInputSol,    // true when input is SOL — user spends from native balance
+  unwrapSol:     isOutputSol,   // true when output is SOL — user receives native SOL
+  inputAccount:  isInputSol ? undefined : inputTokenAcc?.toBase58(),
+  outputAccount: isOutputSol ? undefined : outputTokenAcc?.toBase58(),
+});
+```
 
 ## ネットワークエンドポイント
 
-| ネットワーク | メインネット | デブネット |
+| ネットワーク | Mainnet | Devnet |
 |---------|---------|--------|
 | ホスト    | `transaction-v1.raydium.io` | `transaction-v1-devnet.raydium.io` |
 | プロトコル | HTTPS | HTTPS |
 
 ## エラーコード
 
-一般的なエラーメッセージ：
+よくあるエラーメッセージ：
 
 | コード | 意味 |
 |------|---------|
-| `REQ_SLIPPAGE_BPS_ERROR` | スリッページが無効または範囲外 |
+| `REQ_SLIPPAGE_BPS_ERROR` | Slippage が無効または範囲外 |
 | `REQ_INPUT_MINT_ERROR` | 入力 mint アドレスが無効 |
 | `REQ_OUTPUT_MINT_ERROR` | 出力 mint アドレスが無効 |
-| `REQ_AMOUNT_ERROR` | 量が有効な数値ではない |
+| `REQ_AMOUNT_ERROR` | 金額が有効な数値でない |
 | `REQ_TX_VERSION_ERROR` | txVersion は V0 または LEGACY でなければならない |
 | `REQ_WALLET_ERROR` | ウォレットアドレスが無効 |
-| `REQ_INPUT_ACCOUT_ERROR` | 入力トークンアカウントが見つからないか無効 |
-| `REQ_OUTPUT_ACCOUT_ERROR` | 出力トークンアカウントが見つからないか無効 |
-| `UNKNOWN_ERROR` | サーバーサイドエラー；リクエストパラメーターを確認してください |
+| `REQ_INPUT_ACCOUT_ERROR` | 入力トークンアカウントが不足または無効 |
+| `REQ_OUTPUT_ACCOUT_ERROR` | 出力トークンアカウントが不足または無効 |
+| `UNKNOWN_ERROR` | サーバー側のエラー；リクエストパラメータを確認してください |
 
 ## 関連情報
 

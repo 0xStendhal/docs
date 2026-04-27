@@ -25,7 +25,7 @@ description: "Complete CLMM instruction reference: pool lifecycle, position mana
 | Position | `IncreaseLiquidity` / `IncreaseLiquidityV2` | Add liquidity to an existing position. |
 | Position | `DecreaseLiquidity` / `DecreaseLiquidityV2` | Remove liquidity; collects owed fees. |
 | Position | `ClosePosition` | Burn the NFT and close the `PersonalPositionState`. |
-| Position | `CloseProtocolPosition` | Admin: retire a `ProtocolPositionState` PDA after all `PersonalPosition` records that referenced it have been closed. |
+| Position | `CloseProtocolPosition` | Admin-only sweep for legacy `ProtocolPositionState` PDAs. The current program no longer creates or reads `ProtocolPositionState` — this instruction exists solely to reclaim rent on accounts created by older program versions. |
 | Swap | `Swap` / `SwapV2` | Constant-liquidity swap; V2 adds Token-2022 vault support. As of the limit-order release, `SwapV2` also matches limit orders during tick crossing and applies dynamic fee + single-sided fee. |
 | Swap | `SwapRouterBaseIn` | Multi-hop, used by the router. |
 | Limit order | `OpenLimitOrder` | Place a sell order at a tick. Unfilled tokens sit on the tick; the matching engine fills them as price crosses. |
@@ -143,7 +143,7 @@ base_flag: Option<bool>       // true = fit to amount0; false = fit to amount1
 | 4 | `position_nft_account` | W |   | Owner's ATA for the NFT. |
 | 5 | `metadata_account` | W |   | Metaplex (optional, if `with_metadata`). |
 | 6 | `pool_state` | W |   |
-| 7 | `protocol_position` | W |   | Created if first position in this range. |
+| 7 | `protocol_position` | W |   | **Deprecated, but still passed for ABI compatibility.** Modern releases do not read or write this account; pass any account here (the program treats it as `UncheckedAccount`). Older clients used to pass the `("position", pool, tick_lower, tick_upper)` PDA. |
 | 8 | `tick_array_lower` | W |   | Created if uninitialized. |
 | 9 | `tick_array_upper` | W |   | Same. |
 | 10 | `personal_position` | W |   | Created here. |
@@ -167,8 +167,7 @@ base_flag: Option<bool>       // true = fit to amount0; false = fit to amount1
 **Postconditions**
 
 - `personal_position` exists, `liquidity` set, `fee_growth_inside_last` snapshotted.
-- `protocol_position.liquidity += L` and fee-growth snapshots updated.
-- Tick-array entries at `tick_lower` and `tick_upper` updated (`liquidity_gross += L`, `liquidity_net ± L`).
+- Tick-array entries at `tick_lower` and `tick_upper` updated (`liquidity_gross += L`, `liquidity_net ± L`, fee-growth snapshots maintained).
 - `pool_state.liquidity += L` if position is in range (`tick_lower ≤ tick_current < tick_upper`).
 
 **Common errors** — `InvalidTickIndex`, `NotApproved`, `ZeroAmountSpecified`, `TransactionTooLarge` (if too many tick arrays).
@@ -191,7 +190,7 @@ base_flag: Option<bool>
 **Effect**
 
 - Transfers `amount_0_actual` / `amount_1_actual` from user → vaults.
-- Increments `personal_position.liquidity`, `protocol_position.liquidity`, `pool_state.liquidity` (if in range).
+- Increments `personal_position.liquidity` and `pool_state.liquidity` (if in range), and the endpoint-tick `liquidity_gross` / `liquidity_net` accordingly.
 - **Collects fees and rewards owed since last touch** and credits them to `tokens_fees_owed_{0,1}` / `reward_amount_owed`. Those are paid out only on `DecreaseLiquidity` or `CollectReward`, not on increase.
 
 ## `DecreaseLiquidityV2`
@@ -509,7 +508,7 @@ Position owner claims owed reward tokens.
 | 2 | `nft_account` |   |   | Owner's ATA holding the position NFT. |
 | 3 | `personal_position` | W |   |
 | 4 | `pool_state` | W |   |
-| 5 | `protocol_position` | W |   |
+| 5 | `protocol_position` | W |   | Deprecated; passed for ABI compatibility only — the program does not read or write it. |
 | 6 | `reward_token_vault` | W |   |
 | 7 | `recipient_token_account` | W |   |
 | 8 | `token_program` |   |   |

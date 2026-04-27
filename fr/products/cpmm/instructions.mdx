@@ -1,6 +1,6 @@
 ---
 title: "Instructions CPMM"
-description: "Chaque instruction du programme CPMM, avec ses arguments, la liste des comptes, les conditions préalables/postérieures et les erreurs qu'elle peut retourner."
+description: "Chaque instruction du programme CPMM, avec ses arguments, la liste des comptes, les pré/post-conditions et les erreurs qu'elle peut retourner."
 ---
 
 <Info>
@@ -10,35 +10,35 @@ description: "Chaque instruction du programme CPMM, avec ses arguments, la liste
 </Info>
 
 <Info>
-  Cette page est la référence d'instruction faisant autorité. Pour le code qui compose réellement ces instructions, voir [`products/cpmm/code-demos`](/fr/products/cpmm/code-demos). Pour la signification des codes d'erreur, voir [`reference/error-codes`](/fr/reference/error-codes).
+  Cette page est la référence d'instructions faisant autorité. Pour le code qui compose réellement ces instructions, voir [`products/cpmm/code-demos`](/fr/products/cpmm/code-demos). Pour la signification des codes d'erreur, voir [`reference/error-codes`](/fr/reference/error-codes).
 </Info>
 
-## Résumé des instructions
+## Récapitulatif des instructions
 
-| Nom du discriminateur | Qui signe | Ce qu'elle fait |
-|-------|-----------|--------------|
-| `Initialize` | créateur du pool | Créer un nouveau pool CPMM à partir de deux mints et d'un `AmmConfig`. |
-| `InitializeWithPermission` | créateur du pool + autorité de permission | Identique à `Initialize` mais conditionné par un PDA `Permission`. Utilisé par les plateformes qui restreignent qui peut créer des pools pour une configuration donnée (ex. : graduations LaunchLab). Permet à l'appelant d'épingler `creator_fee_on` (`BothToken`/`OnlyToken0`/`OnlyToken1`). |
-| `Deposit` | LP | Ajouter des liquidités dans les deux tokens ; recevoir des tokens LP. |
-| `Withdraw` | LP | Brûler des tokens LP ; recevoir les deux tokens sous-jacents au prorata. |
-| `SwapBaseInput` | swapper | Swap à entrée exacte (`amount_in` en entrée, ≥ `minimum_amount_out` en sortie). |
-| `SwapBaseOutput` | swapper | Swap à sortie exacte (≤ `maximum_amount_in` en entrée, `amount_out` en sortie). |
-| `CollectProtocolFee` | `protocol_owner` (depuis `AmmConfig`) | Collecter les frais de protocole accumulés depuis les vaults. |
-| `CollectFundFee` | `fund_owner` (depuis `AmmConfig`) | Collecter les frais de fonds accumulés depuis les vaults. |
-| `CollectCreatorFee` | `pool_creator` | Collecter les frais de créateur accumulés (si les frais de créateur étaient activés). |
-| `UpdatePoolStatus` | `admin` | Mettre en pause / reprendre des opérations spécifiques sur un pool via un masque de bits. |
-| `UpdateAmmConfig` | `admin` | Modifier les taux de frais ou le propriétaire du protocole/fonds sur un `AmmConfig`. |
-| `CreateAmmConfig` | `admin` | Créer un nouveau palier de frais (nouveau compte `AmmConfig`). |
-| `CreatePermissionPda` | `admin` | Créer un PDA `Permission` qui permet à une autorité spécifique d'appeler `InitializeWithPermission`. |
-| `ClosePermissionPda` | `admin` | Révoquer un PDA `Permission` précédemment émis. |
+| Nom du discriminant | Qui signe | Ce que ça fait |
+|-------|-----------|----------------|
+| `Initialize` | créateur du pool | Crée un nouveau pool CPMM à partir de deux mints et d'un `AmmConfig`. Sans permission ; n'importe qui peut l'appeler. Fixe en dur `enable_creator_fee = false` sur le nouveau pool. Le compte `pool_state` peut être soit le PDA canonique, soit une nouvelle paire de clés aléatoire (voir les comptes Initialize). |
+| `InitializeWithPermission` | payer + détenteur d'un PDA `Permission` | Variante avec permission de `Initialize`. L'appelant (`payer`) doit posséder un PDA `Permission` dérivé de sa propre pubkey. Utilisé par les plateformes qui nécessitent une création de pool contrôlée (ex. graduations LaunchLab). Permet à l'appelant de définir `creator_fee_on` (`BothToken` / `OnlyToken0` / `OnlyToken1`) et force `enable_creator_fee = true` sur le nouveau pool. Le champ `creator` de `pool_state` est défini sur un compte `creator` passé séparément, et non sur le payer. Même flexibilité PDA canonique ou paire de clés aléatoire pour `pool_state` que `Initialize`. |
+| `Deposit` | LP | Ajoute de la liquidité dans les deux tokens ; reçoit des tokens LP. |
+| `Withdraw` | LP | Brûle des tokens LP ; reçoit les deux tokens sous-jacents au prorata. |
+| `SwapBaseInput` | swapper | Swap avec entrée exacte (`amount_in` en entrée, ≥ `minimum_amount_out` en sortie). |
+| `SwapBaseOutput` | swapper | Swap avec sortie exacte (≤ `maximum_amount_in` en entrée, `amount_out` en sortie). |
+| `CollectProtocolFee` | `protocol_owner` (de l'`AmmConfig`) | Collecte les frais de protocole accumulés des vaults. |
+| `CollectFundFee` | `fund_owner` (de l'`AmmConfig`) | Collecte les frais de fonds accumulés des vaults. |
+| `CollectCreatorFee` | `pool_creator` | Collecte les frais de créateur accumulés (si les frais de créateur étaient activés). |
+| `UpdatePoolStatus` | `admin` | Met en pause / reprend des opérations spécifiques sur un pool via un masque de bits. |
+| `UpdateAmmConfig` | `admin` | Modifie les taux de frais ou le propriétaire protocole/fonds sur un `AmmConfig`. |
+| `CreateAmmConfig` | `admin` | Crée un nouveau niveau de frais (nouveau compte `AmmConfig`). |
+| `CreatePermissionPda` | `admin` | Crée un PDA `Permission` permettant à une autorité spécifique d'appeler `InitializeWithPermission`. |
+| `ClosePermissionPda` | `admin` | Révoque un PDA `Permission` précédemment émis. |
 
-Masque de bits de statut : le `status` de chaque pool est un `u8` où le bit 0 = dépôt désactivé, bit 1 = retrait désactivé, bit 2 = swap désactivé (`PoolStatusBitIndex { Deposit, Withdraw, Swap }` dans le programme). Un bit à zéro signifie que l'opération est autorisée ; un bit à un signifie qu'elle est en pause. `UpdatePoolStatus` prend un `u8` brut et écrase la valeur existante.
+Masque de bits de statut : le `status` de chaque pool est un `u8` où le bit 0 = dépôt désactivé, le bit 1 = retrait désactivé, le bit 2 = swap désactivé (`PoolStatusBitIndex { Deposit, Withdraw, Swap }` dans le programme). Un bit à zéro signifie que l'opération est autorisée ; un bit à un signifie qu'elle est en pause. `UpdatePoolStatus` prend un `u8` brut et écrase la valeur existante.
 
 Les sections suivantes détaillent chacune d'elles. L'ordre des comptes suit l'IDL CPMM ; le SDK et le client Rust dans `raydium-cp-swap/programs/cp-swap/src/instructions` respectent cet ordre.
 
 ## `Initialize`
 
-Créer un nouveau pool CPMM.
+Crée un nouveau pool CPMM.
 
 **Arguments**
 
@@ -48,24 +48,24 @@ init_amount_1: u64
 open_time:     u64   // Unix timestamp; swaps rejected before this
 ```
 
-**Comptes** (W = modifiable, S = signataire)
+**Comptes** (W = accessible en écriture, S = signataire)
 
 | # | Nom | W | S | Notes |
-|---|------|---|---|-------|
-| 1 | `creator` |   | S | Paie le loyer ; reçoit les frais de créateur si activés. |
-| 2 | `amm_config` |   |   | Le palier de frais choisi. |
+|---|-----|---|---|-------|
+| 1 | `creator` | W | S | Paie le rent ; enregistré comme `pool_state.pool_creator`. |
+| 2 | `amm_config` |   |   | Le niveau de frais choisi. |
 | 3 | `authority` |   |   | PDA d'autorité globale CPMM. |
-| 4 | `pool_state` | W |   | Initialisé ici (`init`). |
-| 5 | `token_0_mint` |   |   | Trié : `token0Mint < token1Mint`. |
+| 4 | `pool_state` | W | S* | Initialisé ici. **Soit** le PDA canonique `["pool", amm_config, token_0_mint, token_1_mint]` **soit** une nouvelle paire de clés aléatoire — lorsqu'il ne s'agit pas du PDA canonique, le programme exige que `pool_state` signe (`require_eq!(pool_account_info.is_signer, true)`). Le chemin par paire de clés aléatoire permet à un créateur d'éviter les tentatives de front-running sur le PDA canonique. Les PDAs dérivés (`lp_mint`, `vaults`, `observation_state`) sont dérivés de `pool_state.key()` dans les deux cas. |
+| 5 | `token_0_mint` |   |   | Trié : `token_0_mint < token_1_mint`. |
 | 6 | `token_1_mint` |   |   | |
-| 7 | `lp_mint` | W |   | Initialisé ici (`init`). Autorité définie sur `authority`. |
+| 7 | `lp_mint` | W |   | Initialisé ici. Autorité définie sur `authority`. |
 | 8 | `creator_token_0` | W |   | ATA source pour `init_amount_0`. |
 | 9 | `creator_token_1` | W |   | ATA source pour `init_amount_1`. |
-| 10 | `creator_lp_token` | W |   | Destination pour les LP (créée si absente). |
-| 11 | `token_0_vault` | W |   | Initialisé ici (`init`). Détenu par `authority`. |
+| 10 | `creator_lp_token` | W |   | Destination pour les LP (créé si absent). |
+| 11 | `token_0_vault` | W |   | Initialisé ici. Appartient à `authority`. |
 | 12 | `token_1_vault` | W |   | |
 | 13 | `create_pool_fee` | W |   | ATA de destination pour le `create_pool_fee` payé par le créateur. |
-| 14 | `observation_state` | W |   | Initialisé ici (`init`). |
+| 14 | `observation_state` | W |   | Initialisé ici. |
 | 15 | `token_program` |   |   | SPL Token (pour le mint LP). |
 | 16 | `token_0_program` |   |   | SPL Token ou Token-2022. |
 | 17 | `token_1_program` |   |   | SPL Token ou Token-2022. |
@@ -73,29 +73,34 @@ open_time:     u64   // Unix timestamp; swaps rejected before this
 | 19 | `system_program` |   |   | |
 | 20 | `rent` |   |   | |
 
+`*` `pool_state` signe uniquement sur le chemin par paire de clés aléatoire ; le chemin par PDA canonique fonctionne sans signature de `pool_state`.
+
 **Préconditions**
 
 - Les mints sont triés (`token_0_mint < token_1_mint` par ordre d'octets).
-- Aucun mint n'utilise une extension Token-2022 bloquée (non-transférable, transfert confidentiel, groupe).
-- Le `creator` dispose d'au moins `init_amount_0` et `init_amount_1` dans les ATAs correspondantes.
+- Aucun des mints n'utilise une extension en dehors de la liste autorisée CPMM (`TransferFeeConfig`, `MetadataPointer`, `TokenMetadata`, `InterestBearingConfig`, `ScaledUiAmount`) — voir [`products/cpmm/accounts`](/fr/products/cpmm/accounts#vaults-and-token-2022). Une petite liste d'autorisation par mint dans le programme contourne la vérification pour un accueil au cas par cas.
+- `creator` dispose d'au moins `init_amount_0` et `init_amount_1` dans les ATA respectifs.
 - `amm_config.disable_create_pool == false`.
 
-**Postconditions**
+**Post-conditions**
 
 - `pool_state` existe avec `lp_supply = sqrt(init_amount_0 * init_amount_1) − LOCKED_LP`.
-- Le LP de démarrage de `LOCKED_LP` (typiquement `100`) est minté vers le PDA d'autorité et effectivement brûlé pour éviter les divisions par zéro si le pool est entièrement retiré.
-- `observation_state` est initialisé avec `observation_index = 0`.
-- `create_pool_fee` est transféré vers la destination du protocole.
+- La mise de départ LP de `LOCKED_LP` (`100` lamports de token LP) est définitivement verrouillée dans le pool — `pool_state.lp_supply` enregistre `liquidity − 100` tandis que `100` unités LP restent hors circulation, empêchant le pool d'être entièrement vidé et une division par zéro.
+- `observation_state` est initialisé ; `observation_index = 0` et `pool_id = pool_state.key()`.
+- Les lamports `create_pool_fee` sont transférés du créateur vers le destinataire et synchronisés en SOL natif (c'est un ATA wSOL).
+- Le masque de bits de statut du pool est `0` (dépôt / retrait / swap tous activés).
+- `enable_creator_fee = false` et `creator_fee_on = BothToken`. `Initialize` ne **prend pas** en charge l'activation des frais de créateur — ce chemin est `InitializeWithPermission`.
+- `open_time` est incrémenté à `block_timestamp + 1` si l'appelant a passé une valeur `<= block_timestamp`. Les swaps sont refusés avant `open_time` ; les dépôts et retraits fonctionnent immédiatement.
 
 **Erreurs courantes** (liste complète dans [`reference/error-codes`](/fr/reference/error-codes))
 
-- `InvalidInput` — mints non triés, ou mints identiques.
+- `InvalidInput` — mints non triés ou identiques.
 - `NotSupportMint` — extension Token-2022 bloquée.
-- `ExceededSlippage` — rarement ; si `init_amount_0/1` donnent un LP nul en raison d'une inadéquation de décimales.
+- `ExceededSlippage` — rarement ; si `init_amount_0/1` donne un LP nul en raison d'une incompatibilité de décimales.
 
 ## `Deposit`
 
-Ajouter des liquidités dans les deux tokens proportionnellement au pool.
+Ajoute de la liquidité dans les deux tokens proportionnellement au pool.
 
 **Arguments**
 
@@ -108,7 +113,7 @@ maximum_token_1:   u64
 **Comptes**
 
 | # | Nom | W | S |
-|---|------|---|---|
+|---|-----|---|---|
 | 1 | `owner` |   | S |
 | 2 | `authority` |   |   |
 | 3 | `pool_state` | W |   |
@@ -132,9 +137,9 @@ require(needed_token_0 <= maximum_token_0, "ExceededSlippage")
 require(needed_token_1 <= maximum_token_1, "ExceededSlippage")
 ```
 
-Aucun changement dans la proportionnalité de `k` — les deux vaults et `lp_supply` évoluent du même facteur.
+Aucune modification de la proportionnalité de `k` — les deux vaults et `lp_supply` évoluent avec le même facteur.
 
-**Postconditions**
+**Post-conditions**
 
 - `lp_supply += lp_token_amount`.
 - `vault_0 += needed_token_0` (net de tout frais de transfert Token-2022 sur l'entrée).
@@ -144,7 +149,7 @@ Aucun changement dans la proportionnalité de `k` — les deux vaults et `lp_sup
 
 ## `Withdraw`
 
-Brûler des tokens LP et recevoir les deux tokens sous-jacents au prorata.
+Brûle des tokens LP et reçoit les deux tokens sous-jacents au prorata.
 
 **Arguments**
 
@@ -157,7 +162,7 @@ minimum_token_1:   u64
 **Comptes**
 
 | # | Nom | W | S |
-|---|------|---|---|
+|---|-----|---|---|
 | 1 | `owner` |   | S |
 | 2 | `authority` |   |   |
 | 3 | `pool_state` | W |   |
@@ -172,7 +177,7 @@ minimum_token_1:   u64
 | 12 | `vault_1_mint` |   |   |
 | 13 | `lp_mint` | W |   |
 
-(Identique à `Deposit` ; `lp_mint` est modifiable car les tokens LP sont brûlés.)
+(Identique à `Deposit` ; `lp_mint` est accessible en écriture car les tokens LP sont brûlés.)
 
 **Calcul**
 
@@ -183,14 +188,14 @@ require(out_token_0 >= minimum_token_0, "ExceededSlippage")
 require(out_token_1 >= minimum_token_1, "ExceededSlippage")
 ```
 
-**Postconditions**
+**Post-conditions**
 
 - `lp_supply -= lp_token_amount`.
 - Les vaults envoient `out_token_0` / `out_token_1` (brut ; l'utilisateur reçoit le net de tout frais de transfert Token-2022).
 
 ## `SwapBaseInput`
 
-Swap à entrée exacte.
+Swap avec entrée exacte.
 
 **Arguments**
 
@@ -202,7 +207,7 @@ minimum_amount_out:   u64
 **Comptes**
 
 | # | Nom | W | S |
-|---|------|---|---|
+|---|-----|---|---|
 | 1 | `payer` |   | S |
 | 2 | `authority` |   |   |
 | 3 | `amm_config` |   |   |
@@ -217,7 +222,7 @@ minimum_amount_out:   u64
 | 12 | `output_token_mint` |   |   |
 | 13 | `observation_state` | W |   |
 
-L'ordre **entrée → sortie** est celui choisi par l'utilisateur, et non le `token_0 / token_1` canonique du pool. Le programme détermine quel vault est lequel en faisant correspondre les mints.
+L'ordre **entrée → sortie** suit la direction de l'utilisateur, et non les tokens canoniques du pool `token_0 / token_1`. Le programme détermine quel vault est lequel en faisant correspondre les mints.
 
 **Calcul** — voir [`products/cpmm/math`](/fr/products/cpmm/math).
 
@@ -225,19 +230,19 @@ L'ordre **entrée → sortie** est celui choisi par l'utilisateur, et non le `to
 
 - `open_time <= now`.
 - `pool_status` autorise le swap.
-- Aucun mint mis en pause ou gelé pour cette autorité.
+- Aucun mint en pause ou gelé pour cette autorité.
 - `amount_in > 0`.
 
 **Erreurs courantes**
 
 - `ExceededSlippage` — `amount_out < minimum_amount_out`.
-- `ZeroTradingTokens` — la transaction est arrondie à zéro.
+- `ZeroTradingTokens` — l'échange est arrondi à zéro.
 - `NotApproved` — le pool est en pause pour les swaps via `UpdatePoolStatus`.
-- `InvalidInput` — les mints ne correspondent à aucun des mints de vault du pool.
+- `InvalidInput` — les mints ne correspondent à aucun des vault mints du pool.
 
 ## `SwapBaseOutput`
 
-Swap à sortie exacte.
+Swap avec sortie exacte.
 
 **Arguments**
 
@@ -254,14 +259,14 @@ amount_out:     u64
 
 ## `CollectProtocolFee`
 
-Collecter les frais de protocole accumulés depuis les vaults vers la destination du protocole.
+Collecte les frais de protocole accumulés des vaults vers la destination protocole.
 
 **Arguments** — aucun.
 
 **Comptes**
 
 | # | Nom | W | S |
-|---|------|---|---|
+|---|-----|---|---|
 | 1 | `owner` |   | S | Doit correspondre à `amm_config.protocol_owner`. |
 | 2 | `authority` |   |   |
 | 3 | `pool_state` | W |   |
@@ -284,7 +289,7 @@ pool_state.protocol_fees_token0 = 0
 pool_state.protocol_fees_token1 = 0
 ```
 
-Aucun changement sur les soldes effectifs de la courbe (les frais accumulés étaient déjà exclus).
+Aucune modification des soldes effectifs de la courbe (les frais accumulés étaient déjà exclus).
 
 **Erreur courante** — `NotApproved` si le signataire n'est pas `protocol_owner`.
 
@@ -298,10 +303,10 @@ Même structure, signé par `pool_state.pool_creator`. N'émet des transferts qu
 
 ## `UpdatePoolStatus`
 
-Mettre en pause ou reprendre des opérations individuelles sur un pool. Le champ `status` est un masque de bits :
+Met en pause ou reprend des opérations individuelles sur un pool. Le champ `status` est un masque de bits :
 
-| Bit | Indicateur | Effet lorsque défini |
-|-----|------|-----------------|
+| Bit | Indicateur | Effet quand activé |
+|-----|------------|-------------------|
 | 0 | `DEPOSIT_DISABLED` | `Deposit` rejette avec `NotApproved`. |
 | 1 | `WITHDRAW_DISABLED` | `Withdraw` rejette. |
 | 2 | `SWAP_DISABLED` | `SwapBaseInput` / `SwapBaseOutput` rejettent. |
@@ -315,7 +320,7 @@ status: u8      // new bitmask
 **Comptes**
 
 | # | Nom | W | S |
-|---|------|---|---|
+|---|-----|---|---|
 | 1 | `authority` |   | S | Doit correspondre à la clé admin du programme CPMM. |
 | 2 | `pool_state` | W |   |
 
@@ -323,7 +328,7 @@ La clé admin est l'autorité de mise à niveau du programme CPMM — en pratiqu
 
 ## `CreateAmmConfig`
 
-Créer un nouveau palier de frais.
+Crée un nouveau niveau de frais.
 
 **Arguments**
 
@@ -338,9 +343,9 @@ create_pool_fee:   u64
 **Comptes**
 
 | # | Nom | W | S |
-|---|------|---|---|
+|---|-----|---|---|
 | 1 | `owner` | W | S | Admin. |
-| 2 | `amm_config` | W |   | Initialisé ici (`init`). |
+| 2 | `amm_config` | W |   | Initialisé ici. |
 | 3 | `system_program` |   |   |
 
 **Préconditions**
@@ -350,36 +355,38 @@ create_pool_fee:   u64
 
 ## `UpdateAmmConfig`
 
-Modifier les taux de frais ou la propriété sur un `AmmConfig` existant. Prend un `param: u8` (discriminateur indiquant quel champ mettre à jour) et une `value: u64`. La sémantique de la valeur par paramètre est dans le source ; couramment :
+Modifie les taux de frais ou la propriété sur un `AmmConfig` existant. Prend un `param: u8` (discriminant pour le champ à mettre à jour) et une `value: u64`. La sémantique de la valeur par paramètre est dans le source ; couramment :
 
 - `param = 0` → `trade_fee_rate`
 - `param = 1` → `protocol_fee_rate`
 - `param = 2` → `fund_fee_rate`
-- `param = 3` → `new_protocol_owner` (passer les octets de `Pubkey` en réinterprétation)
+- `param = 3` → `new_protocol_owner` (passer les octets `Pubkey` en réinterprétation)
 - `param = 4` → `new_fund_owner`
 - `param = 5` → `create_pool_fee`
 - `param = 6` → `disable_create_pool`
 
-Les modifications sont signées par l'admin et affectent **chaque pool lié à cet `AmmConfig`** lors du prochain swap. Aucune migration ; les pools lisent simplement les nouvelles valeurs.
+Les modifications sont signées par l'admin et affectent **chaque pool lié à cet `AmmConfig`** au prochain swap. Aucune migration ; les pools lisent simplement les nouvelles valeurs.
 
 ## Matrice des changements d'état
 
-| Instruction | `lp_supply` | Soldes des vaults | Champs de frais accumulés | `observation` |
-|-------------|------------|---------------|-------------------|---------------|
+| Instruction | `lp_supply` | Soldes des vaults | Champs frais accumulés | `observation` |
+|-------------|------------|-------------------|----------------------|---------------|
 | `Initialize` | + LP initial | + `init_amount_{0,1}` | 0 | init |
+| `InitializeWithPermission` | + LP initial | + `init_amount_{0,1}` | 0 | init |
 | `Deposit` | + | + les deux | — | — |
 | `Withdraw` | − | − les deux | — | — |
-| `SwapBaseInput` | — | + entrée, − sortie | + (de trade_fee) | + (si intervalle écoulé) |
-| `SwapBaseOutput` | — | + entrée, − sortie | + (de trade_fee) | + (si intervalle écoulé) |
-| `CollectProtocolFee` | — | − (par tranches protocole) | `protocol_*` → 0 | — |
-| `CollectFundFee` | — | − (par tranches fonds) | `fund_*` → 0 | — |
+| `SwapBaseInput` | — | + entrée, − sortie | + `trade_fee` réparti en protocole/fonds ; + `creator_fee` si activé | + (si intervalle écoulé) |
+| `SwapBaseOutput` | — | + entrée, − sortie | + `trade_fee` réparti en protocole/fonds ; + `creator_fee` si activé | + (si intervalle écoulé) |
+| `CollectProtocolFee` | — | − (par seaux protocole) | `protocol_*` → 0 | — |
+| `CollectFundFee` | — | − (par seaux fonds) | `fund_*` → 0 | — |
+| `CollectCreatorFee` | — | − (par seaux créateur) | `creator_*` → 0 | — |
 | `UpdatePoolStatus` | — | — | — | — |
 
-## Pour aller plus loin
+## Étapes suivantes
 
 - [`products/cpmm/code-demos`](/fr/products/cpmm/code-demos) — exemples TypeScript exécutables pour ce qui précède.
-- [`reference/error-codes`](/fr/reference/error-codes) — le tableau complet des erreurs Anchor.
-- [`products/cpmm/fees`](/fr/products/cpmm/fees) — le modèle d'accumulation des frais que `CollectProtocolFee` / `CollectFundFee` / `CollectCreatorFee` drainent.
+- [`reference/error-codes`](/fr/reference/error-codes) — la table d'erreurs Anchor complète.
+- [`products/cpmm/fees`](/fr/products/cpmm/fees) — le modèle d'accumulation de frais que drainent `CollectProtocolFee` / `CollectFundFee` / `CollectCreatorFee`.
 
 Sources :
 

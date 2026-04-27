@@ -1,6 +1,6 @@
 ---
 title: "CLMM 코드 데모"
-description: "엔드투엔드 TypeScript 예제: CLMM 풀 생성, 선택한 가격 범위에서 포지션 열기, 유동성 조정, 스왑, 수수료 및 보상 수집."
+description: "엔드-투-엔드 TypeScript 예제: CLMM 풀 생성, 선택한 가격 범위에서 포지션 열기, 유동성 조정, 스왑, 수수료 및 리워드 수집."
 ---
 
 <Info>
@@ -19,7 +19,7 @@ description: "엔드투엔드 TypeScript 예제: CLMM 풀 생성, 선택한 가�
 npm install @raydium-io/raydium-sdk-v2 @solana/web3.js @solana/spl-token bn.js decimal.js
 ```
 
-기본 초기화:
+이 페이지의 모든 데모는 [`raydium-sdk-V2-demo/src/clmm`](https://github.com/raydium-io/raydium-sdk-V2-demo/tree/master/src/clmm)의 파일을 그대로 반영합니다. GitHub 링크는 각 섹션 옆에 있습니다. 부트스트랩은 데모 리포지토리의 `config.ts.template` ([소스](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template))을 따릅니다. `disableFeatureCheck: true`는 복잡한 통합에 권장되는 설정입니다:
 
 ```ts
 import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
@@ -30,10 +30,19 @@ const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-
 const owner = Keypair.fromSecretKey(
   new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
 );
-const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
+});
+export const txVersion = TxVersion.V0;
 ```
 
 ## CLMM 풀 생성
+
+소스: [`src/clmm/createPool.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/createPool.ts)
 
 ```ts
 import { PublicKey } from "@solana/web3.js";
@@ -64,7 +73,7 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Pool:", extInfo.address.id.toBase58(), "tx:", txId);
 ```
 
-SDK 동작:
+SDK가 수행하는 작업:
 
 - 파생 전에 바이트 순서에 따라 `mint1`/`mint2`를 정렬합니다.
 - `sqrt_price_x64 = floor(sqrt(initialPrice × 10^(dB−dA)) × 2^64)`를 계산합니다.
@@ -72,6 +81,8 @@ SDK 동작:
 - `ammConfig`에 정의된 풀 생성 수수료를 지불합니다.
 
 ## 선택한 범위에서 포지션 열기
+
+소스: [`src/clmm/createPosition.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/createPosition.ts)
 
 ```ts
 import { PoolUtils, TickUtils } from "@raydium-io/raydium-sdk-v2";
@@ -84,7 +95,7 @@ const currentPrice = new Decimal(poolInfo.price);
 const lowerPrice   = currentPrice.mul(0.9);
 const upperPrice   = currentPrice.mul(1.1);
 
-// 이 풀의 tick_spacing에 유효한 틱으로 스냅.
+// 이 풀의 tick_spacing에 맞는 유효한 tick으로 스냅.
 const { tick: tickLower } = TickUtils.getPriceAndTick({
   poolInfo, price: lowerPrice, baseIn: true,
 });
@@ -124,9 +135,11 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Position opened, tx:", txId);
 ```
 
-SDK는 범위가 닿는 틱 배열을 자동으로 계산하고, 초기화되지 않은 틱 배열이 있는 경우 `InitTickArray` 명령어를 함께 번들링합니다.
+SDK는 범위가 닿는 tick 배열을 자동으로 계산하고, 초기화되지 않은 배열이 있는 경우 `InitTickArray` 명령어를 묶어서 처리합니다.
 
 ## 기존 포지션의 유동성 증가
+
+소스: [`src/clmm/increaseLiquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/increaseLiquidity.ts)
 
 ```ts
 const positionNftMint = new PublicKey("<POSITION_NFT_MINT>");
@@ -150,6 +163,8 @@ await execute({ sendAndConfirm: true });
 
 ## 유동성 감소 (동시에 수수료 수집)
 
+소스: [`src/clmm/decreaseLiquidity.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/decreaseLiquidity.ts) 및 [`src/clmm/closePosition.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/closePosition.ts)
+
 ```ts
 const { execute } = await raydium.clmm.decreaseLiquidity({
   poolInfo,
@@ -165,11 +180,13 @@ const { execute } = await raydium.clmm.decreaseLiquidity({
 await execute({ sendAndConfirm: true });
 ```
 
-**수수료만 수집**하려면 `liquidity = new BN(0)`으로 `decreaseLiquidity`를 호출하세요. 명령어의 부수 효과로 `tokens_fees_owed_{0,1}`이 정산되고 전송됩니다.
+**수수료만 수집**하려면 `liquidity = new BN(0)`으로 `decreaseLiquidity`를 호출하세요. 명령어의 부작용으로 `tokens_fees_owed_{0,1}`이 정산되고 전송됩니다.
 
-유동성과 수수료를 모두 제거한 후 포지션을 완전히 닫으려면, 마지막 `decreaseLiquidity` 호출에 `closePosition: true`를 전달하세요. SDK가 `ClosePosition`을 추가하고 NFT를 소각합니다.
+유동성과 수수료를 모두 0으로 만든 후 포지션을 완전히 닫으려면, 마지막 `decreaseLiquidity` 호출에 `closePosition: true`를 전달하세요. SDK가 `ClosePosition`을 추가하고 NFT를 소각합니다.
 
-## 보상 수집
+## 리워드 수집
+
+소스: [`src/clmm/harvestAllRewards.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/harvestAllRewards.ts)
 
 ```ts
 const { execute } = await raydium.clmm.harvestAllRewards({
@@ -182,9 +199,11 @@ const { execute } = await raydium.clmm.harvestAllRewards({
 await execute({ sendAndConfirm: true });
 ```
 
-`harvestAllRewards`는 전달된 모든 풀의 모든 포지션을 순회하며 `CollectReward`(및 필요한 `UpdateRewardInfos`) 명령어를 배치 처리하고, 필요한 경우 여러 트랜잭션으로 분할합니다.
+`harvestAllRewards`는 전달된 모든 풀의 모든 포지션을 순회하며 `CollectReward`(및 필요한 `UpdateRewardInfos`) 명령어를 일괄 처리하고, 필요시 여러 트랜잭션으로 분할합니다.
 
 ## 스왑
+
+소스: [`src/clmm/swap.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/clmm/swap.ts)
 
 ```ts
 import { PoolUtils } from "@raydium-io/raydium-sdk-v2";
@@ -217,23 +236,23 @@ const { execute } = await raydium.clmm.swap({
 await execute({ sendAndConfirm: true });
 ```
 
-`computeAmountOutFormat`은 온체인 프로그램과 동일한 로직을 사용하여 오프체인에서 틱 맵을 순회하며 다음을 반환합니다:
+`computeAmountOutFormat`은 온체인 프로그램과 동일한 로직을 사용하여 오프체인에서 tick 맵을 순회하며 다음을 반환합니다:
 
 - 예상 출력 금액,
 - 슬리피지 적용 후 최소 출력 금액,
-- 실제 스왑이 접근할 틱 배열 계정 목록 (`remainingAccounts`).
+- 실제 스왑이 닿을 tick 배열 계정 목록 (`remainingAccounts`).
 
-시뮬레이션에서 반환된 `remainingAccounts`를 항상 전달하세요: 너무 적게 전달하면 스왑이 `TickArrayNotFound`로 중간에 되돌아가고, 오래된 것을 전달하면 컴퓨팅이 낭비됩니다.
+시뮬레이션에서 반환된 `remainingAccounts`를 항상 전달하세요. 너무 적게 전달하면 스왑이 중간에 `TickArrayNotFound`로 되돌아가고, 오래된 것을 전달하면 컴퓨팅이 낭비됩니다.
 
 ## 커스터마이즈 가능한 CLMM 풀 생성
 
-`createCustomizablePool`은 풀 생성 시 동적 수수료 및 단방향 수수료 토글을 노출하는 새로운 진입점입니다. `createPool`과 동일한 형태에 세 가지가 추가됩니다:
+`createCustomizablePool`은 풀 생성 시 동적 수수료 및 단일 측 수수료 토글을 노출하는 새로운 진입점입니다. `createPool`과 동일한 구조에 세 가지 추가 항목이 있습니다:
 
 ```ts
 import { CLMM_PROGRAM_ID, CollectFeeOn } from "@raydium-io/raydium-sdk-v2";
 
 const dynamicFeeConfigs = await raydium.api.getClmmDynamicConfigs();    // GET /main/clmm-dynamic-config
-const dynamicFeeConfig  = dynamicFeeConfigs.find((c) => c.index === 0); // 캘리브레이션 티어 선택
+const dynamicFeeConfig  = dynamicFeeConfigs.find((c) => c.index === 0); // 보정 티어 선택
 
 const { execute, extInfo } = await raydium.clmm.createCustomizablePool({
   programId: CLMM_PROGRAM_ID,
@@ -245,7 +264,7 @@ const { execute, extInfo } = await raydium.clmm.createCustomizablePool({
   // 새로운 필드:
   collectFeeOn:        CollectFeeOn.Token1Only,   // 0 = FromInput, 1 = Token0Only, 2 = Token1Only
   enableDynamicFee:    true,
-  dynamicFeeConfigId:  dynamicFeeConfig?.id,      // enableDynamicFee가 false일 때는 생략
+  dynamicFeeConfigId:  dynamicFeeConfig?.id,      // enableDynamicFee가 false일 때 생략
   txVersion: TxVersion.V0,
 });
 
@@ -253,11 +272,11 @@ await execute({ sendAndConfirm: true });
 console.log("Customizable pool:", extInfo.address.id.toBase58());
 ```
 
-`createPool`은 기본 수수료, 지정가 주문 없음, 동적 수수료 없음 경로에 계속 사용할 수 있습니다. 세 가지 새로운 옵션 중 하나라도 필요하면 `createCustomizablePool`을 사용하세요. 온체인 계정 목록은 [`products/clmm/instructions`](/ko/products/clmm/instructions)를 참조하세요.
+`createPool`은 기본 수수료, 지정가 주문 없음, 동적 수수료 없음 경로에 계속 사용할 수 있습니다. 세 가지 새로운 옵션 중 하나라도 필요하다면 `createCustomizablePool`을 사용하세요. 온체인 계정 목록은 [`products/clmm/instructions`](/ko/products/clmm/instructions)를 참조하세요.
 
 ## 지정가 주문
 
-지정가 주문은 사용자 입력을 단일 틱에 주차하고, 스왑이 해당 틱을 넘을 때 FIFO 방식으로 체결됩니다. 출력은 정산 시 소유자의 ATA로 전송되며, 소유자가 온라인 상태일 필요가 없습니다.
+지정가 주문은 사용자 입력을 단일 tick에 배치하고, 스왑이 해당 tick을 지나갈 때 FIFO 방식으로 체결됩니다. 출력은 정산 시 소유자의 ATA로 전송되며, 소유자가 온라인 상태일 필요가 없습니다.
 
 ### 지정가 주문 열기
 
@@ -287,9 +306,9 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Limit order opened, tx:", txId);
 ```
 
-SDK는 `(pool, owner, tick, nonce)`에서 `LimitOrderState` PDA를 파생하고, (pool, owner)별 `LimitOrderNonce`를 증가시키며, 해당 틱의 FIFO 코호트에 주문을 삽입합니다.
+SDK는 `(pool, owner, tick, nonce)`로부터 `LimitOrderState` PDA를 파생하고, (pool, owner) 별 `LimitOrderNonce`를 증가시키며, 해당 tick의 FIFO 코호트에 주문을 삽입합니다.
 
-### 미체결 주문 증가 / 감소
+### 열린 주문 증가 / 감소
 
 ```ts
 await raydium.clmm.increaseLimitOrder({
@@ -309,7 +328,7 @@ await raydium.clmm.decreaseLimitOrder({
 }).then((b) => b.execute({ sendAndConfirm: true }));
 ```
 
-`decreaseLimitOrder`는 주문의 **미체결** 부분에서만 제거할 수 있으며, 체결된 부분은 정산까지 잠깁니다. 주문이 이미 완전히 체결된 경우 두 명령어 모두 `InvalidOrderPhase`로 되돌아갑니다.
+`decreaseLimitOrder`는 주문의 **미체결** 부분에서만 제거할 수 있으며, 체결된 부분은 정산까지 잠겨 있습니다. 주문이 이미 완전히 체결된 경우 두 명령어 모두 `InvalidOrderPhase`로 되돌아갑니다.
 
 ### 체결된 주문 정산
 
@@ -322,11 +341,11 @@ await raydium.clmm.settleLimitOrder({
 }).then((b) => b.execute({ sendAndConfirm: true }));
 ```
 
-`settleLimitOrder`는 코호트 트래커에 대해 주문의 `unfilled_ratio_x64`를 읽고, 체결된 출력을 계산하여 소유자의 ATA로 전송합니다. 소유자가 직접 호출하거나, 오프체인 운영 키퍼인 `limit_order_admin`이 소유자 대신 호출할 수 있으며 — 출력은 여전히 소유자에게 전달됩니다.
+`settleLimitOrder`는 코호트 트래커에 대한 주문의 `unfilled_ratio_x64`를 읽고, 체결된 출력을 계산하여 소유자의 ATA로 전송합니다. 소유자가 직접 호출할 수 있으며, `limit_order_admin`(오프체인 운영 키퍼)도 소유자를 대신하여 호출할 수 있습니다. 출력은 여전히 소유자에게 전달됩니다.
 
-완전히 정산된 주문을 닫아 렌트를 회수하려면 `closeLimitOrder`(단일) 또는 `closeAllLimitOrder`(배치)를 사용하세요. 여러 주문을 한 번에 정산하려면 `settleAllLimitOrder`가 v0 트랜잭션에 맞는 만큼 많은 `SettleLimitOrder` 호출을 패킹합니다.
+임대료를 회수하기 위해 완전히 정산된 주문을 닫으려면 `closeLimitOrder`(단일) 또는 `closeAllLimitOrder`(일괄)를 사용하세요. 한 번에 여러 주문을 정산하려면 `settleAllLimitOrder`가 v0 트랜잭션에 맞는 만큼 `SettleLimitOrder` 호출을 패킹합니다.
 
-### 지갑의 미체결 주문 목록 조회 (오프체인)
+### 지갑의 열린 주문 목록 조회 (오프체인)
 
 ```ts
 // API 헬퍼. api-reference/temp-api-v1 참조.
@@ -335,7 +354,7 @@ const open = await fetch(
 ).then((r) => r.json());
 ```
 
-동반 엔드포인트 `…/filled` 및 `…/closed`는 나머지 두 단계를 다룹니다. 페이지네이션은 `cursor` 기반입니다.
+동반 엔드포인트 `…/filled` 및 `…/closed`는 나머지 두 단계를 처리합니다. 페이지네이션은 `cursor` 기반입니다.
 
 ## Rust CPI 스켈레톤
 
@@ -380,7 +399,7 @@ pub struct ProxyClmmSwap<'info> {
     /// CHECK:
     pub output_vault_mint: UncheckedAccount<'info>,
     pub clmm_program: Program<'info, AmmV3>,
-    // `remaining_accounts`는 tick_array 및 bitmap_extension 계정을 전달합니다.
+    // `remaining_accounts`는 tick_array 및 bitmap_extension 계정을 담습니다.
 }
 
 pub fn proxy_swap(
@@ -417,28 +436,28 @@ pub fn proxy_swap(
 [tick_array_bitmap_extension?, tick_array_0, tick_array_1, …]
 ```
 
-스왑에 extension이 필요 없으면 생략하고, 필요한 경우 첫 번째 remaining account로 전달합니다.
+스왑에 extension이 필요 없으면 생략하고, 필요하다면 첫 번째 remaining account로 전달합니다.
 
-## 흔한 실수
+## 자주 발생하는 실수
 
-- **tick_spacing에 맞지 않는 틱 엔드포인트** → `InvalidTickIndex`. 항상 `TickUtils.getPriceAndTick`으로 스냅하세요.
-- **`SwapV2`에 틱 배열을 충분히 전달하지 않음** → `TickArrayNotFound`. `computeAmountOutFormat`으로 전체 목록을 얻으세요.
-- **bitmap extension 없이 full-range 포지션** → extension PDA가 writable이어야 합니다; SDK가 자동으로 처리합니다.
-- **`sqrt_price_x64`를 `price`로 혼동** → 여기서 2배 혼동은 특히 치명적입니다. 확실하지 않으면 SDK가 사람이 읽을 수 있는 가격으로 계산하도록 두세요.
-- **보상을 너무 자주 수집** → 수집마다 트랜잭션 하나가 소모됩니다. `harvestAllRewards`로 여러 포지션을 배치 처리하세요.
-- **mint에 렌트가 남아 있는 상태에서 NFT 소각** → `ClosePosition`은 NFT mint와 ATA도 함께 닫습니다; 별도로 닫으면 프로그램이 되돌아갑니다.
-- **간격이 맞지 않는 틱에서 지정가 주문 열기** → `InvalidTickIndex`. 항상 `TickUtils.getPriceAndTick`으로 양자화하세요.
-- **완전히 체결된 주문에 `decreaseLimitOrder` 호출** → `InvalidOrderPhase`. 대신 `settleLimitOrder`를 호출한 후 `closeLimitOrder`를 사용하세요.
-- **`enableDynamicFee: true`를 전달하면서 `dynamicFeeConfigId`를 잊음** → `CreateCustomizablePool`이 `InvalidDynamicFeeConfigParams`로 되돌아갑니다. 동적 수수료를 끄거나, `/main/clmm-dynamic-config`에서 설정을 선택하세요.
+- **tick spacing에 맞지 않는 tick 끝점** → `InvalidTickIndex`. 항상 `TickUtils.getPriceAndTick`으로 스냅하세요.
+- **`SwapV2`에 tick 배열 부족 전달** → `TickArrayNotFound`. 전체 목록을 얻으려면 `computeAmountOutFormat`을 사용하세요.
+- **bitmap extension 없이 전 범위 포지션** → extension PDA는 writable이어야 합니다. SDK가 자동으로 처리합니다.
+- **`sqrt_price_x64`를 `price`로 혼동** → 이 경우 2배 혼동이 특히 치명적입니다. 확실하지 않으면 SDK가 사람이 읽을 수 있는 가격으로 계산하도록 하세요.
+- **리워드를 너무 자주 수집** → 각 수집에 트랜잭션 비용이 발생합니다. 여러 포지션에 걸쳐 `harvestAllRewards`로 일괄 처리하세요.
+- **임대료가 mint에 여전히 남아있는 상태에서 NFT 소각** → `ClosePosition`은 NFT mint와 ATA도 함께 닫습니다. 별도로 닫지 마세요. 그렇지 않으면 프로그램이 되돌아갑니다.
+- **간격이 맞지 않는 tick에서 지정가 주문 열기** → `InvalidTickIndex`. 항상 `TickUtils.getPriceAndTick`으로 양자화하세요.
+- **완전히 체결된 주문에 `decreaseLimitOrder` 호출** → `InvalidOrderPhase`. 대신 `settleLimitOrder` 후 `closeLimitOrder`를 사용하세요.
+- **`enableDynamicFee: true` 전달 시 `dynamicFeeConfigId` 누락** → `CreateCustomizablePool` 되돌아가기 오류는 `InvalidDynamicFeeConfigParams`입니다. 동적 수수료를 끄거나 `/main/clmm-dynamic-config`에서 설정을 선택하세요.
 
 ## 다음 단계
 
 - [`sdk-api/typescript-sdk`](/ko/sdk-api/typescript-sdk) — 전체 SDK 인터페이스.
 - [`sdk-api/rest-api`](/ko/sdk-api/rest-api) — 견적 및 풀 메타데이터 엔드포인트.
-- [`user-flows/create-clmm-pool`](/ko/user-flows/create-clmm-pool) — 코드 없는 안내.
+- [`user-flows/create-clmm-pool`](/ko/user-flows/create-clmm-pool) — 코드 없는 워크스루.
 - [`integration-guides/aggregator`](/ko/integration-guides/aggregator) — 경로의 일부로 CLMM 라우팅.
 
-참고 자료:
+출처:
 
 - [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2)
 - [Raydium SDK v2 데모](https://github.com/raydium-io/raydium-sdk-V2-demo)

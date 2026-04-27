@@ -1,6 +1,6 @@
 ---
 title: "Trade API"
-description: "Raydium 服务器端 swap 交易接口：询价、构建、签名、发送。适用于希望使用 Raydium 路由而无需集成 SDK 的应用的集成模式——返回内容、与 SDK 的区别以及聚合器如何使用它。"
+description: "Raydium 服务端构建的 swap 交易接口：询价、构建、签名、发送。适用于希望使用 Raydium 路由但无需集成 SDK 的应用的集成方案——返回内容、与 SDK 的区别以及聚合器如何使用它。"
 ---
 
 <Info>
@@ -10,21 +10,21 @@ description: "Raydium 服务器端 swap 交易接口：询价、构建、签名�
 </Info>
 
 <Info>
-  **Trade API** 是部署在 `transaction-v1.raydium.io`（以及 `api-v3.raydium.io` 上的一些镜像路径）上的一组精简接口，用于对 swap 进行询价、构建一笔可签名的 Solana 交易，并在一次往返中返回结果。它与 Raydium UI 使用的接口完全相同。当你希望在不打包 TS SDK 的情况下使用 Raydium 路由时，请使用它——适用于后端服务、Blinks 处理器、Telegram 机器人、第三方应用等。
+  **Trade API** 是 `transaction-v1.raydium.io`（以及 `api-v3.raydium.io` 上的部分镜像路径）上的一组轻量级接口，可在一次往返中完成 swap 询价、构建签名就绪的 Solana 交易并返回结果。Raydium UI 也使用同一套接口。当你希望在不打包 TS SDK 的情况下使用 Raydium 路由时（后端服务、Blinks 处理器、Telegram 机器人、第三方应用），请使用它。
 </Info>
 
 ## 何时使用 Trade API vs SDK
 
-| 你的需求 | 使用 |
+| 你想要… | 使用 |
 |---|---|
-| 将 swap 集成到无法打包 npm 包的后端（如 Python 机器人、Go 服务、Rust 服务） | **Trade API** |
+| 将 swap 集成到无法打包 npm 包的后端（例如 Python 机器人、Go 服务、Rust 服务） | **Trade API** |
 | 在社交帖子中渲染 swap Blink | **Trade API** |
-| 构建对体积敏感的浏览器应用 | **Trade API** |
-| 在另一个 Solana 程序内嵌入路由逻辑（CPI） | 两者都不——使用 [`sdk-api/rust-cpi`](/zh/sdk-api/rust-cpi) |
-| 构建带有自定义路由预览、图表叠加、优先费用启发式的完整类 DEX 客户端 | **TS SDK** |
-| 无需网络往返即可进行确定性离线询价 | **TS SDK**（使用本地 pool 状态） |
+| 构建一个对包体积敏感的浏览器应用 | **Trade API** |
+| 在另一个 Solana 程序中嵌入路由逻辑（CPI） | 两者均不适用 — 请使用 [`sdk-api/rust-cpi`](/zh/sdk-api/rust-cpi) |
+| 构建具有自定义路由预览、图表叠加、优先费用启发式的完整 DEX 类客户端 | **TS SDK** |
+| 需要在无网络往返的情况下进行确定性离线询价 | **TS SDK**（使用本地池状态） |
 
-SDK 功能更丰富；Trade API 更简单。两者都封装了相同的底层 CPMM/CLMM/AMM v4 程序，因此最终的链上 swap 结果完全相同。
+SDK 功能更丰富；Trade API 更简单。两者都封装了相同的底层 CPMM/CLMM/AMM v4 程序，因此最终的链上 swap 是完全相同的。
 
 ## 三个接口
 
@@ -65,11 +65,11 @@ GET https://transaction-v1.raydium.io/compute/swap-base-in
 }
 ```
 
-`id` 字段是一个不透明的报价句柄，将传递给下一个接口。报价在约 30 秒内有效；超过后需重新询价。
+`id` 字段是一个不透明的报价句柄，需传递给下一个接口。报价在约 30 秒内有效；超过后需重新询价。
 
 ### 2. `GET /compute/swap-base-out`
 
-反向形式："我想恰好收到 N 个输出代币；请告诉我所需的输入数量。"
+反向形式："我想精确收到 N 个输出代币；请告诉我需要输入多少。"
 
 ```
 GET /compute/swap-base-out
@@ -80,11 +80,11 @@ GET /compute/swap-base-out
   &txVersion=V0
 ```
 
-响应结构与 `swap-base-in` 对称；`amount` 字段的语义互换。
+响应结构与 `swap-base-in` 对称；`amount` 字段的语义翻转。
 
 ### 3. `POST /transaction/swap-base-in` 和 `/transaction/swap-base-out`
 
-接受第 1 步的报价并返回可签名的版本化交易：
+接受第 1 步的报价并返回签名就绪的版本化交易：
 
 ```
 POST https://transaction-v1.raydium.io/transaction/swap-base-in
@@ -117,7 +117,17 @@ Content-Type: application/json
 
 如果 swap 需要前置操作（例如创建 ATA、包装 SOL），可能会返回多笔交易。请按顺序签名并发送。
 
-## 最简端到端示例（Python）
+### 处理任意一侧的原生 SOL
+
+`wrapSol` 和 `unwrapSol` 是 API 处理原生 SOL 的方式。链上池只移动 WSOL——这两个标志决定返回的交易是否在 swap 前将用户的 lamports 包装到临时 WSOL 账户，以及/或在 swap 后将 WSOL 输出解包回 lamports。
+
+- **输入为 SOL（用户希望花费原生 SOL）：** 将 `inputMint` 设置为 `So11111111111111111111111111111111111111112`（WSOL），`wrapSol: true`，并**省略** `inputAccount`。交易将创建一个临时 WSOL 账户，从用户的原生余额中注资，执行 swap，最后关闭临时账户。
+- **输出为 WSOL 但用户想要 SOL：** 将 `outputMint` 设置为 `So11111111111111111111111111111111111111112`（WSOL），`unwrapSol: true`，并**省略** `outputAccount`。交易将在 swap 结束时关闭目标 WSOL 账户，将 lamports 返还给用户的原生余额。
+- **用户希望 WSOL 输出保持为 WSOL：** 保持 `unwrapSol: false` 并将用户的 WSOL ATA 作为 `outputAccount` 传入。
+
+如果输入或输出为 WSOL 但 `wrapSol`/`unwrapSol` 为 `false`，则必须显式提供对应的 token 账户。完整表格请参见 [Transaction API → `wrapSol` 和 `unwrapSol`](/api-reference/route-api-v2/overview#wrapsol-and-unwrapsol)。
+
+## 最小端到端示例（Python）
 
 ```python
 import base64, requests
@@ -159,59 +169,59 @@ for entry in built["data"]:
     print(f"Sent: {sig}")
 ```
 
-这只有约 20 行代码。使用 TS SDK 的等效实现约 30 行，但提供更丰富的控制（自定义路由选择器、每个 pool 的计算单元预算、详细的错误元数据）。
+这大约 20 行代码。使用 TS SDK 实现等效功能约需 30 行，但能提供更丰富的控制（自定义路由选择器、每个池的 Compute Unit 预算、详细的错误元数据）。
 
-## 路由与 pool 选择
+## 路由与池选择
 
-Trade API 跨**所有** Raydium 程序（CPMM、CLMM、AMM v4）进行路由，并针对报价规模选择最优执行方案。特点如下：
+Trade API 跨**所有** Raydium 程序（CPMM、CLMM、AMM v4）进行路由，并为所报价的规模选择最佳执行方案。特点：
 
-- **支持多跳路由。** SOL→USDC 的 swap 可以通过 wSOL→JUP→USDC 路由，只要该路径更划算。
-- **不支持同程序多 pool 拆分。** 单次报价走一条路径；如需在多个 pool 间拆分规模，请在客户端处理（两次报价，两笔交易）。
-- **稳定型 vs 集中流动性。** 路由器在 CLMM 范围内流动性充足时优先使用 CLMM，对长尾交易对则回退到 CPMM。
-- **AMM v4 纳入路由。** AMM v4 pool 已纳入路由，但仅在提供优于 CPMM/CLMM 替代方案的定价时才会被选中。
+- **支持多跳。** SOL→USDC 的 swap 可以通过 wSOL→JUP→USDC 路由，如果这样更划算。
+- **不支持同程序多池拆分。** 单次报价恰好经过一条路径；如果你想将规模拆分到多个池，请在客户端操作（两次报价，两笔交易）。
+- **稳定型 vs 集中型。** 路由器优先使用 CLMM（当区间内流动性充足时），对长尾交易对回退到 CPMM。
+- **包含 AMM v4。** AMM v4 池包含在路由中，但仅在其报价优于 CPMM/CLMM 替代方案时才被选用。
 
-如需强制通过特定 pool 路由，请改用 SDK——Trade API 不提供 pool 固定参数。
+要强制通过特定池路由，请改用 SDK — Trade API 不暴露池固定参数。
 
-## Referrer 参数
+## 推荐人参数
 
-在 compute 接口后附加 `&referrer=<wallet_pubkey>` 可对 swap 收取 1% 的推荐佣金。语义详见 [`user-flows/referrals-and-blinks`](/zh/user-flows/referrals-and-blinks)。启用后：
+在 compute 接口后附加 `&referrer=<wallet_pubkey>` 即可获得 swap 的 1% 推荐返佣。语义详见 [`user-flows/referrals-and-blinks`](/zh/user-flows/referrals-and-blinks)。存在该参数时：
 
 - 报价响应中的 `referrerAmount` 是将路由给推荐人的绝对数量（以输入 mint 计）。
-- 最终交易包含一笔额外的 SPL 代币转账至推荐人的 ATA。
+- 最终交易包含一笔额外的 SPL token 转账到推荐人的 ATA。
 
 ## 优先费用
 
 构建请求中的 `computeUnitPriceMicroLamports` 用于设置返回交易的优先费用。经验法则：
 
-- `50_000`（0.00005 lamports/CU × 200k CU ≈ 0.00001 SOL）：最低档，适用于网络不拥堵时。
+- `50_000`（0.00005 lamports/CU × 200k CU ≈ 0.00001 SOL）：最低，适合网络不拥堵时。
 - `200_000`：中等拥堵。
 - `1_000_000`：严重拥堵。
 
-如需自适应调节，请先在 RPC 上调用 `getRecentPrioritizationFees` 并传入中位数。详见 [`integration-guides/priority-fee-tuning`](/zh/integration-guides/priority-fee-tuning)。
+如需自适应调整，请先在 RPC 上调用 `getRecentPrioritizationFees` 并传入中位数。参见 [`integration-guides/priority-fee-tuning`](/zh/integration-guides/priority-fee-tuning)。
 
 ## 交易版本
 
-- `"V0"` 返回带有常用账户查找表的版本化（`MessageV0`）交易。体积更小、速度更快。**推荐使用。**
+- `"V0"` 返回带有常用账户查找表的版本化（`MessageV0`）交易。体积更小，速度更快。**推荐使用。**
 - `"LEGACY"` 返回旧版交易。体积较大；仅在你的钱包/基础设施不支持 V0 时使用。
 
 ## 错误格式
 
-API 对逻辑错误返回 HTTP 200 且 `success: false`，对传输/基础设施错误返回 HTTP 4xx/5xx。
+API 对逻辑错误返回 HTTP 200 并附带 `success: false`，对传输/基础设施错误返回 HTTP 4xx/5xx。
 
 常见逻辑错误：
 
-- `"No route found"` — 在此规模下两个 mint 之间无路径。减小 `amount` 或重新考虑交易对。
-- `"Insufficient liquidity"` — 路由存在但会超过 `slippageBps`。放宽滑点。
-- `"Quote expired"` — `swapResponse` 已超过 30 秒。重新询价。
-- `"Unsupported mint"` — mint 不在 Raydium 的范围内（未上架，或位于已废弃的程序上）。
+- `"No route found"` — 在此规模下两个 mint 之间没有路径。减小 `amount` 或重新考虑交易对。
+- `"Insufficient liquidity"` — 路径存在但会超出 `slippageBps`。放宽滑点。
+- `"Quote expired"` — `swapResponse` 超过 30 秒。重新询价。
+- `"Unsupported mint"` — mint 不在 Raydium 的范围内（未上架，或在已废弃的程序上）。
 
-## 速率限制
+## 频率限制
 
-- **报价接口：** 每 IP 每分钟 120 次请求。
-- **构建接口：** 每 IP 每分钟 60 次请求（服务器端成本更高）。
-- 超出限制将返回 HTTP 429 并附带 `Retry-After` 响应头。
+- **询价接口：** 每 IP 120 次请求/分钟。
+- **构建接口：** 每 IP 60 次请求/分钟（服务端成本更高）。
+- 超出限制将返回 HTTP 429，附带 `Retry-After` 头。
 
-如需更高吞吐量，请联系 Raydium 开发者关系团队；聚合器级别的访问密钥可供申请。
+如需更高吞吐量，请联系 Raydium 开发者关系团队；聚合器级别的密钥可供申请。
 
 ## 集成方的架构模式
 
@@ -223,16 +233,16 @@ API 对逻辑错误返回 HTTP 200 且 `success: false`，对传输/基础设施
                               (stateless)                 (stateless)
 ```
 
-整个流程是无状态的——在报价调用和构建调用之间唯一需要传递的就是报价响应体本身。
+一切都是无状态的——在询价调用和构建调用之间你唯一需要传递的就是报价响应体本身。
 
 ## 下一步
 
-- [`sdk-api/typescript-sdk`](/zh/sdk-api/typescript-sdk) — 基于相同底层程序的更丰富编程接口。
-- [`sdk-api/rest-api`](/zh/sdk-api/rest-api) — 读取侧接口（pool 信息、mint 信息），补充 Trade API 的写入侧。
+- [`sdk-api/typescript-sdk`](/zh/sdk-api/typescript-sdk) — 使用相同底层程序的更丰富编程接口。
+- [`sdk-api/rest-api`](/zh/sdk-api/rest-api) — 只读接口（池信息、mint 信息），用于补充 Trade API 的写入侧。
 - [`user-flows/swap`](/zh/user-flows/swap) — 端到端 UI swap 流程。
 - [`integration-guides/aggregator`](/zh/integration-guides/aggregator) — 跨多个 DEX 路由的聚合器模式。
 
 来源：
 
 - `transaction-v1.raydium.io` 线上接口。
-- Raydium UI 网络请求抓包（相同接口调用）。
+- Raydium UI 网络请求抓包（使用相同接口）。

@@ -1,6 +1,6 @@
 ---
 title: "CPMM 수학"
-description: "상수 곱 불변식, SwapBaseInput vs SwapBaseOutput, Token-2022 전송 수수료 처리, 그리고 관찰 계정 업데이트 방식."
+description: "상수 곱 불변량, SwapBaseInput 대 SwapBaseOutput, Token-2022 전송 수수료 처리, 그리고 관찰 계정이 업데이트되는 방식."
 ---
 
 <Info>
@@ -9,53 +9,74 @@ description: "상수 곱 불변식, SwapBaseInput vs SwapBaseOutput, Token-2022 
   [영문판 보기 →](/products/cpmm/math)
 </Info>
 
-## 불변식
+## 불변량
 
-CPMM은 두 볼트에 대해 고전적인 상수 곱 불변식을 유지합니다:
+CPMM은 두 개의 볼트에 대해 고전적인 상수 곱 불변량을 유지합니다:
 
 $$
 x \cdot y = k
 $$
 
-여기서 `x`는 수령 시 Token-2022 전송 수수료를 차감한 **이후**의 vault0 잔액이며, `y`도 동일합니다. 모든 스왑은 LP에 적립되는 거래 수수료를 반영한 후 `k' ≥ k`를 만족해야 합니다(프로토콜/펀드/크리에이터 지분은 볼트에 다시 추가되지 않습니다 — 아래의 [곡선에서의 수수료](#fees-on-the-curve) 참조). 따라서 `k`는 LP가 수수료를 누적함에 따라 시간이 지남에 따라 단조 증가합니다.
+여기서 `x`는 수령 시 Token-2022 전송 수수료 **이후**의 vault0 잔액이며, `y`도 마찬가지입니다. 모든 스왑은 LP에게 귀속되는 거래 수수료를 반영한 후 `k' ≥ k`를 유지해야 합니다 (프로토콜, 펀드, 크리에이터 버킷은 `k`에 포함되지 *않습니다* — 볼트에 존재하지만 커브 관점에서는 제외됩니다. 아래 [커브의 수수료](#fees-on-the-curve) 참조). 따라서 `k`는 LP가 수수료를 축적함에 따라 단조롭게 증가합니다.
 
-LP 지분은 `k`가 아니라 풀의 준비금을 기준으로 가격이 책정됩니다:
+LP 지분은 `k`가 아니라 풀의 준비금으로 가격이 책정됩니다:
 
 $$
 \text{LP price in token0} = \frac{x}{\text{lpSupply}}, \qquad \text{LP price in token1} = \frac{y}{\text{lpSupply}}
 $$
 
-`ΔLP` LP 토큰을 소각하면 정확히 `ΔLP × x / lpSupply`의 token0과 `ΔLP × y / lpSupply`의 token1이 반환됩니다. 예치 또는 출금 시에는 곡선이나 `k`가 이동하지 않으며 — 오직 스왑만이 가격을 변경합니다.
+`ΔLP` LP 토큰을 소각하면 정확히 `ΔLP × x / lpSupply`의 token0과 `ΔLP × y / lpSupply`의 token1이 반환됩니다. 예치 또는 인출 시에는 커브나 `k`가 움직이지 않으며 — 오직 스왑만이 가격을 변경합니다.
 
-## 스왑 경로에서의 수수료 모델
+## 스왑 경로의 수수료 모델
 
-CPMM은 **스왑당 하나의 거래 수수료**를 적용합니다. 수수료는 사용자의 입력 금액에서 차감되며, *수수료 차감 후* 금액이 곡선에 입력됩니다. 거래 수수료는 이후 프로토콜, 펀드, (선택적으로) 크리에이터 지분으로 분할됩니다 — 이 지분들은 볼트 회계에서 **추출되며** `k`에 기여하지 않습니다. LP 지분만 볼트에 잔류하여 `k`를 증가시킵니다.
+CPMM은 모든 스왑에 **두 가지 독립적인 요율의 수수료**를 적용합니다:
 
-다음을 정의합니다:
+- **거래 수수료**는 입력 측에서 `AmmConfig.trade_fee_rate`로 부과됩니다. 이후 LP, 프로토콜, 펀드 지분으로 분할됩니다 (LP 지분은 볼트에 남아 `k`를 증가시키고; 프로토콜 및 펀드 지분은 볼트 회계에서 추출됩니다).
+- **크리에이터 수수료** (`enable_creator_fee == true`일 때만 활성화)는 `AmmConfig.creator_fee_rate`로 부과됩니다. `PoolState.creator_fee_on` 및 스왑 방향에 따라 **입력** 측 또는 **출력** 측에서 부과됩니다 ([`products/cpmm/fees`](/ko/products/cpmm/fees#which-side-of-the-trade-the-fees-are-taken-from) 참조). 이는 독립적인 버킷으로 — 거래 수수료의 일부가 아닙니다.
+
+다음과 같이 정의합니다:
 
 - `FEE_RATE_DENOMINATOR = 1_000_000`
-- `trade_fee_rate` — `AmmConfig`에서 가져옴, 예: `2500` = 0.25%
-- `protocol_fee_rate`, `fund_fee_rate`, `creator_fee_rate` — 모두 거래량이 아닌 거래 수수료의 `1/FEE_RATE_DENOMINATOR` 단위로 표현됨
+- `trade_fee_rate` — `AmmConfig`에서, 예: `2500` = 관련 거래량 측의 0.25%
+- `creator_fee_rate` — `AmmConfig`에서, 예: `1000` = 관련 거래량 측의 0.10%
+- `protocol_fee_rate`, `fund_fee_rate` — 거래량이 아닌 **거래 수수료**의 `1/FEE_RATE_DENOMINATOR` 단위로 표시
 
-스왑당 분할은 다음과 같습니다:
+크리에이터 수수료가 입력 측에 있을 때:
 
 ```
-trade_fee      = ceil(gross_amount * trade_fee_rate / FEE_RATE_DENOMINATOR)
+total_input_fee = ceil(amount_in * (trade_fee_rate + creator_fee_rate) / FEE_RATE_DENOMINATOR)
+creator_fee     = floor(total_input_fee * creator_fee_rate / (trade_fee_rate + creator_fee_rate))
+trade_fee       = total_input_fee - creator_fee
+amount_in_after_fees = amount_in - total_input_fee
+```
+
+크리에이터 수수료가 출력 측에 있을 때:
+
+```
+trade_fee            = ceil(amount_in * trade_fee_rate / FEE_RATE_DENOMINATOR)
+amount_in_after_fees = amount_in - trade_fee
+amount_out_curve     = curve_output(amount_in_after_fees, ...)
+creator_fee          = ceil(amount_out_curve * creator_fee_rate / FEE_RATE_DENOMINATOR)
+amount_out           = amount_out_curve - creator_fee
+```
+
+두 경우 모두 거래 수수료는 동일하게 분할됩니다:
+
+```
 protocol_fee   = floor(trade_fee * protocol_fee_rate / FEE_RATE_DENOMINATOR)
 fund_fee       = floor(trade_fee * fund_fee_rate     / FEE_RATE_DENOMINATOR)
-creator_fee    = floor(trade_fee * creator_fee_rate  / FEE_RATE_DENOMINATOR)   // 0 if disabled
-lp_fee         = trade_fee - protocol_fee - fund_fee - creator_fee
+lp_fee         = trade_fee - protocol_fee - fund_fee     // creator_fee는 여기서 차감되지 않음
 ```
 
-`protocol_fee + fund_fee + creator_fee` 부분은 볼트에 추가되지만 풀 상태에서 별도로 추적됩니다(`protocol_fees_token*`, `fund_fees_token*`, 그리고 크리에이터 수수료 카운터). 상수 곱 불변식이 `k' ≥ k`를 확인할 때, 누적되었지만 아직 수거되지 않은 수수료를 **차감한** 볼트 잔액을 사용합니다 — 따라서 LP는 `lp_fee`만 획득합니다.
+`protocol_fee + fund_fee + creator_fee` 금액은 볼트에 보관되지만 풀 상태에 별도로 추적됩니다 (`protocol_fees_token*`, `fund_fees_token*`, `creator_fees_token*`). 상수 곱 불변량이 `k' ≥ k`를 확인할 때, 세 가지 누적되었지만 아직 수집되지 않은 수수료를 **뺀** 볼트 잔액을 사용합니다 — 따라서 LP는 `lp_fee`만 획득합니다.
 
-수거 명령어는 [`products/cpmm/fees`](/ko/products/cpmm/fees)를 참조하세요.
+수집 지시사항 및 수치 예제는 [`products/cpmm/fees`](/ko/products/cpmm/fees)를 참조하세요.
 
-## SwapBaseInput (입력 확정)
+## SwapBaseInput (입력 고정)
 
 "사용자가 입력 민트의 정확히 `amount_in`을 제공하고 출력 민트의 최소 `minimum_amount_out`을 받습니다."
 
-Token-2022를 잠시 무시하면:
+잠시 Token-2022를 무시하면:
 
 ```
 amount_in_after_trade_fee = amount_in - trade_fee
@@ -70,11 +91,11 @@ $$
 
 여기서 `Δx_net = amount_in_after_trade_fee`.
 
-프로그램은 이후 볼트 회계를 업데이트하여, 프로토콜/펀드/크리에이터에 귀속되는 `trade_fee` 부분이 "누적" 버킷에 저장되고 (곡선의 다음 `x`에 포함되지 않음), LP 지분은 다음 스왑을 위해 `x`에 합산됩니다.
+그런 다음 프로그램은 `trade_fee` 중 프로토콜/펀드/크리에이터에 귀속되는 부분이 "누적" 버킷에 위치하도록 볼트 회계를 업데이트합니다 (커브의 다음 `x`에 포함되지 않음), LP 지분은 다음 스왑을 위해 `x`에 포함됩니다.
 
-### 입력 측 Token-2022
+### 입력 측의 Token-2022
 
-입력 민트에 전송 수수료 확장이 있는 경우, **민트**가 사용자 → 볼트 전송 시 수수료를 공제합니다. 따라서 볼트는 실제로 `amount_in − transfer_fee_in`을 수령합니다. CPMM 프로그램은 따라서 다음을 계산합니다:
+입력 민트에 전송 수수료 확장이 있는 경우, **민트**는 사용자 → 볼트 전송 시 수수료를 차감합니다. 따라서 볼트는 실제로 `amount_in − transfer_fee_in`을 받습니다. CPMM 프로그램은 따라서 다음을 계산합니다:
 
 ```
 amount_actually_received = amount_in − transfer_fee_in(amount_in)
@@ -82,51 +103,51 @@ trade_fee                = ceil(amount_actually_received * trade_fee_rate / FEE_
 amount_in_after_trade_fee = amount_actually_received − trade_fee
 ```
 
-그리고 `amount_in_after_trade_fee`에 대해 곡선을 실행합니다. 이것이 중요한 이유는 **곡선 가격이 사용자의 원래 금액이 아닌 볼트에 실제로 도착한 순금액을 기준으로 계산**되기 때문입니다.
+그리고 `amount_in_after_trade_fee`에 대해 커브를 실행합니다. **커브 가격은 사용자의 표면 금액이 아니라 볼트에 실제로 도달한 순 금액을 기준으로 계산**되기 때문에 중요합니다.
 
-### 출력 측 Token-2022
+### 출력 측의 Token-2022
 
-출력 민트에 전송 수수료가 있는 경우, 풀은 볼트에서 사용자에게 `amount_out`을 전송합니다. **민트**는 출금 시 수수료를 차감하므로 사용자는 `amount_out − transfer_fee_out(amount_out)`을 수령합니다. 프로그램은 평소처럼 곡선에서 `amount_out`을 계산하지만, 통합자가 견적을 표시할 때 풀의 "볼트 전송" 수치를 "사용자 수령" 수치로 변환하는 것은 통합자의 책임입니다.
+출력 민트에 전송 수수료가 있는 경우, 풀은 볼트에서 사용자에게 `amount_out`을 전송합니다. **민트**는 출금 시 수수료를 공제하므로, 사용자는 `amount_out − transfer_fee_out(amount_out)`을 받습니다. 프로그램은 평소처럼 커브에서 `amount_out`을 계산하지만, 견적을 표시할 때 풀의 "볼트 전송" 수치를 "사용자 수령" 수치로 변환하는 것은 통합자의 책임입니다.
 
 ### 슬리피지 확인
 
-`amount_out` 계산 후:
+`amount_out`을 계산한 후:
 
 ```
 require(amount_out >= minimum_amount_out, "AmountSpecifiedLessThanMinimum")
 ```
 
-출력 민트가 전송 수수료를 부과하는 경우, SDK는 `minimum_amount_out`을 설정하기 *전에* 전송 수수료를 적용하므로 슬리피지 상수는 볼트가 전송하는 금액이 아닌 사용자가 실제로 수령할 금액 기준으로 표시됩니다.
+출력 민트가 전송 수수료를 부과하는 경우, SDK는 슬리피지 상수가 볼트 전송 금액이 아닌 사용자가 실제로 받을 금액으로 표시되도록 `minimum_amount_out`을 설정하기 전에 전송 수수료를 *적용*합니다.
 
-## SwapBaseOutput (출력 확정)
+## SwapBaseOutput (출력 고정)
 
-"사용자가 출력 민트의 정확히 `amount_out`을 수령하고 최대 `maximum_amount_in`의 입력 민트를 지불할 의향이 있습니다."
+"사용자가 출력 민트의 정확히 `amount_out`을 받고 입력 민트의 최대 `maximum_amount_in`을 지불할 의향이 있습니다."
 
-`Δx_net`에 대해 곡선을 역산하면:
+`Δx_net`에 대해 커브를 역산하면:
 
 $$
 \Delta x_{\text{net}} = \left\lceil \frac{x \cdot \text{amount\_out}}{y - \text{amount\_out}} \right\rceil
 $$
 
-올림이 중요합니다 — 정수 절사 후 `k' ≥ k`를 보장합니다. 그런 다음:
+올림은 중요합니다 — 정수 잘림 이후에도 `k' ≥ k`를 보장합니다. 그런 다음:
 
 ```
-// Work backwards from the net in to the gross in.
-// fee is applied on the gross, so:
+// 순 입력에서 총 입력으로 역산합니다.
+// 수수료는 총 금액에 적용되므로:
 //   net = gross − ceil(gross * rate / D)
 //       ≈ gross * (D − rate) / D
-// inverting with ceiling in the right places:
+// 적절한 위치에 올림을 적용하여 역산:
 gross_needed = ceil(Δx_net * D / (D − trade_fee_rate))
 ```
 
-Token-2022 입력의 경우, 다음으로 래핑합니다:
+Token-2022 입력의 경우, 다음으로 감쌉니다:
 
 ```
 gross_needed_before_mint_fee
   = inflate_for_transfer_fee(gross_needed, input_mint)
 ```
 
-민트의 전송 수수료 공제 후에도 풀이 `gross_needed`를 수령할 수 있도록 사용자가 충분히 지불하게 합니다.
+민트의 전송 수수료 차감 후에도 풀이 `gross_needed`를 받을 수 있도록 사용자가 충분히 지불하게 합니다.
 
 ### 슬리피지 확인
 
@@ -134,7 +155,7 @@ gross_needed_before_mint_fee
 require(gross_needed_before_mint_fee <= maximum_amount_in, "AmountSpecifiedExceedsMaximum")
 ```
 
-## 계산 예시
+## 계산 예제
 
 Token-2022를 무시한 풀 상태:
 
@@ -142,13 +163,14 @@ Token-2022를 무시한 풀 상태:
 - `y = 2_000_000_000_000` (token1 2,000,000.000000, 소수점 6자리)
 - `AmmConfig`: `trade_fee_rate = 2500`, `protocol_fee_rate = 120_000`, `fund_fee_rate = 40_000`, `creator_fee_rate = 0`
 
-사용자: `amount_in = 1_000_000_000` (token0 1,000.000000)으로 `SwapBaseInput` 실행.
+사용자: `amount_in = 1_000_000_000` (token0 1,000.000000)으로 `SwapBaseInput`. 크리에이터 수수료는 비활성화 (`enable_creator_fee = false`).
 
 ```
 trade_fee                = ceil(1_000_000_000 * 2500 / 1_000_000)       = 2_500_000
   protocol_fee           = floor(2_500_000 * 120_000 / 1_000_000)       = 300_000
   fund_fee               = floor(2_500_000 *  40_000 / 1_000_000)       = 100_000
-  lp_fee                 = 2_500_000 − 300_000 − 100_000 − 0            = 2_100_000
+  lp_fee                 = 2_500_000 − 300_000 − 100_000                 = 2_100_000
+creator_fee              = 0                                              // 비활성화
 
 amount_in_after_trade_fee = 1_000_000_000 − 2_500_000                    = 997_500_000
 
@@ -161,8 +183,8 @@ amount_out = y − (x * y) / (x + Δx_net)
 new_vault0_raw   = x + amount_in                                        = 1_001_000_000_000
 new_vault1       = y − amount_out                                       ≈ 1_998_004_984_991
 
-// Of the 1_000_000_000 received in vault0, 400_000 is "accrued fee"
-// (protocol + fund) that the curve should exclude:
+// vault0에 수령된 1_000_000_000 중 400_000은 "누적 수수료"
+// (프로토콜 + 펀드)로 커브에서 제외됩니다:
 curve_x          = new_vault0_raw − (protocol_fees_token0 + fund_fees_token0)
                  = 1_001_000_000_000 − 400_000
                  = 1_000_999_600_000
@@ -170,11 +192,13 @@ curve_x          = new_vault0_raw − (protocol_fees_token0 + fund_fees_token0)
 k' = curve_x * new_vault1 ≈ 2.000_002_501_E24  ≥  k = 2.0E24   ✓
 ```
 
-입력 민트에 1% Token-2022 전송 수수료가 있는 경우, 볼트는 `1_000_000_000` 대신 `990_000_000` 토큰을 수령하며, 이후의 모든 계산은 해당 순금액을 사용합니다.
+같은 풀에 입력 측에서 `creator_fee_rate = 1000` (0.10%)으로 `enable_creator_fee = true`가 설정된 경우, 프로그램은 `total_input_fee = ceil(1_000_000_000 * 3500 / 1_000_000) = 3_500_000`을 부과한 다음 `creator_fee = 1_000_000`과 `trade_fee = 2_500_000`으로 분할합니다. `trade_fee`에 대한 프로토콜/펀드/LP 계산은 위 예제와 동일합니다 — 크리에이터 수수료는 독립적인 버킷으로 `creator_fees_token0`에 누적되며 프로토콜 및 펀드 버킷과 함께 `curve_x`에서 제외됩니다.
+
+입력 민트에 1% Token-2022 전송 수수료가 있는 경우, 볼트는 `1_000_000_000` 대신 `990_000_000` 토큰을 받으며, 이후의 모든 계산은 해당 순 금액을 사용합니다.
 
 ## 관찰 업데이트 규칙
 
-매 스왑마다, 프로그램은 링 버퍼에 새로운 관찰을 푸시할지 여부를 평가합니다:
+모든 스왑에서 프로그램은 링 버퍼에 새로운 관찰을 추가할지 평가합니다:
 
 ```
 let since_last = now − observations[head].block_timestamp;
@@ -195,38 +219,38 @@ if since_last >= MIN_OBSERVATION_INTERVAL {
 
 두 가지 특성:
 
-- **현물 가격이 아닌 누적 가격.** 단일 관찰은 가격이 아닙니다. 시간 `t0`부터 `t1`까지의 TWAP을 구하려면, 각 끝에 가장 가까운 관찰을 읽고 `(cumulative(t1) − cumulative(t0)) / (t1 − t0)`을 계산합니다.
-- **샘플은 속도 제한이 있습니다.** 같은 슬롯에서 연속으로 발생하는 스왑은 하나의 관찰을 공유할 수 있습니다. 스왑 직후 관찰을 읽으면 한 슬롯만큼 오래된 것처럼 보일 수 있습니다 — 이는 정상입니다.
+- **스팟 가격이 아닌 누적 가격.** 단일 관찰은 가격이 아닙니다. 시간 `t0`에서 `t1`까지의 TWAP을 구하려면, 각 끝에 가장 가까운 관찰을 읽고 `(cumulative(t1) − cumulative(t0)) / (t1 − t0)`를 계산합니다.
+- **샘플은 속도 제한됩니다.** 같은 슬롯에서 연속적인 스왑은 하나의 관찰을 공유할 수 있습니다. 스왑 직후에 관찰을 읽으면 한 슬롯만큼 오래된 것처럼 보일 수 있습니다 — 이는 정상입니다.
 
 자세한 내용은 [`products/clmm/accounts`](/ko/products/clmm/accounts)를 참조하세요.
 
-## 곡선에서의 수수료
+## 커브의 수수료
 
-이것은 미묘한 부분으로, 명확히 짚고 넘어갈 가치가 있습니다. 곡선 산술은 **순** 볼트 잔액, 즉 원시 SPL 잔액에서 누적된 프로토콜/펀드/크리에이터 수수료를 차감한 값에 대해 작동합니다. 구체적인 그림:
+이 부분은 미묘하며 주목할 가치가 있습니다. 커브 계산은 **순** 볼트 잔액을 기준으로 작동합니다 — 즉, 원시 SPL 잔액에서 누적된 프로토콜, 펀드, 크리에이터 수수료를 뺀 값입니다 (세 가지는 모두 독립적인 버킷입니다 — [`products/cpmm/fees`](/ko/products/cpmm/fees) 참조). 구체적인 그림:
 
 ```
-raw_vault_balance   = what an RPC getTokenAccountBalance returns
-accrued_fees        = protocol_fees_token{0,1} + fund_fees_token{0,1} + creator_fees
+raw_vault_balance   = RPC getTokenAccountBalance가 반환하는 값
+accrued_fees        = protocol_fees_token{0,1} + fund_fees_token{0,1} + creator_fees_token{0,1}
 curve_balance       = raw_vault_balance − accrued_fees
 invariant           = curve_balance0 * curve_balance1
 ```
 
-통합자를 위한 시사점:
+통합자를 위한 주의사항:
 
-- **원시 잔액으로 견적하지 마세요.** 먼저 누적 수수료 필드를 차감하거나, `SwapBaseInput`을 시뮬레이션으로 호출하여 반환값을 사용하세요.
-- **`CollectProtocolFee`는 볼트에서 토큰을 이동시킵니다.** 수거 후 `raw_vault_balance`는 감소하지만 `curve_balance`는 변경되지 않으며, 풀의 가격은 이동하지 않습니다. 이는 의도된 동작입니다.
+- **원시 잔액으로 견적을 내지 마세요.** 먼저 누적 수수료 필드를 빼거나, `SwapBaseInput`을 시뮬레이션으로 호출하고 반환값을 사용하세요.
+- **`CollectProtocolFee`는 볼트에서 토큰을 이동시킵니다.** 수집 후 `raw_vault_balance`는 감소하지만 `curve_balance`는 변경되지 않습니다; 풀의 가격은 움직이지 않습니다. 이는 의도적입니다.
 
-## 정밀도 및 오버플로우
+## 정밀도와 오버플로우
 
-- 모든 곡선 산술은 `x * y`의 오버플로우를 방지하기 위해 `u128` 중간값을 사용합니다.
-- 나눗셈은 0 방향으로 반올림되지만, `SwapBaseOutput`의 `Δx_net`은 올림 처리되고, 수수료 계산은 `trade_fee`에서 올림, 하위 분할에서 내림 처리됩니다. 이러한 반올림 방향은 정수 절사로 인해 불변식이 절대 감소하지 않도록 선택됩니다.
-- 극단적인 볼트 비율(수십억 : 1)을 가진 풀은 소액 거래에서 정밀도 한계에 도달할 수 있으며, 프로그램은 이 경우 `ZeroTradingTokens`를 반환합니다. [`reference/error-codes`](/ko/reference/error-codes)를 참조하세요.
+- 모든 커브 계산은 `x * y`의 오버플로우를 방지하기 위해 `u128` 중간값을 사용합니다.
+- 나눗셈은 0을 향해 반올림하지만, `SwapBaseOutput`의 `Δx_net`은 올림을 사용하며, 수수료 계산에서는 `trade_fee`에 올림을 적용하고 하위 분할에는 내림을 적용합니다. 이러한 반올림 방향은 정수 잘림으로 인해 불변량이 절대 감소하지 않도록 선택되었습니다.
+- 극단적인 볼트 비율 (수십억 : 1)을 가진 풀은 소규모 거래에서 정밀도 한계에 도달할 수 있습니다; 프로그램은 이 경우 `ZeroTradingTokens`를 반환합니다. [`reference/error-codes`](/ko/reference/error-codes)를 참조하세요.
 
 ## 다음 단계
 
-- [`products/cpmm/fees`](/ko/products/cpmm/fees) — 전체 수수료 티어 및 수거 방식.
-- [`products/cpmm/instructions`](/ko/products/cpmm/instructions) — 이 수학을 호출하는 명령어.
-- [`algorithms/constant-product`](/ko/algorithms/constant-product) — AMM v4와 CPMM에서 공유하는 `x · y = k`의 유도 및 엣지 케이스.
+- [`products/cpmm/fees`](/ko/products/cpmm/fees) — 전체 수수료 등급 및 수집 의미론.
+- [`products/cpmm/instructions`](/ko/products/cpmm/instructions) — 이 수학을 호출하는 지시사항.
+- [`algorithms/constant-product`](/ko/algorithms/constant-product) — AMM v4와 CPMM에서 공유되는 `x · y = k`의 유도 및 엣지 케이스.
 
 출처:
 

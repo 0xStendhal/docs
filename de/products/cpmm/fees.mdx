@@ -1,6 +1,6 @@
 ---
 title: "CPMM-Gebühren"
-description: "Wie CPMM eine Handelsgebühr zwischen LPs, der Protokollkasse, dem Fund-Multisig und (optional) dem Pool-Ersteller aufteilt – und wer was, wann einzieht."
+description: "Wie CPMM eine Handelsgebühr und eine separate Creator-Gebühr erhebt, die Handelsgebühr zwischen LPs, der Protokollkasse und dem Fund-Multisig aufteilt und wer was wann einzieht."
 ---
 
 <Info>
@@ -9,90 +9,130 @@ description: "Wie CPMM eine Handelsgebühr zwischen LPs, der Protokollkasse, dem
   [Englische Version ansehen →](/products/cpmm/fees)
 </Info>
 
-## Die vier Gebührenstufen
+## Zwei unabhängige Gebühren, vier Ziele
 
-Eine CPMM-Handelsgebühr wird vom Eingabebetrag des Nutzers abgezogen und auf bis zu vier Ziele aufgeteilt:
+CPMM erhebt bei jedem Swap **zwei separat bewertete Gebühren**:
 
-1. **LP-Gebühr** — verbleibt im Vault und erhöht `k`. Wird implizit durch das Verbrennen von LP-Tokens eingefordert.
-2. **Protokollgebühr** — wird in den `PoolState.protocol_fees_token*`-Zählern kumuliert; wird vom `protocol_owner`-Unterzeichner über `CollectProtocolFee` abgeführt.
-3. **Fondsgebühr** — wird in `PoolState.fund_fees_token*` kumuliert; wird vom `fund_owner`-Unterzeichner über `CollectFundFee` abgeführt.
-4. **Erstellergebühr** (optional) — wird pro Pool kumuliert; wird vom Pool-Ersteller über `CollectCreatorFee` abgeführt. Nur aktiv, wenn der Pool mit einem Erstellergebühren-Satz ungleich null initialisiert wurde.
+1. **Handelsgebühr** — wird mit `AmmConfig.trade_fee_rate` berechnet und auf drei Ziele aufgeteilt:
+   - **LP-Anteil** — verbleibt im Vault und erhöht `k`. Wird implizit durch das Verbrennen von LP-Tokens eingefordert.
+   - **Protokollanteil** — wird in `PoolState.protocol_fees_token*` angesammelt; vom `protocol_owner` via `CollectProtocolFee` abgerufen.
+   - **Fund-Anteil** — wird in `PoolState.fund_fees_token*` angesammelt; vom `fund_owner` via `CollectFundFee` abgerufen.
+2. **Creator-Gebühr** (optional, pro Pool) — wird mit `AmmConfig.creator_fee_rate` **unabhängig** von der Handelsgebühr berechnet, in `PoolState.creator_fees_token*` angesammelt, vom `pool_state.pool_creator` via `CollectCreatorFee` abgerufen. Nur aktiv, wenn der Pool mit `enable_creator_fee = true` erstellt wurde.
 
-Drei der vier (LP, Protokoll, Fond) werden durch das `AmmConfig` des Pools gesteuert. Der Erstellergebühren-Satz ist im `PoolState` selbst gespeichert und wird bei der Pool-Erstellung festgelegt.
+Die Creator-Gebühr ist **kein** Anteil der Handelsgebühr. Die beiden Raten werden addiert, wenn die Gebühr auf den Swap-Input erhoben wird, aber jede verbleibt in ihrem eigenen Bucket — die Protokoll- und Fund-Anteile werden immer nur aus `trade_fee` abgeleitet, nie aus `creator_fee`. Ein Pool mit `creator_fee_rate = 1000` (0,10%) und `trade_fee_rate = 2500` (0,25%) berechnet bei einem Creator-Fee-on-Input-Swap kombinierte 0,35% des Inputs, wovon der Creator die 0,10% behält und der Handelsgebühren-Bucket die 0,25% erhält.
 
-## Sätze und Einheiten
+Die Handelsgebührensätze (`trade_fee_rate`, `protocol_fee_rate`, `fund_fee_rate`) und die `creator_fee_rate` befinden sich alle in `AmmConfig`. Das pro-Pool-Flag `enable_creator_fee` und der `creator_fee_on`-Modus (auf welcher Seite des Trades die Creator-Gebühr erhoben wird) befinden sich in `PoolState`. Siehe [`products/cpmm/accounts`](/de/products/cpmm/accounts).
 
-Alle vier Sätze sind `u64`s in Einheiten von `1 / FEE_RATE_DENOMINATOR`, wobei `FEE_RATE_DENOMINATOR = 1_000_000`.
+## Raten und Einheiten
 
-- **`trade_fee_rate`** ist ein Bruchteil des **Handelsvolumens**. `2500` ⇒ 0,25% des Eingabebetrags des Nutzers.
-- **`protocol_fee_rate`**, **`fund_fee_rate`**, **`creator_fee_rate`** sind Bruchteile der **Handelsgebühr**, nicht des Volumens. `120_000` ⇒ 12% der Handelsgebühr.
+Alle Raten sind `u64`-Werte in Einheiten von `1 / FEE_RATE_DENOMINATOR`, wobei `FEE_RATE_DENOMINATOR = 1_000_000`.
 
-Standardparameter für `AmmConfig[index=0]` (der „Standard"-Pool mit 0,25%) im Mainnet zur Referenz:
+- **`trade_fee_rate`** ist ein Bruchteil des **Swap-Volumens**. `2500` ⇒ 0,25% der relevanten Seite (Input oder Output, abhängig von `creator_fee_on` — siehe „Auf welcher Seite des Trades die Gebühren erhoben werden" unten).
+- **`creator_fee_rate`** ist ein Bruchteil des **Swap-Volumens**, **separat** von der Handelsgebühr erhoben. `1000` ⇒ 0,10% der relevanten Seite.
+- **`protocol_fee_rate`** und **`fund_fee_rate`** sind Bruchteile der **Handelsgebühr**, nicht des Volumens. `120_000` ⇒ 12% der Handelsgebühr.
+
+Standardparameter für `AmmConfig[index=0]` (der „Standard" 0,25%-Pool) auf Mainnet als Referenz:
 
 | Feld | Wert | Effektiver Prozentsatz |
 |------|------|------------------------|
-| `trade_fee_rate` | `2500` | 0,25% des Volumens |
+| `trade_fee_rate` | `2500` | 0,25% des Volumens (Handelsgebühren-Bucket) |
 | `protocol_fee_rate` | `120000` | 12% der Handelsgebühr ≈ **0,030% des Volumens** |
 | `fund_fee_rate` | `40000` | 4% der Handelsgebühr ≈ **0,010% des Volumens** |
-| `creator_fee_rate` | `0` (Standard) | 0% |
-| → Effektive LP-Gebühr | | **0,210% des Volumens** |
+| `creator_fee_rate` | `0` (Standard) | 0% (separater Bucket) |
+| → Effektiver LP-Anteil | | **0,210% des Volumens** |
 
-Bei einem Swap von \$1.000 gegen `AmmConfig[0]`: \$2,50 Gesamthandelsgebühr, davon bleiben \$2,10 bei den LPs, \$0,30 gehen ans Protokoll, \$0,10 an den Fond, \$0 an den Ersteller.
+Bei einem \$1.000-Swap gegen `AmmConfig[0]` mit `enable_creator_fee = false`: \$2,50 Gesamthandelsgebühr, davon verbleiben \$2,10 bei LPs, \$0,30 gehen ans Protokoll, \$0,10 an den Fund. Der Creator-Bucket ist 0, da die Creator-Gebühr deaktiviert ist.
 
-Verifiziere die aktuellen Mainnet-Werte mit `GET https://api-v3.raydium.io/main/cpmm-config` — die Sätze sind admin-veränderbar und sollten aktuell abgerufen statt hartcodiert werden.
+Wenn derselbe Pool `enable_creator_fee = true` und `creator_fee_rate = 1000` (0,10%) hätte, zahlt der Nutzer zusätzlich \$1,00 in den Creator-Bucket — auf derselben Seite des Trades, die durch `creator_fee_on` konfiguriert ist — für insgesamt \$3,50 an Gebühren. Der Handelsgebühren-Bucket und seine Protokoll-/Fund-Aufteilungen bleiben unverändert.
+
+Aktuelle Mainnet-Werte können über `GET https://api-v3.raydium.io/main/cpmm-config` abgerufen werden — Raten können vom Admin geändert werden und sollten immer frisch gelesen statt hartcodiert werden.
 
 ## Die Aufteilung im Code
 
 ```rust
-// From raydium-cp-swap/programs/cp-swap/src/states/curve.rs, paraphrased:
+// Paraphrased from raydium-cp-swap/programs/cp-swap/src/curve/{calculator,fees}.rs.
+// The actual code branches on `is_creator_fee_on_input`; both branches preserve the
+// invariant that creator_fee is its own rate, never a slice of trade_fee.
 
 const FEE_RATE_DENOMINATOR_VALUE: u64 = 1_000_000;
 
 pub struct FeeBreakdown {
-    pub amount_in_after_fee: u64,
-    pub trade_fee:     u64,
-    pub protocol_fee:  u64,
-    pub fund_fee:      u64,
-    pub creator_fee:   u64,
+    pub amount_in_after_fees: u64,    // input minus all fees taken on the input side
+    pub amount_out_after_fees: u64,   // output minus any creator fee taken on the output side
+    pub trade_fee:    u64,            // → split into LP / protocol / fund buckets below
+    pub protocol_fee: u64,            // share of trade_fee
+    pub fund_fee:     u64,            // share of trade_fee
+    pub creator_fee:  u64,            // independent bucket (input or output side)
 }
 
-fn take_fee(
-    amount: u64,
+fn take_fees_on_input(
+    amount_in: u64,
     trade_rate: u64,
+    creator_rate: u64,
     protocol_rate: u64,
     fund_rate: u64,
-    creator_rate: u64,
-) -> FeeBreakdown {
-    let trade_fee =
-        ((amount as u128) * (trade_rate as u128))
-            .div_ceil(FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+) -> (u64 /* trade_fee */, u64 /* creator_fee */, u64 /* amount_in_after_fees */) {
+    // The two rates are added so we round once on the combined fee, then split
+    // proportionally — this is purely a rounding/efficiency trick. The split
+    // honours the rates exactly: creator_fee/trade_fee == creator_rate/trade_rate.
+    let total_fee = ((amount_in as u128) * ((trade_rate + creator_rate) as u128))
+        .div_ceil(FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
 
+    let creator_fee = ((total_fee as u128) * (creator_rate as u128)
+                       / ((trade_rate + creator_rate) as u128)) as u64;
+    let trade_fee   = total_fee - creator_fee;
+
+    (trade_fee, creator_fee, amount_in - total_fee)
+}
+
+fn take_creator_fee_on_output(amount_out_swapped: u64, creator_rate: u64) -> (u64, u64) {
+    // When creator_fee_on routes the creator fee to the output side,
+    // trade_fee is taken on input as a single rate, and creator_fee
+    // is computed against the curve output.
+    let creator_fee = ((amount_out_swapped as u128) * (creator_rate as u128))
+        .div_ceil(FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
+    (amount_out_swapped - creator_fee, creator_fee)
+}
+
+fn split_trade_fee(
+    trade_fee: u64,
+    protocol_rate: u64,
+    fund_rate: u64,
+) -> (u64 /* protocol_fee */, u64 /* fund_fee */) {
     let protocol_fee = (trade_fee as u128 * protocol_rate as u128
                         / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
     let fund_fee     = (trade_fee as u128 * fund_rate as u128
                         / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
-    let creator_fee  = (trade_fee as u128 * creator_rate as u128
-                        / FEE_RATE_DENOMINATOR_VALUE as u128) as u64;
-
-    FeeBreakdown {
-        amount_in_after_fee: amount - trade_fee,
-        trade_fee,
-        protocol_fee,
-        fund_fee,
-        creator_fee,
-    }
+    (protocol_fee, fund_fee)
 }
 ```
 
-Hinweis:
+Hinweise:
 
-- `trade_fee` rundet **auf**, damit der Pool nie zu wenig berechnet.
-- Die Unteraufteilungen runden **ab**, damit ihre Summe die Handelsgebühr nie übersteigt (der Rest geht an den LP-Anteil).
-- `lp_fee = trade_fee − protocol_fee − fund_fee − creator_fee` ist implizit — es ist der Teil der Handelsgebühr, der in der Kurve verbleibt.
+- Die Gesamtgebühr auf den Input wird **aufgerundet**, damit der Pool nie zu wenig berechnet.
+- Die Unteraufteilungen von `trade_fee` (Protokoll, Fund) werden **abgerundet**, damit ihre Summe `trade_fee` nie übersteigt; der Rest ist der LP-Anteil.
+- `lp_share = trade_fee − protocol_fee − fund_fee` (`creator_fee` wird hier **nicht** subtrahiert, da es ein eigener Bucket ist).
+- Die Creator-Gebühr wird je nach `PoolState.creator_fee_on` vom Input oder Output abgezogen (siehe nächster Abschnitt). Die Rate ist in beiden Fällen unverändert.
 
-## Wie „kumulierte" Gebühren mit der Kurve interagieren
+## Auf welcher Seite des Trades die Gebühren erhoben werden
 
-Ein wichtiger Aspekt: **Die Protokoll-, Fond- und Erstelleranteile der Handelsgebühr verbleiben physisch im Vault**, bis die jeweilige `Collect*`-Instruktion aufgerufen wird. Sie werden jedoch aus der Sicht der Kurve auf den Vault-Saldo ausgeschlossen.
+CPMM hat eine pro-Pool-Einstellung `creator_fee_on` (`BothToken` / `OnlyToken0` / `OnlyToken1`), die bestimmt, ob die Creator-Gebühr von der **Input**-Seite oder der **Output**-Seite eines gegebenen Swaps erhoben wird. Der Laufzeit-Helfer `is_creator_fee_on_input(direction)` reduziert das pro Swap auf einen Boolean:
+
+| `creator_fee_on` | Swap `0 → 1` | Swap `1 → 0` |
+|------------------|--------------|--------------|
+| `BothToken` (`0`) | Input-Seite | Input-Seite |
+| `OnlyToken0` (`1`) | Input-Seite | Output-Seite |
+| `OnlyToken1` (`2`) | Output-Seite | Input-Seite |
+
+Wenn die Creator-Gebühr auf der **Input**-Seite liegt, werden sowohl die Handelsgebühr als auch die Creator-Gebühr von `amount_in` abgezogen, bevor die Kurve ausgeführt wird. Kursberechnung: kombinierte `trade_rate + creator_rate` vom Input abziehen.
+
+Wenn die Creator-Gebühr auf der **Output**-Seite liegt, wird nur die Handelsgebühr von `amount_in` abgezogen; die Kurve erzeugt einen Ausgabewert ohne Creator-Gebühr, dann wird die Creator-Gebühr von diesem Output abgezogen. Kursberechnung: `trade_rate` vom Input abziehen; `creator_rate` vom Output abziehen.
+
+Die Handelsgebühr selbst wird immer auf der Input-Seite erhoben (das Standard-Uniswap-V2-Muster). Nur die Creator-Gebühr kann auf der Output-Seite landen.
+
+## Wie „angesammelte" Gebühren mit der Kurve interagieren
+
+Ein wichtiger Aspekt: **Die Protokoll-, Fund- und Creator-Gebühren verbleiben physisch im Vault**, bis die jeweilige `Collect*`-Anweisung aufgerufen wird. Sie sind jedoch von der Sicht der Kurve auf den Vault-Saldo ausgeschlossen.
 
 Ein konkretes Bild nach einem Swap:
 
@@ -106,63 +146,64 @@ curve_x = raw_vault_0_balance − (protocol_fees_token0
                                   + creator_fees_token0)
 ```
 
-Das Programm verwendet `curve_x` (und das analoge `curve_y`) bei der Durchsetzung von `k' ≥ k`. So erreichen die Nicht-LP-Gebühren ihre Ziele, **ohne** den LP-Anteil des Pools aufzublähen.
+Das Programm verwendet `curve_x` (und das analoge `curve_y`) bei der Durchsetzung von `k' ≥ k`. So erreichen die Nicht-LP-Gebühren ihre Ziele, **ohne** den LP-Anteil des Pools zu erhöhen.
 
-Konsequenzen, die du beim Design berücksichtigen solltest:
+Konsequenzen, die du bei deinem Design berücksichtigen solltest:
 
-- **Quotierung anhand roher Salden ist falsch.** Wenn du einen Quoter auf Basis von `getTokenAccountBalance` aufbaust, wirst du den Preis, den der Pool akzeptiert, systematisch überschätzen. Ziehe stets kumulierte Gebühren ab oder simuliere über `SwapBaseInput` / die API.
-- **`CollectProtocolFee` verschiebt den Preis nicht.** Es verschiebt Tokens aus dem Vault *und* setzt die `protocol_fees_token*`-Zähler auf null, sodass `curve_x` und `curve_y` unverändert bleiben.
-- **LP-Gebühren werden nicht in einem Zähler kumuliert.** Sie sind implizit im Vault-Saldo enthalten. Der Anspruch des LPs auf kumulierte LP-Gebühren wird durch das Verbrennen von LP-Tokens (d.h. über `Withdraw`) ausgeübt — es gibt kein `CollectLpFee`.
+- **Kursberechnung auf Basis roher Salden ist falsch.** Wenn du einen Quoter auf Basis von `getTokenAccountBalance` aufbaust, wirst du den Preis, den der Pool gewähren wird, systematisch überschätzen. Subtrahiere immer angesammelte Gebühren oder simuliere via `SwapBaseInput` / der API.
+- **`CollectProtocolFee` bewegt den Preis nicht.** Es bewegt Token aus dem Vault *und* setzt die `protocol_fees_token*`-Zähler zurück, sodass `curve_x` und `curve_y` unverändert bleiben.
+- **LP-Gebühren werden nicht in einem Zähler angesammelt.** Sie sind implizit im Vault-Saldo enthalten. Der Anspruch des LPs auf angesammelte LP-Gebühren wird durch das Verbrennen von LP-Tokens (d.h. via `Withdraw`) geltend gemacht — es gibt kein `CollectLpFee`.
 
 ## Interaktion mit Token-2022-Transfergebühren
 
-Token-2022-Transfergebühren werden durch den **Mint** angewendet, nicht durch CPMM. Sie wirken auf jede Token-Übertragung — Swap, Einzahlung, Auszahlung und die `Collect*`-Abführungen. Die Handelsgebühren-Mathematik von CPMM wird gegen den Betrag berechnet, der **tatsächlich im Vault ankam**, d.h. nach Abzug der Transfergebühr des Eingabe-Mints (falls vorhanden).
+Token-2022-Transfergebühren werden vom **Mint** angewendet, nicht von CPMM. Sie wirken auf jede Token-Übertragung — Swap, Einzahlung, Auszahlung und die `Collect*`-Abrufe. Die Handelsgebühren-Mathematik von CPMM wird gegen den Betrag berechnet, der **tatsächlich im Vault angekommen ist**, d.h. nach Abzug der Transfergebühr des Input-Mints (falls vorhanden).
 
-Im schlimmsten Fall zahlt ein Nutzer bei einem eingabe-exakten Swap drei verschiedene Abgaben:
+Im schlimmsten Fall zahlt ein Nutzer bei einem Input-genauen Swap drei separate Abgaben:
 
-1. Die Transfergebühr des Eingabe-Mints auf `amount_in` (an die Gebührenautorität des Mints).
-2. Die `trade_fee` des Pools auf den Restbetrag (aufgeteilt wie oben).
-3. Die Transfergebühr des Ausgabe-Mints auf `amount_out` (an die Gebührenautorität des Mints).
+1. Die Transfergebühr des Input-Mints auf `amount_in` (an die Gebührenautorität des Mints).
+2. Die `trade_fee` des Pools auf den Rest (aufgeteilt wie oben).
+3. Die Transfergebühr des Output-Mints auf `amount_out` (an die Gebührenautorität des Mints).
 
-Der Quoter des SDK berücksichtigt alle drei, sodass `minimum_amount_out` in dem denominiert ist, was der Nutzer tatsächlich erhält. Wenn du deinen eigenen Quoter schreibst, spiegele dieses Verhalten wider, sonst sind deine Slippage-Prüfungen systematisch zu großzügig.
+Der Quoter des SDKs berücksichtigt alle drei, sodass `minimum_amount_out` in dem denominiert ist, was der Nutzer tatsächlich erhält. Wenn du deinen eigenen Quoter schreibst, spiegele dieses Verhalten wider, sonst sind deine Slippage-Prüfungen systematisch zu großzügig.
 
 Siehe [`algorithms/token-2022-transfer-fees`](/de/algorithms/token-2022-transfer-fees) für die detaillierte Herleitung.
 
-## Erstellergebühr
+## Creator-Gebühr
 
-Die Erstellergebühr ist optional und pro Pool, nicht pro Gebührenstufe:
+Die Creator-Gebühr ist optional und pro Pool. Die **Rate** befindet sich in `AmmConfig.creator_fee_rate`; das **Enable-Flag** und die **Seite** (`creator_fee_on`) befinden sich in `PoolState`:
 
-- **Aktiviert bei `Initialize`** über ein Flag in den Instruktionsdaten. Der Satz wird direkt im `PoolState` gesetzt.
-- **Begrenzt** durch die admin-gesteuerte Obergrenze im CPMM-Programm (zum Zeitpunkt des Schreibens liegt die Obergrenze bei 10% der Handelsgebühr, d.h. `creator_fee_rate ≤ 100_000`; vor dem Setzen gegen den Programmquellcode prüfen).
-- **Abgeführt über `CollectCreatorFee`**, unterzeichnet von `PoolState.pool_creator`.
-- **Deaktivierung nach der Erstellung wird nicht unterstützt.** Wenn ein Ersteller seine Gebühr aufgeben möchte, muss er sie dauerhaft auf null lassen; das Wechseln des Unterzeichners erfordert eine Admin-Migration.
+- **Bei Pool-Erstellung aktiviert.** `Initialize` setzt `enable_creator_fee = false` standardmäßig; Pools, die via `InitializeWithPermission` erstellt wurden (verwendet von LaunchLab-Graduierungen und anderen zugangsbeschränkten Pfaden), können `enable_creator_fee = true` übergeben und `creator_fee_on` wählen.
+- **Rate wird mit der Gebührenstufe geteilt.** Die Rate selbst ist `AmmConfig.creator_fee_rate`, derselbe Wert für jeden Pool, der an diese Konfiguration gebunden ist. Jeder Pool entscheidet dann, ob er sie erheben möchte (`enable_creator_fee`) und auf welcher Seite des Swaps er sie erhebt (`creator_fee_on`). Wenn `enable_creator_fee = false`, ist die effektive Creator-Gebührenrate des Pools unabhängig vom Konfigurationswert null (siehe `PoolState::adjust_creator_fee_rate` im Quellcode).
+- **Unabhängig von der Handelsgebühr.** Die Creator-Gebühr reduziert niemals die LP-/Protokoll-/Fund-Anteile — sie ist eine eigene Rate, wird separat angewendet und in eigenen Zählern angesammelt.
+- **Abgerufen via `CollectCreatorFee`**, signiert von `PoolState.pool_creator`.
+- **Kann nach der Erstellung nicht erneut aktiviert oder umgeleitet werden.** Ein Pool, der mit `enable_creator_fee = false` initialisiert wurde, wird niemals eine Creator-Gebühr erheben; einer, der mit einem bestimmten `creator_fee_on` initialisiert wurde, kann die Seite nicht wechseln.
 
-Erstellergebühren sind der Mechanismus hinter Raydiums „Burn & Earn"-Muster: LP-Tokens werden unter dem [LP Lock](/de/reference/program-addresses)-Programm gesperrt, sodass der Ersteller keine Liquidität abheben kann, aber weiterhin `CollectCreatorFee` unbegrenzt einfordern kann.
+Creator-Gebühren sind der Mechanismus hinter Raydiums „Burn & Earn"-Muster: LP-Tokens werden unter dem [LP Lock](/de/reference/program-addresses)-Programm gesperrt, sodass der Creator keine Liquidität abheben kann, aber weiterhin `CollectCreatorFee` unbegrenzt beanspruchen kann.
 
-## Betriebsablauf der Einziehung
+## Operativer Ablauf der Einziehung
 
-| Unterzeichner | Instruktion | Zurückgesetzte Quellzähler | Typischer Rhythmus |
-|---------------|-------------|----------------------------|--------------------|
+| Unterzeichner | Anweisung | Zurückgesetzte Quell-Zähler | Typischer Rhythmus |
+|---------------|-----------|-----------------------------|--------------------|
 | `amm_config.protocol_owner` | `CollectProtocolFee` | `protocol_fees_token{0,1}` | Wöchentlich oder programmatisch |
 | `amm_config.fund_owner` | `CollectFundFee` | `fund_fees_token{0,1}` | Wöchentlich oder programmatisch |
-| `pool_state.pool_creator` | `CollectCreatorFee` | Ersteller-Zähler | Jederzeit |
+| `pool_state.pool_creator` | `CollectCreatorFee` | `creator_fees_token{0,1}` | Jederzeit |
 
-Protokoll- und Fond-Eigentümer sind das Raydium-Multisig im Mainnet; siehe [`security/admin-and-multisig`](/de/security/admin-and-multisig). Der Ersteller-Unterzeichner ist das Konto, das `Initialize` ausgeführt hat.
+Protokoll- und Fund-Eigentümer sind das Raydium-Multisig auf Mainnet; siehe [`security/admin-and-multisig`](/de/security/admin-and-multisig). Der Creator-Unterzeichner ist das Konto, das `Initialize` ausgeführt hat.
 
 ## Eine Gebührenstufe ändern
 
-Gebührensätze können vom Admin über `UpdateAmmConfig` geändert werden (siehe [`products/cpmm/instructions`](/de/products/cpmm/instructions)). Änderungen treten beim **nächsten Swap** für jeden Pool in Kraft, der an dieses `AmmConfig` gebunden ist — es gibt keine Migration, da Pools die Konfiguration bei jedem Swap neu laden.
+Gebührensätze können vom Admin via `UpdateAmmConfig` geändert werden (siehe [`products/cpmm/instructions`](/de/products/cpmm/instructions)). Änderungen treten beim **nächsten Swap** für jeden Pool in Kraft, der an diesen `AmmConfig` gebunden ist — es gibt keine Migration, da Pools die Konfiguration bei jedem Swap neu laden.
 
 Was der Admin nicht kann:
 
 - Einen Pool von einem `AmmConfig` zu einem anderen verschieben.
-- Bereits kumulierte Gebühren rückwirkend neu berechnen.
-- Gebühren ohne den `protocol_owner`- / `fund_owner`-Unterzeichner einziehen.
+- Bereits angesammelte Gebühren rückwirkend neu berechnen.
+- Gebühren ohne den `protocol_owner` / `fund_owner`-Unterzeichner einziehen.
 
-## Gebühren eines laufenden Pools auslesen
+## Gebühren aus einem laufenden Pool auslesen
 
 ```ts
-// Off-chain: current accrued fees
+// Off-chain: current accrued fees in each bucket
 const pool = await connection.getAccountInfo(poolStatePda);
 const decoded = PoolState.decode(pool.data);
 console.log(
@@ -175,32 +216,47 @@ console.log(
   decoded.fundFeesToken0.toString(),
   decoded.fundFeesToken1.toString(),
 );
+console.log(
+  "Creator accrued:",
+  decoded.creatorFeesToken0.toString(),
+  decoded.creatorFeesToken1.toString(),
+);
 
-// Off-chain: effective rates today
+// Off-chain: effective rates today.
+// trade_fee_rate, creator_fee_rate are fractions of volume (denominator 1e6).
+// protocol_fee_rate, fund_fee_rate are fractions of the *trade fee* (same denominator).
 const config = await fetch("https://api-v3.raydium.io/main/cpmm-config")
   .then((r) => r.json());
 const tier = config.data.find((t) => t.index === decoded.ammConfigIndex);
+
+const tradeFeeOfVolume   = tier.tradeFeeRate / 1_000_000;
+const protocolOfTradeFee = tier.protocolFeeRate / 1_000_000;
+const fundOfTradeFee     = tier.fundFeeRate / 1_000_000;
+const lpOfTradeFee       = 1 - protocolOfTradeFee - fundOfTradeFee;
+
+console.log("LP fee effective:",       (tradeFeeOfVolume * lpOfTradeFee * 100).toFixed(4), "%");
+console.log("Protocol fee effective:", (tradeFeeOfVolume * protocolOfTradeFee * 100).toFixed(4), "%");
+console.log("Fund fee effective:",     (tradeFeeOfVolume * fundOfTradeFee * 100).toFixed(4), "%");
 console.log(
-  "LP effective:",
-  (tier.tradeFeeRate - tier.protocolFeeRate - tier.fundFeeRate) /
-    1_000_000 *
-    100,
-  "%",
+  "Creator fee effective:",
+  decoded.enableCreatorFee
+    ? ((tier.creatorFeeRate / 1_000_000) * 100).toFixed(4) + " %"
+    : "0 % (disabled on this pool)",
 );
 ```
 
 ## Vergleich mit CLMM und AMM v4
 
-Siehe [`reference/fee-comparison`](/de/reference/fee-comparison) für eine seitenweise Vergleichsmatrix. Zusammenfassung:
+Siehe [`reference/fee-comparison`](/de/reference/fee-comparison) für eine Side-by-Side-Matrix. Zusammenfassung:
 
-- **AMM v4** verwendet eine feste Handelsgebühr von 0,25% mit einer anderen LP/Protokoll-Aufteilung und keiner Fondsgebühr.
-- **CLMM**-Gebühren sind pro Tick-Spacing-Stufe, werden pro Position (nicht pro Pool) kumuliert und über `DecreaseLiquidity` oder `CollectFees` eingefordert.
+- **AMM v4** verwendet eine feste 0,25%-Handelsgebühr mit einer anderen LP-/Protokoll-Aufteilung und keiner Fund-Gebühr.
+- **CLMM**-Gebühren sind pro Tick-Spacing-Stufe, werden pro Position (nicht pro Pool) angesammelt und via `DecreaseLiquidity` oder `CollectFees` beansprucht.
 
-## Nächste Schritte
+## Wie es weitergeht
 
 - [`products/cpmm/math`](/de/products/cpmm/math) — wo der Handelsgebührenabzug in die Kurve einfließt.
-- [`products/cpmm/instructions`](/de/products/cpmm/instructions) — die `Collect*`-Instruktions-Kontolisten.
-- [`algorithms/token-2022-transfer-fees`](/de/algorithms/token-2022-transfer-fees) — wie man eine Pool-Handelsgebühr mit einer Mint-Transfergebühr korrekt kombiniert.
+- [`products/cpmm/instructions`](/de/products/cpmm/instructions) — die `Collect*`-Anweisungs-Kontolisten.
+- [`algorithms/token-2022-transfer-fees`](/de/algorithms/token-2022-transfer-fees) — wie eine Pool-Handelsgebühr korrekt mit einer Mint-Transfergebühr kombiniert wird.
 
 Quellen:
 

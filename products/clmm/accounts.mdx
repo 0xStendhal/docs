@@ -1,6 +1,6 @@
 ---
 title: "CLMM accounts"
-description: "Every account a CLMM pool touches: PoolState, AmmConfig, TickArrayState, TickArrayBitmapExtension, PersonalPositionState, ProtocolPositionState, and Observation."
+description: "Every account a CLMM pool touches: PoolState, AmmConfig, TickArrayState, TickArrayBitmapExtension, PersonalPositionState, and Observation."
 ---
 
 <Info>
@@ -18,7 +18,6 @@ A live CLMM pool is described by the following account families. All are owned b
 | `TickArrayState` | A block of `TICK_ARRAY_SIZE` adjacent ticks. Only initialized on demand. | 0 ≤ N ≤ range |
 | `TickArrayBitmapExtension` | Overflow bitmap tracking which tick arrays exist past the inline bitmap in `PoolState`. | 0 or 1 |
 | `PersonalPositionState` | One per LP position. Stores the range, liquidity, and last-seen fee/reward growth. Authority = NFT owner. | 1 per position |
-| `ProtocolPositionState` | One per `(pool, tick_lower, tick_upper)` combination. Aggregates all personal positions with the same range. | 1 per unique range |
 | Position NFT mint | Mint with supply 1, associated with `PersonalPositionState`. Transferring transfers the position. | 1 per position |
 | `ObservationState` | Ring buffer of price observations for the TWAP. | 1 |
 | `token_0_vault`, `token_1_vault` | Token accounts holding the pool's balances. Owned by pool authority. | 2 |
@@ -61,7 +60,7 @@ pub struct PoolState {
     pub protocol_fees_token_0: u64,
     pub protocol_fees_token_1: u64,
 
-    // Reserved (formerly cumulative swap-volume counters; deprecated).
+    // Reserved padding for future upgrades.
     pub padding5: [u128; 4],
 
     // Status bitmask. Bits 0-5: open-position, decrease-liquidity,
@@ -82,7 +81,7 @@ pub struct PoolState {
     // Inline bitmap tracking initialized tick-arrays in the primary range.
     pub tick_array_bitmap: [u64; 16],
 
-    // Reserved (formerly lifetime fee counters; deprecated).
+    // Reserved padding for future upgrades.
     pub padding6: [u64; 4],
 
     pub fund_fees_token_0: u64,
@@ -100,8 +99,6 @@ pub struct PoolState {
     pub padding2: [u64; 32],
 }
 ```
-
-The 2025 release wiped four formerly-informational counter blocks and reused their bytes. **Indexers that read `swap_in_amount_token_0` / `swap_out_amount_token_0` / `swap_in_amount_token_1` / `swap_out_amount_token_1` and the lifetime `total_fees_*` counters must migrate** — those bytes are now `padding5` and `padding6`. Volume and lifetime-fee data should be reconstructed off-chain from `SwapEvent` and `CollectFeeEvent`.
 
 Fields you will actually touch:
 
@@ -186,14 +183,12 @@ The four limit-order fields are zero on any tick that has never been used for a 
 - `part_filled_orders_remaining` tracks the previous cohort that is currently being filled by ongoing swaps.
 - `unfilled_ratio_x64` is a Q64.64 multiplier carried on the cohort: when a swap fills X% of the cohort, the ratio is multiplied by `(1 − X)`. Each open order stores its own `(order_phase, unfilled_ratio_x64)` snapshot at open time, so settle math reduces to comparing snapshots.
 
-A tick that holds open limit orders **cannot** have its tick-array closed — the close path checks `orders_amount + part_filled_orders_remaining == 0`.
-
 Rules:
 
 - A position endpoint tick *t* must satisfy `t % tick_spacing == 0`. The program rejects off-spacing positions.
 - The tick's **array** is located at `floor(t / (TICK_ARRAY_SIZE * tick_spacing)) * (TICK_ARRAY_SIZE * tick_spacing)`.
 - A tick array is initialized lazily: the first position or swap that touches an uninitialized array creates it, paying the rent.
-- A tick array is **closeable** only when `initialized_tick_count == 0` — i.e., no tick in it is referenced. The SDK surfaces this as `ClosePosition` indirectly via cleanup helpers.
+- A tick array is **never closed** by the program. Once allocated it persists for the life of the pool, even after every tick inside it returns to `liquidity_gross == 0`. Subsequent positions and swaps reuse the existing account at no extra rent. There is no `ClosePosition`-driven cleanup path for tick arrays.
 
 ### `TickArrayBitmapExtension`
 
@@ -249,29 +244,13 @@ pub struct PositionRewardInfo {
 }
 ```
 
-### `ProtocolPositionState`
+### `ProtocolPositionState` (deprecated)
 
-One per `(pool, tick_lower, tick_upper)`. Multiple personal positions with the same range share it; it is what the tick map actually references for aggregate liquidity bookkeeping.
+<Note>
+  Older CLMM releases stored aggregate per-`(pool, tick_lower, tick_upper)` bookkeeping in a `ProtocolPositionState` PDA. **Newer releases no longer create or read this account.** The slot still appears on the `OpenPosition` / `IncreaseLiquidity` / `DecreaseLiquidity` account lists as an `UncheckedAccount` for ABI compatibility, but the program does not write to it. Existing accounts on-chain are vestigial; the admin can call `CloseProtocolPosition` to reclaim rent for them.
 
-```rust
-pub struct ProtocolPositionState {
-    pub bump: u8,
-    pub pool_id: Pubkey,
-    pub tick_lower_index: i32,
-    pub tick_upper_index: i32,
-    pub liquidity: u128,                  // sum of all personal position Ls in this range
-
-    pub fee_growth_inside_0_last_x64: u128,
-    pub fee_growth_inside_1_last_x64: u128,
-    pub token_fees_owed_0: u64,
-    pub token_fees_owed_1: u64,
-
-    pub reward_growth_inside: [u128; 3],
-    pub padding: [u64; 7],
-}
-```
-
-Why two layers? The pool-level math operates on **ranges**, not on individual positions. The protocol position is what ticks reference. Each personal position is then a fractional claim against its protocol position, settled at collect time.
+  Aggregate range bookkeeping is now derived directly from the two endpoint ticks (`liquidity_gross`, `liquidity_net`, and the per-tick `fee_growth_outside_*` / `reward_growths_outside_x64`) in `TickArrayState`. The fee-growth-inside formula `fee_growth_inside = global − outside_lower − outside_upper` continues to work without an aggregate position account.
+</Note>
 
 ## Observation
 
@@ -473,24 +452,12 @@ export function deriveLimitOrder(
   return pda;
 }
 
-export function derivePositionAccounts(
-  nftMint: PublicKey,
-  pool: PublicKey,
-  tickLower: number,
-  tickUpper: number,
-) {
+export function derivePersonalPosition(nftMint: PublicKey) {
   const [personalPosition] = PublicKey.findProgramAddressSync(
     [Buffer.from("position"), nftMint.toBuffer()],
     CLMM_PROGRAM_ID,
   );
-  const [protocolPosition] = PublicKey.findProgramAddressSync(
-    [Buffer.from("position"),
-     pool.toBuffer(),
-     i32ToBytes(tickLower),
-     i32ToBytes(tickUpper)],
-    CLMM_PROGRAM_ID,
-  );
-  return { personalPosition, protocolPosition };
+  return personalPosition;
 }
 ```
 
@@ -501,9 +468,9 @@ The exact seed strings should always be double-checked against the on-chain IDL 
 | Event | Accounts created | Accounts destroyed |
 |-------|------------------|---------------------|
 | `CreatePool` | `poolState`, `observation`, `token_0_vault`, `token_1_vault` | — |
-| `OpenPosition[WithToken22Nft]` | NFT mint + ATA, `personalPosition`, (often) `protocolPosition`, possibly new `tickArrayState`(s), `tickArrayBitmapExtension` if not yet existing | — |
+| `OpenPosition[WithToken22Nft]` | NFT mint + ATA, `personalPosition`, possibly new `tickArrayState`(s), `tickArrayBitmapExtension` if not yet existing | — |
 | `IncreaseLiquidity` | Possibly new `tickArrayState`(s) | — |
-| `DecreaseLiquidity` | — | Possibly closes tick entries (but not the array) |
+| `DecreaseLiquidity` | — | Possibly clears tick entries (but the `tickArrayState` itself is not closed) |
 | `ClosePosition` | — | NFT mint, `personalPosition` |
 | `SwapV2` | Possibly new `tickArrayState` | — |
 | `OpenLimitOrder` | `limitOrderState`, possibly `limitOrderNonce` (init-if-needed), possibly new `tickArrayState` | — |
@@ -515,8 +482,9 @@ The exact seed strings should always be double-checked against the on-chain IDL 
 | `CreateCustomizablePool` | `poolState`, `observation`, vaults — same as `CreatePool`. Snapshots `dynamicFeeConfig` if `enable_dynamic_fee = true`. | — |
 | `CollectRewards` | — | — |
 | `UpdateRewardInfos` | — | — |
+| `CloseProtocolPosition` (admin) | — | Vestigial `protocolPositionState` (rent → admin) |
 
-Tick arrays and the bitmap extension persist until no tick in them is referenced. The SDK and UI surface "cleanup" helpers that close unreferenced accounts and refund rent.
+`TickArrayState` accounts are **never closed by the program** — they persist for the life of the pool. Once a tick array has been initialised it remains on-chain even when every tick inside it returns to `liquidity_gross == 0`. Re-using an existing tick array is free; only the first position to touch a never-initialised array pays its rent.
 
 ## What to read where
 

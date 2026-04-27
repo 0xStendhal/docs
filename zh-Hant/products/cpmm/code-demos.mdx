@@ -1,6 +1,6 @@
 ---
-title: "CPMM 程式碼範例"
-description: "涵蓋所有 CPMM 操作的端對端 TypeScript 範例——建立池、swap、存入、提取、收取手續費——以及最精簡的 Rust CPI 骨架。"
+title: "CPMM 程式碼示範"
+description: "涵蓋所有 CPMM 操作的端對端 TypeScript 範例——建立池、swap、存入、提取、收取費用——以及一個最簡化的 Rust CPI 骨架。"
 ---
 
 <Info>
@@ -10,7 +10,7 @@ description: "涵蓋所有 CPMM 操作的端對端 TypeScript 範例——建立
 </Info>
 
 <Info>
-  **版本說明。** 所有 TypeScript 範例以 `@raydium-io/raydium-sdk-v2@0.2.41-alpha` 為目標，連接 Solana mainnet-beta，驗證時間為 2026-04。Rust CPI 骨架以 `raydium-cp-swap` 的 `main` commit 為目標，Anchor 版本為 `0.30.x`。Program ID 透過 [`reference/program-addresses`](/zh-Hant/reference/program-addresses) 中的常數取得。
+  **版本說明。** 所有 TypeScript 示範均針對 `@raydium-io/raydium-sdk-v2@0.2.41-alpha`，於 Solana mainnet-beta 環境下驗證，驗證日期為 2026-04。Rust CPI 骨架針對 `raydium-cp-swap` 的 `main` 分支，Anchor `0.30.x`。程式 ID 透過常數從 [`reference/program-addresses`](/zh-Hant/reference/program-addresses) 取得。
 </Info>
 
 ## 前置條件
@@ -19,7 +19,7 @@ description: "涵蓋所有 CPMM 操作的端對端 TypeScript 範例——建立
 npm install @raydium-io/raydium-sdk-v2 @solana/web3.js @solana/spl-token bn.js decimal.js
 ```
 
-所有程式碼片段假設你的作用域中已有標準的 Raydium 初始化區塊：
+本頁每個示範都對應 [`raydium-sdk-V2-demo/src/cpmm`](https://github.com/raydium-io/raydium-sdk-V2-demo/tree/master/src/cpmm) 中的檔案；每個章節旁邊都有對應的 GitHub 連結。初始化設定遵循示範 repo 的 `config.ts.template`（[原始碼](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template)）：
 
 ```ts
 import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
@@ -40,9 +40,11 @@ const raydium = await Raydium.load({
 });
 ```
 
-`Raydium` 實例是 SDK 的門面——下方每個範例都會使用它。它會從 `api-v3.raydium.io` 延遲載入 token 列表與手續費設定；你也可以在離線環境中自行提供資料。
+`Raydium` 實例是 SDK 的門面（facade）——下方每個示範都使用它。它會懶載入來自 `api-v3.raydium.io` 的代幣列表和費用設定；在離線環境中，你可以用自己的資料進行初始化。
 
-## 建立 CPMM 池
+## 建立 CPMM Pool
+
+原始碼：[`src/cpmm/createCpmmPool.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/createCpmmPool.ts)
 
 ```ts
 import { PublicKey } from "@solana/web3.js";
@@ -53,7 +55,7 @@ import { getCpmmPdas, CREATE_CPMM_POOL_PROGRAM, CREATE_CPMM_POOL_FEE_ACC }
 const mintA = new PublicKey("So11111111111111111111111111111111111111112"); // wSOL
 const mintB = new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"); // USDC
 
-// 1. 選擇手續費設定。index=0 為 0.25% 的費率等級。
+// 1. 選擇費用設定。index=0 為 0.25% 費率層級。
 const feeConfigs = await raydium.api.getCpmmConfigs();
 const feeConfig  = feeConfigs.find((c) => c.index === 0)!;
 
@@ -81,14 +83,14 @@ console.log("Pool created at", extInfo.address.poolId.toBase58());
 console.log("Tx:", txId);
 ```
 
-SDK 會悄悄處理以下幾件事：
+SDK 默默處理了以下幾件事：
 
-- 在推導 PDA 之前，將 mint 排序為 token0/token1 的順序。
-- 向 `poolFeeAccount` 支付一次性的 `create_pool_fee`。
-- 若呼叫者的 associated token account 不存在，則自動建立。
-- 根據各方選擇正確的 token 程式（SPL Token 或 Token-2022）。
+- 在推導 PDA 之前，將 mint 排序為 token0/token1 順序。
+- 向 `poolFeeAccount` 支付一次性 `create_pool_fee`。
+- 如有需要，為呼叫者建立關聯代幣帳戶（ATA）。
+- 根據各側選擇正確的代幣程式（SPL Token 或 Token-2022）。
 
-確認後，你可以用以下方式取得即時的池狀態：
+確認後，你可以用以下方式取得即時 pool 狀態：
 
 ```ts
 const { poolKeys, poolInfo, rpcData } = await raydium.cpmm.getPoolInfoFromRpc(
@@ -96,21 +98,23 @@ const { poolKeys, poolInfo, rpcData } = await raydium.cpmm.getPoolInfoFromRpc(
 );
 ```
 
-## Swap（base-input）
+## Swap（指定輸入數量）
+
+原始碼：[`src/cpmm/swap.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/swap.ts)
 
 ```ts
 import { CurveCalculator } from "@raydium-io/raydium-sdk-v2";
 
 const poolId = new PublicKey("<POOL_ID>");
 
-// 1. 直接從 RPC 載入當前池狀態（不使用 API）。
+// 1. 直接從 RPC 載入當前 pool 狀態（不使用 API）。
 const { poolInfo, poolKeys, rpcData } = await raydium.cpmm.getPoolInfoFromRpc(poolId);
 
 const inputMint  = new PublicKey(poolInfo.mintA.address); // swap A → B
 const amountIn   = new BN(100_000_000);                   // 0.1 SOL
 const slippage   = 0.005;                                 // 0.5%
 
-// 2. 在本地報價。SDK 的 CurveCalculator 對應鏈上數學，
+// 2. 在本地計算報價。SDK 的 CurveCalculator 模擬鏈上數學，
 //    包含兩側的 Token-2022 轉帳費用。
 const baseIn = inputMint.equals(new PublicKey(poolInfo.mintA.address));
 const swapResult = CurveCalculator.swap(
@@ -137,15 +141,17 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Swap tx:", txId);
 ```
 
-注意：SDK 在 `getPoolInfoFromRpc` 內部**永遠**會重新從 RPC 取得池狀態。不要將 `api-v3.raydium.io` 的儲備值傳入 `CurveCalculator.swap` 來建立即將簽署的交易——落後一個區塊的報價在上鏈時可能觸發 `ExceededSlippage`。
+注意：SDK **每次**都會在 `getPoolInfoFromRpc` 內從 RPC 重新取得 pool 狀態。不要使用 `api-v3.raydium.io` 的報價來簽署即將發送的交易——落後一個區塊的報價在上鏈時可能觸發 `ExceededSlippage` 錯誤。
 
-## Swap（base-output）
+## Swap（指定輸出數量）
+
+原始碼：[`src/cpmm/swapBaseOut.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/swapBaseOut.ts)
 
 ```ts
 const amountOutWanted = new BN(15_000_000);        // 15 USDC
 const slippage        = 0.005;
 
-const baseIn = false; // B 是輸入，A 是輸出？視你的方向而定
+const baseIn = false; // B 為輸入，A 為輸出？取決於你的方向
 const swapResult = CurveCalculator.swapBaseOutput(
   amountOutWanted,
   rpcData.baseReserve,
@@ -170,6 +176,8 @@ await execute({ sendAndConfirm: true });
 
 ## 存入流動性
 
+原始碼：[`src/cpmm/deposit.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/deposit.ts)
+
 ```ts
 const lpAmount = new BN(100_000);           // 期望的 LP mint 數量
 const slippage = 0.01;
@@ -179,19 +187,21 @@ const { execute } = await raydium.cpmm.addLiquidity({
   poolKeys,
   lpAmount,
   slippage,
-  baseIn: true,           // 以 mintA 側報價
+  baseIn: true,           // 以 mintA 側計算報價
   txVersion: TxVersion.V0,
 });
 
 await execute({ sendAndConfirm: true });
 ```
 
-SDK 會根據池的當前儲備將 `lpAmount` 轉換為 `needed_token_0` 和 `needed_token_1`，對每個值乘以 `1 + slippage` 作為指令的 `maximum_*` 參數，並在必要時建立 ATA。
+SDK 會根據 pool 當前的儲備量將 `lpAmount` 轉換為 `needed_token_0` 和 `needed_token_1`，並將每個數量乘以 `1 + slippage` 作為指令的 `maximum_*` 參數，並在必要時建構 ATA。
 
 ## 提取流動性
 
+原始碼：[`src/cpmm/withdraw.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/withdraw.ts)
+
 ```ts
-const lpAmount = new BN(100_000);           // 要燒毀的 LP
+const lpAmount = new BN(100_000);           // 要燃燒的 LP
 const slippage = 0.01;
 
 const { execute } = await raydium.cpmm.withdrawLiquidity({
@@ -205,9 +215,11 @@ const { execute } = await raydium.cpmm.withdrawLiquidity({
 await execute({ sendAndConfirm: true });
 ```
 
-## 收取協議/基金/創建者手續費
+## 收取協議/基金/創建者費用
 
-這些指令受管理員或創建者的存取控制，通常由 Raydium 多簽或池創建者持有的簽署者呼叫。SDK 將其作為原始建構器提供：
+原始碼：[`src/cpmm/collectCreatorFee.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/collectCreatorFee.ts)、[`src/cpmm/collectAllCreatorFee.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/collectAllCreatorFee.ts)
+
+這些指令受管理員或創建者權限控制，通常由 Raydium 多簽或 pool 創建者持有的簽名者調用。SDK 將它們作為原始建構器暴露：
 
 ```ts
 import {
@@ -216,11 +228,11 @@ import {
   makeCollectCreatorFeeInstruction,
 } from "@raydium-io/raydium-sdk-v2";
 
-// PDA 和 authority 在建池時已設定；請參閱 reference/program-addresses
-// 以了解標準的 seeds。SDK 也提供輔助函式供你使用。
+// PDA 和授權在 pool 建立時已設定；請參閱 reference/program-addresses
+// 以取得標準種子。如有需要，SDK 也提供輔助工具。
 ```
 
-在鏈下，你可以直接從 `PoolState` 讀取已累積的手續費：
+在鏈下，你可以直接從 `PoolState` 讀取累計費用：
 
 ```ts
 const pool = await raydium.cpmm.getRpcPoolInfo(poolId);
@@ -230,7 +242,7 @@ console.log("Accrued protocol fee token1:", pool.protocolFeesToken1.toString());
 
 ## Rust CPI 骨架
 
-如果你想從自己的 Anchor 程式呼叫 CPMM——例如，一個代表存款人執行 swap 的 vault——CPI context 如下所示。帳戶順序遵循 [`products/cpmm/instructions`](/zh-Hant/products/cpmm/instructions)。
+如果你想從自己的 Anchor 程式調用 CPMM——例如，代表存款人執行 swap 的 vault——CPI context 如下所示。帳戶順序遵循 [`products/cpmm/instructions`](/zh-Hant/products/cpmm/instructions)。
 
 ```rust
 // Cargo.toml
@@ -307,27 +319,27 @@ pub fn proxy_swap_base_input(
 }
 ```
 
-如果你的 CPI 以 PDA 簽署（例如你代表存款人管理一個 vault），請將 `CpiContext::new` 替換為 `CpiContext::new_with_signer` 並傳入你的 seeds。
+如果你的 CPI 以 PDA 身份簽名（例如，你代表存款人管理一個 vault），請將 `CpiContext::new` 替換為 `CpiContext::new_with_signer` 並傳入你的種子。
 
-## 常見陷阱
+## 常見問題
 
-在開立支援工單之前，請先確認以下清單：
+在提交支援工單前，請先核對這份簡短清單：
 
-- **Mint 排序。** 如果你推導的 `poolState` PDA 與鏈上池不匹配，很可能是忘記對 mint 進行排序。
-- **API 報價過時。** 絕對不要將 `api-v3.raydium.io` 的儲備值傳入 `CurveCalculator.swap`。請從 RPC 取得。
-- **錯誤的 token 程式。** Token-2022 mint 的 vault 由 Token-2022 程式擁有，而非 SPL Token。務必使用池的 `token_0_program` / `token_1_program` 欄位。
-- **轉帳費用 mint 的滑點計算單位錯誤。** 如果池的任一側是 Token-2022 轉帳費用 mint，你的 `minimum_amount_out` 必須以使用者實際收到的金額為單位，而非 vault 發送的金額。
-- **swap 出現 `NotApproved`。** 請檢查 `PoolState.status`——管理員可能已暫停該池的 swap。狀態位元遮罩請參閱 [`products/cpmm/instructions`](/zh-Hant/products/cpmm/instructions)。
+- **Mint 排序。** 如果你推導的 `poolState` PDA 與鏈上的 pool 不符，很可能是忘記對 mint 進行排序。
+- **過時的 API 報價。** 切勿將來自 `api-v3.raydium.io` 的儲備值傳入 `CurveCalculator.swap`。請從 RPC 取得資料。
+- **錯誤的代幣程式。** Token-2022 mint 的 vault 由 Token-2022 程式所有，而非 SPL Token。請務必使用 pool 的 `token_0_program` / `token_1_program` 欄位。
+- **轉帳費用 mint 的 slippage 計算錯誤。** 如果 pool 任一側為 Token-2022 轉帳費用 mint，你的 `minimum_amount_out` 必須以使用者實際收到的金額計算，而非 vault 發送的金額。
+- **Swap 時出現 `NotApproved`。** 請檢查 `PoolState.status`——管理員可能已暫停該 pool 的 swap。狀態位元遮罩請參閱 [`products/cpmm/instructions`](/zh-Hant/products/cpmm/instructions)。
 
-## 後續步驟
+## 下一步
 
 - [`sdk-api/typescript-sdk`](/zh-Hant/sdk-api/typescript-sdk) — 完整 SDK 參考文件。
-- [`sdk-api/rest-api`](/zh-Hant/sdk-api/rest-api) — 報價與池元資料的 API 端點。
-- [`user-flows/create-cpmm-pool`](/zh-Hant/user-flows/create-cpmm-pool) — 相同流程的非程式碼操作說明。
-- [`integration-guides/aggregator`](/zh-Hant/integration-guides/aggregator) — 若你要將 CPMM 作為多跳路徑的一部分進行路由。
+- [`sdk-api/rest-api`](/zh-Hant/sdk-api/rest-api) — 報價與 pool 元資料端點。
+- [`user-flows/create-cpmm-pool`](/zh-Hant/user-flows/create-cpmm-pool) — 相同流程的非程式碼說明。
+- [`integration-guides/aggregator`](/zh-Hant/integration-guides/aggregator) — 如果你要將 CPMM 作為多跳路由的一部分。
 
-參考資料：
+資料來源：
 
 - [Raydium SDK v2 — `@raydium-io/raydium-sdk-v2`](https://github.com/raydium-io/raydium-sdk-V2)
-- [Raydium SDK v2 範例 — `raydium-sdk-v2-demo`](https://github.com/raydium-io/raydium-sdk-V2-demo)
+- [Raydium SDK v2 示範 — `raydium-sdk-v2-demo`](https://github.com/raydium-io/raydium-sdk-V2-demo)
 - [`raydium-io/raydium-cp-swap`](https://github.com/raydium-io/raydium-cp-swap)

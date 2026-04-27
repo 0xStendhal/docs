@@ -1,6 +1,6 @@
 ---
 title: "LaunchLab 代码示例"
-description: "端到端 TypeScript：创建 LaunchLab 发行、在 bonding curve 上买卖、毕业进入 CPMM 池，以及收取创作者费用。"
+description: "端到端 TypeScript：创建 LaunchLab 启动项目、在 bonding curve 上买卖、毕业进入 CPMM 池，并收取创建者费用。"
 ---
 
 <Info>
@@ -10,17 +10,19 @@ description: "端到端 TypeScript：创建 LaunchLab 发行、在 bonding curve
 </Info>
 
 <Info>
-  **版本说明**
+  **版本说明。**
 
   - SDK: `@raydium-io/raydium-sdk-v2@0.2.41-alpha`
-  - 集群：Solana `mainnet-beta`
-  - Program ID：参见 [`reference/program-addresses`](/zh/reference/program-addresses)
-  - 最后验证：2026-04
+  - 集群: Solana `mainnet-beta`
+  - Program ID: 参见 [`reference/program-addresses`](/zh/reference/program-addresses)
+  - 最后验证时间: 2026-04
 
-  请在 `package.json` 中锁定 SDK 版本。Bonding curve 接口在次要版本之间有所演进。
+  请在 `package.json` 中锁定 SDK 版本。bonding curve 接口在次要版本之间有所演变。
 </Info>
 
 ## 初始化设置
+
+此处的示例与 [`raydium-sdk-V2-demo/src/launchpad`](https://github.com/raydium-io/raydium-sdk-V2-demo/tree/master/src/launchpad) 中的文件相对应。引导配置遵循示例仓库中的 [`config.ts.template`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template)：
 
 ```ts
 import { Connection, Keypair, clusterApiUrl, PublicKey } from "@solana/web3.js";
@@ -32,33 +34,42 @@ const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-
 const owner = Keypair.fromSecretKey(
   new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
 );
-const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
+});
+export const txVersion = TxVersion.V0;
 ```
 
-## 创建发行
+## 创建启动项目
+
+来源：[`src/launchpad/createMint.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/createMint.ts)（以及 [`createBonkMintApi.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/createBonkMintApi.ts)，用于 API 驱动的 Bonk 变体）
 
 ```ts
 import { NATIVE_MINT } from "@solana/spl-token";
 
 const { execute, extInfo } = await raydium.launchpad.createLaunchpad({
-  programId: /* 来自 reference/program-addresses 的 LaunchLab program ID */,
-  // 新 base mint 的 Token 元数据：
+  programId: /* LaunchLab program ID from reference/program-addresses */,
+  // Token metadata for the new base mint:
   name:   "Example Token",
   symbol: "EXMPL",
   uri:    "https://example.com/metadata.json",
   decimals: 6,
 
-  // Curve 参数：
-  curveType: 0,                                      // 0 = 二次曲线
-  supply:    new BN(1_000_000_000).mul(new BN(10).pow(new BN(6))), // 10亿 base（6位小数）
-  graduationFractionBps: 8000,                       // 80% → 毕业
-  initialK:  new BN("40"),                           // 曲线形状参数
+  // Curve params:
+  curveType: 0,                                      // 0 = quadratic
+  supply:    new BN(1_000_000_000).mul(new BN(10).pow(new BN(6))), // 1B base (6 dec)
+  graduationFractionBps: 8000,                       // 80% → graduation
+  initialK:  new BN("40"),                           // curve shape parameter
 
-  // Quote 侧：
+  // Quote side:
   quoteMint: NATIVE_MINT,                            // WSOL
-  openTime:  new BN(Math.floor(Date.now() / 1000) + 60),  // 1分钟后开放
+  openTime:  new BN(Math.floor(Date.now() / 1000) + 60),  // opens in 1min
 
-  // 费用策略：
+  // Fee policy:
   fees: {
     buyNumerator:   new BN(100),                     // 1.00%
     buyDenominator: new BN(10_000),
@@ -83,11 +94,11 @@ console.log("Create tx:", txId);
 
 注意事项：
 
-- `initialK` 是二次曲线的比例因子。调整它可使毕业时的 CPMM 开盘价达到特定目标。推导过程详见 [`products/launchlab/bonding-curve`](/zh/products/launchlab/bonding-curve)。
-- SDK 在单笔交易中处理创建 base mint、元数据 PDA 以及两个 vault。如果元数据 URI 较长，可能超过 1232 字节限制；此时 SDK 会拆分为两笔交易。
-- `Initialize` 之后，发行在 `openTime` 之前无法交易。将 `openTime` 设置在当前时间一两分钟之后，可减少抢跑者占据首次买入的机会。
+- `initialK` 是二次曲线的缩放因子。调整它以在毕业时目标特定的开盘 CPMM 价格。推导过程参见 [`products/launchlab/bonding-curve`](/zh/products/launchlab/bonding-curve)。
+- SDK 在单笔交易中处理创建 base mint、metadata PDA 和两个 vault。如果 metadata URI 较长，可能超过 1232 字节；在这种情况下，SDK 会拆分为两笔交易。
+- `Initialize` 之后，启动项目在 `openTime` 之前不可交易。将 `openTime` 提前一两分钟，以减少抢跑者抢占首笔买入的机会。
 
-## 查询发行状态
+## 获取启动状态
 
 ```ts
 const launchId = new PublicKey("<LAUNCH_STATE>");
@@ -103,15 +114,17 @@ if (launch.status === 1) {
 }
 ```
 
-`getLaunchById` 返回解码后的 `LaunchState`，以及以 `Decimal` 表示的"距毕业进度"分数。
+`getLaunchById` 返回解码后的 `LaunchState`，以及以 `Decimal` 形式计算的"毕业进度"分数。
 
 ## 买入 — 精确 quote 输入
 
+来源：[`src/launchpad/buy.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/buy.ts)
+
 ```ts
 const quoteIn        = new BN(1).mul(new BN(10).pow(new BN(9)));  // 1 SOL
-const minimumBaseOut = new BN(0);  // 接受任意数量；生产环境中应收紧
+const minimumBaseOut = new BN(0);  // accept any; tighten for production
 
-// 链下预览报价，供 UI 展示预期的 base_out：
+// Preview the quote off-chain so your UI can show expected base_out:
 const preview = raydium.launchpad.computeBuyBase({
   launchState: launch,
   quoteIn,
@@ -130,13 +143,13 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Buy tx:", txId);
 ```
 
-`computeBuyBase` 镜像链上的 Newton 求解器（二次曲线）或闭合形式 CPMM 逆运算（curve_type 1）。用它来填充 UI 中的"您将收到"字段。
+`computeBuyBase` 在链下模拟链上的 Newton 求解器（二次曲线）或闭合形式的 CPMM 逆运算（curve_type 1）。用它来填充 UI 中的"您将收到"字段。
 
 ## 买入 — 精确 base 输出
 
 ```ts
-const baseOut         = new BN(1_000_000).mul(new BN(10).pow(new BN(6)));  // 100万 base
-const maximumQuoteIn  = new BN(2).mul(new BN(10).pow(new BN(9)));          // 上限 2 SOL
+const baseOut         = new BN(1_000_000).mul(new BN(10).pow(new BN(6)));  // 1M base
+const maximumQuoteIn  = new BN(2).mul(new BN(10).pow(new BN(9)));          // cap at 2 SOL
 
 const { execute } = await raydium.launchpad.buyExactOut({
   launchInfo: launch,
@@ -148,12 +161,14 @@ const { execute } = await raydium.launchpad.buyExactOut({
 await execute({ sendAndConfirm: true });
 ```
 
-适用于"精确购买 X 个代币"的 UI 场景。如果曲线已移动导致所需 quote 超过 `maximumQuoteIn`，将以 `ExceededSlippage` 拒绝。
+适用于"精确买入 X 个代币"的 UI 场景。如果曲线移动幅度足够大，导致所需 quote 超过 `maximumQuoteIn`，则以 `ExceededSlippage` 拒绝交易。
 
 ## 卖出
 
+来源：[`src/launchpad/sell.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/sell.ts)
+
 ```ts
-const baseIn           = new BN(500_000).mul(new BN(10).pow(new BN(6)));  // 50万 base
+const baseIn           = new BN(500_000).mul(new BN(10).pow(new BN(6)));  // 0.5M base
 const minimumQuoteOut  = new BN(0);
 
 const { execute } = await raydium.launchpad.sellExactIn({
@@ -166,19 +181,19 @@ const { execute } = await raydium.launchpad.sellExactIn({
 await execute({ sendAndConfirm: true });
 ```
 
-曲线的卖出路径与买入路径对称：将 `base_sold` 减少 `baseIn`，返回的 `quote_out` 等于曲线在 `base_sold − baseIn` 到 `base_sold` 之间的积分面积，减去卖出费用。
+曲线的卖出路径与买入路径对称：将 `base_sold` 减少 `baseIn`，返回的 `quote_out` 等于曲线在 `base_sold − baseIn` 到 `base_sold` 之间的积分面积，减去卖出手续费。
 
-## 在阈值穿越买入时自动毕业
+## 在阈值突破买入时自动毕业
 
-当 SDK 检测到买入后状态将穿越毕业阈值时，会在 `buy*` 交易中链式附加一条 `Graduate` 指令：
+当 SDK 检测到买入后的状态将跨越阈值时，会在 `buy*` 交易中链入一条 `Graduate` 指令：
 
 ```ts
 const { execute, willGraduate } = await raydium.launchpad.buyExactIn({
   launchInfo: launch,
-  quoteIn: new BN(100).mul(new BN(10).pow(new BN(9))),    // 大额买入
+  quoteIn: new BN(100).mul(new BN(10).pow(new BN(9))),    // large buy
   minimumBaseOut: new BN(0),
   txVersion: TxVersion.V0,
-  autoGraduate: true,                                      // 默认开启
+  autoGraduate: true,                                      // default
 });
 
 if (willGraduate) {
@@ -188,11 +203,11 @@ if (willGraduate) {
 const { txId } = await execute({ sendAndConfirm: true });
 ```
 
-由于 `Graduate` 是无需许可的，任何人（包括 MEV 机器人）都可以在阈值穿越后抢先发送 `Graduate`——通常在数秒内，而非数分钟。首个发送者只需支付 CPMM 池账户的租金，没有其他额外收益。
+由于 `Graduate` 是无需许可的，任何人（包括 MEV 机器人）都可以在阈值突破后抢先执行 `Graduate`——通常是数秒后而非数分钟。先执行者只需支付 CPMM 池账户的租金，不会获得其他好处。
 
 ## 手动 `Graduate`
 
-如果 `autoGraduate` 已关闭，或阈值穿越交易失败，可以单独触发毕业：
+如果 `autoGraduate` 被关闭，或阈值突破交易失败，您可以单独触发毕业：
 
 ```ts
 const { execute } = await raydium.launchpad.graduate({
@@ -203,9 +218,11 @@ const { execute } = await raydium.launchpad.graduate({
 await execute({ sendAndConfirm: true });
 ```
 
-如果提交时 `quote_reserve_real < quote_reserve_target`，将以 `NotAtThreshold` 回滚。操作是幂等安全的——成功后再次尝试 `Graduate` 将以 `NotActive` 回滚。
+如果提交时 `quote_reserve_real < quote_reserve_target`，则以 `NotAtThreshold` 回滚。该操作是幂等安全的——成功后再次尝试 `Graduate` 会以 `NotActive` 回滚。
 
-## 收取创作者费用
+## 收取创建者费用
+
+来源：[`src/launchpad/claimCreatorFee.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/claimCreatorFee.ts)（单个 mint）和 [`collectAllCreatorFees.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/collectAllCreatorFees.ts)（批量）
 
 ```ts
 const { execute } = await raydium.launchpad.collectCreatorFees({
@@ -216,11 +233,11 @@ const { execute } = await raydium.launchpad.collectCreatorFees({
 await execute({ sendAndConfirm: true });
 ```
 
-将累积的创作者费用计数器 quote 金额转入创作者在 quote mint 上的 ATA。可在毕业前后调用；建议定期领取，而不是等待余额积累过多。
+将累计的创建者费用计数器 quote 金额转移至创建者在 quote mint 上的 ATA。可在毕业前或毕业后调用；建议定期执行，而非等待余额积累到较大金额。
 
-## 全生命周期追踪发行
+## 跟踪启动项目的生命周期
 
-综合以上内容，一个监控脚本可能如下所示：
+将上述内容整合后，一个监控脚本可能如下所示：
 
 ```ts
 async function watch(launchId: PublicKey) {
@@ -247,20 +264,20 @@ async function watch(launchId: PublicKey) {
 
 ## Rust CPI
 
-从自定义 Anchor 程序调用 LaunchLab 并不常见（大多数发行集成仅在 TS 侧进行）。如有需要，程序附带了 Anchor crate `raydium_launchlab`，提供 `cpi::accounts::Buy`、`cpi::accounts::Sell` 等——模式与 CPMM / CLMM CPI 示例相同。通用模板参见 [`sdk-api/rust-cpi`](/zh/sdk-api/rust-cpi)（待网站内容完善后可用）。
+从自己的 Anchor 程序调用 LaunchLab 的情况较为少见（大多数启动集成仅在 TS 端完成）。如果确实需要，该程序附带一个 Anchor crate `raydium_launchlab`，包含 `cpi::accounts::Buy`、`cpi::accounts::Sell` 等——模式与 CPMM / CLMM CPI 示例相同。通用模板参见 [`sdk-api/rust-cpi`](/zh/sdk-api/rust-cpi)（待本站内容完善后可用）。
 
 ## 常见陷阱
 
-- **费用分配算术偏差。** 如果 `total_share` 不等于 `lp_share + creator_share + protocol_share` 的精确值，`Initialize` 将以 `InvalidFeeShares` 回滚。请将 `totalShare` 设置为三者之和。
-- **使用不允许的 quote mint。** `launch_config.allowed_quote_mints` 是固定列表；传入其他 mint 会回滚。请先通过 `raydium.launchpad.getConfig()` 检查。
-- **元数据大小。** 过长的 `uri` 字符串会使 Metaplex CPI 超出预算。请将 `uri` 控制在约 200 个字符以内——大多数 CDN 托管的 JSON 元数据都能轻松满足此要求。
-- **毕业竞争。** 自动化机器人会监控 `quote_reserve_real`，并在阈值穿越后的一两个 slot 内抢先发送 `Graduate`。这是无害的——对它们来说只消耗租金——但这意味着你的 UI 应将 `status` 状态变更视为快速事件处理。
+- **费用分配计算偏差一位。** 如果 `total_share` 不严格等于 `lp_share + creator_share + protocol_share`，`Initialize` 会以 `InvalidFeeShares` 回滚。请将 `totalShare` 设置为三者之和。
+- **使用不支持的 quote mint。** `launch_config.allowed_quote_mints` 是一个固定列表；传入任何其他 mint 都会回滚。请先通过 `raydium.launchpad.getConfig()` 检查。
+- **Metadata 大小限制。** 过长的 `uri` 字符串会使 Metaplex CPI 超出预算。将 `uri` 保持在约 200 个字符以内——大多数 CDN 托管的 JSON metadata 都能轻松满足此要求。
+- **毕业竞争。** 自动化机器人会监控 `quote_reserve_real`，并在阈值突破后的一两个 slot 内抢先执行 `Graduate`。这是无害的——它们只需支付租金——但这意味着您的 UI 应将 `status` 状态转换视为快速事件来处理。
 
 ## 下一步
 
-- [`products/launchlab/bonding-curve`](/zh/products/launchlab/bonding-curve) — 曲线数学。
-- [`products/cpmm/code-demos`](/zh/products/cpmm/code-demos) — 如何使用毕业后的池子。
-- [`user-flows/launch-token-launchlab`](/zh/user-flows/launch-token-launchlab) — 端到端代币发行指南，包括链下步骤。
+- [`products/launchlab/bonding-curve`](/zh/products/launchlab/bonding-curve) — 曲线数学原理。
+- [`products/cpmm/code-demos`](/zh/products/cpmm/code-demos) — 如何使用毕业后生成的池。
+- [`user-flows/launch-token-launchlab`](/zh/user-flows/launch-token-launchlab) — 完整的代币发行指南，包括链下步骤。
 
 参考资料：
 

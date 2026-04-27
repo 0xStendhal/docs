@@ -1,6 +1,6 @@
 ---
 title: "CLMM 帳戶"
-description: "CLMM pool 涉及的每個帳戶：PoolState、AmmConfig、TickArrayState、TickArrayBitmapExtension、PersonalPositionState、ProtocolPositionState 以及 Observation。"
+description: "CLMM pool 涉及的每個帳戶：PoolState、AmmConfig、TickArrayState、TickArrayBitmapExtension、PersonalPositionState 以及 Observation。"
 ---
 
 <Info>
@@ -10,31 +10,30 @@ description: "CLMM pool 涉及的每個帳戶：PoolState、AmmConfig、TickArra
 </Info>
 
 <Info>
-  本頁說明每個帳戶的**結構與用途**。Seeds 為規範值，列於 [`reference/program-addresses`](/zh-Hant/reference/program-addresses)。CLMM pool 比 CPMM pool 使用更多帳戶，因為流動性以稀疏方式分散在 tick 範圍中；理解這種稀疏性是本頁的核心重點。
+  本頁說明每個帳戶的**佈局與用途**。Seeds 為標準定義，列於 [`reference/program-addresses`](/zh-Hant/reference/program-addresses)。CLMM pool 比 CPMM pool 需要更多帳戶，因為流動性是稀疏地分散在 tick 範圍中儲存；理解這種稀疏性是本頁的重點。
 </Info>
 
-## 帳戶清單
+## 帳戶總覽
 
-一個運行中的 CLMM pool 由以下帳戶族群描述。除兩個 mint 及其 vault 外，所有帳戶均由 CLMM program 所有。
+一個運行中的 CLMM pool 由以下帳戶家族描述。除了兩個 mint 及其 vault 之外，所有帳戶均由 CLMM 程式擁有。
 
 | 帳戶 | 用途 | 每個 pool 的數量 |
 |---------|---------|----------------|
-| `AmmConfig` | 費用等級：交易費率、協議分成、基金分成、預設 tick spacing。在同一等級的所有 pool 中共享。 | 1（共享） |
-| `PoolState` | 當前 `sqrt_price_x64`、當前 tick、總流動性、手續費增長全域值、獎勵資訊、觀察指標。 | 1 |
-| `TickArrayState` | 一組 `TICK_ARRAY_SIZE` 個相鄰 tick 的區塊。僅在需要時初始化。 | 0 ≤ N ≤ 範圍 |
+| `AmmConfig` | 費率層級：交易費率、協議分成、基金分成、預設 tick-spacing。在同一層級的所有 pool 中共用。 | 1（共用） |
+| `PoolState` | 當前 `sqrt_price_x64`、當前 tick、總流動性、手續費全局增長、獎勵資訊、觀察指標。 | 1 |
+| `TickArrayState` | 一組 `TICK_ARRAY_SIZE` 個相鄰 tick 的區塊。僅在需要時初始化。 | 0 ≤ N ≤ range |
 | `TickArrayBitmapExtension` | 溢出 bitmap，追蹤超出 `PoolState` 內嵌 bitmap 範圍的 tick array 是否存在。 | 0 或 1 |
-| `PersonalPositionState` | 每個 LP 倉位一個。儲存範圍、流動性以及上次記錄的手續費/獎勵增長。Authority = NFT 所有者。 | 每個倉位 1 個 |
-| `ProtocolPositionState` | 每個 `(pool, tick_lower, tick_upper)` 組合一個。彙總所有相同範圍的個人倉位。 | 每個唯一範圍 1 個 |
+| `PersonalPositionState` | 每個 LP 倉位一個。儲存範圍、流動性及上次查看的手續費/獎勵增長。Authority = NFT 持有者。 | 每個倉位 1 個 |
 | Position NFT mint | 供給量為 1 的 Mint，與 `PersonalPositionState` 關聯。轉移 NFT 即轉移倉位。 | 每個倉位 1 個 |
-| `ObservationState` | 用於 TWAP 的價格觀察環形緩衝區。 | 1 |
-| `token_0_vault`, `token_1_vault` | 持有 pool 餘額的 Token 帳戶。由 pool authority 所有。 | 2 |
-| `DynamicFeeConfig` | 動態費用機制的可重用參數集。透過 `create_customizable_pool` 建立的 pool 可選擇啟用。由管理員管理。 | 共享（依索引） |
-| `LimitOrderState` | 每個開放限價單一個。記錄所有者、tick、方向、總金額、已結算輸出快照。 | 每筆訂單 1 個 |
-| `LimitOrderNonce` | 每個 `(wallet, nonce_index)` 計數器，用於衍生唯一訂單 PDA。 | 每個（wallet, index）1 個 |
+| `ObservationState` | TWAP 價格觀察的環形緩衝區。 | 1 |
+| `token_0_vault`、`token_1_vault` | 持有 pool 餘額的 Token 帳戶。由 pool authority 擁有。 | 2 |
+| `DynamicFeeConfig` | 動態手續費機制的可重用參數集。透過 `create_customizable_pool` 建立的 pool 可選擇加入。由管理員管理。 | 共用（依 index） |
+| `LimitOrderState` | 每個未成交限價單一個。記錄擁有者、tick、方向、總金額、已結算輸出快照。 | 每筆訂單 1 個 |
+| `LimitOrderNonce` | 每個 `(wallet, nonce_index)` 的計數器，用於派生唯一的訂單 PDA。 | 每個（wallet, index）1 個 |
 
 ## `PoolState`
 
-Pool 的即時狀態，在每次 swap 和每次倉位變更時讀取。
+pool 的實時狀態，每次 swap 和每次倉位變更時都會讀取。
 
 ```rust
 // programs/amm/src/states/pool.rs
@@ -67,7 +66,7 @@ pub struct PoolState {
     pub protocol_fees_token_0: u64,
     pub protocol_fees_token_1: u64,
 
-    // Reserved (formerly cumulative swap-volume counters; deprecated).
+    // Reserved padding for future upgrades.
     pub padding5: [u128; 4],
 
     // Status bitmask. Bits 0-5: open-position, decrease-liquidity,
@@ -88,7 +87,7 @@ pub struct PoolState {
     // Inline bitmap tracking initialized tick-arrays in the primary range.
     pub tick_array_bitmap: [u64; 16],
 
-    // Reserved (formerly lifetime fee counters; deprecated).
+    // Reserved padding for future upgrades.
     pub padding6: [u64; 4],
 
     pub fund_fees_token_0: u64,
@@ -107,17 +106,15 @@ pub struct PoolState {
 }
 ```
 
-2025 年的版本清除了四個原本用於資訊記錄的計數器區塊，並重新使用其位元組。**讀取 `swap_in_amount_token_0` / `swap_out_amount_token_0` / `swap_in_amount_token_1` / `swap_out_amount_token_1` 以及終身 `total_fees_*` 計數器的索引器必須遷移** — 這些位元組現在已成為 `padding5` 和 `padding6`。交易量與終身手續費資料應從 `SwapEvent` 和 `CollectFeeEvent` 的鏈下記錄重建。
+你實際會用到的欄位：
 
-你實際會操作的欄位：
-
-- **`sqrt_price_x64`** 和 **`tick_current`** 是 pool 的價格狀態。每次 swap 後會同時更新。`tick_current` 是 `log_{1.0001}(price)` 的下取整值。
-- **`liquidity`** 是**活躍**流動性 — 所有範圍包含 `tick_current` 的倉位的 `L` 值總和。每次 swap 跨越 tick 以及每次開倉/平倉/調整倉位時都會改變。
-- **`fee_growth_global_{0,1}_x64`** 是整個 pool 歷史中每單位流動性累積賺取的手續費。倉位讀取此值以計算應得費用。
-- **`tick_spacing`** 在初始化時鎖定至 `AmmConfig`，之後永不改變。它決定哪些 tick 索引可以作為倉位端點。
-- **`tick_array_bitmap`** 是一個**內嵌** bitmap，覆蓋現貨價格附近常用的 tick 範圍。對於倉位延伸到很遠的 pool，溢出追蹤存在於獨立的 `TickArrayBitmapExtension` 帳戶中。
-- **`fee_on`** 在 pool 建立時固定。`0`（FromInput）重現經典 Uniswap-V3 行為。`1` 和 `2` 將 swap 手續費路由到訂單簿的單一一側 — 請參閱 [`products/clmm/fees`](/zh-Hant/products/clmm/fees) 了解取捨。
-- **`dynamic_fee_info`** 為動態費用附加費攜帶波動率狀態。啟用時，每次 swap 都會在 `AmmConfig.trade_fee_rate` 之上重新計算 `dynamic_fee_component`。佈局記錄在下方的 `DynamicFeeInfo`；未啟用動態費用的 pool 中，整個 struct 為零。
+- **`sqrt_price_x64`** 和 **`tick_current`** 是 pool 的價格狀態。每次 swap 時會同時更新。`tick_current` 是 `log_{1.0001}(price)` 的向下取整值。
+- **`liquidity`** 是**活躍**流動性——範圍涵蓋 `tick_current` 的所有倉位之 `L` 值的總和。每次 swap 穿越一個 tick，以及每次開/關/調整倉位時都會改變。
+- **`fee_growth_global_{0,1}_x64`** 是整個 pool 歷史中每單位流動性累積獲得的手續費。倉位讀取此值來計算應得金額。
+- **`tick_spacing`** 在初始化時鎖定到 `AmmConfig`，之後不再變更。它決定哪些 tick 索引可以作為倉位端點。
+- **`tick_array_bitmap`** 是一個**內嵌** bitmap，涵蓋現貨價格附近常用的 tick 範圍。對於倉位延伸到更遠位置的 pool，溢出追蹤由單獨的 `TickArrayBitmapExtension` 負責。
+- **`fee_on`** 在 pool 建立時固定。`0`（FromInput）重現經典 Uniswap-V3 行為。`1` 和 `2` 將 swap 手續費路由到帳本的單一側——權衡取捨請見 [`products/clmm/fees`](/zh-Hant/products/clmm/fees)。
+- **`dynamic_fee_info`** 為動態手續費附加費攜帶波動率狀態。啟用時，每次 swap 都會在 `AmmConfig.trade_fee_rate` 之上重新計算 `dynamic_fee_component`。佈局記錄於下方的 `DynamicFeeInfo`；未啟用動態手續費的 pool 整個結構體為零。
 
 ## `AmmConfig`
 
@@ -138,20 +135,20 @@ pub struct AmmConfig {
 }
 ```
 
-典型的 CLMM 費用等級公開集合（請透過 `GET https://api-v3.raydium.io/main/clmm-config` 確認）：
+典型已發布的 CLMM 費率層級（請對照 `GET https://api-v3.raydium.io/main/clmm-config` 確認）：
 
-| 索引 | `trade_fee_rate` | Tick spacing | 典型用途 |
+| Index | `trade_fee_rate` | Tick spacing | 典型用途 |
 |-------|------------------|--------------|-------------|
-| 0 | `100` (0.01%) | 1 | 穩定幣對，USDC/USDT |
-| 1 | `500` (0.05%) | 10 | 相關性高的主流幣 |
-| 2 | `2_500` (0.25%) | 60 | 標準幣對 |
-| 3 | `10_000` (1.00%) | 200 | 高波動性或長尾幣對 |
+| 0 | `100`（0.01%） | 1 | 穩定幣對，USDC/USDT |
+| 1 | `500`（0.05%） | 10 | 相關性高的主流幣 |
+| 2 | `2_500`（0.25%） | 60 | 標準幣對 |
+| 3 | `10_000`（1.00%） | 200 | 高波動或長尾幣對 |
 
-`protocol_fee_rate` 和 `fund_fee_rate` 是交易費用的分成比例；慣例與 CPMM 相同。請參閱 [`products/clmm/fees`](/zh-Hant/products/clmm/fees)。
+`protocol_fee_rate` 和 `fund_fee_rate` 是交易手續費的分成比例；慣例與 CPMM 相同。請見 [`products/clmm/fees`](/zh-Hant/products/clmm/fees)。
 
 ## `TickArrayState`
 
-CLMM 不會為每個 tick 儲存單一記錄，那樣會需要數十億個帳戶。它改為將 **`TICK_ARRAY_SIZE` 個相鄰的已初始化或未初始化 tick**（通常為 60 或 88，依程式版本而定）分組成一個 `TickArrayState`，在首次使用時懶惰建立。
+CLMM 不會每個 tick 儲存一筆記錄，那樣會產生數十億個帳戶。取而代之，它將 **`TICK_ARRAY_SIZE` 個相鄰的已初始化或未初始化 tick**（依程式版本通常為 60 或 88 個）組成一個 `TickArrayState`，並在首次使用時懶加載建立。
 
 ```rust
 pub const TICK_ARRAY_SIZE: usize = 60;
@@ -185,25 +182,23 @@ pub struct TickState {
 }
 ```
 
-四個限價單欄位在任何從未用於限價單的 tick 上均為零。當訂單在某個 tick 上開啟時，程式以批次（cohort）序列追蹤它們：
+四個限價單欄位在任何從未用於限價單的 tick 上均為零。當某個 tick 上開立訂單時，程式以批次（cohort）序列追蹤它們：
 
-- `order_phase` 是批次 ID。每次批次從「全部未成交」轉換為「部分成交」時遞增。
+- `order_phase` 是批次 id。每次批次從「全部未成交」過渡到「部分成交」時遞增。
 - `orders_amount` 是當前（最新）批次的輸入代幣總量。
-- `part_filled_orders_remaining` 追蹤目前正被進行中的 swap 成交的前一批次。
-- `unfilled_ratio_x64` 是批次上攜帶的 Q64.64 乘數：當 swap 成交該批次的 X% 時，比率乘以 `(1 − X)`。每筆開放訂單在開單時儲存自己的 `(order_phase, unfilled_ratio_x64)` 快照，因此結算計算只需比較快照。
-
-持有開放限價單的 tick **無法**關閉其 tick array — 關閉路徑會檢查 `orders_amount + part_filled_orders_remaining == 0`。
+- `part_filled_orders_remaining` 追蹤正在被持續 swap 填充的前一個批次。
+- `unfilled_ratio_x64` 是批次上攜帶的 Q64.64 乘數：當 swap 填充了批次的 X% 時，比率乘以 `(1 − X)`。每個未成交訂單在開立時儲存自己的 `(order_phase, unfilled_ratio_x64)` 快照，因此結算數學簡化為比較快照。
 
 規則：
 
 - 倉位端點 tick *t* 必須滿足 `t % tick_spacing == 0`。程式會拒絕不符合間距的倉位。
 - tick 的**陣列**位於 `floor(t / (TICK_ARRAY_SIZE * tick_spacing)) * (TICK_ARRAY_SIZE * tick_spacing)`。
-- tick array 以懶惰方式初始化：首次觸及未初始化陣列的倉位或 swap 會建立它，並支付租金。
-- tick array 只有在 `initialized_tick_count == 0` 時才**可關閉** — 即其中沒有任何 tick 被參照。SDK 透過清理輔助工具間接將此呈現為 `ClosePosition`。
+- tick array 是懶加載初始化的：第一個觸及未初始化 array 的倉位或 swap 會建立它，並支付租金。
+- tick array **永遠不會被程式關閉**。一旦分配，即使其中每個 tick 都回到 `liquidity_gross == 0`，它也會在 pool 的生命週期內持續存在。後續的倉位和 swap 無需額外租金即可重用現有帳戶。tick array 沒有 `ClosePosition` 觸發的清理路徑。
 
 ### `TickArrayBitmapExtension`
 
-`PoolState.tick_array_bitmap`（內嵌）覆蓋「接近現貨」的範圍 — ±1,024 個 tick array。在該範圍之外（對於極端 tick 值），程式維護一個擴展帳戶：
+`PoolState.tick_array_bitmap`（內嵌）涵蓋「接近現貨」的範圍——±1,024 個 tick array。超出該範圍（極端 tick 值），程式維護一個擴展帳戶：
 
 ```rust
 pub struct TickArrayBitmapExtension {
@@ -213,19 +208,19 @@ pub struct TickArrayBitmapExtension {
 }
 ```
 
-如果你的倉位範圍是「正常」的，你永遠不需要考慮擴展帳戶。全範圍倉位（例如 `(MIN_TICK, MAX_TICK)`）需要它；SDK 會自動解析。
+如果你的倉位範圍「正常」，你永遠不需要考慮擴展帳戶。全範圍倉位（例如 `(MIN_TICK, MAX_TICK)`）需要它；SDK 會自動為你處理。
 
 ## 倉位
 
-CLMM 倉位是三個帳戶加一個 mint 的**組合**：
+一個 CLMM 倉位是三個帳戶加上一個 mint 的**組合**：
 
 ### Position NFT mint
 
-供給量為 1 的 SPL Token mint。Mint 的地址是確定性 PDA；所有者錢包中的 position NFT 只是持有該單一代幣的 ATA。轉移 NFT 是倉位易手的方式 — 程式將授權鍵定給 **NFT ATA 餘額的當前持有者**，而非儲存在狀態中的 Pubkey。
+供給量為 1 的 SPL Token mint。mint 的地址是確定性 PDA；持有者錢包中的 position NFT 只是持有該單一代幣的 ATA。轉移 NFT 是倉位易手的方式——程式將授權綁定到 **NFT ATA 餘額的當前持有者**，而非儲存在狀態中的 Pubkey。
 
 ### `PersonalPositionState`
 
-每個開放倉位一個。以 NFT mint 為索引。
+每個未成交倉位一個。以 NFT mint 作為 key。
 
 ```rust
 pub struct PersonalPositionState {
@@ -255,29 +250,13 @@ pub struct PositionRewardInfo {
 }
 ```
 
-### `ProtocolPositionState`
+### `ProtocolPositionState`（已棄用）
 
-每個 `(pool, tick_lower, tick_upper)` 一個。相同範圍的多個個人倉位共享它；這是 tick 地圖實際參照的聚合流動性記帳單位。
+<Note>
+  舊版 CLMM 將每個 `(pool, tick_lower, tick_upper)` 的聚合帳目記錄在 `ProtocolPositionState` PDA 中。**新版本不再建立或讀取此帳戶。** 該槽位仍出現在 `OpenPosition` / `IncreaseLiquidity` / `DecreaseLiquidity` 的帳戶列表中，作為 `UncheckedAccount` 以保持 ABI 相容性，但程式不會寫入它。鏈上現有帳戶為殘留物；管理員可呼叫 `CloseProtocolPosition` 回收其租金。
 
-```rust
-pub struct ProtocolPositionState {
-    pub bump: u8,
-    pub pool_id: Pubkey,
-    pub tick_lower_index: i32,
-    pub tick_upper_index: i32,
-    pub liquidity: u128,                  // sum of all personal position Ls in this range
-
-    pub fee_growth_inside_0_last_x64: u128,
-    pub fee_growth_inside_1_last_x64: u128,
-    pub token_fees_owed_0: u64,
-    pub token_fees_owed_1: u64,
-
-    pub reward_growth_inside: [u128; 3],
-    pub padding: [u64; 7],
-}
-```
-
-為什麼要有兩層？Pool 層級的數學運算針對的是**範圍**，而非個別倉位。協議倉位是 tick 所參照的對象。每個個人倉位則是對其協議倉位的部分索取權，在收集時結算。
+  聚合範圍帳目現在直接從 `TickArrayState` 中的兩個端點 tick（`liquidity_gross`、`liquidity_net` 以及每個 tick 的 `fee_growth_outside_*` / `reward_growths_outside_x64`）派生。手續費增長內部公式 `fee_growth_inside = global − outside_lower − outside_upper` 在沒有聚合倉位帳戶的情況下繼續有效。
+</Note>
 
 ## Observation
 
@@ -300,11 +279,11 @@ pub struct ObservationState {
 }
 ```
 
-CLMM 的觀察緩衝區儲存的是**累積 tick**，而非累積價格。外部使用者從 `(tick_cumulative[t1] − tick_cumulative[t0]) / (t1 − t0)` 計算區間內的幾何平均價格，然後 `price = 1.0001 ** tick`。請參閱 [`algorithms/clmm-math`](/zh-Hant/algorithms/clmm-math)。
+CLMM 的觀察緩衝區儲存**累積 tick**，而非累積價格。外部使用者從 `(tick_cumulative[t1] − tick_cumulative[t0]) / (t1 − t0)` 計算區間內的幾何平均價格，然後 `price = 1.0001 ** tick`。請見 [`algorithms/clmm-math`](/zh-Hant/algorithms/clmm-math)。
 
 ## `DynamicFeeConfig` 與 `DynamicFeeInfo`
 
-動態費用參數存在於兩個地方。可重用的模板 — `DynamicFeeConfig` — 由管理員管理，在選擇啟用的 pool 之間共享。每個 pool 的執行時狀態 — `DynamicFeeInfo` — 嵌入在 `PoolState` 中，並由每次 swap 更新。
+動態手續費參數存在兩個位置。可重用模板——`DynamicFeeConfig`——由管理員管理，並在選擇加入的 pool 之間共用。每個 pool 的運行時狀態——`DynamicFeeInfo`——嵌入在 `PoolState` 中，並由每次 swap 更新。
 
 ### `DynamicFeeConfig`
 
@@ -321,7 +300,7 @@ pub struct DynamicFeeConfig {
 }
 ```
 
-PDA seed：`["dynamic_fee_config", index.to_be_bytes()]`。透過 `create_dynamic_fee_config`（需管理員權限）建立，並透過 `update_dynamic_fee_config` 修改。以 `enable_dynamic_fee = true` 建立的 pool 在建立時會將設定的六個參數快照到自己的 `DynamicFeeInfo`；之後對 `DynamicFeeConfig` 的編輯不會回溯影響現有 pool。
+PDA seed：`["dynamic_fee_config", index.to_be_bytes()]`。透過 `create_dynamic_fee_config`（管理員限定）建立，透過 `update_dynamic_fee_config` 修改。以 `enable_dynamic_fee = true` 建立的 pool 在建立時將配置的六個參數快照到自己的 `DynamicFeeInfo` 中；之後對 `DynamicFeeConfig` 的編輯不會追溯影響現有 pool。
 
 ### `DynamicFeeInfo`（嵌入於 `PoolState`）
 
@@ -340,20 +319,20 @@ pub struct DynamicFeeInfo {
 }
 ```
 
-底部四個欄位是狀態；頂部六個是從 `DynamicFeeConfig` 複製的設定。費用計算和衰減規則記錄於 [`products/clmm/math`](/zh-Hant/products/clmm/math) 和 [`products/clmm/fees`](/zh-Hant/products/clmm/fees)。
+下方四個欄位為狀態；上方六個欄位為從 `DynamicFeeConfig` 複製的配置。手續費數學和衰減規則記錄於 [`products/clmm/math`](/zh-Hant/products/clmm/math) 和 [`products/clmm/fees`](/zh-Hant/products/clmm/fees)。
 
 公式使用的常數：
 
 | 常數 | 值 | 含義 |
 |---|---|---|
-| `VOLATILITY_ACCUMULATOR_SCALE` | `10_000` | 波動率累積器的粒度 |
+| `VOLATILITY_ACCUMULATOR_SCALE` | `10_000` | 波動率累加器的粒度 |
 | `REDUCTION_FACTOR_DENOMINATOR` | `10_000` | `reduction_factor` 的分母 |
 | `DYNAMIC_FEE_CONTROL_DENOMINATOR` | `100_000` | `dynamic_fee_control` 的分母 |
-| `MAX_FEE_RATE_NUMERATOR` | `100_000` | 結果費率的硬上限 10% |
+| `MAX_FEE_RATE_NUMERATOR` | `100_000` | 結果費率的硬性上限 10% |
 
 ## `LimitOrderState`
 
-每個開放限價單一個帳戶。
+每個未成交限價單一個帳戶。
 
 ```rust
 // programs/amm/src/states/limit_order.rs
@@ -375,16 +354,16 @@ pub struct LimitOrderState {
 
 生命週期：
 
-1. **開單** — 使用者呼叫 `open_limit_order`，存入輸入代幣的 `total_amount`，訂單綁定到 `TickState` 批次。
-2. **（可選）增加 / 減少** — `increase_limit_order` 增加 `total_amount`；`decrease_limit_order` 退回未成交代幣（以及截至該時點的任何已結算輸出）。
-3. **結算** — 當批次被全部或部分成交時，所有者*或*運營 keeper 呼叫 `settle_limit_order`，將輸出代幣推送至所有者的 ATA。
-4. **關閉** — 一旦 `unfilled_amount == 0`，帳戶即可關閉。租金始終退還給 `owner`。
+1. **開立** — 使用者呼叫 `open_limit_order`，存入 `total_amount` 的輸入代幣，訂單綁定到 `TickState` 批次。
+2. **（可選）增加 / 減少** — `increase_limit_order` 增加 `total_amount`；`decrease_limit_order` 返還未成交代幣（及截至此時已結算的輸出）。
+3. **結算** — 當批次全部或部分成交時，持有者*或*運維 keeper 呼叫 `settle_limit_order` 將輸出代幣推送至持有者的 ATA。
+4. **關閉** — 一旦 `unfilled_amount == 0`，帳戶即可關閉。租金始終返還給 `owner`。
 
-PDA seed：`[owner.as_ref(), limit_order_nonce.key().as_ref(), limit_order_nonce.order_nonce.to_be_bytes().as_ref()]`。因此，訂單 PDA 在每個 `(owner, nonce_index, order_nonce)` 中是唯一的。
+PDA seed：`[owner.as_ref(), limit_order_nonce.key().as_ref(), limit_order_nonce.order_nonce.to_be_bytes().as_ref()]`。訂單 PDA 因此對每個 `(owner, nonce_index, order_nonce)` 唯一。
 
 ## `LimitOrderNonce`
 
-每個 `(wallet, nonce_index)` 計數器，讓單一使用者可以並行運行多個限價單管線而不會在 PDA 上衝突。
+每個 `(wallet, nonce_index)` 的計數器，讓單一使用者可以並行運行多個限價單管線而不造成 PDA 衝突。
 
 ```rust
 pub struct LimitOrderNonce {
@@ -395,9 +374,9 @@ pub struct LimitOrderNonce {
 }
 ```
 
-PDA seed：`[user_wallet.as_ref(), &[nonce_index]]`。大多數客戶端使用 `nonce_index = 0`，讓 `order_nonce` 承載基數。
+PDA seed：`[user_wallet.as_ref(), &[nonce_index]]`。大多數客戶端使用 `nonce_index = 0`，讓 `order_nonce` 承擔基數。
 
-## 衍生關鍵帳戶
+## 派生關鍵帳戶
 
 ```ts
 import { PublicKey } from "@solana/web3.js";
@@ -479,58 +458,47 @@ export function deriveLimitOrder(
   return pda;
 }
 
-export function derivePositionAccounts(
-  nftMint: PublicKey,
-  pool: PublicKey,
-  tickLower: number,
-  tickUpper: number,
-) {
+export function derivePersonalPosition(nftMint: PublicKey) {
   const [personalPosition] = PublicKey.findProgramAddressSync(
     [Buffer.from("position"), nftMint.toBuffer()],
     CLMM_PROGRAM_ID,
   );
-  const [protocolPosition] = PublicKey.findProgramAddressSync(
-    [Buffer.from("position"),
-     pool.toBuffer(),
-     i32ToBytes(tickLower),
-     i32ToBytes(tickUpper)],
-    CLMM_PROGRAM_ID,
-  );
-  return { personalPosition, protocolPosition };
+  return personalPosition;
 }
 ```
 
-確切的 seed 字串應始終對照鏈上 IDL 和 [`reference/program-addresses`](/zh-Hant/reference/program-addresses) 進行雙重確認。
+確切的 seed 字串應始終與鏈上 IDL 及 [`reference/program-addresses`](/zh-Hant/reference/program-addresses) 進行雙重核對。
 
 ## 生命週期快速參考
 
 | 事件 | 建立的帳戶 | 銷毀的帳戶 |
 |-------|------------------|---------------------|
 | `CreatePool` | `poolState`、`observation`、`token_0_vault`、`token_1_vault` | — |
-| `OpenPosition[WithToken22Nft]` | NFT mint + ATA、`personalPosition`、（通常）`protocolPosition`、可能有新的 `tickArrayState`、若尚不存在則建立 `tickArrayBitmapExtension` | — |
-| `IncreaseLiquidity` | 可能有新的 `tickArrayState` | — |
-| `DecreaseLiquidity` | — | 可能關閉 tick 條目（但不關閉陣列） |
+| `OpenPosition[WithToken22Nft]` | NFT mint + ATA、`personalPosition`、可能新建 `tickArrayState`、若尚未存在則建立 `tickArrayBitmapExtension` | — |
+| `IncreaseLiquidity` | 可能新建 `tickArrayState` | — |
+| `DecreaseLiquidity` | — | 可能清除 tick 條目（但 `tickArrayState` 本身不關閉） |
 | `ClosePosition` | — | NFT mint、`personalPosition` |
-| `SwapV2` | 可能有新的 `tickArrayState` | — |
-| `OpenLimitOrder` | `limitOrderState`、可能有 `limitOrderNonce`（按需初始化）、可能有新的 `tickArrayState` | — |
+| `SwapV2` | 可能新建 `tickArrayState` | — |
+| `OpenLimitOrder` | `limitOrderState`、可能建立 `limitOrderNonce`（需要時初始化）、可能新建 `tickArrayState` | — |
 | `IncreaseLimitOrder` | — | — |
-| `DecreaseLimitOrder` | — | 若訂單已完全消耗則關閉 `limitOrderState` |
+| `DecreaseLimitOrder` | — | 若訂單完全消耗則關閉 `limitOrderState` |
 | `SettleLimitOrder` | — | — |
 | `CloseLimitOrder` | — | `limitOrderState`（租金 → `owner`） |
 | `CreateDynamicFeeConfig` | `dynamicFeeConfig` | — |
-| `CreateCustomizablePool` | `poolState`、`observation`、vault — 與 `CreatePool` 相同。若 `enable_dynamic_fee = true` 則快照 `dynamicFeeConfig`。 | — |
+| `CreateCustomizablePool` | `poolState`、`observation`、vault——同 `CreatePool`。若 `enable_dynamic_fee = true` 則快照 `dynamicFeeConfig`。 | — |
 | `CollectRewards` | — | — |
 | `UpdateRewardInfos` | — | — |
+| `CloseProtocolPosition`（管理員） | — | 殘留的 `protocolPositionState`（租金 → 管理員） |
 
-Tick array 和 bitmap 擴展帳戶會持續存在，直到其中沒有任何 tick 被參照為止。SDK 和 UI 提供「清理」輔助工具，用於關閉未被參照的帳戶並退還租金。
+`TickArrayState` 帳戶**永遠不會被程式關閉**——它們在 pool 的生命週期內持續存在。一旦 tick array 初始化，即使其中每個 tick 都回到 `liquidity_gross == 0`，它也會留在鏈上。重用現有 tick array 是免費的；只有第一個觸及從未初始化的 array 的倉位才需支付租金。
 
-## 延伸閱讀
+## 各主題閱讀指引
 
 - **Tick 數學與範圍機制**：[`products/clmm/ticks-and-positions`](/zh-Hant/products/clmm/ticks-and-positions)。
 - **Swap 遍歷與手續費增長數學**：[`products/clmm/math`](/zh-Hant/products/clmm/math)。
 - **指令帳戶列表**：[`products/clmm/instructions`](/zh-Hant/products/clmm/instructions)。
-- **費用與獎勵累積**：[`products/clmm/fees`](/zh-Hant/products/clmm/fees)。
-- **規範程式 ID 與 seeds**：[`reference/program-addresses`](/zh-Hant/reference/program-addresses)。
+- **手續費與獎勵累積**：[`products/clmm/fees`](/zh-Hant/products/clmm/fees)。
+- **標準程式 ID 與 seeds**：[`reference/program-addresses`](/zh-Hant/reference/program-addresses)。
 
 資料來源：
 

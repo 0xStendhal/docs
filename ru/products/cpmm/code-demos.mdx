@@ -1,5 +1,5 @@
 ---
-title: "CPMM: примеры кода"
+title: "Примеры кода CPMM"
 description: "Полные примеры на TypeScript для каждой операции CPMM — создание пула, swap, депозит, вывод, сбор комиссий — плюс минимальный скелет CPI на Rust."
 ---
 
@@ -10,16 +10,16 @@ description: "Полные примеры на TypeScript для каждой о
 </Info>
 
 <Info>
-  **Версия.** Все TypeScript-демо ориентированы на `@raydium-io/raydium-sdk-v2@0.2.41-alpha` для Solana mainnet-beta, проверено в апреле 2026. Скелет CPI на Rust использует `raydium-cp-swap` на коммите `main`, Anchor `0.30.x`. ID программ берутся из констант в [`reference/program-addresses`](/ru/reference/program-addresses).
+  **Версия.** Все демо на TypeScript используют `@raydium-io/raydium-sdk-v2@0.2.41-alpha` против Solana mainnet-beta, проверено в апреле 2026. Скелет CPI на Rust ориентирован на `raydium-cp-swap` коммита `main`, Anchor `0.30.x`. Program ID берутся из констант [`reference/program-addresses`](/ru/reference/program-addresses).
 </Info>
 
-## Необходимые условия
+## Подготовка
 
 ```bash
 npm install @raydium-io/raydium-sdk-v2 @solana/web3.js @solana/spl-token bn.js decimal.js
 ```
 
-Во всех фрагментах предполагается, что в области видимости присутствует стандартный блок инициализации Raydium:
+Каждое демо на этой странице соответствует файлу в [`raydium-sdk-V2-demo/src/cpmm`](https://github.com/raydium-io/raydium-sdk-V2-demo/tree/master/src/cpmm); ссылка на GitHub приведена рядом с каждым разделом. Инициализация основана на шаблоне `config.ts.template` из репозитория демо ([исходник](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template)):
 
 ```ts
 import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
@@ -40,9 +40,11 @@ const raydium = await Raydium.load({
 });
 ```
 
-Экземпляр `Raydium` — это фасад SDK; он используется во всех демо ниже. Он лениво загружает списки токенов и конфигурации комиссий с `api-v3.raydium.io`; в офлайн-окружениях вы можете передать собственные данные.
+Экземпляр `Raydium` — это фасад SDK; все приведённые ниже демо используют его. Он лениво загружает списки токенов и конфигурации комиссий с `api-v3.raydium.io`; в офлайн-окружениях можно передать собственные данные.
 
 ## Создание пула CPMM
+
+Исходник: [`src/cpmm/createCpmmPool.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/createCpmmPool.ts)
 
 ```ts
 import { PublicKey } from "@solana/web3.js";
@@ -53,11 +55,11 @@ import { getCpmmPdas, CREATE_CPMM_POOL_PROGRAM, CREATE_CPMM_POOL_FEE_ACC }
 const mintA = new PublicKey("So11111111111111111111111111111111111111112"); // wSOL
 const mintB = new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"); // USDC
 
-// 1. Выбираем конфигурацию комиссии. index=0 — это уровень 0.25%.
+// 1. Выбираем конфигурацию комиссии. index=0 соответствует уровню 0.25%.
 const feeConfigs = await raydium.api.getCpmmConfigs();
 const feeConfig  = feeConfigs.find((c) => c.index === 0)!;
 
-// 2. Получаем метаданные минтов, чтобы SDK мог обработать расширения Token-2022.
+// 2. Загружаем метаданные минтов, чтобы SDK мог обработать расширения Token-2022.
 const mintAInfo = await raydium.token.getTokenInfo(mintA);
 const mintBInfo = await raydium.token.getTokenInfo(mintB);
 
@@ -67,7 +69,7 @@ const { execute, extInfo } = await raydium.cpmm.createPool({
   poolFeeAccount:  CREATE_CPMM_POOL_FEE_ACC,
   mintA:           mintAInfo,
   mintB:           mintBInfo,
-  mintAAmount:     new BN(1_000_000_000),   // 1 SOL (9 знаков)
+  mintAAmount:     new BN(1_000_000_000),   // 1 SOL (предполагается 9 знаков)
   mintBAmount:     new BN(   160_000_000),  // 160 USDC (при курсе 160/SOL)
   startTime:       new BN(0),               // открыть немедленно
   feeConfig,
@@ -85,10 +87,10 @@ console.log("Tx:", txId);
 
 - Сортирует минты в порядок token0/token1 перед выводом PDA.
 - Оплачивает единовременный `create_pool_fee` на `poolFeeAccount`.
-- Создаёт associated token accounts вызывающей стороны при их отсутствии.
-- Выбирает правильную программу токенов (SPL Token или Token-2022) для каждой стороны.
+- Создаёт associated token accounts вызывающего, если их нет.
+- Выбирает нужную программу токенов (SPL Token или Token-2022) для каждой стороны.
 
-После подтверждения вы можете получить актуальное состояние пула так:
+После подтверждения можно получить актуальное состояние пула:
 
 ```ts
 const { poolKeys, poolInfo, rpcData } = await raydium.cpmm.getPoolInfoFromRpc(
@@ -96,22 +98,24 @@ const { poolKeys, poolInfo, rpcData } = await raydium.cpmm.getPoolInfoFromRpc(
 );
 ```
 
-## Swap (базовый ввод)
+## Swap (base-input)
+
+Исходник: [`src/cpmm/swap.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/swap.ts)
 
 ```ts
 import { CurveCalculator } from "@raydium-io/raydium-sdk-v2";
 
 const poolId = new PublicKey("<POOL_ID>");
 
-// 1. Загружаем текущее состояние пула напрямую с RPC (не из API).
+// 1. Загружаем текущее состояние пула напрямую с RPC (не с API).
 const { poolInfo, poolKeys, rpcData } = await raydium.cpmm.getPoolInfoFromRpc(poolId);
 
 const inputMint  = new PublicKey(poolInfo.mintA.address); // swap A → B
 const amountIn   = new BN(100_000_000);                   // 0.1 SOL
 const slippage   = 0.005;                                 // 0.5%
 
-// 2. Рассчитываем котировку локально. CurveCalculator из SDK воспроизводит
-//    on-chain математику, включая transfer fees Token-2022 с обеих сторон.
+// 2. Рассчитываем котировку локально. CurveCalculator SDK воспроизводит on-chain математику,
+//    включая transfer fees Token-2022 с любой стороны.
 const baseIn = inputMint.equals(new PublicKey(poolInfo.mintA.address));
 const swapResult = CurveCalculator.swap(
   amountIn,
@@ -137,15 +141,17 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Swap tx:", txId);
 ```
 
-Важно: SDK **всегда** повторно запрашивает состояние пула с RPC внутри `getPoolInfoFromRpc`. Не используйте значения резервов из `api-v3.raydium.io` для транзакции, которую вы собираетесь подписать, — котировка, устаревшая на один блок, может привести к ошибке `ExceededSlippage` в момент включения в блок.
+Важно: SDK **всегда** заново загружает состояние пула с RPC внутри `getPoolInfoFromRpc`. Не используйте котировку с `api-v3.raydium.io` для транзакции, которую собираетесь подписать — котировка, устаревшая на один блок, может привести к ошибке `ExceededSlippage` при попытке включить транзакцию.
 
-## Swap (базовый вывод)
+## Swap (base-output)
+
+Исходник: [`src/cpmm/swapBaseOut.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/swapBaseOut.ts)
 
 ```ts
 const amountOutWanted = new BN(15_000_000);        // 15 USDC
 const slippage        = 0.005;
 
-const baseIn = false; // B — ввод, A — вывод? Зависит от направления
+const baseIn = false; // B — вход, A — выход? зависит от направления
 const swapResult = CurveCalculator.swapBaseOutput(
   amountOutWanted,
   rpcData.baseReserve,
@@ -168,10 +174,12 @@ const { execute } = await raydium.cpmm.swap({
 await execute({ sendAndConfirm: true });
 ```
 
-## Добавление ликвидности (депозит)
+## Депозит ликвидности
+
+Исходник: [`src/cpmm/deposit.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/deposit.ts)
 
 ```ts
-const lpAmount = new BN(100_000);           // желаемое количество LP-токенов
+const lpAmount = new BN(100_000);           // желаемое количество LP минтов
 const slippage = 0.01;
 
 const { execute } = await raydium.cpmm.addLiquidity({
@@ -186,9 +194,11 @@ const { execute } = await raydium.cpmm.addLiquidity({
 await execute({ sendAndConfirm: true });
 ```
 
-SDK преобразует `lpAmount` в `needed_token_0` и `needed_token_1` на основе текущих резервов пула, увеличивает каждое значение на `1 + slippage` для аргументов `maximum_*` инструкции и при необходимости создаёт ATA.
+SDK конвертирует `lpAmount` в `needed_token_0` и `needed_token_1` на основе текущих резервов пула, увеличивает каждое значение на `1 + slippage` для аргументов `maximum_*` инструкции и при необходимости создаёт ATA.
 
 ## Вывод ликвидности
+
+Исходник: [`src/cpmm/withdraw.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/withdraw.ts)
 
 ```ts
 const lpAmount = new BN(100_000);           // LP для сжигания
@@ -205,9 +215,11 @@ const { execute } = await raydium.cpmm.withdrawLiquidity({
 await execute({ sendAndConfirm: true });
 ```
 
-## Сбор комиссий (протокол / фонд / создатель)
+## Сбор протокольных/фондовых/creator-комиссий
 
-Эти инструкции доступны только администратору или создателю пула и, как правило, вызываются подписантом, которым управляет мультисиг Raydium или создатель пула. SDK предоставляет их в виде raw-builder'ов:
+Исходники: [`src/cpmm/collectCreatorFee.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/collectCreatorFee.ts), [`src/cpmm/collectAllCreatorFee.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/collectAllCreatorFee.ts)
+
+Эти инструкции доступны только администратору или создателю пула и обычно вызываются из подписанта, принадлежащего мультисигу Raydium или создателю пула. SDK предоставляет их в виде сырых строителей:
 
 ```ts
 import {
@@ -216,11 +228,11 @@ import {
   makeCollectCreatorFeeInstruction,
 } from "@raydium-io/raydium-sdk-v2";
 
-// PDA и authority устанавливаются при создании пула; см. reference/program-addresses
-// для канонических seed'ов. SDK предоставляет хелперы, если вы предпочитаете их использовать.
+// PDA и authority были заданы при создании пула; см. reference/program-addresses
+// для канонических seeds. SDK предоставляет вспомогательные функции, если предпочитаете.
 ```
 
-Накопленные комиссии можно читать напрямую из `PoolState` off-chain:
+Офлайн накопленные комиссии можно прочитать напрямую из `PoolState`:
 
 ```ts
 const pool = await raydium.cpmm.getRpcPoolInfo(poolId);
@@ -230,7 +242,7 @@ console.log("Accrued protocol fee token1:", pool.protocolFeesToken1.toString());
 
 ## Скелет CPI на Rust
 
-Если вы хотите вызывать CPMM из собственной Anchor-программы — например, из vault'а, выполняющего swap от имени депозиторов, — контекст CPI выглядит следующим образом. Порядок аккаунтов соответствует [`products/cpmm/instructions`](/ru/products/cpmm/instructions).
+Если вы хотите вызывать CPMM из собственной программы на Anchor — например, vault, который делает swap от имени своих вкладчиков — контекст CPI выглядит следующим образом. Порядок аккаунтов соответствует [`products/cpmm/instructions`](/ru/products/cpmm/instructions).
 
 ```rust
 // Cargo.toml
@@ -307,27 +319,27 @@ pub fn proxy_swap_base_input(
 }
 ```
 
-Если ваш CPI подписывает PDA (например, вы управляете vault'ом от имени депозиторов), замените `CpiContext::new` на `CpiContext::new_with_signer` и передайте свои seed'ы.
+Если ваш CPI подписывает PDA (например, вы управляете vault от имени вкладчиков), замените `CpiContext::new` на `CpiContext::new_with_signer` и передайте ваши seeds.
 
-## Типичные ошибки
+## Частые ошибки
 
-Короткий чеклист перед тем, как открывать тикет поддержки:
+Короткий чеклист перед открытием тикета в поддержку:
 
-- **Сортировка минтов.** Если производный PDA `poolState` не совпадает с on-chain пулом, вы, скорее всего, забыли отсортировать минты.
-- **Устаревшая котировка из API.** Никогда не передавайте значения резервов из `api-v3.raydium.io` в `CurveCalculator.swap`. Запрашивайте данные с RPC.
+- **Сортировка минтов.** Если ваш производный PDA `poolState` не совпадает с on-chain пулом, скорее всего, вы забыли отсортировать минты.
+- **Устаревшая котировка API.** Никогда не передавайте значение резервов с `api-v3.raydium.io` в `CurveCalculator.swap`. Получайте данные с RPC.
 - **Неверная программа токенов.** Vault минта Token-2022 принадлежит программе Token-2022, а не SPL Token. Всегда используйте поля `token_0_program` / `token_1_program` пула.
-- **Занижение slippage для минтов с transfer fee.** Если одна из сторон пула — минт Token-2022 с transfer fee, ваш `minimum_amount_out` должен быть деноминирован в том, что пользователь фактически получает, а не в том, что отправляет vault.
-- **`NotApproved` при swap.** Проверьте `PoolState.status` — администратор мог приостановить swap'ы в этом пуле. Подробности о битовой маске статуса см. в [`products/cpmm/instructions`](/ru/products/cpmm/instructions).
+- **Slippage неверно указан для минтов с transfer fee.** Если одна из сторон пула — минт Token-2022 с transfer fee, ваш `minimum_amount_out` должен быть выражен в том, что пользователь фактически получает, а не в том, что vault отправляет.
+- **`NotApproved` при swap.** Проверьте `PoolState.status` — администратор мог приостановить swap в этом пуле. Описание битовой маски статуса см. в [`products/cpmm/instructions`](/ru/products/cpmm/instructions).
 
-## Что изучить дальше
+## Что дальше
 
-- [`sdk-api/typescript-sdk`](/ru/sdk-api/typescript-sdk) — полный справочник SDK.
+- [`sdk-api/typescript-sdk`](/ru/sdk-api/typescript-sdk) — полная справка по SDK.
 - [`sdk-api/rest-api`](/ru/sdk-api/rest-api) — эндпоинты котировок и метаданных пулов.
-- [`user-flows/create-cpmm-pool`](/ru/user-flows/create-cpmm-pool) — пошаговое описание того же процесса без кода.
+- [`user-flows/create-cpmm-pool`](/ru/user-flows/create-cpmm-pool) — пошаговое руководство по тому же процессу без кода.
 - [`integration-guides/aggregator`](/ru/integration-guides/aggregator) — если вы используете CPMM как часть маршрута с несколькими хопами.
 
 Источники:
 
 - [Raydium SDK v2 — `@raydium-io/raydium-sdk-v2`](https://github.com/raydium-io/raydium-sdk-V2)
-- [Raydium SDK v2 demos — `raydium-sdk-v2-demo`](https://github.com/raydium-io/raydium-sdk-V2-demo)
+- [Демо Raydium SDK v2 — `raydium-sdk-v2-demo`](https://github.com/raydium-io/raydium-sdk-V2-demo)
 - [`raydium-io/raydium-cp-swap`](https://github.com/raydium-io/raydium-cp-swap)

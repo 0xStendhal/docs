@@ -1,6 +1,6 @@
 ---
-title: "Примеры кода Farm / Staking"
-description: "Примеры на TypeScript для создания фарма, стейкинга LP, получения наград и пополнения бюджета наград в программе Raydium farm v6."
+title: "Демонстрация кода Farm / Staking"
+description: "Примеры на TypeScript для создания фарма, стейкинга LP, сбора наград и пополнения бюджета наград через программу Raydium farm v6."
 ---
 
 <Info>
@@ -10,10 +10,12 @@ description: "Примеры на TypeScript для создания фарма,
 </Info>
 
 <Info>
-  **Информация о версии.** Все примеры рассчитаны на `@raydium-io/raydium-sdk-v2@0.2.41-alpha` для Solana mainnet-beta, проверено в апреле 2026 г. SDK автоматически использует v3 / v5 / v6 в зависимости от владельца программы фарма; приведённые примеры предполагают фарм v6. Три идентификатора программ смотрите в [`reference/program-addresses`](/ru/reference/program-addresses).
+  **Версия.** Все демо нацелены на `@raydium-io/raydium-sdk-v2@0.2.41-alpha` для Solana mainnet-beta, проверено 2026-04. SDK выбирает v3 / v5 / v6 внутренне, исходя из владельца программы фарма; примеры ниже предполагают фарм v6. См. [`reference/program-addresses`](/ru/reference/program-addresses) для трёх ID программ.
 </Info>
 
 ## Настройка
+
+Демо здесь повторяют файлы из [`raydium-sdk-V2-demo/src/farm`](https://github.com/raydium-io/raydium-sdk-V2-demo/tree/master/src/farm). Инициализация следует шаблону [`config.ts.template`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template) из демо-репозитория:
 
 ```ts
 import { Connection, Keypair, clusterApiUrl, PublicKey } from "@solana/web3.js";
@@ -25,10 +27,17 @@ const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-
 const owner = Keypair.fromSecretKey(
   new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
 );
-const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
+});
+export const txVersion = TxVersion.V0;
 ```
 
-## Получение фарма по ID
+## Получить фарм по ID
 
 ```ts
 const farmId = new PublicKey("<FARM_ID>");
@@ -47,9 +56,11 @@ for (const r of farm.rewardInfos) {
 }
 ```
 
-`getFarmById` считывает `FarmState` off-chain, декодирует данные в соответствии с версией программы и приводит скорость эмиссии в формате фиксированной точки к обычному `Decimal` в секунду.
+`getFarmById` считывает `FarmState` off-chain, декодирует согласно версии программы и нормализует скорость эмиссии в формате fixed-point в обычный `Decimal` в секунду.
 
-## Стейкинг LP-токенов
+## Застейкать LP-токены
+
+Источник: [`src/farm/stake.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/farm/stake.ts)
 
 ```ts
 const amount = new BN(1_000_000_000);   // 1 LP (assuming 9 decimals)
@@ -64,9 +75,11 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Deposit tx:", txId);
 ```
 
-SDK автоматически обрабатывает предварительный расчёт накопленных наград, поэтому если этот кошелёк уже участвует в стейкинге данного фарма, инструкция выплатит накопленные награды на ATA пользователя в рамках той же транзакции.
+SDK выполняет предварительный расчёт накопленных наград, поэтому если этот кошелёк уже имеет стейк в данном фарме, инструкция выплатит накопленные награды на ATA пользователя в той же транзакции.
 
-## Только получение наград (harvest)
+## Только сбор наград (harvest)
+
+Источник: [`src/farm/harvest.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/farm/harvest.ts)
 
 ```ts
 const { execute } = await raydium.farm.harvestAllRewards({
@@ -77,7 +90,7 @@ const { execute } = await raydium.farm.harvestAllRewards({
 await execute({ sendAndConfirm: true });
 ```
 
-`harvestAllRewards` принимает список — для интерфейсов, отображающих портфель, объедините вызов в пакет. Каждый фарм обрабатывается отдельной инструкцией в рамках одной транзакции (с учётом ограничения в 1232 байта; для >~6 фармов разбивайте на несколько транзакций).
+`harvestAllRewards` принимает список — для UI с представлением портфеля объединяйте вызовы в пакет. Каждый фарм запрашивается отдельной инструкцией в одной транзакции (с учётом лимита размера 1232 байта; для >~6 фармов разбивайте на несколько транзакций).
 
 Для одного фарма на v6 можно также использовать явный путь `Harvest`:
 
@@ -90,9 +103,11 @@ const { execute } = await raydium.farm.withdraw({
 await execute({ sendAndConfirm: true });
 ```
 
-На v3 и v5 идиома `amount: 0` обязательна; SDK корректно обрабатывает её.
+На v3 и v5 идиома `amount: 0` обязательна; SDK отправляет её корректно.
 
-## Вывод из стейкинга
+## Снять стейк
+
+Источник: [`src/farm/unstake.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/farm/unstake.ts)
 
 ```ts
 const amount = new BN(500_000_000);   // 0.5 LP
@@ -106,7 +121,9 @@ const { execute } = await raydium.farm.withdraw({
 await execute({ sendAndConfirm: true });
 ```
 
-## Создание фарма v6
+## Создать фарм v6
+
+Источник: [`src/farm/createAmmFarm.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/farm/createAmmFarm.ts) и [`editAmmFarm.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/farm/editAmmFarm.ts)
 
 ```ts
 import { CurveCalculator } from "@raydium-io/raydium-sdk-v2"; // optional, for APR planning
@@ -145,10 +162,10 @@ console.log("Farm:", extInfo.farmId.toBase58(), "createTx:", txId);
 Ключевые моменты:
 
 - `perSecond` — целочисленная скорость эмиссии в секунду. SDK упаковывает её в Q64.64 перед отправкой. Для дробной скорости масштабируйте значение и скорректируйте длительность.
-- Полный бюджет (`perSecond × duration`) должен находиться в вашем reward ATA — `create` атомарно переводит его в хранилище наград.
-- В одном вызове `create` можно задать до 5 наград. Список аккаунтов увеличивается на `(reward_mint, reward_vault, sender_ata, token_program)` для каждого дополнительного потока; следите за ограничением транзакции в 1232 байта. При 4+ наградах создавайте с 1–2 и добавляйте остальные через `AddReward` в последующих транзакциях.
+- Полный бюджет (`perSecond × duration`) должен находиться на вашем reward ATA — `create` атомарно переносит его в хранилище наград.
+- В одном вызове `create` можно задать до 5 потоков наград. Список аккаунтов увеличивается на `(reward_mint, reward_vault, sender_ata, token_program)` для каждого дополнительного потока; учитывайте лимит размера транзакции 1232 байта. Для 4+ наград создавайте с 1–2 и добавляйте остальные через `AddReward` в последующих транзакциях.
 
-## Пополнение существующего потока наград
+## Пополнить существующий поток наград
 
 ```ts
 const additionalDays = 30;
@@ -171,9 +188,9 @@ const { execute } = await raydium.farm.setRewards({
 await execute({ sendAndConfirm: true });
 ```
 
-`setRewards` продлевает `end_time` и переводит разницу бюджета. Инструкция не может сократить поток, снизить `per_second` активного потока или изменить mint наград. Чтобы сменить mint, дождитесь `end_time` и используйте `AddReward` на освобождённом слоте (если таковой есть) либо создайте новый фарм.
+`setRewards` продлевает `end_time` и переводит дельта-бюджет. Инструкция не может сократить поток, уменьшить `per_second` на активном потоке или изменить mint наград. Чтобы сменить mint, дождитесь `end_time` и используйте `AddReward` на освобождённом слоте (если он есть) либо создайте новый фарм.
 
-## Перезапуск завершённого потока
+## Перезапустить завершённый поток
 
 ```ts
 const { execute } = await raydium.farm.restartRewards({
@@ -191,11 +208,11 @@ const { execute } = await raydium.farm.restartRewards({
 await execute({ sendAndConfirm: true });
 ```
 
-Доступно только когда `reward_state == 2` (завершён) для целевого слота. Вызывающая сторона должна быть `reward_sender` этого слота (v6) или владельцем фарма (v5).
+Допустимо только когда `reward_state == 2` (завершён) для целевого слота. Вызывающая сторона должна быть `reward_sender` слота (v6) или владельцем фарма (v5).
 
 ## Rust CPI
 
-В отличие от AMM v4, программа фарма v6 поставляется с Anchor-крейтом (`raydium_farm_v6`), опубликованным вместе с исходниками frontend и SDK. Минимальный пример `Deposit`:
+В отличие от AMM v4, программа фарма v6 поставляется с крейтом Anchor (`raydium_farm_v6`), опубликованным вместе с исходниками frontend и SDK. Минимальный пример `Deposit`:
 
 ```rust
 use anchor_lang::prelude::*;
@@ -244,20 +261,20 @@ pub fn proxy_deposit<'info>(
 }
 ```
 
-Срез `remaining_accounts` должен точно соответствовать активным слотам наград фарма один к одному (пары `reward_vault_i`, `user_reward_ata_i` в порядке индексов). Пропуск или перестановка элементов приводит к молчаливому некорректному учёту — программа переведёт неверную сумму.
+Срез `remaining_accounts` должен один к одному соответствовать активным слотам наград фарма (пары `reward_vault_i`, `user_reward_ata_i` в порядке индексов). Пропуск или перестановка этих аккаунтов приводит к скрытому неверному учёту — программа переведёт неверную сумму.
 
 ## Типичные ошибки
 
-- **Забытый claim перед выводом.** Безвредно — `Withdraw` сначала рассчитывает накопленные награды. Но если интерфейс показывает «claim» отдельно от «withdraw», пользователь может решить, что после `Withdraw` ещё что-то осталось получить. Это не так: всё начисленное на тот момент уже выплачено.
-- **`total_staked = 0` во время эмиссии.** Эмиссия, накопленная пока никто не стейкает, теряется (формула обновления `reward_per_share` делится на 0, и программа пропускает обновление). Для программ с запланированным `open_time` выполните «seed stake» в момент `open_time`, чтобы избежать этого.
-- **Комиссии за перевод Token-2022.** В фармах v6 с mint наград Token-2022 комиссия за перевод применяется при выплате (vault → пользователь). Учитывайте это при расчёте APR.
-- **Малый `per_second` на v5.** Тип `u64` в v5 означает, что любое значение `per_second < 1` единицы токена в секунду (что обычно и требуется для mintов с ≥9 десятичными знаками) не может быть выражено — скорость потока округляется до 0 и фарм ничего не эмитирует. Используйте v6.
+- **Забыть собрать награды перед выводом.** Безвредно — `Withdraw` сначала рассчитывает накопленные награды. Но если ваш UI показывает «claim» отдельно от «withdraw», пользователь может подумать, что после `Withdraw` ещё что-то осталось. Это не так: всё накопленное к тому моменту уже выплачено.
+- **`total_staked = 0` во время эмиссии.** Эмиссия, начисленная пока ничего не застейкано, теряется (формула обновления `reward_per_share` делит на 0, и программа пропускает обновление). Для программ с запланированным `open_time` делайте «seed stake» в момент `open_time`, чтобы избежать этого.
+- **Комиссии за перевод Token-2022.** На фармах v6 с mint наград Token-2022 комиссия за перевод применяется при эмиссии (vault → пользователь). Учитывайте это в расчётах APR.
+- **Малый `per_second` на v5.** Тип `u64` скорости на v5 означает, что любой `per_second < 1` единицы токена в секунду (для mintов с ≥9 десятичными знаками это часто желаемая скорость) не может быть выражен — скорость потока округляется до 0 и фарм ничего не эмитирует. Используйте v6.
 
-## Что изучить дальше
+## Что дальше
 
 - [`products/farm-staking/instructions`](/ru/products/farm-staking/instructions) — справочник по базовым инструкциям.
 - [`products/clmm/fees`](/ru/products/clmm/fees) — сравнение с нативными потоками наград CLMM.
-- [`user-flows/migrate-amm-v4-to-cpmm`](/ru/user-flows/migrate-amm-v4-to-cpmm) — часто используется вместе с запуском нового CPMM-фарма.
+- [`user-flows/migrate-amm-v4-to-cpmm`](/ru/user-flows/migrate-amm-v4-to-cpmm) — часто используется в связке с запуском нового фарма CPMM.
 
 Источники:
 

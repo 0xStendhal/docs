@@ -1,6 +1,6 @@
 ---
 title: "LaunchLab コードデモ"
-description: "TypeScript のエンドツーエンド実装: LaunchLab のローンチ作成、ボンディングカーブでの売買、CPMM プールへの卒業、クリエイター手数料の回収。"
+description: "TypeScript エンドツーエンド: LaunchLab ローンチの作成、ボンディングカーブでの売買、CPMM プールへの卒業、クリエイターフィーの回収。"
 ---
 
 <Info>
@@ -17,10 +17,12 @@ description: "TypeScript のエンドツーエンド実装: LaunchLab のロー�
   - プログラム ID: [`reference/program-addresses`](/ja/reference/program-addresses) を参照
   - 最終確認: 2026-04
 
-  `package.json` で SDK バージョンを固定してください。ボンディングカーブのインターフェースはマイナーリリース間で変更されることがあります。
+  `package.json` で SDK バージョンを固定してください。ボンディングカーブのインターフェースはマイナーリリース間で変更されています。
 </Info>
 
 ## セットアップ
+
+ここに示すデモは [`raydium-sdk-V2-demo/src/launchpad`](https://github.com/raydium-io/raydium-sdk-V2-demo/tree/master/src/launchpad) にあるファイルを反映しています。ブートストラップはデモリポジトリの [`config.ts.template`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template) に従います:
 
 ```ts
 import { Connection, Keypair, clusterApiUrl, PublicKey } from "@solana/web3.js";
@@ -32,10 +34,19 @@ const connection = new Connection(process.env.RPC_URL ?? clusterApiUrl("mainnet-
 const owner = Keypair.fromSecretKey(
   new Uint8Array(JSON.parse(fs.readFileSync(process.env.KEYPAIR!, "utf8"))),
 );
-const raydium = await Raydium.load({ owner, connection, cluster: "mainnet" });
+const raydium = await Raydium.load({
+  owner,
+  connection,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
+});
+export const txVersion = TxVersion.V0;
 ```
 
-## ローンチを作成する
+## ローンチの作成
+
+ソース: [`src/launchpad/createMint.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/createMint.ts)（API 駆動の Bonk バリアントは [`createBonkMintApi.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/createBonkMintApi.ts)）
 
 ```ts
 import { NATIVE_MINT } from "@solana/spl-token";
@@ -83,11 +94,11 @@ console.log("Create tx:", txId);
 
 補足:
 
-- `initialK` は二次曲線のスケールファクターです。卒業時に特定の CPMM オープン価格を目標とするよう調整してください。導出方法は [`products/launchlab/bonding-curve`](/ja/products/launchlab/bonding-curve) を参照してください。
-- SDK はベース mint の作成、メタデータ PDA の作成、両方の Vault の作成を単一トランザクションで処理します。メタデータ URI が長い場合は 1232 バイトを超える可能性があり、その場合 SDK は 2 つのトランザクションに分割します。
-- `Initialize` 後、ローンチは `openTime` になるまで取引できません。フロントランナーが最初の購入を奪う機会を減らすため、`openTime` を 1〜2 分先に設定してください。
+- `initialK` は二次曲線のスケールファクターです。卒業時に特定の開始 CPMM 価格を目標とするように調整してください。導出については [`products/launchlab/bonding-curve`](/ja/products/launchlab/bonding-curve) を参照してください。
+- SDK はベース mint の作成、メタデータ PDA、両方の vault を単一トランザクションで処理します。メタデータ URI が長い場合は 1232 バイトを超えることがあり、その場合 SDK は 2 トランザクションに分割します。
+- `Initialize` 後、ローンチは `openTime` までトレード不可です。フロントランナーが最初の買いを取る機会を減らすために、`openTime` を 1〜2 分先に設定してください。
 
-## ローンチ状態を取得する
+## ローンチ状態の取得
 
 ```ts
 const launchId = new PublicKey("<LAUNCH_STATE>");
@@ -103,9 +114,11 @@ if (launch.status === 1) {
 }
 ```
 
-`getLaunchById` はデコードされた `LaunchState` と、`Decimal` 型で計算された「卒業までの進捗率」を返します。
+`getLaunchById` はデコードされた `LaunchState` に加えて、"卒業に向けた進捗" の割合を `Decimal` として返します。
 
-## 購入 — クォートを指定して購入
+## 買い — 正確なクォート量を入力
+
+ソース: [`src/launchpad/buy.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/buy.ts)
 
 ```ts
 const quoteIn        = new BN(1).mul(new BN(10).pow(new BN(9)));  // 1 SOL
@@ -130,9 +143,9 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Buy tx:", txId);
 ```
 
-`computeBuyBase` はオンチェーンの Newton ソルバー（二次曲線）または閉形式の CPMM 逆算（curve_type 1）を再現します。UI の「受け取り数量」フィールドの表示に活用してください。
+`computeBuyBase` はオンチェーンの Newton ソルバー（二次曲線）またはクローズドフォームの CPMM 逆算（curve_type 1）を再現します。UI の「受け取り量」フィールドへの表示に使用してください。
 
-## 購入 — ベースの受取量を指定して購入
+## 買い — 正確なベース量を出力
 
 ```ts
 const baseOut         = new BN(1_000_000).mul(new BN(10).pow(new BN(6)));  // 1M base
@@ -148,9 +161,11 @@ const { execute } = await raydium.launchpad.buyExactOut({
 await execute({ sendAndConfirm: true });
 ```
 
-「X トークンをちょうど購入する」UI に便利です。カーブが十分に動いてクォート必要量が `maximumQuoteIn` を超える場合は、`ExceededSlippage` でリジェクトされます。
+「ちょうど X トークンを買う」UI に便利です。カーブが十分に動いてクォートの必要量が `maximumQuoteIn` を超えると、`ExceededSlippage` で拒否されます。
 
-## 売却
+## 売り
+
+ソース: [`src/launchpad/sell.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/sell.ts)
 
 ```ts
 const baseIn           = new BN(500_000).mul(new BN(10).pow(new BN(6)));  // 0.5M base
@@ -166,11 +181,11 @@ const { execute } = await raydium.launchpad.sellExactIn({
 await execute({ sendAndConfirm: true });
 ```
 
-カーブの売却パスは購入パスと対称です。`base_sold` を `baseIn` だけ減らすと、`base_sold − baseIn` から `base_sold` の間の曲線下の積分面積から売却手数料を引いた `quote_out` が返却されます。
+カーブの売りパスは買いパスと対称です。`base_sold` を `baseIn` だけ減らすと、`base_sold − baseIn` から `base_sold` までのカーブ下の積分面積から売りフィーを引いた `quote_out` が返されます。
 
-## 閾値を超える購入時の自動卒業
+## 閾値を超える買いで自動卒業
 
-SDK は購入後の状態が閾値を超えると判断した場合、`buy*` トランザクション内に `Graduate` 命令を連結します:
+SDK は、買い後の状態が閾値を超えることを検出した場合、`buy*` トランザクション内に `Graduate` インストラクションを連鎖させます:
 
 ```ts
 const { execute, willGraduate } = await raydium.launchpad.buyExactIn({
@@ -188,11 +203,11 @@ if (willGraduate) {
 const { txId } = await execute({ sendAndConfirm: true });
 ```
 
-`Graduate` はパーミッションレスなので、閾値を超えた後は MEV ボットを含む誰もが先着で `Graduate` を実行できます — 通常は数分ではなく数秒で処理されます。最初に実行した人は CPMM プールアカウントの rent を支払うだけで、他の特典はありません。
+`Graduate` はパーミッションレスなので、閾値を超えた後は誰でも（MEV ボットを含む）最初の `Graduate` を送信できます — 通常は数分ではなく数秒後です。最初に着地した者は CPMM プールアカウントのレントを支払うだけで、それ以上の利益はありません。
 
-## 手動による `Graduate`
+## 手動 `Graduate`
 
-`autoGraduate` がオフだった場合、または閾値を超えたトランザクションが失敗した場合は、卒業を個別に実行できます:
+`autoGraduate` がオフだった場合、または閾値を超えるトランザクションが失敗した場合、卒業を別途発行できます:
 
 ```ts
 const { execute } = await raydium.launchpad.graduate({
@@ -203,9 +218,11 @@ const { execute } = await raydium.launchpad.graduate({
 await execute({ sendAndConfirm: true });
 ```
 
-送信時に `quote_reserve_real < quote_reserve_target` の場合は `NotAtThreshold` でリバートします。リトライしても安全です — 成功後に再度 `Graduate` を試みると `NotActive` でリバートします。
+送信時に `quote_reserve_real < quote_reserve_target` の場合は `NotAtThreshold` でリバートします。リトライセーフ — 成功後に 2 回目の `Graduate` を試みると `NotActive` でリバートします。
 
-## クリエイター手数料を回収する
+## クリエイターフィーの回収
+
+ソース: [`src/launchpad/claimCreatorFee.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/claimCreatorFee.ts)（単一 mint）および [`collectAllCreatorFees.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/launchpad/collectAllCreatorFees.ts)（バッチ）
 
 ```ts
 const { execute } = await raydium.launchpad.collectCreatorFees({
@@ -216,9 +233,9 @@ const { execute } = await raydium.launchpad.collectCreatorFees({
 await execute({ sendAndConfirm: true });
 ```
 
-累積したクリエイター手数料カウンターのクォート量を、クォート mint のクリエイターの ATA に転送します。卒業前後を問わず呼び出し可能です。残高が大量に積み上がるのを待たず、定期的に実行することをお勧めします。
+累積したクリエイターフィーカウンターのクォート量を、クォート mint のクリエイターの ATA に転送します。卒業前後どちらでも呼び出せます。大きな残高が溜まるまで待つのではなく、定期的に使用してください。
 
-## ライフサイクルを通じてローンチを追跡する
+## ローンチのライフサイクルを追跡する
 
 まとめると、監視スクリプトは次のようになります:
 
@@ -247,22 +264,22 @@ async function watch(launchId: PublicKey) {
 
 ## Rust CPI
 
-自作の Anchor プログラムから LaunchLab を呼び出すことはまれです（ほとんどのローンチ統合は TS 側のみで行われます）。必要な場合、プログラムには `cpi::accounts::Buy`、`cpi::accounts::Sell` などを含む Anchor クレート `raydium_launchlab` が付属しています — パターンは CPMM / CLMM の CPI サンプルと同じです。汎用テンプレートについては、サイトが整備され次第 [`sdk-api/rust-cpi`](/ja/sdk-api/rust-cpi) を参照してください。
+自分の Anchor プログラムから LaunchLab を呼び出すことは稀です（ほとんどのローンチ統合は TS 側のみです）。行う場合、プログラムには `cpi::accounts::Buy`、`cpi::accounts::Sell` などを持つ Anchor クレート `raydium_launchlab` が付属しています — パターンは CPMM / CLMM の CPI 例と同じです。一般的なテンプレートについては、このサイトが充実した段階で [`sdk-api/rust-cpi`](/ja/sdk-api/rust-cpi) を参照してください。
 
-## よくある落とし穴
+## 落とし穴
 
-- **手数料分割の端数ずれ。** `total_share` が `lp_share + creator_share + protocol_share` と完全に一致しない場合、`Initialize` は `InvalidFeeShares` でリバートします。`totalShare` を合計値と等しくなるよう設定してください。
-- **許可されていないクォート mint の使用。** `launch_config.allowed_quote_mints` は固定リストです。それ以外の mint を渡すとリバートします。事前に `raydium.launchpad.getConfig()` で確認してください。
-- **メタデータのサイズ。** `uri` 文字列が長いと Metaplex CPI のバジェットを超過します。`uri` は ~200 文字以内に収めてください — CDN ホスト型の JSON メタデータであれば大抵問題ありません。
-- **卒業のレース。** 自動化されたボットが `quote_reserve_real` を監視し、閾値を超えてから 1〜2 スロット以内に `Graduate` をフロントランします。これは無害です（rent を支払うだけ）が、UI では `status` の遷移を高速なイベントとして扱う必要があります。
+- **フィー分割の端数計算のずれ。** `total_share` が `lp_share + creator_share + protocol_share` と正確に一致しない場合、`Initialize` は `InvalidFeeShares` でリバートします。`totalShare` を合計値と等しく設定してください。
+- **許可されていないクォート mint の使用。** `launch_config.allowed_quote_mints` は固定リストです。他の mint を渡すとリバートします。事前に `raydium.launchpad.getConfig()` で確認してください。
+- **メタデータサイズ。** `uri` 文字列が長すぎると Metaplex CPI がバジェットを超えます。`uri` は ~200 文字以内に収めてください — CDN ホストの JSON メタデータのほとんどは問題なく収まります。
+- **卒業レース。** 自動化されたボットが `quote_reserve_real` を監視し、閾値を超えてから 1〜2 スロット以内に `Graduate` をフロントランします。これは無害です — レントを支払うだけです — ただし UI では `status` の遷移を素早いイベントとして扱う必要があります。
 
 ## 次のステップ
 
-- [`products/launchlab/bonding-curve`](/ja/products/launchlab/bonding-curve) — カーブの数学的説明。
-- [`products/cpmm/code-demos`](/ja/products/cpmm/code-demos) — 生成されたプールで行う操作。
-- [`user-flows/launch-token-launchlab`](/ja/user-flows/launch-token-launchlab) — オフチェーン手順を含むトークンローンチのエンドツーエンドガイド。
+- [`products/launchlab/bonding-curve`](/ja/products/launchlab/bonding-curve) — カーブの数学。
+- [`products/cpmm/code-demos`](/ja/products/cpmm/code-demos) — 生成されたプールで何をするか。
+- [`user-flows/launch-token-launchlab`](/ja/user-flows/launch-token-launchlab) — オフチェーンのステップを含むエンドツーエンドのトークンローンチガイド。
 
-参考資料:
+ソース:
 
 - [Raydium SDK v2](https://github.com/raydium-io/raydium-sdk-V2)
 - Raydium LaunchLab プログラムソース

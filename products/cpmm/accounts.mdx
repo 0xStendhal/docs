@@ -14,7 +14,7 @@ Every CPMM pool is fully described by six program-derived addresses (PDAs) under
 | Account | Seed(s) | Owner | Purpose |
 |---------|---------|-------|---------|
 | `authority` | `"vault_and_lp_mint_auth_seed"` | CPMM | The signer for every vault move and every LP mint/burn. Shared across **all** CPMM pools. |
-| `poolState` | `"pool"`, `ammConfig`, `token0Mint`, `token1Mint` | CPMM | The pool's state struct — mint pair, vault balances, LP supply, fee accrual, observation pointer. |
+| `poolState` | `"pool"`, `ammConfig`, `token0Mint`, `token1Mint` **or** any signer-provided random keypair | CPMM | The pool's state struct — mint pair, vault balances, LP supply, fee accrual, observation pointer. The CPMM `Initialize` instruction accepts either the canonical PDA derived from the four seeds **or** an arbitrary keypair signed by the creator. The random-keypair path exists to defeat a front-running attack where an adversary watches mempool and races to occupy the canonical PDA before the legitimate creator. |
 | `lpMint` | `"pool_lp_mint"`, `poolState` | SPL Token | The pool's LP token. Supply = total LP outstanding. Mint authority = the CPMM authority PDA. |
 | `vault0` | `"pool_vault"`, `poolState`, `token0Mint` | SPL Token / Token-2022 | Holds the pool's balance of token0. Owned by the authority PDA. |
 | `vault1` | `"pool_vault"`, `poolState`, `token1Mint` | SPL Token / Token-2022 | Holds the pool's balance of token1. Owned by the authority PDA. |
@@ -107,6 +107,10 @@ export function deriveCpmmAccounts(
   **Always sort mints before deriving the pool PDA.** The seed hashes the two mints in byte order, not in user order. Two pools with `(A, B)` and `(B, A)` would collide on-chain — sorting is how the program makes the mapping canonical.
 </Tip>
 
+<Note>
+  **Pool ID is not always the canonical PDA.** `Initialize` accepts an arbitrary signer keypair as `pool_state` in addition to the PDA above. If the passed account does not match the canonical PDA, the program requires it to be a signer — i.e., the creator passes a fresh keypair that they sign with. This is the front-run defence: any third party racing to grab the canonical PDA can be sidestepped by the legitimate creator using a random keypair instead. The downstream PDAs (`lpMint`, `vault0`, `vault1`, `observation`) are still derived from `poolState.key()`, so they remain unique to whichever address was used. When you index pools, always discover the pool ID from the on-chain state (e.g., `PoolState` accounts under the CPMM program), not by deriving the canonical PDA — the latter will miss random-keypair pools.
+</Note>
+
 ## Account layouts
 
 The full Rust definitions live in the [`raydium-cp-swap`](https://github.com/raydium-io/raydium-cp-swap) source. The fields below are the ones you will read from an integration.
@@ -185,11 +189,11 @@ pub struct AmmConfig {
 
 Three things to be careful about:
 
-1. **`trade_fee_rate` is denominated in units of `1/1_000_000`**, so `2500` means 0.25%. Every other rate is denominated in units of `1/1_000_000` of the **trade fee** (not of volume). Full arithmetic is in [`products/cpmm/fees`](/products/cpmm/fees).
+1. **`trade_fee_rate` and `creator_fee_rate` are fractions of volume**, both denominated in units of `1/1_000_000`. `2500` means 0.25% of the trade volume. **`protocol_fee_rate` and `fund_fee_rate` are fractions of the *trade fee*** (not of volume), in the same `1/1_000_000` denominator. The creator fee is **not** a fraction of the trade fee — it is its own independent rate. Full arithmetic is in [`products/cpmm/fees`](/products/cpmm/fees).
 2. **`index` is a `u16`**, so the seed hash uses 2 bytes big-endian. Off-by-one on the byte order is a common integration bug.
 3. **`AmmConfig` is immutable at pool level.** A pool points at one `AmmConfig` at creation and never switches. Fee changes propagate because the pool reads the config each swap — but the pool cannot be moved between fee tiers.
 
-A note on creator fees: CPMM also supports an optional per-pool creator fee stored on the `PoolState` (not on `AmmConfig`). This is enabled by the creator at pool initialization and paid out to them through `CollectCreatorFee`. See [`products/cpmm/fees`](/products/cpmm/fees) for the split mechanics.
+A note on creator fees: the **rate** itself (`creator_fee_rate`) lives on `AmmConfig` and is shared across the fee tier. Whether a particular pool actually charges it (`enable_creator_fee`) and which side of the swap it lands on (`creator_fee_on`) live on `PoolState`. The creator fee is **independent** of the trade fee — it is its own rate, accrued to its own counters (`creator_fees_token_{0,1}`), and never reduces the LP / protocol / fund shares of the trade fee. Sweep is via `CollectCreatorFee`. See [`products/cpmm/fees`](/products/cpmm/fees) for the full mechanics.
 
 ### `Permission`
 
@@ -208,20 +212,16 @@ The Permission PDA is created by the CPMM admin via `CreatePermissionPda` and re
 
 `vault0` and `vault1` are owned by the CPMM authority PDA, and their token-program owner (`token_program`) is either SPL Token or Token-2022, determined at pool creation by the mint's program. The pool handles the two cases transparently — you pass the right token-program ID for each side in the `Swap` / `Deposit` / `Withdraw` instruction accounts.
 
-Token-2022 extensions that matter for CPMM:
+CPMM enforces a strict **extension allow-list** at pool creation (`is_supported_mint` in `utils/token.rs`). A Token-2022 mint can be used in a CPMM pool only if **every** extension it carries is on this list:
 
-- **Transfer fee.** Applied by the mint on every transfer. The pool is on the receiving side for `SwapBaseInput` deposits and the sending side for withdrawals. The program computes the **net** amount landing in the vault and sets the curve accordingly. See [`algorithms/token-2022-transfer-fees`](/algorithms/token-2022-transfer-fees).
-- **Permanent delegate.** The delegate can transfer tokens out of the pool vaults. This is a trust assumption on the mint's authority, not on the pool. Document it for LPs.
-- **Transfer hook.** Supported; the hook's extra accounts must be included in the instruction's account list. The SDK resolves them from the mint.
-- **Default account state = Frozen.** LP creation fails unless the user's ATA has been explicitly thawed.
+- **`TransferFeeConfig`.** Applied by the mint on every transfer. The pool is on the receiving side for `SwapBaseInput` deposits and the sending side for withdrawals. The program computes the **net** amount landing in the vault and sets the curve accordingly. See [`algorithms/token-2022-transfer-fees`](/algorithms/token-2022-transfer-fees).
+- **`MetadataPointer`** and **`TokenMetadata`.** Standard on-mint metadata. No effect on swap math.
+- **`InterestBearingConfig`.** The mint's UI amount accrues interest. The vault stores raw amounts; the curve operates on raw amounts only. UIs that show APR should call the Token-2022 helpers to render the UI amount.
+- **`ScaledUiAmount`.** UI-display scaling extension. Same treatment as `InterestBearingConfig` — the curve uses raw amounts.
 
-Extensions the CPMM program rejects at pool creation (to keep curve math safe):
+Any other extension — `PermanentDelegate`, `TransferHook`, `DefaultAccountState`, `NonTransferable`, `ConfidentialTransfer`, `Group`/`GroupMember`, `MintCloseAuthority`, etc. — causes `Initialize` to reject with `NotSupportMint`. The exception is a small hard-coded **mint whitelist** in the program (a handful of specific pubkeys) that bypasses the extension check; it is used to onboard specific mints case-by-case.
 
-- **Non-transferable.**
-- **Confidential-transfer.**
-- **Group/Group-member.**
-
-The full list of vetted extensions lives in the CP-Swap source under `utils/token.rs` and is subject to tightening over time.
+The vetted-extension list and the mint whitelist live in the CP-Swap source under `programs/cp-swap/src/utils/token.rs` and can change with future program upgrades.
 
 ### Observation
 

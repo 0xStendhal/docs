@@ -201,10 +201,50 @@ Maximum slippage tolerance in basis points. `100` = 1%, `50` = 0.5%.
 - Increase for volatile or low-liquidity pairs
 
 ### `wrapSol` and `unwrapSol`
-- **wrapSol**: If `true`, the API wraps your native SOL into WSOL. No `inputAccount` needed.
-- **unwrapSol**: If `true`, the API unwraps the output WSOL back to native SOL. No `outputAccount` needed.
 
-If both are `false`, you must provide explicit token accounts.
+These two flags are how the swap API handles native SOL on either side of the trade. `WSOL` (`So11111111111111111111111111111111111111112`) is the SPL representation; on-chain swaps always move WSOL because Raydium pools hold WSOL vaults, never bare lamports.
+
+- **`wrapSol`**: relevant only when `inputMint === WSOL`. If `true`, the returned transaction includes instructions that:
+  1. create an ephemeral WSOL token account for the payer (via `createAssociatedTokenAccountIdempotent`),
+  2. transfer the swap input from the payer's native SOL balance into that account,
+  3. `syncNative` so the WSOL balance reflects the lamports moved in,
+  4. perform the swap, and
+  5. close the WSOL account at the end so any remainder returns to the payer's native SOL balance.
+
+  When `wrapSol: true` the `inputAccount` field should be omitted — the API ignores it and uses the ephemeral wrapper. Use this whenever the user wants to spend SOL from their wallet's native balance.
+- **`unwrapSol`**: relevant only when `outputMint === WSOL`. If `true`, the returned transaction closes the destination WSOL account at the end of the swap, releasing the lamports back to the payer's native SOL balance. The user "ends up with SOL" rather than a WSOL ATA balance.
+
+  When `unwrapSol: true` the `outputAccount` field should be omitted. Use this whenever the user wants to receive SOL — even though the underlying pool output is WSOL.
+
+#### Common combinations
+
+| User intent | `inputMint` | `outputMint` | `wrapSol` | `unwrapSol` | `inputAccount` | `outputAccount` |
+|---|---|---|---|---|---|---|
+| Spend native SOL, receive any other SPL token | `WSOL` | other | `true` | `false` | omit | required (or rely on ATA defaults) |
+| Spend any SPL, receive native SOL | other | `WSOL` | `false` | `true` | required | omit |
+| Spend native SOL, receive native SOL (rare; routed via WSOL anyway) | `WSOL` | `WSOL` | `true` | `true` | omit | omit |
+| Spend WSOL ATA balance directly (no native-SOL involvement on input) | `WSOL` | other | `false` | `false` | required (the WSOL ATA) | required |
+| Receive WSOL into the user's WSOL ATA (do NOT unwrap) | other | `WSOL` | `false` | `false` | required | required (the WSOL ATA) |
+
+If both `wrapSol` and `unwrapSol` are `false` and either side of the swap is WSOL, you **must** provide the corresponding token account explicitly. The API will not auto-resolve a missing WSOL ATA in that case.
+
+The reference TypeScript example in the [SDK demo repo](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/api/swap.ts) computes these flags directly:
+
+```ts
+const [isInputSol, isOutputSol] = [
+  inputMint === NATIVE_MINT.toBase58(),
+  outputMint === NATIVE_MINT.toBase58(),
+];
+
+await axios.post(`${API_URLS.SWAP_HOST}/transaction/swap-base-in`, {
+  // ...
+  wallet:        owner.publicKey.toBase58(),
+  wrapSol:       isInputSol,    // true when input is SOL — user spends from native balance
+  unwrapSol:     isOutputSol,   // true when output is SOL — user receives native SOL
+  inputAccount:  isInputSol ? undefined : inputTokenAcc?.toBase58(),
+  outputAccount: isOutputSol ? undefined : outputTokenAcc?.toBase58(),
+});
+```
 
 ## Network Endpoints
 

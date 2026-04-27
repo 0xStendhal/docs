@@ -1,6 +1,6 @@
 ---
 title: "라우팅 코드 데모"
-description: "TypeScript 예제: SDK 기반 멀티홉 스왑 (라우터 사용) 및 원시 명령어 빌딩."
+description: "TypeScript 예제: SDK 기반 멀티홉 스왑(라우터 경유) 및 원시 명령어 직접 구성."
 ---
 
 <Info>
@@ -18,7 +18,9 @@ description: "TypeScript 예제: SDK 기반 멀티홉 스왑 (라우터 사용) 
 
 ## 예제 1: SDK 기반 라우팅
 
-Raydium SDK는 라우트 빌딩을 추상화합니다. SDK의 트레이드 함수를 사용하여 멀티홉 라우트를 구성하고 라우터를 통해 자동으로 실행하세요.
+출처: [`src/trade/routeSwap.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/trade/routeSwap.ts)
+
+Raydium SDK는 라우트 구성을 추상화합니다. SDK의 트레이드 함수를 사용하여 멀티홉 라우트를 구성하고, 라우터를 통해 자동으로 실행합니다.
 
 ### 설정
 
@@ -29,6 +31,7 @@ import {
   CPMM,
   CLMM,
   StableSwap,
+  TxVersion,
 } from "@raydium-io/raydium-sdk-v2";
 import {
   Connection,
@@ -43,12 +46,15 @@ const wallet = Keypair.fromSecretKey(/* your key bytes */);
 const raydium = await Raydium.load({
   connection,
   owner: wallet.publicKey,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
 });
 ```
 
-### 멀티홉 스왑 빌드
+### 멀티홉 스왑 구성
 
-SDK는 라우트를 계산하고 명령어를 생성할 수 있는 `Trade` 클래스(또는 유사한 형태)를 제공합니다. 정확한 API는 달라질 수 있으니 SDK의 최신 문서를 참고하세요.
+SDK는 라우트를 계산하고 명령어를 생성할 수 있는 `Trade` 클래스(또는 유사한 클래스)를 제공합니다. 정확한 API는 버전에 따라 다를 수 있으니 SDK 최신 문서를 참고하세요.
 
 ```typescript
 // Example: swap USDC → SOL → mSOL using two hops
@@ -88,22 +94,22 @@ await connection.confirmTransaction(sig);
 
 SDK가 처리하는 항목:
 
-- 라우트 탐색 (어떤 풀을 사용할지).
-- 계정 유도 (풀 상태, vault 등).
+- 라우트 탐색 (어느 풀을 사용할지).
+- 계정 도출 (풀 상태, 볼트 등).
 - 명령어 패킹 (`SwapBaseIn`, 공유 계정 등 사용 여부).
 - 슬리피지 적용.
 
-결과 트랜잭션은 멀티홉 라우트의 경우 라우팅 프로그램을 호출하거나, 라우트가 충분히 단순한 경우 별도의 풀 명령어를 연결할 수 있습니다.
+결과 트랜잭션은 멀티홉 라우트의 경우 라우팅 프로그램을 호출하거나, 라우트가 충분히 단순하면 개별 풀 명령어를 연결하여 처리합니다.
 
 ---
 
-## 예제 2: 원시 명령어 빌딩 (Rust 유사 의사코드)
+## 예제 2: 원시 명령어 직접 구성 (Rust 유사 의사코드)
 
-더 세밀한 제어가 필요하거나 라우터로 CPI를 수행하는 프로그램을 만드는 경우 명령어를 직접 구성합니다. 아래 예제는 **태그 8 (`SwapBaseIn`)** — 권장되는 현재 변형 — 을 사용하며, 사용자 소유 ATA를 통해 end to end로 라우팅합니다.
+보다 세밀한 제어가 필요하거나 라우터로 CPI를 수행하는 프로그램을 구성하는 경우, 명령어를 수동으로 구성합니다. 아래 예제는 **태그 8 (`SwapBaseIn`)** — 권장되는 현행 변형 — 을 사용하며, 사용자 소유의 ATA를 처음부터 끝까지 경유합니다.
 
 ### 시나리오: USDC → SOL (CPMM) → mSOL (CPMM)
 
-#### 1단계: 사용자의 ATA 유도
+#### 1단계: 사용자 ATA 도출
 
 ```typescript
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
@@ -135,7 +141,7 @@ const user_msol_ata = getAssociatedTokenAddressSync(MSOL_MINT, wallet.publicKey)
 
 #### 2단계: 각 홉의 계정 수집
 
-홉 1은 CPMM의 USDC/SOL이고, 홉 2는 CPMM의 SOL/mSOL입니다.
+홉 1은 CPMM의 USDC/SOL, 홉 2는 CPMM의 SOL/mSOL입니다.
 
 ```typescript
 // Hop 1: USDC/SOL swap on CPMM
@@ -186,7 +192,7 @@ const hop2_accounts = [
 ];
 ```
 
-#### 3단계: 명령어 빌드
+#### 3단계: 명령어 구성
 
 ```typescript
 import BN from "bn.js";
@@ -262,13 +268,13 @@ await connection.confirmTransaction(sig);
 
 ---
 
-## 예제 3: 에러 처리
+## 예제 3: 오류 처리
 
-일반적인 에러와 복구 방법:
+자주 발생하는 오류와 복구 방법:
 
 ### ExceededSlippage
 
-출력값이 `minimum_amount_out`보다 적습니다. 슬리피지 허용치를 높여 재시도하거나 라우트를 다시 조회하세요.
+출력값이 `minimum_amount_out`보다 작습니다. 슬리피지 허용 범위를 높이거나 라우트를 다시 조회하여 재시도하세요.
 
 ```typescript
 try {
@@ -288,15 +294,15 @@ CLMM 홉의 가격이 `limit_prices` 범위를 벗어났습니다. 범위를 업
 
 ### InvalidOwner
 
-중간 또는 출력 ATA가 호출자 소유가 아닙니다. 라우터는 모든 슬롯에서 소유권을 검증하므로, 전달하는 각 ATA가 다른 권한이 아닌 사용자 지갑에서 유도되었는지 확인하세요.
+중간 또는 출력 ATA가 호출자 소유가 아닙니다. 라우터는 매 슬롯마다 소유권을 검증하므로, 전달하는 각 ATA가 사용자 지갑에서 도출되었는지(다른 권한자가 아닌지) 확인하세요.
 
 ---
 
-## 팁과 모범 사례
+## 팁 및 모범 사례
 
 ### 중간 ATA 사전 생성
 
-새로운 중간 토큰을 처음 라우팅하기 전에 사용자의 ATA를 생성하여 라우트 검증이 실패하지 않도록 하세요:
+처음으로 새로운 중간 토큰을 경유하는 라우팅을 실행하기 전에, 사용자의 ATA를 미리 생성하여 라우트 검증 실패를 방지하세요:
 
 ```typescript
 import { createAssociatedTokenAccountInstruction } from "@solana/spl-token";
@@ -313,11 +319,11 @@ const createAtaIx = createAssociatedTokenAccountInstruction(
 // (CloseTokenAccount) once the ATA is empty.
 ```
 
-wSOL의 경우 특히 [`CreateSyncNative`](/ko/products/routing/instructions#createsyncnative-tag-5) (태그 5)를 권장합니다 — 하나의 명령어로 ATA를 생성하고 SOL을 전송하며 동기화합니다.
+wSOL의 경우, [`CreateSyncNative`](/ko/products/routing/instructions#createsyncnative-tag-5) (태그 5)를 사용하는 것을 권장합니다 — ATA 생성, SOL 전송, 동기화를 하나의 명령어로 처리합니다.
 
-### 실행 전 조회
+### 실행 전 견적 조회
 
-명령어를 빌드하기 전에 항상 풀을 조회하고 예상 출력을 계산하세요:
+명령어를 구성하기 전에 항상 풀 상태를 조회하고 예상 출력값을 계산하세요:
 
 ```typescript
 // Pseudocode: get the current pool state and compute price
@@ -340,9 +346,9 @@ const amount_out_hop2 = computeSwapOutput(
 const minimum_amount_out = amount_out_hop2 * 0.99; // 1% slippage
 ```
 
-### 최신 명령어 변형 사용 (8–9)
+### 최신 명령어 변형(8–9) 사용
 
-태그 8과 9 (`SwapBaseIn` 및 `SwapBaseOut`)는 `limit_prices`에 더 유연합니다. CLMM 가격 검증이 필요하지 않다면 레거시 변형보다 이것을 사용하세요.
+태그 8과 9 (`SwapBaseIn`, `SwapBaseOut`)는 `limit_prices` 처리가 더 유연합니다. CLMM 가격 검증이 필요하지 않다면 레거시 변형보다 이들을 사용하세요.
 
 ```typescript
 // Tag 8: SwapBaseIn with optional limit_prices
@@ -354,12 +360,12 @@ data[offset++] = 8;
 
 ## 다음 단계
 
-- [`products/routing/instructions`](/ko/products/routing/instructions) — 전체 명령어 참조.
-- [`products/routing/accounts`](/ko/products/routing/accounts) — 계정 유도 세부 정보.
+- [`products/routing/instructions`](/ko/products/routing/instructions) — 전체 명령어 레퍼런스.
+- [`products/routing/accounts`](/ko/products/routing/accounts) — 계정 도출 상세 내용.
 - [`products/cpmm/code-demos`](/ko/products/cpmm/code-demos) — 비교를 위한 CPMM 스왑 예제.
-- [`reference/program-addresses`](/ko/reference/program-addresses) — 정규 프로그램 ID 및 devnet 주소.
+- [`reference/program-addresses`](/ko/reference/program-addresses) — 공식 프로그램 ID 및 devnet 주소.
 
-출처:
+참고 자료:
 
 - npm 및 GitHub의 `@raydium-io/raydium-sdk-v2` 소스
-- 라우터 프로그램 소스는 `raydium-io/raydium-programs/raydium-route`
+- 라우터 프로그램 소스인 `raydium-io/raydium-programs/raydium-route`

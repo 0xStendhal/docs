@@ -1,6 +1,6 @@
 ---
 title: "CPMM 代码示例"
-description: "涵盖所有 CPMM 操作的完整 TypeScript 示例 — 创建池、swap、存款、提款、收取手续费 — 以及一个最小化的 Rust CPI 骨架。"
+description: "涵盖所有 CPMM 操作的端到端 TypeScript 示例——创建流动池、swap、存入、提取、收取费用——以及最简 Rust CPI 骨架。"
 ---
 
 <Info>
@@ -10,16 +10,16 @@ description: "涵盖所有 CPMM 操作的完整 TypeScript 示例 — 创建池�
 </Info>
 
 <Info>
-  **版本说明。** 所有 TypeScript 示例均基于 `@raydium-io/raydium-sdk-v2@0.2.41-alpha`，针对 Solana mainnet-beta，验证时间为 2026-04。Rust CPI 骨架针对 `raydium-cp-swap` 的 `main` 分支提交，Anchor `0.30.x`。Program ID 通过 [`reference/program-addresses`](/zh/reference/program-addresses) 中的常量获取。
+  **版本说明。** 所有 TypeScript 示例基于 `@raydium-io/raydium-sdk-v2@0.2.41-alpha`，针对 Solana mainnet-beta，验证于 2026-04。Rust CPI 骨架针对 `raydium-cp-swap` 的 `main` 分支，Anchor `0.30.x`。Program ID 通过 [`reference/program-addresses`](/zh/reference/program-addresses) 中的常量获取。
 </Info>
 
-## 前提条件
+## 前置条件
 
 ```bash
 npm install @raydium-io/raydium-sdk-v2 @solana/web3.js @solana/spl-token bn.js decimal.js
 ```
 
-所有代码片段假设你已在作用域中包含标准 Raydium 初始化代码块：
+本页每个示例都对应 [`raydium-sdk-V2-demo/src/cpmm`](https://github.com/raydium-io/raydium-sdk-V2-demo/tree/master/src/cpmm) 中的一个文件；GitHub 链接位于每个章节旁边。初始化配置参照示例仓库的 `config.ts.template`（[源码](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/config.ts.template)）：
 
 ```ts
 import { Connection, Keypair, clusterApiUrl } from "@solana/web3.js";
@@ -40,9 +40,11 @@ const raydium = await Raydium.load({
 });
 ```
 
-`Raydium` 实例是 SDK 的门面对象 — 以下所有示例都使用它。它会从 `api-v3.raydium.io` 延迟获取 token 列表和手续费配置；在离线环境中你也可以手动注入自己的数据。
+`Raydium` 实例是 SDK 的门面对象——以下所有示例均使用它。它会懒加载 `api-v3.raydium.io` 的 token 列表和手续费配置；在离线环境中，你也可以自行注入数据。
 
-## 创建 CPMM 池
+## 创建 CPMM 流动池
+
+源码：[`src/cpmm/createCpmmPool.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/createCpmmPool.ts)
 
 ```ts
 import { PublicKey } from "@solana/web3.js";
@@ -57,7 +59,7 @@ const mintB = new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"); // 
 const feeConfigs = await raydium.api.getCpmmConfigs();
 const feeConfig  = feeConfigs.find((c) => c.index === 0)!;
 
-// 2. 获取 mint 元数据，让 SDK 能处理 Token-2022 扩展。
+// 2. 获取 mint 元数据，以便 SDK 能处理 Token-2022 扩展。
 const mintAInfo = await raydium.token.getTokenInfo(mintA);
 const mintBInfo = await raydium.token.getTokenInfo(mintB);
 
@@ -81,14 +83,14 @@ console.log("Pool created at", extInfo.address.poolId.toBase58());
 console.log("Tx:", txId);
 ```
 
-SDK 在幕后自动处理以下事项：
+SDK 会悄悄处理以下细节：
 
-- 在推导 PDA 之前将 mint 排序为 token0/token1 顺序。
-- 向 `poolFeeAccount` 支付一次性 `create_pool_fee`。
-- 如果调用方的关联 token 账户不存在，则自动创建。
-- 根据每一侧选择正确的 token 程序（SPL Token 还是 Token-2022）。
+- 在推导 PDA 之前，将 mint 排序为 token0/token1 顺序。
+- 向 `poolFeeAccount` 支付一次性的 `create_pool_fee`。
+- 如有需要，为调用方创建关联 token 账户（ATA）。
+- 根据各侧情况选择正确的 token program（SPL Token 或 Token-2022）。
 
-确认后，你可以通过以下方式获取实时池状态：
+确认后，你可以通过以下方式获取最新的流动池状态：
 
 ```ts
 const { poolKeys, poolInfo, rpcData } = await raydium.cpmm.getPoolInfoFromRpc(
@@ -96,22 +98,24 @@ const { poolKeys, poolInfo, rpcData } = await raydium.cpmm.getPoolInfoFromRpc(
 );
 ```
 
-## Swap（固定输入）
+## Swap（base-input）
+
+源码：[`src/cpmm/swap.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/swap.ts)
 
 ```ts
 import { CurveCalculator } from "@raydium-io/raydium-sdk-v2";
 
 const poolId = new PublicKey("<POOL_ID>");
 
-// 1. 直接从 RPC 加载当前池状态（不从 API 获取）。
+// 1. 直接从 RPC 加载当前流动池状态（而非 API）。
 const { poolInfo, poolKeys, rpcData } = await raydium.cpmm.getPoolInfoFromRpc(poolId);
 
 const inputMint  = new PublicKey(poolInfo.mintA.address); // swap A → B
 const amountIn   = new BN(100_000_000);                   // 0.1 SOL
 const slippage   = 0.005;                                 // 0.5%
 
-// 2. 本地报价。SDK 的 CurveCalculator 与链上数学保持一致，
-//    包含两侧的 Token-2022 转账手续费。
+// 2. 本地报价。SDK 的 CurveCalculator 与链上数学完全一致，
+//    包括两侧 Token-2022 的转账手续费。
 const baseIn = inputMint.equals(new PublicKey(poolInfo.mintA.address));
 const swapResult = CurveCalculator.swap(
   amountIn,
@@ -137,9 +141,11 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Swap tx:", txId);
 ```
 
-注意：SDK 在 `getPoolInfoFromRpc` 内部**始终**从 RPC 重新获取池状态。不要将 `api-v3.raydium.io` 的报价储备值传入 `CurveCalculator.swap` 来构建即将签名的交易 — 落后一个区块的报价在上链时可能触发 `ExceededSlippage`。
+注意：SDK 在 `getPoolInfoFromRpc` 内部**始终**从 RPC 重新获取流动池状态。不要使用 `api-v3.raydium.io` 的报价来构建即将签名的交易——晚一个区块的报价在上链时可能触发 `ExceededSlippage`。
 
-## Swap（固定输出）
+## Swap（base-output）
+
+源码：[`src/cpmm/swapBaseOut.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/swapBaseOut.ts)
 
 ```ts
 const amountOutWanted = new BN(15_000_000);        // 15 USDC
@@ -170,6 +176,8 @@ await execute({ sendAndConfirm: true });
 
 ## 存入流动性
 
+源码：[`src/cpmm/deposit.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/deposit.ts)
+
 ```ts
 const lpAmount = new BN(100_000);           // 期望的 LP mint 数量
 const slippage = 0.01;
@@ -186,9 +194,11 @@ const { execute } = await raydium.cpmm.addLiquidity({
 await execute({ sendAndConfirm: true });
 ```
 
-SDK 会根据池的当前储备将 `lpAmount` 转换为 `needed_token_0` 和 `needed_token_1`，并将每个值乘以 `1 + slippage` 作为指令的 `maximum_*` 参数，同时在必要时构建 ATA 创建操作。
+SDK 使用流动池当前储备量将 `lpAmount` 转换为 `needed_token_0` 和 `needed_token_1`，对每个值乘以 `1 + slippage` 作为指令的 `maximum_*` 参数，并在需要时创建 ATA。
 
 ## 提取流动性
+
+源码：[`src/cpmm/withdraw.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/withdraw.ts)
 
 ```ts
 const lpAmount = new BN(100_000);           // 要销毁的 LP
@@ -205,9 +215,11 @@ const { execute } = await raydium.cpmm.withdrawLiquidity({
 await execute({ sendAndConfirm: true });
 ```
 
-## 收取协议/基金/创建者手续费
+## 收取协议/基金/创建者费用
 
-这些指令受管理员或创建者权限限制，通常由 Raydium 多签或池创建者持有的签名者调用。SDK 将它们作为原始构建器暴露：
+源码：[`src/cpmm/collectCreatorFee.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/collectCreatorFee.ts)，[`src/cpmm/collectAllCreatorFee.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/cpmm/collectAllCreatorFee.ts)
+
+这些指令受管理员或创建者权限限制，通常由 Raydium 多签或流动池创建者持有的签名者调用。SDK 以原始构建器的形式将其暴露：
 
 ```ts
 import {
@@ -216,11 +228,11 @@ import {
   makeCollectCreatorFeeInstruction,
 } from "@raydium-io/raydium-sdk-v2";
 
-// PDA 和权限在池创建时已设定；规范的 seed 请参见 reference/program-addresses。
-// SDK 也提供了辅助方法，如果你倾向于使用的话。
+// PDA 和 authority 在创建流动池时已设置；规范 seeds 请参见 reference/program-addresses。
+// 如有需要，SDK 也提供了辅助函数。
 ```
 
-链下可直接从 `PoolState` 读取应计手续费：
+链下可直接从 `PoolState` 读取已累积的费用：
 
 ```ts
 const pool = await raydium.cpmm.getRpcPoolInfo(poolId);
@@ -230,7 +242,7 @@ console.log("Accrued protocol fee token1:", pool.protocolFeesToken1.toString());
 
 ## Rust CPI 骨架
 
-如果你想从自己的 Anchor 程序调用 CPMM — 例如，一个代表存款人执行 swap 的 vault — CPI 上下文如下所示。账户顺序遵循 [`products/cpmm/instructions`](/zh/products/cpmm/instructions)。
+如果你想从自己的 Anchor 程序中调用 CPMM——例如，一个代表存款人进行 swap 的 vault——CPI context 如下所示。账户顺序遵循 [`products/cpmm/instructions`](/zh/products/cpmm/instructions)。
 
 ```rust
 // Cargo.toml
@@ -307,24 +319,24 @@ pub fn proxy_swap_base_input(
 }
 ```
 
-如果你的 CPI 以 PDA 身份签名（例如，你代表存款人管理一个 vault），将 `CpiContext::new` 替换为 `CpiContext::new_with_signer` 并传入你的 seed。
+如果你的 CPI 以 PDA 身份签名（例如，你代表存款人管理一个 vault），将 `CpiContext::new` 替换为 `CpiContext::new_with_signer` 并传入你的 seeds。
 
-## 常见陷阱
+## 常见问题
 
-在提交支持工单之前，请先核查以下清单：
+在提交支持工单之前，请检查以下清单：
 
-- **mint 排序。** 如果推导出的 `poolState` PDA 与链上池不匹配，你可能忘记对 mint 进行排序。
-- **陈旧的 API 报价。** 永远不要将 `api-v3.raydium.io` 的储备值传入 `CurveCalculator.swap`。请从 RPC 获取。
-- **错误的 token 程序。** Token-2022 mint 的 vault 由 Token-2022 程序持有，而非 SPL Token。始终使用池的 `token_0_program` / `token_1_program` 字段。
-- **转账手续费 mint 的滑点计算单位有误。** 如果池的任一侧是 Token-2022 转账手续费 mint，你的 `minimum_amount_out` 必须以用户实际收到的金额为单位，而不是 vault 发出的金额。
-- **swap 时出现 `NotApproved`。** 检查 `PoolState.status` — 管理员可能已暂停该池的 swap。状态位掩码请参见 [`products/cpmm/instructions`](/zh/products/cpmm/instructions)。
+- **mint 排序。** 如果你推导的 `poolState` PDA 与链上流动池不匹配，很可能是忘记对 mint 进行排序。
+- **过期的 API 报价。** 永远不要将 `api-v3.raydium.io` 的储备值传入 `CurveCalculator.swap`。请从 RPC 获取。
+- **错误的 token program。** Token-2022 mint 的 vault 归 Token-2022 program 所有，而非 SPL Token。始终使用流动池的 `token_0_program` / `token_1_program` 字段。
+- **转账手续费 mint 的 slippage 单位错误。** 如果流动池任意一侧是 Token-2022 转账手续费 mint，你的 `minimum_amount_out` 必须以用户实际收到的金额为单位，而不是 vault 发送的金额。
+- **swap 时出现 `NotApproved`。** 检查 `PoolState.status`——管理员可能已暂停该流动池的 swap。状态位掩码详见 [`products/cpmm/instructions`](/zh/products/cpmm/instructions)。
 
 ## 下一步
 
 - [`sdk-api/typescript-sdk`](/zh/sdk-api/typescript-sdk) — 完整 SDK 参考。
-- [`sdk-api/rest-api`](/zh/sdk-api/rest-api) — 报价和池元数据接口。
-- [`user-flows/create-cpmm-pool`](/zh/user-flows/create-cpmm-pool) — 同一流程的非代码说明。
-- [`integration-guides/aggregator`](/zh/integration-guides/aggregator) — 如果你在多跳路径中路由 CPMM。
+- [`sdk-api/rest-api`](/zh/sdk-api/rest-api) — 报价与流动池元数据接口。
+- [`user-flows/create-cpmm-pool`](/zh/user-flows/create-cpmm-pool) — 相同流程的非代码说明。
+- [`integration-guides/aggregator`](/zh/integration-guides/aggregator) — 如果你将 CPMM 作为多跳路径的一部分进行路由。
 
 参考资料：
 

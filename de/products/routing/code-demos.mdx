@@ -14,13 +14,15 @@ description: "TypeScript-Beispiele: SDK-basierter Multi-Hop-Swap über den Route
 - **SDK:** `@raydium-io/raydium-sdk-v2@0.2.41-alpha`
 - **Netzwerk:** mainnet-beta
 - **Router-Programm-ID:** `routeUGWgWzqBWFcrCfv8tritsqukccJPu3q5GPP3xS`
-- **Verifiziert:** April 2026
+- **Geprüft:** April 2026
 
 ## Beispiel 1: SDK-basiertes Routing
 
-Das Raydium SDK abstrahiert das Aufbauen von Routen. Verwende die Trade-Funktionen des SDK, um eine Multi-Hop-Route zusammenzustellen und automatisch durch den Router auszuführen.
+Quelle: [`src/trade/routeSwap.ts`](https://github.com/raydium-io/raydium-sdk-V2-demo/blob/master/src/trade/routeSwap.ts)
 
-### Setup
+Das Raydium-SDK abstrahiert den Aufbau von Routen. Verwende die Trade-Funktionen des SDK, um eine Multi-Hop-Route zusammenzustellen und sie automatisch über den Router auszuführen.
+
+### Einrichtung
 
 ```typescript
 import {
@@ -29,6 +31,7 @@ import {
   CPMM,
   CLMM,
   StableSwap,
+  TxVersion,
 } from "@raydium-io/raydium-sdk-v2";
 import {
   Connection,
@@ -43,12 +46,15 @@ const wallet = Keypair.fromSecretKey(/* your key bytes */);
 const raydium = await Raydium.load({
   connection,
   owner: wallet.publicKey,
+  cluster: "mainnet",
+  disableFeatureCheck: true,
+  blockhashCommitment: "finalized",
 });
 ```
 
-### Multi-Hop-Swap aufbauen
+### Einen Multi-Hop-Swap aufbauen
 
-Das SDK stellt eine `Trade`-Klasse (oder ähnliches) bereit, die Routen berechnen und Instruktionen generieren kann. Die genaue API kann variieren; konsultiere die aktuelle Dokumentation des SDK.
+Das SDK stellt eine `Trade`-Klasse (oder Ähnliches) bereit, die Routen berechnen und Instruktionen generieren kann. Die genaue API kann variieren; konsultiere die aktuelle SDK-Dokumentation.
 
 ```typescript
 // Example: swap USDC → SOL → mSOL using two hops
@@ -88,8 +94,8 @@ await connection.confirmTransaction(sig);
 
 Das SDK übernimmt:
 
-- Route-Ermittlung (welche Pools verwendet werden sollen).
-- Account-Ableitung (Pool-Zustände, Vaults usw.).
+- Routenermittlung (welche Pools verwendet werden).
+- Account-Ableitung (Pool-States, Vaults usw.).
 - Instruktions-Packing (ob `SwapBaseIn`, Shared Accounts usw. verwendet werden).
 - Slippage-Durchsetzung.
 
@@ -99,11 +105,11 @@ Die resultierende Transaktion kann das Routing-Programm für Multi-Hop-Routen au
 
 ## Beispiel 2: Manuelles Erstellen von Instruktionen (Rust-ähnlicher Pseudocode)
 
-Wenn du feinere Kontrolle benötigst oder ein Programm baust, das per CPI in den Router aufruft, erstelle Instruktionen manuell. Das folgende Beispiel verwendet **Tag 8 (`SwapBaseIn`)** — die empfohlene Current-Variante — und routet von Anfang bis Ende durch nutzereigene ATAs.
+Wenn du mehr Kontrolle benötigst oder ein Programm erstellst, das per CPI in den Router aufruft, konstruiere Instruktionen manuell. Das folgende Beispiel verwendet **Tag 8 (`SwapBaseIn`)** — die empfohlene Current-Variante — und routet durchgehend über benutzereigene ATAs.
 
 ### Szenario: USDC → SOL (CPMM) → mSOL (CPMM)
 
-#### Schritt 1: Nutzereigene ATAs ableiten
+#### Schritt 1: Die ATAs des Nutzers ableiten
 
 ```typescript
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
@@ -186,7 +192,7 @@ const hop2_accounts = [
 ];
 ```
 
-#### Schritt 3: Instruktion erstellen
+#### Schritt 3: Die Instruktion aufbauen
 
 ```typescript
 import BN from "bn.js";
@@ -264,11 +270,11 @@ await connection.confirmTransaction(sig);
 
 ## Beispiel 3: Fehlerbehandlung
 
-Häufige Fehler und wie man damit umgeht:
+Häufige Fehler und wie man sie behebt:
 
 ### ExceededSlippage
 
-Der Output war geringer als `minimum_amount_out`. Versuche es erneut mit höherer Slippage-Toleranz oder hole eine neue Route ein.
+Der Output war kleiner als `minimum_amount_out`. Versuche es mit höherer Slippage-Toleranz erneut oder hole die Route neu an.
 
 ```typescript
 try {
@@ -288,15 +294,15 @@ Der Preis eines CLMM-Hops hat sich außerhalb der `limit_prices`-Grenzen bewegt.
 
 ### InvalidOwner
 
-Eine intermediäre oder Output-ATA gehört nicht dem Aufrufer. Der Router prüft die Eigentümerschaft in jedem Slot; stelle sicher, dass jede übergebene ATA vom Wallet des Nutzers abgeleitet wurde (nicht von einer anderen Autorität).
+Eine intermediate oder output-ATA gehört nicht dem Aufrufer. Der Router prüft die Eigentümerschaft bei jedem Slot; stelle sicher, dass jede übergebene ATA vom Wallet des Nutzers abgeleitet wurde (nicht von einer anderen Autorität).
 
 ---
 
 ## Tipps und Best Practices
 
-### Intermediäre ATAs vorab erstellen
+### Intermediate ATAs vorab erstellen
 
-Bevor du zum ersten Mal durch ein neues intermediäres Token routest, erstelle die ATA des Nutzers, damit die Route nicht bei der Validierung fehlschlägt:
+Bevor du zum ersten Mal über ein neues intermediäres Token routest, erstelle die ATA des Nutzers, damit die Route die Validierung nicht verfehlt:
 
 ```typescript
 import { createAssociatedTokenAccountInstruction } from "@solana/spl-token";
@@ -313,7 +319,7 @@ const createAtaIx = createAssociatedTokenAccountInstruction(
 // (CloseTokenAccount) once the ATA is empty.
 ```
 
-Für wSOL speziell empfiehlt sich [`CreateSyncNative`](/de/products/routing/instructions#createsyncnative-tag-5) (Tag 5) — es erstellt die ATA, überträgt das SOL und synchronisiert alles in einer Instruktion.
+Für wSOL empfiehlt sich speziell [`CreateSyncNative`](/de/products/routing/instructions#createsyncnative-tag-5) (Tag 5) — es erstellt die ATA, überträgt den SOL und synchronisiert alles in einer Instruktion.
 
 ### Vor der Ausführung quotieren
 
@@ -340,9 +346,9 @@ const amount_out_hop2 = computeSwapOutput(
 const minimum_amount_out = amount_out_hop2 * 0.99; // 1% slippage
 ```
 
-### Die neueren Instruktionsvarianten verwenden (8–9)
+### Neuere Instruktionsvarianten verwenden (8–9)
 
-Tags 8 und 9 (`SwapBaseIn` und `SwapBaseOut`) sind nachsichtiger gegenüber `limit_prices`. Bevorzuge sie gegenüber den Legacy-Varianten, wenn du keine CLMM-Preisvalidierung benötigst.
+Tags 8 und 9 (`SwapBaseIn` und `SwapBaseOut`) sind toleranter gegenüber `limit_prices`. Bevorzuge sie gegenüber den Legacy-Varianten, wenn du keine CLMM-Preisvalidierung benötigst.
 
 ```typescript
 // Tag 8: SwapBaseIn with optional limit_prices
@@ -352,7 +358,7 @@ data[offset++] = 8;
 
 ---
 
-## Wie es weitergeht
+## Nächste Schritte
 
 - [`products/routing/instructions`](/de/products/routing/instructions) — vollständige Instruktionsreferenz.
 - [`products/routing/accounts`](/de/products/routing/accounts) — Details zur Account-Ableitung.
@@ -361,5 +367,5 @@ data[offset++] = 8;
 
 Quellen:
 
-- `@raydium-io/raydium-sdk-v2` Quellcode auf npm und GitHub
-- `raydium-io/raydium-programs/raydium-route` für den Router-Programm-Quellcode
+- `@raydium-io/raydium-sdk-v2`-Quelle auf npm und GitHub
+- `raydium-io/raydium-programs/raydium-route` für den Router-Programmquellcode
