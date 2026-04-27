@@ -17,14 +17,22 @@ description: "Complete CLMM instruction reference: pool lifecycle, position mana
 | Admin | `CreateSupportMintAssociated` | Allow-list a Token-2022 mint extension config for use in CLMM pools. |
 | Admin | `CreateOperationAccount` | Initialize the program-level operation account (one-time). |
 | Admin | `UpdateOperationAccount` | Modify the operation-account whitelist. |
-| Pool | `CreatePool` | Initialize a CLMM pool bound to an `AmmConfig`. |
+| Admin | `CreateDynamicFeeConfig` | Create a reusable dynamic-fee parameter set under a u16 index. |
+| Admin | `UpdateDynamicFeeConfig` | Modify an existing `DynamicFeeConfig`. Pools that already snapshotted it are unaffected. |
+| Pool | `CreatePool` | Initialize a CLMM pool bound to an `AmmConfig`. Standard, FromInput-fee path. Coexists with `CreateCustomizablePool`. |
+| Pool | `CreateCustomizablePool` | Recommended for new pools. Same shape as `CreatePool` plus `collect_fee_on` and an opt-in `enable_dynamic_fee` flag. |
 | Position | `OpenPosition` / `OpenPositionV2` / `OpenPositionWithToken22Nft` | Mint a position NFT. `OpenPositionV2` supersedes V1 (newer account layout with the bitmap-extension slot); `OpenPositionWithToken22Nft` issues the position NFT as Token-2022 instead of SPL Token. New code should use V2 or the Token-2022 variant. |
 | Position | `IncreaseLiquidity` / `IncreaseLiquidityV2` | Add liquidity to an existing position. |
 | Position | `DecreaseLiquidity` / `DecreaseLiquidityV2` | Remove liquidity; collects owed fees. |
 | Position | `ClosePosition` | Burn the NFT and close the `PersonalPositionState`. |
 | Position | `CloseProtocolPosition` | Admin: retire a `ProtocolPositionState` PDA after all `PersonalPosition` records that referenced it have been closed. |
-| Swap | `Swap` / `SwapV2` | Constant-liquidity swap; V2 adds Token-2022 vault support. |
+| Swap | `Swap` / `SwapV2` | Constant-liquidity swap; V2 adds Token-2022 vault support. As of the limit-order release, `SwapV2` also matches limit orders during tick crossing and applies dynamic fee + single-sided fee. |
 | Swap | `SwapRouterBaseIn` | Multi-hop, used by the router. |
+| Limit order | `OpenLimitOrder` | Place a sell order at a tick. Unfilled tokens sit on the tick; the matching engine fills them as price crosses. |
+| Limit order | `IncreaseLimitOrder` | Add to an existing open order. |
+| Limit order | `DecreaseLimitOrder` | Reduce or cancel an open order; pays out the unfilled remainder plus any output already settled. |
+| Limit order | `SettleLimitOrder` | Push filled output tokens to the order owner. Callable by the owner or by the operational keeper. |
+| Limit order | `CloseLimitOrder` | Close a fully-consumed order account. Rent always returns to the order's `owner`. Callable by owner or keeper. |
 | Fees | `CollectProtocolFee` | Admin sweep of protocol fees. |
 | Fees | `CollectFundFee` | Admin sweep of fund fees. |
 | Rewards | `InitializeReward` | Attach a new reward stream to a pool. |
@@ -74,6 +82,38 @@ open_time:      u64            // swaps rejected before this time
 
 - `pool_state.sqrt_price_x64 = sqrt_price_x64`, `tick_current = floor(log_{1.0001}(price))`.
 - `pool_state.liquidity = 0` (no positions yet).
+- `pool_state.fee_on = FromInput` (legacy default).
+- `pool_state.dynamic_fee_info` is zeroed (dynamic fee disabled).
+
+## `CreateCustomizablePool`
+
+Recommended for new pools. Same effect as `CreatePool` plus per-pool fee-collection mode and an optional dynamic-fee opt-in.
+
+**Arguments**
+
+```rust
+pub struct CreateCustomizableParams {
+    pub sqrt_price_x64:    u128,
+    pub collect_fee_on:    CollectFeeOn,   // FromInput | Token0Only | Token1Only
+    pub enable_dynamic_fee: bool,
+}
+```
+
+**Accounts (abridged)** — same as `CreatePool` plus, when `enable_dynamic_fee = true`:
+
+| # | Name | W | S | Notes |
+|---|------|---|---|-------|
+| N | `dynamic_fee_config` |   |   | The shared config to snapshot from. Must already exist. |
+
+**Preconditions** — same as `CreatePool`. If `enable_dynamic_fee = false`, `dynamic_fee_config` is ignored.
+
+**Postconditions**
+
+- `pool_state.fee_on` set to the chosen `CollectFeeOn` variant.
+- If dynamic fee was enabled: `pool_state.dynamic_fee_info` is initialized from the supplied `DynamicFeeConfig` (six parameters copied; state fields zeroed).
+- Otherwise: `pool_state.dynamic_fee_info` is zeroed (= dynamic fee inactive forever for this pool).
+
+`fee_on` and the dynamic-fee enablement bit are set **only** at pool creation. There is no in-place upgrade — pools created via legacy `CreatePool` cannot retroactively gain dynamic fee or single-sided fee. New deployments should default to this instruction.
 
 ## `OpenPositionV2` / `OpenPositionWithToken22Nft`
 
@@ -236,6 +276,183 @@ Callers pass a ranked list of tick arrays covering the expected swap walk; the p
 
 **Common errors** — `ExceededSlippage`, `SqrtPriceLimitOverflow`, `TickArrayNotFound`, `LiquidityInsufficient`.
 
+**What `SwapV2` does internally that callers should know about** (post-2025 release):
+
+1. **Dynamic fee surcharge** — if `pool.dynamic_fee_info` is non-zero, the program updates the volatility accumulator using the tick distance traversed since the last swap (with the filter/decay rules from [`products/clmm/fees`](/products/clmm/fees)) and adds a `dynamic_fee_component` on top of `AmmConfig.trade_fee_rate`. Total fee is capped at 10% (`MAX_FEE_RATE_NUMERATOR / 1_000_000`).
+2. **Limit-order matching** — when the price walk crosses a tick that holds open limit orders, the program first fills available limit-order liquidity at that tick (FIFO by `order_phase`), then proceeds along the LP liquidity curve. Filled amounts update `tick.unfilled_ratio_x64` and `tick.part_filled_orders_remaining` for later settlement; orders themselves remain unspent until their owner calls `SettleLimitOrder`.
+3. **Single-sided fee routing** — when `pool.fee_on = Token0Only` or `Token1Only`, the swap step still computes the same input-output trade; the fee is then routed to the configured side. For directions where the configured fee side is the output, the fee is deducted from the swap output (the user receives `out − fee`); for directions where it is the input, behavior matches `FromInput`. See `is_fee_on_input(zero_for_one)` and `is_fee_on_token0(zero_for_one)` on `PoolState`.
+
+`Swap` (V1, classic SPL-only) does **not** support dynamic fee, single-sided fee, or limit orders. Pools that opted into any of those features must be swapped via `SwapV2`. The aggregator and SDK already prefer V2 for all CLMM legs.
+
+## `OpenLimitOrder`
+
+Place a sell order at a specific tick. The order sits in a per-tick FIFO cohort and fills as price walks past.
+
+**Arguments**
+
+```
+nonce_index:    u8       // user's chosen nonce-account index (0..255 per wallet)
+zero_for_one:   bool     // true: sell token0 for token1; false: sell token1 for token0
+tick_index:     i32      // must be a multiple of pool.tick_spacing
+amount:         u64      // input-token amount
+```
+
+**Accounts (abridged)**
+
+| # | Name | W | S | Notes |
+|---|------|---|---|-------|
+| 1 | `payer` | W | S | Order owner; pays rent. |
+| 2 | `pool_state` | W |   | |
+| 3 | `tick_array` | W |   | The tick array containing `tick_index`. |
+| 4 | `limit_order_nonce` | W |   | PDA. `init_if_needed` — created on the user's first order under this `nonce_index`. |
+| 5 | `limit_order` | W |   | PDA. `init` here. |
+| 6 | `input_token_account` | W |   | User's input ATA. |
+| 7 | `input_vault` | W |   | Pool input vault. |
+| 8 | `input_vault_mint` |   |   | Token-2022 fee handling. |
+| 9 | `input_token_program` |   |   | SPL or Token-2022. |
+| 10 | `system_program`, `rent` |   |   | |
+
+**Preconditions**
+
+- `tick_index % pool.tick_spacing == 0` and within `[MIN_TICK, MAX_TICK]`.
+- `tick_index` is on the **right side of `pool.tick_current`** for the chosen direction (selling token0 → tick must be above current, and vice versa). Selling at a tick already crossed would be matched immediately and is rejected.
+- `pool_state.status` allows the limit-order operation (bit 5).
+
+**Postconditions**
+
+- `limit_order` exists, snapshotting `tick.order_phase` and `tick.unfilled_ratio_x64` at open time.
+- `tick.orders_amount += amount` (in the current cohort).
+- `limit_order_nonce.order_nonce += 1`.
+- `OpenLimitOrderEvent` emitted.
+
+**Common errors** — `InvalidLimitOrderAmount`, `InvalidTickIndex`, `OrderPhaseSaturated`, `OrderAlreadyFilled` (if the tick has already been crossed in the wrong direction).
+
+## `IncreaseLimitOrder`
+
+Add to an existing open order. Only callable by the order's `owner`.
+
+**Arguments**
+
+```
+amount: u64    // additional input-token amount
+```
+
+**Accounts** — like `OpenLimitOrder` minus the nonce account; the `limit_order` PDA is passed directly.
+
+**Preconditions**
+
+- `limit_order.owner == signer`.
+- The order is still in the same cohort (`tick.order_phase == limit_order.order_phase`). If the cohort has already begun filling, the order is partially settled — the caller should call `DecreaseLimitOrder` or `SettleLimitOrder` first to roll forward.
+
+**Effect**
+
+- Transfers `amount` from owner ATA to `input_vault`.
+- `limit_order.total_amount += amount`; `tick.orders_amount += amount`.
+
+## `DecreaseLimitOrder`
+
+Reduce or fully cancel an open order. Pays the unfilled remainder back to the owner, plus any output already settled by past partial fills.
+
+**Arguments**
+
+```
+amount:     u64    // input-token amount to withdraw (max = unfilled remainder)
+amount_min: u64    // slippage floor on the input-side withdrawal
+```
+
+**Accounts** — both input and output token sides:
+
+| # | Name | W | S |
+|---|------|---|---|
+| 1 | `owner` |   | S |
+| 2 | `pool_state` | W |   |
+| 3 | `tick_array` | W |   |
+| 4 | `limit_order` | W |   |
+| 5 | `input_token_account` | W |   |
+| 6 | `output_token_account` | W |   |
+| 7 | `input_vault` | W |   |
+| 8 | `output_vault` | W |   |
+| 9 | `input_vault_mint`, `output_vault_mint` |   |   |
+| 10 | `token_program`, `token_program_2022` |   |   |
+
+**Effect**
+
+- Recomputes the order's filled amount from the cohort's `unfilled_ratio_x64` since open.
+- Sends filled output to `output_token_account`.
+- Sends `amount` of unfilled input back to `input_token_account`.
+- Updates `limit_order` accordingly. If the new unfilled remainder is zero, the program closes the account and refunds rent to `owner`.
+
+## `SettleLimitOrder`
+
+Push filled output tokens to the owner without changing the order's unfilled remainder. Useful when `auto_withdraw` keepers want to drip-pay long-running partial fills.
+
+**Caller** — either the order's `owner`, or the program's `limit_order_admin` (an off-chain operational hot wallet that runs an automated keeper loop). The keeper has no other authority — it cannot move user funds outside of pushing filled output to the order's `owner` ATA.
+
+**Accounts**
+
+| # | Name | W | S |
+|---|------|---|---|
+| 1 | `signer` |   | S | owner *or* `limit_order_admin` |
+| 2 | `pool_state` |   |   | |
+| 3 | `tick_array` |   |   | |
+| 4 | `limit_order` | W |   | |
+| 5 | `output_token_account` | W |   | Owner's output ATA. |
+| 6 | `output_vault` | W |   | Pool output vault. |
+| 7 | `output_vault_mint` |   |   | |
+| 8 | `output_token_program` |   |   | |
+
+**Effect**
+
+- Computes the cumulative output owed using `(limit_order.unfilled_ratio_x64, tick.unfilled_ratio_x64)`.
+- Transfers the delta to `output_token_account`.
+- Updates `limit_order.settled_output`.
+- Does **not** close the order; it is still open against any remaining input.
+
+## `CloseLimitOrder`
+
+Close a fully-consumed order account. Rent is always returned to `limit_order.owner` regardless of who signs.
+
+**Caller** — either `owner` or `limit_order_admin`.
+
+**Preconditions**
+
+- The order has zero unfilled remainder (either `amount == total_amount` was filled and settled, or the owner previously decreased the order to zero and forgot to close).
+
+**Effect**
+
+- Closes `limit_order`; rent is sent to `limit_order.owner`.
+
+## `CreateDynamicFeeConfig` (admin)
+
+Create a reusable parameter set under a u16 index.
+
+**Arguments**
+
+```
+index:                       u16
+filter_period:               u16   // seconds; e.g. 30
+decay_period:                u16   // seconds; e.g. 600. Must be > filter_period
+reduction_factor:            u16   // 1..10_000; e.g. 5_000 = 50% retention per decay window
+dynamic_fee_control:         u32   // 1..100_000; gain on the volatility-to-fee curve
+max_volatility_accumulator:  u32   // ceiling
+```
+
+**Accounts**
+
+| # | Name | W | S | Notes |
+|---|------|---|---|-------|
+| 1 | `owner` | W | S | Hardcoded admin pubkey. |
+| 2 | `dynamic_fee_config` | W |   | PDA, `init` here. |
+| 3 | `system_program` |   |   | |
+
+**Common errors** — `InvalidDynamicFeeConfigParams` if `decay_period <= filter_period` or any 0-valued field is out of bounds.
+
+## `UpdateDynamicFeeConfig` (admin)
+
+Modify an existing `DynamicFeeConfig`. Pools that already snapshotted the config at creation time are **not** retroactively updated; only newly-created pools that reference this config will pick up the new values.
+
+**Arguments** — same six fields as `CreateDynamicFeeConfig` (excluding `index`).
+
 ## `CollectProtocolFee` / `CollectFundFee`
 
 Identical shape to CPMM's `CollectProtocolFee` / `CollectFundFee`. Signer must match `AmmConfig.owner` / `AmmConfig.fund_owner`. Sweep accrued protocol/fund fees from the pool's vaults to a recipient, zero the corresponding `PoolState.protocol_fees_*` / `fund_fees_*` fields.
@@ -312,7 +529,13 @@ Position owner claims owed reward tokens.
 | `IncreaseLiquidity` | + if in range | settle owed | settle owed | + | adjust |
 | `DecreaseLiquidity` | − if in range | settle owed | settle owed | − | adjust |
 | `ClosePosition` | — | — | — | destroyed | — |
-| `SwapV2` | ± on crossings | + | — | — | cross & flip outside |
+| `SwapV2` | ± on crossings | + | — | — | cross & flip outside; match limit-order cohorts |
+| `OpenLimitOrder` | — | — | — | — | `orders_amount += amount` on the target tick |
+| `IncreaseLimitOrder` | — | — | — | — | `orders_amount += amount` |
+| `DecreaseLimitOrder` | — | — | — | — | `orders_amount -=`, may close cohort |
+| `SettleLimitOrder` | — | — | — | — | — (read-only on tick) |
+| `CloseLimitOrder` | — | — | — | — | — |
+| `CreateCustomizablePool` | 0 | 0 | — | — | — |
 | `UpdateRewardInfos` | — | — | + | — | — |
 | `CollectReward` | — | — | settle owed | — | — |
 

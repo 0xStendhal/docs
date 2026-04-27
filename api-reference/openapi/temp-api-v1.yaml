@@ -20,6 +20,173 @@ tags:
   - name: Temporary
     description: Temporary endpoints (unstable)
 paths:
+  /clmm/limit-orders/open:
+    get:
+      summary: List a wallet's open CLMM limit orders
+      description: |
+        Return CLMM limit orders owned by `wallet` whose phase is **open** — orders that have
+        been parked but are not yet (fully) filled. Each item is the on-chain `LimitOrderState`
+        decoded plus the pool keys needed to settle. Cursor-paginated.
+
+        Indexer cache: this endpoint can lag the chain by a few seconds.
+      operationId: getOpenLimitOrders
+      tags:
+        - Temporary
+      parameters:
+        - name: wallet
+          in: query
+          required: true
+          description: Wallet public key (base58)
+          schema:
+            type: string
+            example: <your-wallet-pubkey>
+        - name: poolId
+          in: query
+          required: false
+          description: Optional CLMM pool to filter by
+          schema:
+            type: string
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque pagination cursor returned by the previous page
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: Page size (1–100)
+          schema:
+            type: integer
+            default: 50
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LimitOrderPageResponse'
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /clmm/limit-orders/filled:
+    get:
+      summary: List a wallet's filled CLMM limit orders
+      description: |
+        Return CLMM limit orders owned by `wallet` whose phase is **filled but not yet settled** —
+        the order has been consumed by one or more swaps and is awaiting `SettleLimitOrder` to
+        push the output to the owner's ATA. Cursor-paginated.
+      operationId: getFilledLimitOrders
+      tags:
+        - Temporary
+      parameters:
+        - name: wallet
+          in: query
+          required: true
+          description: Wallet public key (base58)
+          schema:
+            type: string
+            example: <your-wallet-pubkey>
+        - name: poolId
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 50
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LimitOrderPageResponse'
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /clmm/limit-orders/closed:
+    get:
+      summary: List a wallet's closed CLMM limit orders
+      description: |
+        Return CLMM limit orders owned by `wallet` whose phase is **closed** — settled and
+        the rent-bearing account has been reclaimed (or marked tombstoned by the indexer).
+        Useful for a "history" tab. Cursor-paginated.
+      operationId: getClosedLimitOrders
+      tags:
+        - Temporary
+      parameters:
+        - name: wallet
+          in: query
+          required: true
+          description: Wallet public key (base58)
+          schema:
+            type: string
+            example: <your-wallet-pubkey>
+        - name: poolId
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 50
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LimitOrderPageResponse'
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /cp-creator-fee:
     get:
       summary: Get accumulated creator fees for a wallet
@@ -107,6 +274,83 @@ components:
       required:
         - amountA
         - amountB
+
+    LimitOrderPageResponse:
+      type: object
+      description: Cursor-paginated page of CLMM limit orders.
+      properties:
+        success:
+          type: boolean
+          example: true
+        data:
+          type: object
+          properties:
+            items:
+              type: array
+              items:
+                $ref: '#/components/schemas/LimitOrderItem'
+            nextCursor:
+              type: string
+              nullable: true
+              description: Opaque cursor for the next page; `null` when this is the last page.
+      required:
+        - success
+        - data
+
+    LimitOrderItem:
+      type: object
+      description: |
+        Decoded on-chain `LimitOrderState` plus the pool context needed to act on it
+        (settle, increase, decrease, close).
+      properties:
+        id:
+          type: string
+          description: LimitOrderState account public key
+        poolId:
+          type: string
+        owner:
+          type: string
+        nonce:
+          type: integer
+          description: Per-(pool, owner) sequence used in the PDA seed
+        tick:
+          type: integer
+          description: Quantized tick at which this order rests
+        inputMint:
+          type: string
+        inputAmount:
+          type: string
+          description: u64 stringified — total input committed by the order
+        unfilledInputAmount:
+          type: string
+          description: u64 stringified — input still unfilled at the time of the snapshot
+        filledOutputAmount:
+          type: string
+          description: u64 stringified — accumulated output owed to the owner once settled
+        phase:
+          type: string
+          enum: [open, filled, closed]
+          description: |
+            Lifecycle phase. `open`: not yet (fully) consumed. `filled`: consumed by swaps but
+            not yet settled. `closed`: settled and account reclaimed.
+        createdAt:
+          type: integer
+          description: Unix timestamp the order was opened
+        updatedAt:
+          type: integer
+          description: Unix timestamp of the last on-chain mutation observed by the indexer
+        poolKey:
+          type: object
+          description: Pool keys/configs needed to settle. Shape mirrors api-v3 `pools/key/ids`.
+      required:
+        - id
+        - poolId
+        - owner
+        - tick
+        - inputMint
+        - inputAmount
+        - unfilledInputAmount
+        - phase
 
     ErrorResponse:
       type: object

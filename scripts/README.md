@@ -6,7 +6,7 @@ Tooling for the Raydium docs repo. Currently:
 
 ## `translate.py` — batch translator
 
-Walks the English source at the repo root and writes a translated MDX file under each target locale's directory (`zh/`, `zh-TW/`, `ja/`, `ko/`, `ru/`, `es/`, `de/`, `fr/`).
+Walks the English source at the repo root and writes a translated MDX file under each target locale's directory (`zh/`, `zh-Hant/`, `ja/`, `ko/`, `ru/`, `es/`, `de/`, `fr/`).
 
 It preserves frontmatter keys, code fences, JSX components, internal-link structure, Solana program IDs and account/instruction names. It rewrites internal `/<path>` links to `/<locale>/<path>` and inserts the AI-translation banner at the top of every translated page.
 
@@ -38,7 +38,7 @@ python3 scripts/translate.py --locales ja
 ```bash
 python3 scripts/translate.py \
   --paths products/cpmm/overview.mdx,products/clmm/overview.mdx \
-  --locales zh,zh-TW
+  --locales zh,zh-Hant
 ```
 
 ### Force overwrite (replace existing translations)

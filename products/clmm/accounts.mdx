@@ -22,6 +22,9 @@ A live CLMM pool is described by the following account families. All are owned b
 | Position NFT mint | Mint with supply 1, associated with `PersonalPositionState`. Transferring transfers the position. | 1 per position |
 | `ObservationState` | Ring buffer of price observations for the TWAP. | 1 |
 | `token_0_vault`, `token_1_vault` | Token accounts holding the pool's balances. Owned by pool authority. | 2 |
+| `DynamicFeeConfig` | Reusable parameter set for the dynamic-fee mechanism. Pools created via `create_customizable_pool` can opt in. Admin-managed. | shared (per index) |
+| `LimitOrderState` | One per open limit order. Records owner, tick, side, total amount, settled-output snapshot. | 1 per order |
+| `LimitOrderNonce` | Per-`(wallet, nonce_index)` counter that derives unique order PDAs. | 1 per (wallet, index) |
 
 ## `PoolState`
 
@@ -58,17 +61,20 @@ pub struct PoolState {
     pub protocol_fees_token_0: u64,
     pub protocol_fees_token_1: u64,
 
-    // Cumulative directional swap volume — informational, not used in math.
-    pub swap_in_amount_token_0:  u128,
-    pub swap_out_amount_token_1: u128,
-    pub swap_in_amount_token_1:  u128,
-    pub swap_out_amount_token_0: u128,
+    // Reserved (formerly cumulative swap-volume counters; deprecated).
+    pub padding5: [u128; 4],
 
-    // Status bitmask: bit0 disables open-position / increase-liquidity,
-    // bit1 disables decrease-liquidity, bit2 disables collect-fee,
-    // bit3 disables collect-reward, bit4 disables swap.
+    // Status bitmask. Bits 0-5: open-position, decrease-liquidity,
+    // collect-fee, collect-reward, swap, limit-order. A set bit disables
+    // the corresponding operation.
     pub status:  u8,
-    pub padding: [u8; 7],
+
+    // Fee-collection mode (CollectFeeOn).
+    //   0 = FromInput (deduct fee from the swap input — Uniswap-V3 default)
+    //   1 = Token0Only (always deduct fee from token0 vault)
+    //   2 = Token1Only (always deduct fee from token1 vault)
+    pub fee_on: u8,
+    pub padding: [u8; 6],
 
     // Live reward streams (up to REWARD_NUM = 3).
     pub reward_infos: [RewardInfo; 3],
@@ -76,10 +82,8 @@ pub struct PoolState {
     // Inline bitmap tracking initialized tick-arrays in the primary range.
     pub tick_array_bitmap: [u64; 16],
 
-    pub total_fees_token_0: u64,           // lifetime counters (informational)
-    pub total_fees_claimed_token_0: u64,
-    pub total_fees_token_1: u64,
-    pub total_fees_claimed_token_1: u64,
+    // Reserved (formerly lifetime fee counters; deprecated).
+    pub padding6: [u64; 4],
 
     pub fund_fees_token_0: u64,
     pub fund_fees_token_1: u64,
@@ -87,11 +91,17 @@ pub struct PoolState {
     pub open_time:    u64,                 // currently disabled by the program
     pub recent_epoch: u64,
 
+    // Per-pool dynamic-fee state. Zero-valued unless the pool was
+    // created with `enable_dynamic_fee = true` via create_customizable_pool.
+    pub dynamic_fee_info: DynamicFeeInfo,
+
     // Reserved for future upgrades.
-    pub padding1: [u64; 24],
+    pub padding1: [u64; 14],
     pub padding2: [u64; 32],
 }
 ```
+
+The 2025 release wiped four formerly-informational counter blocks and reused their bytes. **Indexers that read `swap_in_amount_token_0` / `swap_out_amount_token_0` / `swap_in_amount_token_1` / `swap_out_amount_token_1` and the lifetime `total_fees_*` counters must migrate** — those bytes are now `padding5` and `padding6`. Volume and lifetime-fee data should be reconstructed off-chain from `SwapEvent` and `CollectFeeEvent`.
 
 Fields you will actually touch:
 
@@ -100,6 +110,8 @@ Fields you will actually touch:
 - **`fee_growth_global_{0,1}_x64`** are the cumulative fees earned per unit of liquidity across the entire pool history. Positions read this to compute what's owed to them.
 - **`tick_spacing`** is locked to the `AmmConfig` at initialization and never changes. It determines which tick indices are even allowed to be position endpoints.
 - **`tick_array_bitmap`** is an **inline** bitmap covering the commonly used tick range around spot price. For pools whose positions reach far out, overflow tracking lives in the separate `TickArrayBitmapExtension`.
+- **`fee_on`** is fixed at pool creation. `0` (FromInput) reproduces classic Uniswap-V3 behavior. `1` and `2` route the swap fee to a single side of the book — see [`products/clmm/fees`](/products/clmm/fees) for trade-offs.
+- **`dynamic_fee_info`** carries volatility state for the dynamic-fee surcharge. When enabled, every swap recomputes a `dynamic_fee_component` on top of `AmmConfig.trade_fee_rate`. Layout is documented under `DynamicFeeInfo` below; pools without dynamic fee leave the entire struct zero.
 
 ## `AmmConfig`
 
@@ -155,9 +167,26 @@ pub struct TickState {
     pub fee_growth_outside_0_x64:   u128,                       // see math.mdx
     pub fee_growth_outside_1_x64:   u128,
     pub reward_growths_outside_x64: [u128; 3],
-    pub padding:                    [u32; 13],
+
+    // Limit-order bookkeeping. All zero for ticks that have never carried
+    // a limit order. See products/clmm/math for the matching algorithm.
+    pub order_phase:                  u64,                      // monotonic FIFO cohort id
+    pub orders_amount:                u64,                      // unfilled tokens in current cohort
+    pub part_filled_orders_remaining: u64,                      // remaining tokens of partially-filled cohort
+    pub unfilled_ratio_x64:           u128,                     // Q64.64; starts at 1.0 and shrinks as fills occur
+
+    pub padding:                    [u32; 3],
 }
 ```
+
+The four limit-order fields are zero on any tick that has never been used for a limit order. When orders are opened on a tick, the program tracks them as a sequence of cohorts:
+
+- `order_phase` is the cohort id. It increments every time a cohort transitions from "all unfilled" to "partially filled."
+- `orders_amount` is the input-token total of the current (newest) cohort.
+- `part_filled_orders_remaining` tracks the previous cohort that is currently being filled by ongoing swaps.
+- `unfilled_ratio_x64` is a Q64.64 multiplier carried on the cohort: when a swap fills X% of the cohort, the ratio is multiplied by `(1 − X)`. Each open order stores its own `(order_phase, unfilled_ratio_x64)` snapshot at open time, so settle math reduces to comparing snapshots.
+
+A tick that holds open limit orders **cannot** have its tick-array closed — the close path checks `orders_amount + part_filled_orders_remaining == 0`.
 
 Rules:
 
@@ -267,6 +296,101 @@ pub struct ObservationState {
 
 CLMM's observation buffer stores a **cumulative tick**, not a cumulative price. External consumers compute the geometric-mean price over an interval from `(tick_cumulative[t1] − tick_cumulative[t0]) / (t1 − t0)` and then `price = 1.0001 ** tick`. See [`algorithms/clmm-math`](/algorithms/clmm-math).
 
+## `DynamicFeeConfig` and `DynamicFeeInfo`
+
+Dynamic fee parameters live in two places. The reusable template — `DynamicFeeConfig` — is admin-managed and shared across pools that opt in. The per-pool runtime state — `DynamicFeeInfo` — is embedded in `PoolState` and updated by every swap.
+
+### `DynamicFeeConfig`
+
+```rust
+// programs/amm/src/states/pool_fee.rs
+pub struct DynamicFeeConfig {
+    pub index:                       u16,    // identifier; PDA seed component
+    pub filter_period:               u16,    // seconds — within this window the volatility reference is held
+    pub decay_period:                u16,    // seconds — beyond this window the reference fully decays
+    pub reduction_factor:            u16,    // fixed-point in [1, 10_000); applied at decay
+    pub dynamic_fee_control:         u32,    // fixed-point in (0, 100_000); fee-rate gain
+    pub max_volatility_accumulator:  u32,    // ceiling on the volatility accumulator
+    pub padding:                     [u64; 8],
+}
+```
+
+PDA seed: `["dynamic_fee_config", index.to_be_bytes()]`. Created via `create_dynamic_fee_config` (admin-gated) and modified via `update_dynamic_fee_config`. A pool created with `enable_dynamic_fee = true` snapshots the config's six parameters into its own `DynamicFeeInfo` at creation time; later edits to the `DynamicFeeConfig` do not retroactively affect existing pools.
+
+### `DynamicFeeInfo` (embedded in `PoolState`)
+
+```rust
+pub struct DynamicFeeInfo {
+    pub filter_period:                u16,
+    pub decay_period:                 u16,
+    pub reduction_factor:             u16,
+    pub dynamic_fee_control:          u32,
+    pub max_volatility_accumulator:   u32,
+    pub tick_spacing_index_reference: i32,    // tick-spacing-units; reference for next swap
+    pub volatility_reference:         u32,    // running floor for the accumulator
+    pub volatility_accumulator:       u32,    // current cumulative volatility (capped)
+    pub last_update_timestamp:        u64,
+    pub padding:                      [u8; 46],
+}
+```
+
+The bottom four fields are state; the top six are configuration copied from `DynamicFeeConfig`. The fee math and the decay rules are documented under [`products/clmm/math`](/products/clmm/math) and [`products/clmm/fees`](/products/clmm/fees).
+
+Constants used by the formula:
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `VOLATILITY_ACCUMULATOR_SCALE` | `10_000` | Granularity of the volatility accumulator |
+| `REDUCTION_FACTOR_DENOMINATOR` | `10_000` | Denominator for `reduction_factor` |
+| `DYNAMIC_FEE_CONTROL_DENOMINATOR` | `100_000` | Denominator for `dynamic_fee_control` |
+| `MAX_FEE_RATE_NUMERATOR` | `100_000` | Hard cap of 10% on the resulting fee rate |
+
+## `LimitOrderState`
+
+One account per open limit order.
+
+```rust
+// programs/amm/src/states/limit_order.rs
+pub struct LimitOrderState {
+    pub pool_id:            Pubkey,
+    pub owner:              Pubkey,
+    pub tick_index:         i32,
+    pub zero_for_one:       bool,    // direction: true sells token0 for token1
+    pub order_phase:        u64,     // snapshot of TickState.order_phase at open time
+    pub total_amount:       u64,     // input-token amount placed
+    pub filled_amount:      u64,     // informational; computed precisely on settle
+    pub settle_base:        u64,     // unfilled remainder at last settle/decrease
+    pub settled_output:     u64,     // cumulative output-token paid to owner
+    pub open_time:          u64,
+    pub unfilled_ratio_x64: u128,    // Q64.64 snapshot of TickState.unfilled_ratio_x64 at open
+    pub padding:            [u64; 4],
+}
+```
+
+Lifecycle:
+
+1. **Open** — user calls `open_limit_order`, deposits `total_amount` of the input token, the order is bound to a `TickState` cohort.
+2. **(optional) Increase / Decrease** — `increase_limit_order` adds to `total_amount`; `decrease_limit_order` returns unfilled tokens (and any settled output up to that point).
+3. **Settle** — when the cohort is fully or partially filled, the owner *or* the operational keeper calls `settle_limit_order` to push output tokens to the owner's ATA.
+4. **Close** — once `unfilled_amount == 0`, the account is closeable. Rent always returns to `owner`.
+
+PDA seed: `[owner.as_ref(), limit_order_nonce.key().as_ref(), limit_order_nonce.order_nonce.to_be_bytes().as_ref()]`. The order PDA is therefore unique per `(owner, nonce_index, order_nonce)`.
+
+## `LimitOrderNonce`
+
+Per-`(wallet, nonce_index)` counter that lets a single user run multiple parallel pipelines of limit orders without colliding on PDAs.
+
+```rust
+pub struct LimitOrderNonce {
+    pub user_wallet: Pubkey,
+    pub nonce_index: u8,             // user-chosen, 0..255
+    pub order_nonce: u64,            // monotonic, incremented every time a new order is opened
+    pub padding:     [u64; 4],
+}
+```
+
+PDA seed: `[user_wallet.as_ref(), &[nonce_index]]`. Most clients use `nonce_index = 0` and let `order_nonce` carry the cardinality.
+
 ## Deriving the key accounts
 
 ```ts
@@ -314,6 +438,41 @@ export function deriveTickArray(
   return tickArray;
 }
 
+export function deriveDynamicFeeConfig(index: number) {
+  const idx = Buffer.alloc(2);
+  idx.writeUInt16BE(index);
+  const [pda] = PublicKey.findProgramAddressSync(
+    [Buffer.from("dynamic_fee_config"), idx],
+    CLMM_PROGRAM_ID,
+  );
+  return pda;
+}
+
+export function deriveLimitOrderNonce(
+  wallet: PublicKey,
+  nonceIndex: number,
+) {
+  const [pda] = PublicKey.findProgramAddressSync(
+    [wallet.toBuffer(), Buffer.from([nonceIndex & 0xff])],
+    CLMM_PROGRAM_ID,
+  );
+  return pda;
+}
+
+export function deriveLimitOrder(
+  wallet: PublicKey,
+  nonceAccount: PublicKey,
+  orderNonce: bigint,
+) {
+  const nonceBytes = Buffer.alloc(8);
+  nonceBytes.writeBigUInt64BE(orderNonce);
+  const [pda] = PublicKey.findProgramAddressSync(
+    [wallet.toBuffer(), nonceAccount.toBuffer(), nonceBytes],
+    CLMM_PROGRAM_ID,
+  );
+  return pda;
+}
+
 export function derivePositionAccounts(
   nftMint: PublicKey,
   pool: PublicKey,
@@ -347,6 +506,13 @@ The exact seed strings should always be double-checked against the on-chain IDL 
 | `DecreaseLiquidity` | — | Possibly closes tick entries (but not the array) |
 | `ClosePosition` | — | NFT mint, `personalPosition` |
 | `SwapV2` | Possibly new `tickArrayState` | — |
+| `OpenLimitOrder` | `limitOrderState`, possibly `limitOrderNonce` (init-if-needed), possibly new `tickArrayState` | — |
+| `IncreaseLimitOrder` | — | — |
+| `DecreaseLimitOrder` | — | Closes `limitOrderState` if order is fully consumed |
+| `SettleLimitOrder` | — | — |
+| `CloseLimitOrder` | — | `limitOrderState` (rent → `owner`) |
+| `CreateDynamicFeeConfig` | `dynamicFeeConfig` | — |
+| `CreateCustomizablePool` | `poolState`, `observation`, vaults — same as `CreatePool`. Snapshots `dynamicFeeConfig` if `enable_dynamic_fee = true`. | — |
 | `CollectRewards` | — | — |
 | `UpdateRewardInfos` | — | — |
 

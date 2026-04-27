@@ -15,7 +15,7 @@ USAGE
 
 DEFAULTS
 ========
-  Locales:     zh, zh-TW, ja, ko, ru, es, de, fr (skip whichever you want with --locales)
+  Locales:     zh, zh-Hant, ja, ko, ru, es, de, fr (skip whichever you want with --locales)
   Model:       claude-sonnet-4-6  (override per --model)
   Concurrency: 8 in-flight requests (gentle on rate limits)
   Skip rule:   if the target file already differs from the auto-generated stub
@@ -93,8 +93,8 @@ LOCALES = {
         "banner": "本页内容由 AI 自动翻译，所有内容以英文版本为准。",
         "cta": "查看英文版",
     },
-    "zh-TW": {
-        "name_native": "繁體中文 (Traditional Chinese, Taiwan)",
+    "zh-Hant": {
+        "name_native": "繁體中文 (Traditional Chinese)",
         "banner": "本頁內容由 AI 自動翻譯，所有內容以英文版本為準。",
         "cta": "查看英文版",
     },
