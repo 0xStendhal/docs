@@ -1,10 +1,10 @@
 ---
 title: "Swap"
-description: "Executing a token swap through Raydium: UI flow, SDK flow, how the router picks AMM v4 vs CPMM vs CLMM, slippage and fee tuning, and the common failure modes."
+description: "Executing a token swap through the Raydium UI: choose tokens, review the route, set slippage and priority fees, sign, and troubleshoot common failures."
 ---
 
 <Info>
-  Swap is the most common user operation. This page walks through it from both the UI and the TS SDK, explains how Raydium picks which pool to route through, and catalogs the failure modes you're likely to hit.
+  Swap is the most common user operation. This page walks through the Raydium UI flow, explains the settings you can control, and catalogs the failure modes you're likely to hit.
 </Info>
 
 ## Inputs
@@ -16,7 +16,7 @@ Every swap needs:
 - **Slippage tolerance** (default 0.5% in the UI; 1% on volatile pairs)
 - **Priority fee** (defaults auto-sized)
 
-The amount is specified either as "exact-in" (you set what you pay; output computed) or "exact-out" (you set what you get; input computed). UI defaults to exact-in; programmatic flows pick.
+The amount is specified either as "exact-in" (you set what you pay; output computed) or "exact-out" (you set what you get; input computed). The UI defaults to exact-in.
 
 ## UI walkthrough
 
@@ -43,71 +43,14 @@ On [raydium.io/swap](https://raydium.io/swap):
 
 6. **Post-swap.** UI shows the actual received amount (may differ from quote by up to slippage); click through to the tx explorer for full detail.
 
-## Programmatic walkthrough
-
-Simplest path — let the SDK pick the pool:
-
-```ts
-import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
-import { Connection, Keypair, PublicKey } from "@solana/web3.js";
-import BN from "bn.js";
-
-const raydium = await Raydium.load({
-  connection: new Connection("https://api.mainnet-beta.solana.com"),
-  owner,
-  cluster: "mainnet",
-});
-
-// 1. Fetch pool info for the specific pool you want to route through.
-//    For multi-pool routing, use raydium.trade.getAllRoute and raydium.trade.getBestSwapInfo.
-const pool = await raydium.api.fetchPoolById({
-  ids: "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2",  // SOL-USDC CLMM
-});
-
-// 2. Build and execute.
-const { execute, transaction } = await raydium.trade.swap({
-  poolKeys:   pool[0] as any,
-  amountIn:   new BN(100_000_000),         // 0.1 SOL
-  amountOut:  new BN(0),                    // computed
-  fixedSide:  "in",
-  inputMint:  "So11111111111111111111111111111111111111112",
-  txVersion:  TxVersion.V0,
-  computeBudgetConfig: { units: 250_000, microLamports: 50_000 },
-});
-
-const { txId } = await execute({ sendAndConfirm: true });
-console.log("Swap tx:", txId);
-```
-
-For routing across multiple pools:
-
-```ts
-// Discover all pools, compute best route, assemble tx:
-const allPools = await raydium.trade.loadRoutePools();
-const route = raydium.trade.getBestSwapInfo({
-  inputMint:  mintIn,
-  outputMint: mintOut,
-  amountIn:   new BN(10_000_000_000),       // 10 SOL
-  slippage:   0.005,
-  pools:      allPools,
-});
-console.log("Chosen route:", route.routeType, "amountOut:", route.amountOut.toString());
-
-const { execute } = await raydium.trade.swap({
-  ...route,
-  txVersion: TxVersion.V0,
-});
-await execute({ sendAndConfirm: true });
-```
-
 ## How routing picks a pool
 
-When multiple pools exist for the same pair, Raydium's router (and the SDK's `getBestSwapInfo`) picks by:
+When multiple pools exist for the same pair, Raydium's router picks by:
 
 1. **Highest `amountOut` after fees.** Compute the quote for each eligible pool; pick the one that gives most output.
 2. **Tie-break by TVL.** Higher TVL means smaller impact on the next trade — resilient to price fluctuation between quote and submission.
 3. **Prefer single-pool over multi-hop.** Multi-hop compounds fees and slippage; the router only picks multi-hop if it beats single-pool by >5 bps.
-4. **Split if large.** For trades >1% of any single pool's TVL, consider splitting across pools (SDK does this automatically in recent versions).
+4. **Split if large.** For trades that are large relative to pool TVL, the route may split across pools to reduce price impact.
 
 Products compared on typical pairs:
 
@@ -119,7 +62,6 @@ Products compared on typical pairs:
 
 If the input or output mint is Token-2022 with a transfer fee:
 
-- The SDK quote accounts for it automatically.
 - The quote's `amountOut` is the user's net received amount after fee.
 - Displayed "fee" in the UI splits into "Pool fee" (LP fee) and "Transfer fee" (paid to mint issuer).
 
@@ -127,7 +69,7 @@ See [`algorithms/token-2022-transfer-fees`](/algorithms/token-2022-transfer-fees
 
 ## Slippage
 
-Slippage protects against adverse price movement between quote and execution. The SDK converts your slippage percentage into a `minimumAmountOut` that the on-chain program enforces:
+Slippage protects against adverse price movement between quote and execution. Raydium converts your slippage percentage into a minimum amount you must receive:
 
 ```
 minimumAmountOut = expectedAmountOut × (1 - slippage)
@@ -147,16 +89,9 @@ Too-tight slippage causes frequent reverts under normal price movement. Too-loos
 
 ## Priority fees
 
-Default: auto-sized from the 50th percentile of recent fees on the target pool. Override when urgency demands:
+Priority fees pay validators more to process your transaction during congestion. The UI defaults to an automatic setting. Use **Fast** or **Turbo** when the network is busy, when you are swapping a volatile pair, or when a previous transaction expired before confirmation.
 
-```ts
-computeBudgetConfig: {
-  units: 300_000,
-  microLamports: 200_000,    // ~5× default, "Turbo"
-}
-```
-
-See [`integration-guides/priority-fee-tuning`](/integration-guides/priority-fee-tuning) for sizing logic.
+Higher priority fees do not improve the quoted price. They only improve the chance that your transaction lands before the quote goes stale.
 
 ## Common failure modes
 
@@ -164,10 +99,10 @@ See [`integration-guides/priority-fee-tuning`](/integration-guides/priority-fee-
 
 Price moved more than your tolerance between quote and execution. Fixes:
 
-1. Increase slippage (but check for sandwich risk first).
+1. Increase slippage only as much as needed.
 2. Reduce trade size (less impact).
-3. Use Jito bundles (no mempool, no front-run).
-4. Re-quote and retry; price may have been transient.
+3. Re-quote and retry; price may have been transient.
+4. Avoid very high slippage on major pairs, because it can expose you to worse execution.
 
 ### Tx times out
 
@@ -175,49 +110,36 @@ Priority fee too low for current congestion. Fix: raise priority fee; see `integ
 
 ### `InvalidAccountData` on CLMM swap
 
-Missing `observation_state` account, or tick arrays not loaded. SDK always populates these; hand-built instructions often miss them.
+The route may depend on a CLMM account that failed to load or changed while the quote was open. Refresh the page, re-quote, and retry. If it persists, choose another route if the UI offers one.
 
 ### "Pool not found" / stale pool data
 
 Pool was created recently and hasn't indexed yet. Re-fetch by ID directly:
-
-```ts
-await raydium.clmm.getPoolInfoFromRpc({ poolId });
-```
+Wait a few minutes, refresh the app, and search by the pool or token mint again. Newly created pools can take a short time to appear in indexed UI search.
 
 ### Output is zero / very small
 
-Swap size exceeds pool liquidity. The pool is too shallow; split the trade across multiple pools, or wait for more liquidity.
+Swap size exceeds pool liquidity. The pool is too shallow; reduce trade size, try another route, or wait for more liquidity.
 
 ### Tx lands but balance didn't change
 
-Rare: likely you swapped and received the output to a different ATA (e.g. you passed a non-default ATA). Check the tx's post-balance changes for all your ATAs, not just the primary.
+Refresh your wallet and Raydium balances. If the transaction succeeded on the explorer, check whether the output token account is hidden in your wallet UI.
 
 ## Verification
 
-```ts
-// Confirm transaction details after landing:
-const tx = await connection.getParsedTransaction(txId, { maxSupportedTransactionVersion: 0 });
-console.log("Pre/post token balances:");
-for (const balance of tx.meta.postTokenBalances) {
-  const pre = tx.meta.preTokenBalances.find(p => p.accountIndex === balance.accountIndex);
-  const delta = Number(balance.uiTokenAmount.uiAmount) - Number(pre?.uiTokenAmount.uiAmount ?? 0);
-  if (Math.abs(delta) > 0.0001) {
-    console.log(balance.mint, delta);
-  }
-}
-```
+Use the transaction link shown by Raydium after confirmation. On Solscan or SolanaFM, check:
 
-Expected output: negative delta on input mint, positive delta on output mint, ~net zero elsewhere (accounting for fees).
+- **Status:** Success.
+- **Signer:** your wallet address.
+- **Token balance changes:** input token decreased, output token increased.
+- **Programs invoked:** a Raydium swap program plus token/system programs.
 
 ## Pointers
 
 - [`products/cpmm/instructions`](/products/cpmm/instructions) / [`products/clmm/instructions`](/products/clmm/instructions) — per-product swap instruction details.
 - [`algorithms/slippage-and-price-impact`](/algorithms/slippage-and-price-impact) — formal definitions.
-- [`integration-guides/aggregator`](/integration-guides/aggregator) — routing logic in depth.
-- [`integration-guides/priority-fee-tuning`](/integration-guides/priority-fee-tuning) — fee sizing.
+- [`integration-guides/aggregator`](/integration-guides/aggregator) — routing logic in depth for builders.
 
 Sources:
 
-- Raydium SDK v2 `raydium.trade.swap` helper.
 - [raydium.io/swap](https://raydium.io/swap) — production swap UI.

@@ -1,252 +1,114 @@
 ---
 title: "Create a farm"
-description: "Deploying a Raydium farm to incentivize LP holders: version choice, reward schedule, vault funding, and monitoring."
+description: "Create a Raydium farm through the UI to incentivize LP holders: choose staking mint, reward mints, schedule, budget, and monitoring."
 ---
 
 <Info>
-  A farm distributes a reward mint to users who stake a specific staking mint (typically an LP token). This page walks through deploying a farm end-to-end: picking the right farm version, designing the reward schedule, funding vaults, and monitoring the farm post-launch. Farm v6 is the current generation and the only one accepting new farm creation.
+  A farm distributes reward tokens to users who stake a specific staking mint, typically a CPMM or AMM v4 LP token. Farm v6 is the current generation and the only one accepting new farm creation.
 </Info>
 
 ## When to create a farm
 
-Farms are an incentive tool. You deploy one when:
+Create a farm when:
 
-- You have liquidity that needs attracting to a specific pool (e.g., you launched a token with a CPMM pool and want to bootstrap TVL).
-- You want to reward LPs beyond the pool's native swap fees.
-- You're a DAO distributing treasury tokens to protocol-aligned users.
+- You need to attract liquidity to a specific pool.
+- You want to reward LPs beyond native swap fees.
+- You are distributing treasury tokens to protocol-aligned LPs.
 
-A farm is overkill if the pool's swap fees already offer compelling APR on their own. In that case, let the pool stand on its own — additional incentives just transfer value from your treasury to mercenary liquidity.
+A farm is unnecessary if the pool's swap fees already provide enough incentive.
 
 ## What you need
 
-- **Staking mint**: the LP token of an existing CPMM/AMM v4 pool, or a CLMM position NFT program, or any other SPL mint you want to let users stake.
-- **Reward mint(s)**: 1–5 mints to distribute. Often your project token; may also include partner project tokens or stablecoins.
-- **Reward budget**: quantity × duration. A 30-day farm distributing 100,000 tokens at ~3,333 per day needs those tokens upfront in your wallet.
-- **Wallet**: ~0.1 SOL for farm-creation rent + ATA creation + priority fees.
-
-Farm v6 supports Token-2022 mints (both staking and reward). Farm v3/v5 don't.
+- **Staking mint:** usually the LP token of an existing CPMM or AMM v4 pool.
+- **Reward mint(s):** 1-5 mints to distribute.
+- **Reward budget:** amount per reward mint for the full schedule.
+- **Wallet SOL:** about 0.1 SOL for creation rent, token accounts, and priority fees.
 
 ## Farm version choice
 
 | Version | Status | Use |
 |---------|--------|-----|
-| v3 | Legacy | No new farms; existing farms still run for harvest/withdraw |
-| v5 | Legacy | No new farms; existing farms still run |
+| v3 | Legacy | Existing farms only |
+| v5 | Legacy | Existing farms only |
 | v6 | Current | All new farms |
 
-**Always use v6.** The UI only creates v6; SDK creation helpers default to v6.
+Use Farm v6 for every new farm.
 
 ## Designing the reward schedule
 
-For each reward mint:
+For each reward mint, decide:
 
-- **Emission rate** (reward per second). Size against total expected stake and desired APR.
-- **Start time**: Unix seconds; can be "now" or scheduled.
-- **End time**: start + duration. Typical: 30–90 days. Short durations (1 week) feel underwhelming; long durations (1 year) tie up capital.
-- **Reward amount**: `emission rate × duration`.
+- **Total reward amount:** the budget you will fund up front.
+- **Start time:** now or a scheduled future timestamp.
+- **End time:** usually 30-90 days after start.
+- **Target APR:** your intended annualized reward relative to expected TVL.
 
-### APR sizing
-
-Target APR = `annualized reward value / expected TVL`. Working backward:
-
-```
-Expected TVL:        $1,000,000
-Target APR:          20%
-Annual reward value: $200,000
-Farm duration:       60 days
-60-day reward value: $200,000 × 60/365 = $32,877
-At reward mint price $0.50, that's 65,753 tokens over 60 days.
-Emission rate:       65,753 / (60 × 86400) ≈ 0.0127 tokens/sec
-```
-
-If expected TVL is wrong (too high or too low), the actual APR differs. Most farm launches over-estimate TVL and end up with higher APR than planned — not always a bad thing, but budget-costly.
-
-### Multiple reward streams
-
-Farm v6 supports up to 5 concurrent reward streams per farm. Useful for:
-
-- **Dual incentives** (your token + a partner's): each has its own emission rate, start/end, and mint.
-- **Phased incentives**: a stream that starts later to extend the farm without raising current APR.
-
-Each stream is independent — start/end times don't need to align.
+Most farm launches overestimate TVL. If less liquidity arrives than expected, the actual APR will be higher and the farm will spend the same budget faster per dollar of TVL.
 
 ## UI walkthrough
 
 On [raydium.io/farms/create](https://raydium.io/farms/create/):
 
-1. **Pick staking mint.** Paste the LP mint address; UI auto-looks-up the pool it's for.
-2. **Reward mint(s).** Add 1–5. Each needs address, total reward amount, start time, and end time.
-3. **Review.** UI shows estimated APR assuming current TVL, total budget, per-reward breakdown.
-4. **Confirm.** Signs two transactions: one creates the farm and reward vaults; the second funds the vaults from your wallet.
-5. **Indexing.** Farm appears on Raydium's farm page within 5 minutes.
-
-## Programmatic walkthrough
-
-```ts
-import { Raydium, TxVersion } from "@raydium-io/raydium-sdk-v2";
-import { PublicKey } from "@solana/web3.js";
-import BN from "bn.js";
-
-const raydium = await Raydium.load({ connection, owner, cluster: "mainnet" });
-
-// 1. The staking mint — an LP token, for example.
-const stakingMint = new PublicKey("FbJpd8yhrGGayv73jg2JcfnfE6fVwhZ2g4PQEjVUXdxF");
-
-// 2. Reward configurations.
-const rewardMint1 = await raydium.token.getTokenInfo("4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R"); // RAY
-const rewardMint2 = await raydium.token.getTokenInfo("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"); // USDC
-
-const now     = Math.floor(Date.now() / 1000);
-const oneDay  = 86400;
-
-const rewardInfos = [
-  {
-    mint:          rewardMint1,
-    openTime:      new BN(now + 60),                  // start in 1 min
-    endTime:       new BN(now + 30 * oneDay),         // 30 days
-    perSecond:     new BN("10000"),                   // 0.00001 RAY/sec (assuming 9 decimals)
-  },
-  {
-    mint:          rewardMint2,
-    openTime:      new BN(now + 60),
-    endTime:       new BN(now + 60 * oneDay),         // 60 days
-    perSecond:     new BN("100"),                     // 0.0001 USDC/sec (6 decimals)
-  },
-];
-
-// 3. Create farm.
-const { execute, extInfo } = await raydium.farm.create({
-  poolInfo:       { lpMint: { address: stakingMint.toBase58(), decimals: 6 } } as any,
-  rewardInfos,
-  txVersion: TxVersion.V0,
-  computeBudgetConfig: { units: 600_000, microLamports: 50_000 },
-});
-
-const { txId } = await execute({ sendAndConfirm: true });
-console.log("Farm ID:", extInfo.farmId.toBase58());
-```
-
-The SDK handles:
-
-- Creating the FarmState PDA
-- Deriving reward vault PDAs
-- Creating vaults and minting the reward tokens into them (funded from your wallet)
-- Setting reward_per_share state to zero
+1. **Pick staking mint.** Paste the LP mint address. Confirm it matches the pool you want to incentivize.
+2. **Add reward mints.** Add 1-5 rewards with total amount, start time, and end time.
+3. **Review APR and budget.** Check the projected APR, total reward spend, and per-reward breakdown.
+4. **Create the farm.** Sign the farm creation transaction.
+5. **Fund rewards.** Sign the funding transaction that moves reward tokens into the vault.
+6. **Wait for indexing.** The farm should appear on Raydium within a few minutes.
 
 ## Monitoring the farm
 
 ### Stake progress
 
-```ts
-const farm = await raydium.farm.fetchFarmInfo({ farmId });
-console.log("Total staked:",     farm.totalStaked.toString());
-console.log("Live rewards:");
-for (const r of farm.rewardInfos) {
-  if (r.rewardState !== 1) continue;
-  const remainingSec = Number(r.endTime) - Math.floor(Date.now() / 1000);
-  console.log("  ", r.rewardMint.toBase58(), "ends in", remainingSec, "s");
-}
-```
+Check total staked LP, number of stakers, and TVL after launch. If TVL is far below expectations, the displayed APR may be higher than planned.
 
 ### Realized APR
 
-```ts
-const stakeTvl = Number(farm.totalStaked) * lpPriceUsd / 1e<decimals>;
-let apr = 0;
-for (const r of farm.rewardInfos) {
-  if (r.rewardState !== 1) continue;
-  const annualRewardTokens = Number(r.perSecond) * 365 * 86400 / 1e<decimals>;
-  const annualRewardUsd    = annualRewardTokens * rewardPriceUsd(r.rewardMint);
-  apr += annualRewardUsd / stakeTvl;
-}
-console.log("Current APR:", (apr * 100).toFixed(2), "%");
-```
+Compare the displayed APR against your target. If token price or TVL changes materially, decide whether to top up, extend, or let the farm finish.
 
 ### Remaining reward balance
 
-```ts
-const rewardVault = farm.rewardInfos[0].rewardVault;
-const balance     = await connection.getTokenAccountBalance(rewardVault);
-console.log("Rewards remaining:", balance.value.uiAmountString);
-```
+Monitor remaining rewards before the end date. If rewards run dry early, users may see pending rewards that cannot be harvested until the vault is refilled.
 
 ## Top-up and extension
 
-If you want to extend a running farm:
+Use the farm management UI to add more rewards or extend a running schedule when available. Keep the same public communication standard as launch: announce changes before users rely on the APR.
 
-```ts
-await raydium.farm.addReward({
-  farmId,
-  rewardMint: mint1,
-  extraAmount: new BN(1_000_000_000),   // 1 reward token
-  newEndTime: new BN(currentEndTime + 30 * oneDay),  // extend 30 days
-  txVersion: TxVersion.V0,
-});
-```
-
-This increases the vault balance and extends the end time. Emission-per-second stays the same unless you explicitly change it via `setRewards`.
-
-If a farm has **ended** (all reward streams past their end), use `restartRewards`:
-
-```ts
-await raydium.farm.restartRewards({
-  farmId,
-  newRewardInfos: [
-    { mint: mint1, openTime: ..., endTime: ..., perSecond: ... },
-    // ...
-  ],
-  txVersion: TxVersion.V0,
-});
-```
+If a farm has ended, create a new schedule or restart incentives according to the UI options available for that farm.
 
 ## Reclaiming unused rewards
 
-If you funded the vault with more than was actually emitted (e.g. the farm ended early because all stake withdrew), you can reclaim the remainder:
+Unused rewards can be reclaimed only by the farm admin and only after the reward stream ends. Do not reclaim rewards early unless you have clearly announced the wind-down.
 
-```ts
-await raydium.farm.withdrawReward({
-  farmId,
-  rewardMint: mint1,
-  txVersion:  TxVersion.V0,
-});
-```
+## Troubleshooting
 
-Only callable by the farm's admin (the wallet that created it). Only executes after the reward stream's `endTime`.
+### Under-funded vault
 
-## Pitfalls
+If the reward vault balance is lower than the schedule requires, harvests can fail near the end. Fund the full budget up front.
 
-### 1. Under-funded vault
+### Wrong staking mint
 
-If `perSecond × duration > vault balance`, the farm runs dry before end time. The on-chain accounting continues (showing theoretical pending rewards) but users' harvests fail because the vault is empty. Always fund the vault to full budget up front.
+Creating a farm against the wrong LP mint is a serious mistake. Double-check the pool and LP mint before signing.
 
-### 2. Wrong staking mint
+### Farm is not a pool
 
-Creating a farm against the wrong LP mint is irreversible without closing the farm. Double-check: the staking mint should be the LP token from the pool you want to incentivize.
+A farm does not create liquidity. It only rewards users who stake an existing LP token.
 
-### 3. Farm is not a pool
+### Priced per second
 
-New farm creators sometimes think the farm also provides liquidity. It doesn't — the farm only distributes rewards to users who *already* staked. The staking mint must reference an external pool.
+Farm v6 emits rewards over time. Think in tokens per day or total budget over duration, not slots or blocks.
 
-### 4. Priced per-second, not per-block
+### Tokens with transfer fees
 
-Farm v6 uses timestamp-based accounting. Emission is `tokens/second`; slot-based reasoning is irrelevant. A 24-hour day is exactly 86400 seconds of emissions.
+If your reward mint has transfer fees, users receive less than the displayed gross reward. Disclose this in launch communications.
 
-### 5. Tokens with transfer fees
+### CLMM positions do not use Farm v6
 
-If your reward mint has a transfer fee, every harvest pays the fee. Effective APR for users is `apr × (1 - transferFee)`. Disclose this in the farm description; users are often surprised.
-
-### 6. CLMM positions don't use farms
-
-CLMM has its own built-in reward mechanism (see [`products/clmm/fees`](/products/clmm/fees)). Do not create a v6 farm against a CLMM position NFT mint — it won't work as expected. For CLMM incentives, use `raydium.clmm.initRewards`.
+CLMM has built-in position rewards. Do not create a Farm v6 farm for CLMM position NFTs unless the UI explicitly supports that flow.
 
 ## Pointers
 
 - [`products/farm-staking/overview`](/products/farm-staking/overview) — farm concept.
 - [`products/farm-staking/instructions`](/products/farm-staking/instructions) — instruction-level reference.
-- [`user-flows/claim-rewards`](/user-flows/claim-rewards) — user-side harvest flow.
-- [`algorithms/constant-product`](/algorithms/constant-product) — LP share economics (for APR sizing).
-
-Sources:
-
-- Raydium SDK v2 `farm.create`.
-- Farm listing via `api-v3.raydium.io` endpoints.
+- [`user-flows/add-remove-liquidity`](/user-flows/add-remove-liquidity) — user-side harvest and collect flow.
+- [`algorithms/constant-product`](/algorithms/constant-product) — LP share economics.

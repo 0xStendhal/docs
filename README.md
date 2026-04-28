@@ -6,10 +6,10 @@ This repository is the source for the documentation site. Built on [Mintlify](ht
 
 ## What's inside
 
-- **126 pages** across 14 chapters: Introduction, Solana Fundamentals, Protocol Overview, Products (AMM v4 / CPMM / CLMM / Farm-Staking / LaunchLab / Perps), Algorithms, SDK & API, User Flows, Integration Guides, Security, Operations, Reference, Getting Started, Quick Start, Resources.
+- **171 pages** across 16 chapters: Introduction, Protocol Overview, Getting Started, User Flows, Solana Fundamentals, Products (AMM v4 / CPMM / CLMM / Farm-Staking / Perps / Stable AMM / AMM Routing / LaunchLab), Algorithms, LaunchLab Tips & Gotchas, Quick Start, SDK & API, Integration Guides, Security, RAY token & Protocol revenues, API Reference, Reference, Resources.
 - **Three audience tracks** in parallel: developers/integrators, protocol researchers/auditors, and end users. Every chapter is tagged with the audience it primarily serves.
 - **Runnable code** for every instruction-level surface — TypeScript, Rust, and Python — pinned to specific SDK versions and program IDs.
-- **Multi-language.** Source of truth is English (`en/`); a Chinese tree (`zh/`) is in place and translators are welcome. Other locales can be bootstrapped by mirroring the directory layout — see [`CONTRIBUTING.md § Translations`](./CONTRIBUTING.md#translations).
+- **Multi-language.** Source of truth is English at the repo root. Eight locales (`zh`, `zh-Hant`, `ja`, `ko`, `ru`, `es`, `de`, `fr`) are mirrored under top-level locale folders; MDX content is kept in sync by Mintlify's auto-translation. Translators are welcome to PR corrections — see [`CONTRIBUTING.md § Translations`](./CONTRIBUTING.md#translations).
 
 ## Contributing
 
@@ -54,36 +54,41 @@ mint broken-links
 ├── README.md             # This file
 ├── LICENSE
 ├── docs.json             # Mintlify navigation + site config (multi-language schema)
+├── style.css             # Homepage chrome overrides
+├── favicon.svg
 │
 ├── ARCHITECTURE.mdx      # Source of truth for IA, audience model, per-product template
 ├── index.mdx             # Landing page (English, default locale)
 ├── introduction/         # English source content lives at the repo root
-├── solana-fundamentals/  # — the default locale has no path prefix.
-├── protocol-overview/
-├── products/             # AMM v4, CPMM, CLMM, Farm/Staking, LaunchLab, Perps, Stable, Routing
-├── algorithms/
-├── sdk-api/
+├── protocol-overview/    # — the default locale has no path prefix.
+├── getting-started/
 ├── user-flows/
+├── solana-fundamentals/
+├── products/             # AMM v4, CPMM, CLMM, Farm/Staking, Perps, Stable, Routing, LaunchLab
+├── algorithms/
+├── quick-start/
+├── sdk-api/
 ├── integration-guides/
 ├── security/
-├── operations/
-├── reference/
-├── getting-started/
-├── quick-start/
-├── resources/
+├── ray/                  # RAY tokenomics, treasury, buybacks, staking, protocol revenues
 ├── api-reference/        # Per-service API docs — overview pages + openapi/*.yaml
+├── reference/
+├── resources/
 │
-├── zh/                   # Chinese mirror — same tree, translated content
-│   ├── index.mdx         # Translated landing page
-│   ├── api-reference/
-│   │   └── openapi/      # zh's own openapi yamls (translated summaries/descriptions)
-│   └── ...               # Most pages are "translation pending" stubs awaiting PRs
+├── zh/                   # Locale mirrors — same tree, translated content.
+├── zh-Hant/              # MDX content is auto-translated by Mintlify;
+├── ja/                   # corrections via PR are welcome.
+├── ko/                   # Per-locale navigation (tab/group labels and page paths)
+├── ru/                   # is maintained by hand in docs.json.
+├── es/
+├── de/
+├── fr/
 │
 ├── images/               # Diagrams and illustrations (locale-agnostic)
 └── logo/                 # Site logo (locale-agnostic)
 ```
 
-URLs: the default locale (English) lives at the root, e.g. `/products/cpmm/overview`. Other locales are prefixed, e.g. `/zh/products/cpmm/overview`. Visitors with a `zh` browser preference are served the Chinese tree where pages are translated and the English version where they aren't. Legacy `/en/<path>` URLs redirect to `/<path>`.
+URLs: the default locale (English) lives at the root, e.g. `/products/cpmm/overview`. Other locales are prefixed, e.g. `/zh/products/cpmm/overview`. Visitors with a matching browser preference are served the localized tree where pages are translated and the English version where they aren't. Legacy `/en/<path>` URLs redirect to `/<path>`.
 
 ## Editorial conventions
 
